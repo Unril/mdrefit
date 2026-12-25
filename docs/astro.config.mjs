@@ -46,7 +46,18 @@ export default defineConfig({
         starlightGitHubAlerts(),
         starlightLinksValidator(),
         starlightLlmsTxt({
+          promote: ["index*", "guides/**", "concepts/**"],
           customSets: [
+            {
+              label: "Guides",
+              description: "Installation, CLI workflows, and MCP client setup guides for mdrefit",
+              paths: ["guides/**"],
+            },
+            {
+              label: "Concepts",
+              description: "Preview-first transactions, conflict checks, link repair, and recovery in mdrefit",
+              paths: ["concepts/**"],
+            },
             {
               label: "CLI Reference",
               description: "Auto-generated CLI command and flag reference for mdrefit",
@@ -115,7 +126,14 @@ export default defineConfig({
         },
       ],
       sidebar: [
-        // Add { label: "Guides", items: [{ autogenerate: { directory: "guides" } }] } once guides are authored.
+        {
+          label: "Guides",
+          items: [{ autogenerate: { directory: "guides" } }],
+        },
+        {
+          label: "Concepts",
+          items: [{ autogenerate: { directory: "concepts" } }],
+        },
         {
           label: "Reference",
           items: [{ autogenerate: { directory: "reference" } }],

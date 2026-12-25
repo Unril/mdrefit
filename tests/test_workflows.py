@@ -23,8 +23,11 @@ def _workflow(name: str) -> dict[str, Any]:
 
 def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     ci = _workflow("ci")
+    expected_ci_paths = ["**", "!docs/**", "docs/src/content/docs/reference/**"]
     assert set(ci["on"]) == {"push", "pull_request", "workflow_call"}
+    assert ci["on"]["pull_request"]["paths"] == expected_ci_paths
     assert ci["on"]["push"]["branches"] == ["main"]
+    assert ci["on"]["push"]["paths"] == expected_ci_paths
     assert ci["permissions"] == {"contents": "read"}
     build, test = ci["jobs"]["build"], ci["jobs"]["test"]
     assert test["needs"] == "build"
@@ -61,32 +64,120 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     assert "uv run --locked mdrefit check-links dev-docs" in build_commands
     assert "uv run --locked mdrefit check-links CONTRIBUTING.md" in build_commands
     assert "uv run --locked mdrefit check-links SECURITY.md" in build_commands
+    assert "uv run --locked mdrefit check-links CHANGELOG.md" in build_commands
     assert build_commands.count("uv build --no-sources") == 1
     assert "sha256sum -- *.whl *.tar.gz server.json > SHA256SUMS" in build_commands
-    docs = ci["jobs"]["docs"]
-    assert docs["timeout-minutes"] == 15
-    docs_commands = "\n".join(step.get("run", "") for step in docs["steps"])
-    assert "npm --prefix docs ci" in docs_commands
-    assert "npm --prefix docs run check" in docs_commands
-    assert "npm --prefix docs run build" in docs_commands
     commands = "\n".join(step.get("run", "") for step in test["steps"])
     assert "uv build" not in commands
+    assert "--cov-report=xml" in commands
+    assert "--junitxml=junit.xml" in commands
+    assert "-o junit_family=legacy" in commands
+    codecov_steps = [
+        step
+        for step in test["steps"]
+        if step.get("uses", "").startswith("codecov/codecov-action@")
+    ]
+    assert len(codecov_steps) == 2
+    coverage_step, results_step = codecov_steps
+    codecov_ref = "${{ secrets.CODECOV_TOKEN }}"
+    assert coverage_step["with"]["files"] == "coverage.xml"
+    assert coverage_step["with"]["token"] == codecov_ref
+    assert coverage_step["with"]["fail_ci_if_error"] is False
+    assert results_step["if"] == "${{ !cancelled() }}"
+    assert results_step["with"]["files"] == "junit.xml"
+    assert results_step["with"]["report_type"] == "test_results"
+    assert results_step["with"]["token"] == codecov_ref
+    assert results_step["with"]["handle_no_reports_found"] is True
+    assert results_step["with"]["fail_ci_if_error"] is False
     assert commands.index("-c SHA256SUMS") < commands.index(
         "--installed --dist-dir dist"
     )
-    assert set(ci["jobs"]) == {"build", "docs", "test"}
+    assert set(ci["jobs"]) == {"build", "test"}
     for publish in (
         "uv publish",
         "twine upload",
         "gh release create",
         "mcp-publisher publish",
     ):
-        assert publish not in build_commands + docs_commands + commands
+        assert publish not in build_commands + commands
     for job in ci["jobs"].values():
         assert "permissions" not in job
         for step in job["steps"]:
             if "uses" in step:
                 assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
+
+
+def test_docs_workflow_checks_and_builds_starlight_with_pinned_actions() -> None:
+    docs_wf = _workflow("docs")
+    expected_paths = ["docs/**", ".github/workflows/docs.yml"]
+    assert set(docs_wf["on"]) == {"pull_request", "push", "workflow_call"}
+    assert docs_wf["on"]["pull_request"]["paths"] == expected_paths
+    assert docs_wf["on"]["push"]["branches"] == ["main"]
+    assert docs_wf["on"]["push"]["paths"] == expected_paths
+    assert docs_wf["permissions"] == {"contents": "read"}
+    assert set(docs_wf["jobs"]) == {"docs"}
+    docs = docs_wf["jobs"]["docs"]
+    assert "permissions" not in docs
+    assert docs["timeout-minutes"] == 15
+    docs_commands = "\n".join(step.get("run", "") for step in docs["steps"])
+    assert "npm --prefix docs ci" in docs_commands
+    assert "npm --prefix docs run check" in docs_commands
+    assert "npm --prefix docs run build" in docs_commands
+    for publish in (
+        "uv publish",
+        "twine upload",
+        "gh release create",
+        "mcp-publisher publish",
+    ):
+        assert publish not in docs_commands
+    for step in docs["steps"]:
+        if "uses" in step:
+            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
+
+
+def test_scorecard_publishes_sarif_with_least_privilege_and_pinned_actions() -> None:
+    scorecard = _workflow("scorecard")
+    assert set(scorecard["on"]) == {
+        "branch_protection_rule",
+        "schedule",
+        "push",
+        "workflow_dispatch",
+    }
+    assert scorecard["on"]["push"]["branches"] == ["main"]
+    assert scorecard["permissions"] == {}
+    assert "env" not in scorecard
+    assert "defaults" not in scorecard
+    assert set(scorecard["jobs"]) == {"analysis"}
+    job = scorecard["jobs"]["analysis"]
+    assert job["runs-on"] == "ubuntu-latest"
+    assert job["timeout-minutes"] == 20
+    assert (
+        job["if"]
+        == "github.event.repository.private == false && github.event.repository.default_branch == github.ref_name"
+    )
+    assert job["permissions"] == {
+        "contents": "read",
+        "security-events": "write",
+        "id-token": "write",
+    }
+    assert "env" not in job
+    assert "defaults" not in job
+    checkout, analyze, artifact, upload = job["steps"]
+    assert checkout["uses"].startswith("actions/checkout@")
+    assert checkout["with"]["persist-credentials"] is False
+    assert analyze["uses"].startswith("ossf/scorecard-action@")
+    assert analyze["with"] == {
+        "results_file": "results.sarif",
+        "results_format": "sarif",
+        "publish_results": True,
+    }
+    assert artifact["uses"].startswith("actions/upload-artifact@")
+    assert artifact["with"]["path"] == "results.sarif"
+    assert upload["uses"].startswith("github/codeql-action/upload-sarif@")
+    assert upload["with"]["sarif_file"] == "results.sarif"
+    for step in job["steps"]:
+        assert "run" not in step
+        assert re.fullmatch(r"[\w.-]+/[\w.-]+(?:/[\w.-]+)*@[0-9a-f]{40}", step["uses"])
 
 
 def test_dependabot_tracks_uv_docs_npm_and_workflow_pins() -> None:

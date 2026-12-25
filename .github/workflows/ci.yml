@@ -2,8 +2,16 @@ name: CI
 
 "on":
   pull_request:
+    paths:
+      - "**"
+      - "!docs/**"
+      - "docs/src/content/docs/reference/**"
   push:
     branches: [main]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "docs/src/content/docs/reference/**"
   workflow_call:
 
 concurrency:
@@ -50,6 +58,7 @@ jobs:
           uv run --locked mdrefit check-links AGENTS.md
           uv run --locked mdrefit check-links CONTRIBUTING.md
           uv run --locked mdrefit check-links SECURITY.md
+          uv run --locked mdrefit check-links CHANGELOG.md
       - name: Build and verify distributions
         run: |
           uv build --no-sources
@@ -64,24 +73,6 @@ jobs:
           name: mdrefit-distributions
           path: dist/
           if-no-files-found: error
-
-  docs:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: "24"
-          cache: npm
-          cache-dependency-path: docs/package-lock.json
-      - name: Install, type-check, and build Starlight docs
-        run: |
-          npm --prefix docs ci
-          npm --prefix docs run check
-          npm --prefix docs run build
 
   test:
     needs: build
@@ -115,6 +106,26 @@ jobs:
             sha256sum -c SHA256SUMS
           fi
       - name: Run native tests with branch coverage
-        run: uv run --locked --group test pytest -q -rs --cov=mdrefit --cov-branch --cov-report=term-missing
+        run: >-
+          uv run --locked --group test pytest -q -rs
+          --cov=mdrefit --cov-branch --cov-report=term-missing --cov-report=xml
+          --junitxml=junit.xml -o junit_family=legacy
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: coverage.xml
+          name: ${{ matrix.os }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+      - name: Upload test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: junit.xml
+          report_type: test_results
+          name: ${{ matrix.os }}
+          token: ${{ secrets.CODECOV_TOKEN }}
+          handle_no_reports_found: true
+          fail_ci_if_error: false
       - name: Exercise installed wheel and source distribution
         run: uv run --locked --group test pytest -q -rs tests/test_distribution.py --installed --dist-dir dist

@@ -2,6 +2,10 @@
 
 <!-- mcp-name: io.github.Unril/mdrefit -->
 
+[![CI](https://github.com/Unril/mdrefit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/ci.yml) [![Docs](https://github.com/Unril/mdrefit/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/docs.yml) [![CodeQL](https://github.com/Unril/mdrefit/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Unril/mdrefit/badge)](https://scorecard.dev/viewer/?uri=github.com/Unril/mdrefit) [![codecov](https://codecov.io/github/Unril/mdrefit/graph/badge.svg?token=F0QU1Z8F8W)](https://codecov.io/github/Unril/mdrefit) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Unril/mdrefit/blob/main/LICENSE)
+
+[![Python 3.15+](https://img.shields.io/badge/python-3.15%2B-blue)](https://www.python.org/) [![MCP](https://img.shields.io/badge/MCP-stdio%20server-6f42c1)](https://modelcontextprotocol.io/) [![Documentation](https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5)](https://unril.github.io/mdrefit/) [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-black)](https://github.com/Unril/mdrefit)
+
 CLI and MCP server for inspecting Markdown structure, auditing broken links, refactoring sections/files/folders, and repairing local links with reversible previews. Works from the terminal (`query`, `check-links`, `prepare`, `apply`, `undo`, `status`, `gc`, `mcp`) or as a lean 5-tool stdio MCP server for Claude, Codex, Grok, Pi, and Antigravity.
 
 The first release is in development. From a checkout with Python 3.15+ and `uv`, run:
