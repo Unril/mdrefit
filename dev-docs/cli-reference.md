@@ -1,4 +1,4 @@
-<!-- Generated from src/mdrefit/cli/commands.py by just cli-docs. -->
+<!-- Generated from src/mdrefit/cli/commands.py by just docs. -->
 
 # mdrefit
 

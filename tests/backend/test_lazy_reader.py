@@ -694,6 +694,10 @@ class _StorageSessionProxy:
             on_excluded=on_excluded,
         )
 
+    @property
+    def case_insensitive(self) -> bool:
+        return self._inner.case_insensitive
+
     def is_ignored(self, path: VfsPath) -> bool:
         return self._inner.is_ignored(path)
 

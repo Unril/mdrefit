@@ -50,7 +50,6 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     assert upload["with"]["path"] == "dist/"
     assert download["with"]["path"] == "dist"
     build_commands = "\n".join(step.get("run", "") for step in build["steps"])
-    assert "uv run --locked python -I scripts/cli_docs.py --check" in build_commands
     assert (
         "uv run --locked python -I scripts/generate_docs.py --check" in build_commands
     )

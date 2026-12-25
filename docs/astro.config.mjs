@@ -1,9 +1,12 @@
 // @ts-check
 import starlight from "@astrojs/starlight";
+import mermaid from "astro-mermaid";
 import { defineConfig } from "astro/config";
+import starlightCodeblocks from "starlight-codeblocks";
 import starlightGitHubAlerts from "starlight-github-alerts";
 import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
+import starlightMdTxt from "starlight-md-txt";
 
 const siteUrl = "https://unril.github.io";
 const basePath = "/mdrefit";
@@ -29,6 +32,10 @@ export default defineConfig({
   site: siteUrl,
   base: basePath,
   integrations: [
+    mermaid({
+      autoTheme: true,
+      enableLog: false,
+    }),
     starlight({
       title: "mdrefit",
       description,
@@ -44,6 +51,7 @@ export default defineConfig({
       },
       plugins: [
         starlightGitHubAlerts(),
+        starlightCodeblocks(),
         starlightLinksValidator(),
         starlightLlmsTxt({
           promote: ["index*", "guides/**", "concepts/**"],
@@ -76,6 +84,10 @@ export default defineConfig({
               description: "Source code, issue tracker, and release history for mdrefit",
             },
           ],
+        }),
+        starlightMdTxt({
+          alternateLink: true,
+          absoluteLinks: true,
         }),
       ],
       social: [

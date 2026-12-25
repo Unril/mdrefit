@@ -46,7 +46,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 6
+SCHEMA_VERSION: int = 7
 _MAX_ID_ATTEMPTS: int = 16
 _BUSY_TIMEOUT_MS: int = 5000
 _OPPORTUNISTIC_TIMEOUT_MS: int = 50

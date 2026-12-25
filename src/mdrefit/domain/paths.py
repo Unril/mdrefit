@@ -568,6 +568,11 @@ class VirtualWorkspace(Protocol):
 class EditWorkspace(VirtualWorkspace, Protocol):
     """Staging predicate seam extending VirtualWorkspace for mutation checks."""
 
+    @property
+    def case_insensitive(self) -> bool:
+        """Report whether workspace path and glob matching folds ASCII case."""
+        ...
+
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
         """Report whether two existing physical paths refer to the same tracked entry."""
         ...

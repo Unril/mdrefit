@@ -13,6 +13,7 @@ from mdrefit.cli import app
 from mdrefit.mcp import mcp
 
 ROOT = Path(__file__).resolve().parents[1]
+DEV_CLI_DOC_PATH = ROOT / "dev-docs" / "cli-reference.md"
 REF_DIR = ROOT / "docs" / "src" / "content" / "docs" / "reference"
 CLI_DOC_PATH = REF_DIR / "cli.md"
 MCP_DOC_PATH = REF_DIR / "mcp-tools.md"
@@ -38,6 +39,19 @@ def _normalize_cli_markdown(markdown: str) -> str:
     normalized = re.sub(r"\n    [*-] ", "\n  - ", markdown)
     normalized = normalized.replace("\n* ", "\n- ")
     return re.sub(r"\*(\[(?:choices|default): [^\n\]]+\])\*", r"_\1_", normalized)
+
+
+def render_dev_cli_markdown() -> str:
+    """Render dev-docs/cli-reference.md from the Cyclopts app."""
+    markdown = _normalize_cli_markdown(app.generate_docs())
+    text = (
+        "<!-- Generated from src/mdrefit/cli/commands.py by just docs. -->\n\n"
+        + markdown
+    )
+    return (
+        text
+        + "\nSee [CLI results](../README.md#cli-results) for output streams and exit codes.\n"
+    )
 
 
 def render_cli_markdown() -> str:
@@ -230,6 +244,7 @@ def main() -> None:
 
     tools = asyncio.run(_get_mcp_tools())
     outputs = {
+        DEV_CLI_DOC_PATH: render_dev_cli_markdown(),
         CLI_DOC_PATH: render_cli_markdown(),
         MCP_DOC_PATH: render_mcp_markdown(tools),
     }

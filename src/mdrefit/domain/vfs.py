@@ -619,7 +619,7 @@ class VfsDraft:
             for node in doc.children.walk():
                 if section in node.children:
                     return node
-        raise StopIteration
+        raise LookupError("Section is not attached to any loaded document")
 
     def gap(
         self,

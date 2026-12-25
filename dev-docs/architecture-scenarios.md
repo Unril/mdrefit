@@ -173,33 +173,6 @@ undo_edit(e2)
 
 Both donors bind against the original snapshot before either moves. One final `ReferenceIndex.propose_repairs` pass rewrites mutual links to `split.md#split-a-checklist` and `move.md#move-a-guide`. `StorageSession.compile` emits writes for both receivers (`docs/tutorials/move.md`, `docs/tutorials/split.md`) and any unmoved external referrers before modifying the donor `docs/operations.md` (`WriteDependency`). Undo checks both receivers and all committed link effects before restoring either transfer; if adjacent, both moved siblings share one outer restoration gap, and an independent introduction added to the donor survives both apply and undo.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S02 grouped split with mutual links
-    accDescr: Preview, apply, and undo of extracting two mutually linked sibling sections in one transaction.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    C->>M: Preview split
-    M->>B: prepare(Move1, Move2, repair_links=True)
-    B->>T: plan(session, two Moves)
-    T->>V: Bind both donors, attach both, repair mutual links once
-    T->>S: compile(spec)
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e2)
-    M-->>C: Preview
-    Note over C,S: Apply e2 and undo e2 follow the standard S01 lifecycle (receiver-first publish, shared outer gap restore)
-```
-
 ### S03. Merge sections with duplicate titles
 
 Two documents, `intro.md` and `advanced.md`, each contain `## Examples`. Merge both sections after existing content in `handbook.md` in that order while a third file links to each original `## Examples`.
@@ -228,33 +201,6 @@ For a standalone **document merge** (`{"op": "move", "source": "tutorials/instal
 - When merging one donor into an existing empty `.md` file, it promotes a lone non-list root without preamble to H1, or synthesizes `# <receiver-stem>` if preamble or multiple/zero roots exist.
 - Donor frontmatter is rejected by default with `ConflictError(Reason.CONSTRAINT)` unless `drop_donor_frontmatter=True` is passed (which discards it with a preview warning and restores it verbatim on undo). Passing `drop_donor_frontmatter=True` on a non-merge `move` is rejected with `ConflictError(Reason.CONSTRAINT)`.
 - Writes preserve the receiver's BOM/EOL encoding; undo restores the donor's recorded encoding.
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S03 merge with duplicate heading slugs
-    accDescr: Merging two identically titled sections into one receiver with deterministic suffix disambiguation and receiver-first publication.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    C->>M: Preview merge
-    M->>B: prepare(Move1, Move2, repair_links=True)
-    B->>T: plan(session, two Moves)
-    T->>V: Append both distinct sections & assign final slugs
-    T->>S: compile(spec)
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e3)
-    M-->>C: Preview
-    Note over C,S: Apply e3 follows the standard S01 lifecycle (publishes receiver before donors)
-```
 
 #### Folder variant of S03
 
@@ -291,35 +237,6 @@ apply_edit(e4)
 
 `VfsDraft` resolves source and sibling anchor before detaching anything, reorders the same section object in its parent child list, preserves descendants, and checks final slug bindings. With no anchor changes, the batch contains one file change.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S04 sibling reorder
-    accDescr: Reordering sibling sections within one document using an explicit before anchor.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    C->>M: query(root="guide.md")
-    M-->>C: Heading VfsPaths
-    C->>M: Preview reorder
-    M->>B: prepare(Move with before="### Steps")
-    B->>T: plan(session, Move)
-    T->>V: Resolve sibling anchor before detach & check slugs
-    T->>S: compile(spec)
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e4)
-    M-->>C: Preview
-    Note over C,S: Apply e4 follows the standard S01 lifecycle (single-file batch)
-```
-
 ### S05. Copy a reusable section
 
 Copy `## Troubleshooting` from `guide.md` to the end of `support/faq.md`, retaining descendants. Repeating `copy` clones normally (uniform with `insert`).
@@ -352,41 +269,6 @@ e5b = prepare_edit(
 
 `Insert(content=source_path, ...)` clones the subtree; original inbound links stay on the source while relative links inside the copy rebase to `support/faq.md`. A committed retry calls `CommittedTransaction.verify_applied(session)` without publishing. Undo removes only the owned clone.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S05 section copy with retry and undo
-    accDescr: Copying a section subtree, verifying committed retry without disk writes, and undoing the owned clone.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    C->>M: Preview copy
-    M->>B: prepare(Insert copy, repair_links=True)
-    B->>T: plan(session, Insert)
-    T->>V: Clone subtree & rebase links
-    V-->>T: SubtreeChange insertion + source evidence
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e5)
-    M-->>C: Preview
-    Note over C,V: Apply e5 follows the standard S01 lifecycle
-    opt Retry committed e5
-        C->>M: Apply e5 again
-        M->>B: apply(e5)
-        B->>T: committed.verify_applied(session)
-        T-->>B: Verified (no publication)
-        B-->>M: ApplyResult(e5, status="verified")
-        M-->>C: Success
-    end
-    Note over C,V: Undo e5 follows the standard S01 lifecycle (removes owned clone)
-```
-
 ### S06. Remove an obsolete section and restore it
 
 `guide.md` contains `## Quickstart`, `## Legacy`, and `## Reference`. The README links to `guide.md#legacy`, with no other `Legacy` heading in the file.
@@ -406,32 +288,6 @@ undo_edit(e6)
 `Remove` detaches `## Legacy` and its descendants. `ReferenceIndex.check_safety` warns about the dangling README link while preserving its spelling (`remove` has no `repair_links` flag) and rejects any silent redirection to a duplicate sibling. Undo restores the subtree in the proven gap between `## Quickstart` and `## Reference`.
 
 Inserting a section uses the same placement model: `{"op": "insert", "destination": "guide.md/# Guide", "before": "## Reference", "content": "## FAQ\n\nCommon questions.\n"}`.
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S06 section removal and gap restoration
-    accDescr: Removing a section with dangling-link warning and restoring it into its verified sibling gap on undo.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    C->>M: Preview removal
-    M->>B: prepare(Remove)
-    B->>T: plan(session, Remove)
-    T->>V: Detach section & run ReferenceIndex.check_safety
-    V-->>T: SubtreeChange removal, GapEvidence, dangling warning
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e6) with warning
-    M-->>C: Preview and warning
-    Note over C,V: Apply e6 and undo e6 follow the standard S01 lifecycle (undo restores subtree into proven sibling gap)
-```
 
 ### S07. Rename a heading and repair inbound links
 
@@ -454,33 +310,6 @@ undo_edit(e7)
 ```
 
 `Update(scope=HEADING)` owns only the title and its derived link repair. Revalidation preserves the independent body paragraph while verifying the title and reviewed link bindings. Undo restores `Installation` and the old anchor while preserving the paragraph. A newly introduced unreviewed link repair invalidates this structural edit (`FILE_CHANGED`).
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S07 heading rename with concurrent body edit
-    accDescr: Renaming a heading and repairing inbound links while preserving an unrelated body edit across apply and undo.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    C->>M: Preview heading rename
-    M->>B: prepare(Update HEADING, repair_links=True)
-    B->>T: plan(session, Update)
-    T->>V: Rename heading & propose inbound anchor repair
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e7)
-    M-->>C: Preview
-    Note over S: Independent body paragraph added to Installation
-    Note over C,S: Apply e7 and undo e7 follow the standard S01 lifecycle (both revalidate live text and preserve the independent paragraph)
-```
 
 ### S08. Relocate a directory with assets and reject unreviewed late links
 
@@ -587,33 +416,6 @@ apply_edit(e9)
 
 `EditWorkspace.validate_relocations` checks all endpoints together against one inventory and final path map, rejecting overlapping paths, chains (`A -> B` with `B -> C`), cycles, and same-inode or case-folded aliases (while permitting case-only renames), and rejecting mixing relocations with merges or section moves. Mutual links stay valid, shared image links become `../docs/assets/logo.png`, and each file appears once in the compiled `FileBatch`.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S09 grouped linked-file relocation
-    accDescr: Moving two mutually linked Markdown files into a shared destination directory in one transaction.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    C->>M: Preview grouped file move
-    M->>B: prepare(Move1, Move2, repair_links=True)
-    B->>T: plan(session, two Moves)
-    T->>V: Validate grouped endpoints & repair mutual/shared links once
-    T->>S: compile(spec)
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e9)
-    M-->>C: Preview
-    Note over C,S: Apply e9 follows the standard S01 lifecycle
-```
-
 ### S10. Replace matching text inside a direct body
 
 `guide.md` contains `## Installation`, whose direct body mentions `SQLite` twice while its child `### Examples` also mentions `SQLite`. Replace only direct-body matches with `PostgreSQL`.
@@ -634,31 +436,6 @@ undo_edit(e10)
 ```
 
 Supplying `old` and `new` in MCP `update` selects all eligible matches inside `Fragment.BODY` (excluding title and children). Preview warns if `PostgreSQL` already appears in scope (without rejecting apply solely because `new` exists). If a pending scoped edit's reviewed `old` match set changed externally before apply, apply rejects with `FILE_CHANGED`. Undo verifies each committed occurrence together with its exact local context before reversing, rejecting (`UNDO_FILE_CHANGED`) if the surrounding prose was rewritten rather than mutating unrelated new text.
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S10 direct-body literal replacement
-    accDescr: Replacing eligible occurrences in a section's direct body with exact committed-slice undo verification.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    C->>M: Preview direct-body replacement
-    M->>B: prepare(Update BODY)
-    B->>T: plan(session, Update)
-    T->>V: Record disjoint TextChanges inside Fragment.BODY
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e10)
-    M-->>C: Preview
-    Note over C,V: Apply e10 and undo e10 follow the standard S01 lifecycle (undo verifies exact committed slices and local context)
-```
 
 ### S11. Independently preview and undo changes in one paragraph
 
@@ -748,32 +525,6 @@ mdrefit undo "$e12"
 
 `Backend.prepare` receives the two ordered contextual `BODY` `Update` operations produced by the CLI adapter's pure `parse_v4a(target, patch)` call against `guide.md/# Guide/## Installation` (when `target` has no virtual heading tail, `parse_v4a` emits `UpdateScope.ALL` targeting `Fragment.DOCUMENT`, full post-frontmatter Markdown, preserving frontmatter and heading structure; syntax errors raise `InputError(INVALID_OPERATION)`). Each hunk requires one exact full-line match honoring ordered anchor lines and EOF constraints. Both hunks enter one `ChangeSet` and one guarded inverse; any stale or ambiguous hunk rejects the entire request.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S12 atomic multi-hunk V4A patch
-    accDescr: Translating a two-hunk V4A patch into contextual BODY updates, applying atomically, and undoing both hunks together via CLI.
-    actor C as CLI user
-    participant M as CLI
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    C->>M: Preview patch
-    M->>M: parse_v4a -> two contextual BODY Updates
-    M->>B: prepare(*updates)
-    B->>T: plan(session, two Updates)
-    T->>V: Resolve ordered disjoint hunks
-    T-->>B: PendingTransaction
-    B-->>M: EditResult(e12)
-    M-->>C: Preview
-    Note over C,V: Apply e12 and undo e12 follow the standard S01 lifecycle (both hunks publish and reverse together)
-```
-
 ## Refusal and recovery workflows
 
 ### S13. Apply fails before publication (CLI `S12`)
@@ -786,33 +537,6 @@ mdrefit apply "$e12"  # ExitCode.CONFLICT (3): TransactionError(FILE_CHANGED, re
 
 `PendingTransaction.revalidate` fails on the second hunk and discards the draft without writing. `Backend.apply` translates `ConflictError(MODIFIED)` into `TransactionError(FILE_CHANGED, reason=Reason.MODIFIED)` while leaving `e12` pending.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S13 apply rejected before writes
-    accDescr: Stale second patch hunk causes Backend.apply to reject with FILE_CHANGED and leave disk untouched.
-    actor C as CLI user
-    participant M as CLI
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    Note over S: Second old line modified externally
-    C->>M: mdrefit apply e12
-    M->>B: apply(e12)
-    B->>T: pending.revalidate(session)
-    T->>V: Stage reviewed Updates against live text
-    V-->>T: ConflictError(MODIFIED)
-    T-->>B: ConflictError(MODIFIED)
-    B-->>M: TransactionError(FILE_CHANGED, reason=MODIFIED)
-    M-->>C: Error (exit 3, no writes, e12 still pending)
-```
-
 ### S14. Undo fails before publication
 
 Apply `S02`, then rewrite a paragraph inside `# Split a checklist` in `docs/tutorials/split.md`.
@@ -824,33 +548,6 @@ undo_edit(e2)  # TransactionError(UNDO_FILE_CHANGED, reason=Reason.MODIFIED), no
 ```
 
 `CommittedTransaction.prepare_undo` verifies every committed moved subtree and outer donor gap before publishing. Because the extracted subtree changed, `Backend.undo` translates `ConflictError(MODIFIED)` to `TransactionError(UNDO_FILE_CHANGED, reason=Reason.MODIFIED)`, leaving files and the committed `e2` record intact.
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S14 undo rejected before writes
-    accDescr: External edit to an extracted section causes Backend.undo to reject with UNDO_FILE_CHANGED without touching disk.
-    actor C as MCP client
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    Note over S: Paragraph edited inside extracted split.md
-    C->>M: Undo e2
-    M->>B: undo(e2)
-    B->>T: committed.prepare_undo(session)
-    T->>V: Validate committed subtrees and outer donor gap
-    V-->>T: ConflictError(MODIFIED)
-    T-->>B: ConflictError(MODIFIED)
-    B-->>M: TransactionError(UNDO_FILE_CHANGED, reason=MODIFIED)
-    M-->>C: Error (files untouched, e2 remains committed)
-```
 
 ### S15. Publication fails after a receiver write
 
@@ -935,33 +632,6 @@ undo_edit(e16)
 
 All three before-images share one outer gap between `## Introduction` and `## Reference`. Undo restores `Install`, `Configure`, and `Verify` in original source order while keeping the `Introduction` edit. If a new sibling was inserted into that gap before undo, the entire inverse rejects (`UNDO_FILE_CHANGED`) and retains all three files.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S16 contiguous run restoration in source order
-    accDescr: Verifying all three extracted receivers and one shared outer gap before restoring sections in original order.
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    participant S as StorageSession
-    M->>B: undo(e16)
-    B->>T: committed.prepare_undo(session)
-    T->>V: Verify 3 receivers & 1 shared outer gap
-    alt Gap vacant and receivers intact
-        V-->>T: Restore run in source order
-        B->>S: publish(inverse.batch)
-    else Occupied or modified
-        T-->>B: ConflictError(Reason.MODIFIED)
-        B-->>M: UNDO_FILE_CHANGED (no writes)
-    end
-```
-
 ### S17. Undo a folder merge into an empty file
 
 An existing empty `handbook.md` receives `notes/01-install.md` and `notes/02-configure.md`, each with one H1.
@@ -982,25 +652,6 @@ undo_edit(e17)
 
 Preview lists both donor removals and a synthesized `# handbook` H1 `WrapperChange` (from `handbook.md`'s stem; tagged `derived` in `files` mode and shown per file in `ops` mode). Inside the merged document, leading blank lines are dropped from the first donor above `## Install` and `## Configure`, while `ConsumedDocument` stores exact original donor bytes for verbatim restoration. Undo verifies donor vacancy, restores both donors (guarded by `WriteDependency`), removes the now-empty owned wrapper, and leaves `handbook.md` existing and empty.
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S17 folder merge into empty file and undo
-    accDescr: Receiver-first merge with synthesized H1 wrapper and donor-first undo removing the empty wrapper.
-    participant M as MCP
-    participant B as Backend
-    participant S as StorageSession
-    M->>B: apply(e17)
-    B->>S: Write handbook (# handbook wrapper), WriteDependency check, remove donors
-    M->>B: undo(e17)
-    B->>S: Restore both donors, WriteDependency check, remove empty wrapper in handbook
-```
-
 ### S18. Reject folder-merge undo after edits under the wrapper
 
 Repeat `S17` through apply, then insert `## FAQ` beneath the generated `# handbook` wrapper in a second transaction before undoing `e17`.
@@ -1020,28 +671,6 @@ undo_edit(e17)  # Rejected: TransactionError(UNDO_FILE_CHANGED, reason=Reason.MO
 
 Because `handbook.md` was modified independently under the synthesized `# handbook` wrapper, folder-merge undo rejects with `UNDO_FILE_CHANGED` instead of partially unwinding the receiver (contrast with `S28`, which retains a created extraction receiver when it gains independent content).
 
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S18 reject folder-merge undo after edits under wrapper
-    accDescr: Rejecting undo of a folder merge when an independent sibling section was added beneath the synthesized H1 wrapper.
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    M->>B: undo(e17)
-    B->>T: committed.prepare_undo(session)
-    T->>V: Check synthesized # handbook wrapper unchanged
-    V-->>T: ConflictError(Reason.MODIFIED) -- wrapper owns ## FAQ
-    T-->>B: ConflictError(Reason.MODIFIED)
-    B-->>M: TransactionError(UNDO_FILE_CHANGED, reason=MODIFIED)
-```
-
 ### S19. Reject a newly ambiguous unindexed `VfsPath`
 
 At preview, `guide.md/# Guide/## Installation` is unique, so its unindexed `VfsPath` resolves cleanly. Before apply, another writer adds a second identical sibling `## Installation` directly under `# Guide`.
@@ -1059,30 +688,6 @@ apply_edit(e19)  # Rejected: TransactionError(FILE_CHANGED, reason=Reason.AMBIGU
 ```
 
 Revalidation resolves the pinned unindexed `VfsPath`, detects two matching siblings, and rejects apply without writing. A new preview using `guide.md/# Guide/## Installation[1]` disambiguates explicitly.
-
-```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
-sequenceDiagram
-    accTitle: S19 ambiguous unindexed VfsPath rejection
-    accDescr: Detecting a newly added duplicate sibling heading during apply revalidation and rejecting with AMBIGUOUS.
-    participant M as MCP
-    participant B as Backend
-    participant T as Transaction
-    participant V as VfsDraft
-    M->>B: prepare(Remove guide.md/# Guide/## Installation)
-    B-->>M: EditResult(e19)
-    M->>B: apply(e19) after duplicate sibling added
-    B->>T: pending.revalidate(session)
-    T->>V: Resolve unindexed VfsPath
-    V-->>T: ConflictError(AMBIGUOUS)
-    T-->>B: ConflictError(AMBIGUOUS)
-    B-->>M: TransactionError(FILE_CHANGED, reason=AMBIGUOUS)
-```
 
 ## Query, everyday, and safeguard workflows
 

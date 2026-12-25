@@ -629,9 +629,11 @@ def test_verify_revision_guard_propagates_non_drift_storage_errors(
     assert exc.value.code is code
 
 
+@pytest.mark.skipif(
+    Path("A") != Path("a"),
+    reason="Case-folding alias check applies only on case-insensitive hosts",
+)
 def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
-    if Path("A") != Path("a"):
-        pytest.skip("Case-folding alias check applies only on case-insensitive hosts")
     move = FsMove(
         source=Path("docs"),
         destination=Path("guides"),

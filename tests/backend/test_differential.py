@@ -352,12 +352,11 @@ class DifferentialWorkspaceMachine(RuleBasedStateMachine):
         self.oracle.remove_section(doc_path, sec_idx)
         event("diff:remove_section")
 
-    @rule(dest_idx=st.integers(min_value=0, max_value=len(_NOTES_CYCLE) - 1))
+    @rule(dest_idx=st.integers(min_value=0, max_value=len(_NOTES_CYCLE) - 2))
     def relocate_notes(self, dest_idx: int) -> None:
         old_path = self.oracle.notes_key()
-        new_path = _NOTES_CYCLE[dest_idx]
-        if old_path == new_path:
-            return
+        candidates = [path for path in _NOTES_CYCLE if path != old_path]
+        new_path = candidates[dest_idx]
         self._apply(
             Move(
                 source=VfsPath.parse(old_path),

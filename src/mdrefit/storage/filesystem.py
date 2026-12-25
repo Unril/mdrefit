@@ -322,6 +322,11 @@ class FileSystem:
     # VirtualWorkspace & EditWorkspace (pure VfsPath surface)
     # ------------------------------------------------------------------
 
+    @property
+    def case_insensitive(self) -> bool:
+        """Report whether this workspace folds path and glob case."""
+        return case_insensitive_fs()
+
     def resolve(
         self,
         path: VfsPath,

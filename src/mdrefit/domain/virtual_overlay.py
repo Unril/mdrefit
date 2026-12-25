@@ -201,7 +201,10 @@ class VirtualOverlay:
         """Report whether path is eligible for workspace discovery under ignore and bypass rules."""
         return not self.is_ignored(path) or (
             self._include_ignored_glob is not None
-            and path.matches_glob(self._include_ignored_glob)
+            and path.matches_glob(
+                self._include_ignored_glob,
+                case_insensitive=self._workspace.case_insensitive,
+            )
         )
 
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
@@ -273,6 +276,7 @@ class VirtualOverlay:
     ) -> Iterator[VfsEntry]:
         """Walk overlay physical entries under root in sorted depth-first order."""
         pattern = self._include_ignored_glob
+        ci = self._workspace.case_insensitive
         return walk_filtered_tree(
             root,
             resolve=self.resolve_physical,
@@ -284,12 +288,12 @@ class VirtualOverlay:
             is_ignored=self.is_ignored,
             include_ignored=include_ignored,
             match_ignored=(
-                (lambda path: path.matches_glob(pattern))
+                (lambda path: path.matches_glob(pattern, case_insensitive=ci))
                 if pattern is not None
                 else None
             ),
             descend_ignored=(
-                (lambda path: path.glob_may_match_under(pattern))
+                (lambda path: path.glob_may_match_under(pattern, case_insensitive=ci))
                 if pattern is not None
                 else None
             ),

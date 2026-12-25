@@ -85,7 +85,7 @@ Sole owner of workspace-relative `pathlib.Path`, `.gitignore` discovery, global 
 | - | - |
 | `operations.py` | Pydantic v2 discriminated edit unions: lean 5-op `McpEditOperation` and 6-op `CliEditOperation` ([CLI and MCP design](./cli-mcp-design.md)) |
 | `mcp.py` | Lean 5-tool FastMCP stdio server, `create_server` DI factory, and `WorkspaceState` ([CLI and MCP design](./cli-mcp-design.md)) |
-| `cli/__init__.py` | Re-exports `ExitCode`, `app`, and `main` for entry points (`pyproject.toml`, `scripts/cli_docs.py`, `__main__.py`) |
+| `cli/__init__.py` | Re-exports `ExitCode`, `app`, and `main` for entry points (`pyproject.toml`, `scripts/generate_docs.py`, `__main__.py`) |
 | `cli/context.py` | Stream I/O, lazy `rich.*` rendering, `CliContext`, `ExitCode.from_error`, and stdin/arg parsers ([CLI and MCP design](./cli-mcp-design.md)) |
 | `cli/commands.py` | Cyclopts v5 CLI (`query`, `check-links`, `prepare`, `apply`, `undo`, `status`, `gc`, `mcp`) over `EditBackend` ([CLI and MCP design](./cli-mcp-design.md)) |
 | `__main__.py` | Module entry point (`python -m mdrefit`) delegating to `cli.main()` |
@@ -98,10 +98,10 @@ flowchart TD
     accDescr: Acyclic dependency flow from adapters through backend orchestration into pure domain, query, storage, and persistence subpackages.
     Adapters["cli/ / mcp.py / operations.py"] --> Backend["backend.py"]
     Adapters --> Query["query.py"]
-    Adapters --> Domain["domain/ (edits, text, frontmatter, paths, markdown, links, intents, documents, changes, v4a, link_checks, references, virtual_overlay, vfs, updates, matching, restore, transfer_finalizer, merges, transfers, staging, replay, verification, preview)"]
-    Backend --> Persistence["persistence/ (store.py, codec.py)"]
+    Adapters --> Domain["domain/"]
+    Backend --> Persistence["persistence/"]
     Backend --> Engine["engine.py"]
-    Backend --> Storage["storage/ (workspace, overlay, batch, locks, fs_staging, compensation, publication, filesystem)"]
+    Backend --> Storage["storage/"]
     Backend --> Domain
     Persistence --> Engine
     Persistence --> Storage

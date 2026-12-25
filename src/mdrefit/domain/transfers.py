@@ -140,13 +140,12 @@ def _remove_section_node(
     draft: VfsDraft, finalizer: TransferFinalizer, node: Section
 ) -> None:
     """Detach a validated non-list section node and record its restorable gap and run slot."""
-    addresses = draft.addresses()
-    before = draft.placed(node, addresses=addresses)
+    before = draft.placed(node)
     draft.documents[draft.physical_file(before.path)].check_subtree(node)
     parent = draft.parent(node)
     index = parent.children.index(node)
     parent.children.remove(node)
-    gap = draft.gap(parent, index, addresses=addresses)
+    gap = draft.gap(parent, index)
     slot = draft.record_change(
         SubtreeChange(
             before=before,

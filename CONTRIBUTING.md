@@ -34,7 +34,6 @@ just md-check
 If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 
 ```sh
-just cli-docs
 just docs
 ```
 

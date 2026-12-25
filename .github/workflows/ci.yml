@@ -43,7 +43,6 @@ jobs:
       - name: Check code and local links
         run: |
           uv sync --locked --all-groups
-          uv run --locked python -I scripts/cli_docs.py --check
           uv run --locked python -I scripts/generate_docs.py --check
           uv run --locked ruff check src tests scripts
           uv run --locked ruff format --check src tests scripts

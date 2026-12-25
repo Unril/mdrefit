@@ -69,7 +69,7 @@ Publish `0.1.0` only after completing the [rehearsal checklist](./ci-and-publish
 
 - **Use the GitHub README as the landing page.** Point PyPI, the MCP Registry, and launch posts there. Put the use case, demo, and CLI and MCP quickstarts near the top. Keep user guides and generated references in the live Astro Starlight documentation site under `docs/` (`https://unril.github.io/mdrefit/`), and keep internal engineering docs in `dev-docs/`.
 - **Make the runnable terminal demo first.** Show a folder move, the repaired links in the preview, and what happens on apply and undo. Include copyable commands, a public fixture, and a static diff alongside the short recording.
-- **Icon and social preview assets are shipped.** The brand icon (`docs/public/favicon.svg`, `docs/src/assets/icon.png`) and social preview image (`docs/public/og-image.png`) are committed alongside the live Starlight documentation site under `docs/`. Reuse the social preview for GitHub link previews and launch posts.
+- **Icon and social preview assets are shipped.** The brand icon (`docs/public/favicon.svg`, `docs/public/icon.png`, `docs/src/assets/logo.svg`) and social preview image (`docs/public/og-image.png`) are committed alongside the live Starlight documentation site under `docs/`. Reuse the social preview for GitHub link previews and launch posts.
 
 Use plain search terms in the GitHub description and PyPI metadata, such as "Markdown refactoring", "move sections", and "repair links". Add relevant repository topics such as `markdown`, `cli`, and `mcp-server`. Describe verified link repair for files, folders and sections, including its limitations.
 

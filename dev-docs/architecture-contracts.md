@@ -1805,7 +1805,7 @@ Ordered publication, Windows mechanics, and compensation:
 
 ```py
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 6
+SCHEMA_VERSION: int = 7
 
 
 class PublicationGuard(Protocol):

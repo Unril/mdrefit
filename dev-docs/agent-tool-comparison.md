@@ -1,5 +1,7 @@
 # Markdown editing and refactoring tools
 
+> **Note:** Archived pre-release background notes retained for historical comparison, not active product guidance.
+
 **Scope** Source and documentation comparison for the `mdrefit` release plan. "Original Markdown MCP" refers to an earlier internal prototype (not a separate public package).
 
 Moving a file changes the base directory for its relative links. Moving a section can also change heading anchors and where its links resolve. Test these operations separately.

@@ -124,11 +124,7 @@ audit: pyscn deadcode deps
 workflows:
     actionlint
 
-# Generate dev-docs/cli-reference.md or pass --check to verify it without writing.
-cli-docs *options:
-    @uv run --locked python -I scripts/cli_docs.py {{ args }}
-
-# Generate Starlight CLI/MCP reference docs, or pass --check to verify.
+# Generate CLI/MCP reference docs (dev-docs and Starlight), or pass --check to verify.
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}
 
@@ -157,8 +153,8 @@ docs-build: _docs-ensure
 docs-dev: _docs-ensure
     npm --prefix docs run dev
 
-# Check workflows, CLI/Starlight docs, lint, complexity, dead code, dependencies, architecture, types, tests, and docs build.
-check: workflows (cli-docs "--check") (docs "--check") lint complexity deadcode deps arch types test docs-build
+# Check workflows, generated docs, lint, complexity, dead code, dependencies, architecture, types, tests, and docs build.
+check: workflows (docs "--check") lint complexity deadcode deps arch types test docs-build
 
 # Lint Markdown files with markdownlint-cli2 (defaults to all non-ignored Markdown files).
 md-check *paths:

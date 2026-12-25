@@ -284,7 +284,15 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
                 (str(v4a.edit_id),),
             ).fetchone()[0]
         )
-    assert set(json.loads(raw_json)) == {"k", "ops", "eff", "ig", "rl", "ev", "src"}
+    payload = json.loads(raw_json)
+    assert set(payload) == {"k", "tx", "sources"}
+    assert set(payload["tx"]) == {
+        "operations",
+        "effects",
+        "evidence",
+        "include_ignored_glob",
+        "repair_links",
+    }
     backend.undo(v4a.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Guide\n\n## Install\n\nOld.\n"
 

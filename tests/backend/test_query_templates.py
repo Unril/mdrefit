@@ -383,6 +383,7 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
     assert statuses["a%0Ab.md"] == LinkStatus.EXTERNAL.value
     assert statuses["foo\\\\bar.md"] == LinkStatus.BROKEN_FILE.value
     assert statuses["missing/%23%20Heading"] == LinkStatus.BROKEN_FILE.value
+    assert statuses["missing/%23%20Heading#frag"] == LinkStatus.BROKEN_FILE.value
     assert statuses["doc.md/@frontmatter.yaml"] == LinkStatus.BROKEN_FILE.value
 
     tx, cand = plan(

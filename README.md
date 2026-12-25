@@ -111,76 +111,25 @@ mdrefit undo -1
 
 ## CLI results
 
-`mdrefit query` embeds `purejq` (`--select` / `-s`, `--arg`, `--argjson`, `--slurp`) and built-in presets (`--template broken-links|links|backlinks|frontmatter`; both `broken-links` and `broken_links` are accepted). Query results compose cleanly with `prepare move|copy|remove|update --from-json -` and `--from-lines -`.
+`mdrefit query` embeds `purejq` (`--select` / `-s`, `--arg`, `--argjson`, `--slurp`) and built-in presets (`--template broken-links|links|backlinks|frontmatter`; both `broken-links` and `broken_links` are accepted). Results write to stdout (`-F tree|table|ndjson|json|raw`); `--meta`, warnings, and errors write to stderr.
 
-Results go to stdout (`-F tree`, `table`, `ndjson`, `json`, or `raw`), while `--meta`, warnings, and errors go to stderr. Global flags: `--workspace` / `-W`, `--error-format` (`human` or `json`), and `--color` (`auto`, `always`, or `never`).
-
-| Exit | Meaning |
-| -: | - |
-| 0 | Success |
-| 1 | File, storage, store, symlink, or recovery failure |
-| 2 | Invalid input |
-| 3 | Edit conflict, expired/wrong-workspace/out-of-range ref, or zero matches with `-e` / `--exit-status` |
-| 4 | Broken local links |
-| 5 | Incomplete link scan (skipped files), when no broken links were found |
-| 130 | Interrupted |
+Exit codes: `0` success, `1` storage/file/symlink/recovery error, `2` invalid input, `3` conflict / expired or out-of-range ref / empty `-e` match, `4` broken local links, `5` skipped files with zero broken links, `130` interrupted. See [CLI workflows](https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci) and the [CLI reference](https://unril.github.io/mdrefit/reference/cli/) for full details and pipelines.
 
 ## MCP server
 
-Launch `mdrefit mcp` from the target workspace, set `MCP_WORKSPACE_ROOT` to its absolute path, pass the `workspace` tool argument per call, or call the `workspace` tool to inspect, set, or reset the active root for the current scope. Supported clients: latest versions of Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, and Antigravity (AGY) CLI/App.
+Launch `mdrefit mcp` from the target workspace, set `MCP_WORKSPACE_ROOT`, or call the `workspace` tool to inspect, set, or reset the active root. Supported clients: latest Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, and Antigravity (AGY) CLI/App.
 
-### Client setup
-
-> **Pre-release notice:** `0.1.0` is not yet on PyPI. Until it is published, use `uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp` (or `uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp` from a local checkout).
-
-CLI registration (Claude Code, Codex CLI, Grok CLI -- shown using the Git URL for pre-release):
+The server exposes 5 lean tools (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`). Pre-release registration example:
 
 ```sh
 claude mcp add --scope user mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
-codex mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
-grok mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
-JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), and Pi CLI (`.mcp.json` or `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`) -- shown for a local checkout:
-
-```json
-{
-  "mcpServers": {
-    "mdrefit": {
-      "command": "uv",
-      "args": [
-        "run",
-        "--directory",
-        "/abs/path/to/mdrefit",
-        "--locked",
-        "mdrefit",
-        "mcp"
-      ],
-      "env": {
-        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
-      }
-    }
-  }
-}
-```
-
-Omit `env` if the client starts inside the workspace or if you pass `workspace` per call. After `0.1.0` is published to PyPI, shorten the command to `uvx mdrefit mcp` (see [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/) for copy-paste post-release snippets).
-
-### Tools
-
-| Tool | Purpose |
-| - | - |
-| `workspace` | Inspect, set, or reset the scoped workspace root |
-| `query` | Traverse files, headings, frontmatter, links, and backlinks (`broken_links`, `links`, `backlinks`, `frontmatter`) |
-| `prepare_edit` | Plan `move`, `copy`, `insert`, `remove`, or `update` (returning `edit_id`), or re-preview an existing `edit_id` |
-| `apply_edit` | Apply a reviewed `edit_id` (or verify idempotently if already applied) |
-| `undo_edit` | Reverse a committed `edit_id`, discard pending, or do nothing and succeed if absent |
+See [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/) for Codex, Grok, Antigravity, Claude Desktop, and Pi configs (and post-`0.1.0` `uvx mdrefit mcp` snippets), plus the [MCP tool reference](https://unril.github.io/mdrefit/reference/mcp-tools/) for schemas.
 
 ## Platform and safety notes
 
-- **Workspace scans:** Ignore rules match case-insensitively on Windows and case-sensitively elsewhere. They do not inspect Git's `core.ignoreCase` or per-volume settings (for example, `build/` can miss `BUILD/` on a case-insensitive macOS volume). Review previews before applying.
-- **Concurrent file moves:** Avoid creating files at either end of a move while `mdrefit` applies or reverses it. On POSIX, another process can race into the destination after the final check.
-- **Windows file metadata:** Applying or undoing an edit replaces the file. On NTFS, this removes alternate data streams such as `Zone.Identifier`. Undo restores Markdown content only.
+See [Safety and transactions](https://unril.github.io/mdrefit/concepts/safety-and-transactions/) for symlink handling, `.gitignore` case sensitivity, concurrent move caveats, Windows NTFS metadata behavior, and `MANUAL_RECOVERY` steps.
 
 ## Documentation
 

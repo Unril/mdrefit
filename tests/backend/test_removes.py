@@ -311,7 +311,6 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
 
     validated = tx.revalidate(base)
     applied = publish(base, validated.candidate)
-    from mdrefit.storage.batch import finalize_batch_evidence
 
     evidence = finalize_batch_evidence(
         validated.candidate.batch,
@@ -414,3 +413,49 @@ def test_undo_deleted_opaque_file_rejects_external_recreation() -> None:
     with pytest.raises(ConflictError) as replay_err:
         committed.prepare_undo(tampered)
     assert replay_err.value.reason is Reason.OCCUPIED
+
+
+@pytest.mark.parametrize("occurrence", [1, 2])
+def test_remove_repeated_sibling_heading_undoes_cleanly(occurrence: int) -> None:
+    doc = Path("doc.md")
+    base = Snapshot({doc: b"# Doc\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"})
+    tx, _ = plan(
+        base,
+        (Remove(target=VfsPath.parse(f"doc.md/# Doc/## Notes[{occurrence}]")),),
+    )
+    committed, live = commit(base, tx)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+@pytest.mark.skipif(
+    Path("A") != Path("a"),
+    reason="Case-insensitive include_ignored_glob check applies only on case-insensitive hosts",
+)
+def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
+    base = Snapshot(
+        {
+            Path(".gitignore"): b"BUILD/\n",
+            Path("a.md"): b"# A\n",
+            Path("BUILD/doc.md"): b"# Build\n\n[A](../a.md)\n",
+        }
+    )
+    rm_tx, _ = plan(
+        base,
+        (Remove(target=VfsPath.parse("BUILD")),),
+        include_ignored_glob="build/**",
+    )
+    _, removed_live = commit(base, rm_tx)
+    assert Path("BUILD/doc.md") not in removed_live.files
+
+    mv_tx, _ = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse("a.md"),
+                destination=VfsDestination(VfsPath.parse("b.md")),
+            ),
+        ),
+        include_ignored_glob="build/**",
+    )
+    _, moved_live = commit(base, mv_tx)
+    assert moved_live.files[Path("BUILD/doc.md")] == b"# Build\n\n[A](../b.md)\n"
