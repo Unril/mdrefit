@@ -47,6 +47,6 @@ uv run --locked mdrefit check-links README.md
 
 ## Pull requests
 
-- Keep changes focused and add or update tests in the matching `tests/` subdirectory (`domain/`, `backend/`, `cli/`, `mcp/`, `integration/`).
+- Keep changes focused and add or update tests in the matching `tests/` subdirectory (`domain/`, `backend/`, `cli/`, `mcp/`, `benchmarks/`, `smoke/`).
 - Do not modify `tests/fixtures/` unless a test specifically requires new fixture data.
 - Use concise imperative commit subjects (for example, `Document local setup`), explain motivation and behavior, and include before-and-after examples for Markdown output changes.

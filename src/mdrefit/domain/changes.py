@@ -219,6 +219,15 @@ class TextChange:
             else ChangeOrigin.DIRECT
         )
 
+    @property
+    def committed_after(self) -> TextSlice:
+        """Return the final postimage TextSlice with retry_owner substituted when present."""
+        return (
+            replace(self.after, owner=self.retry_owner)
+            if self.retry_owner is not None
+            else self.after
+        )
+
     def signature(self) -> tuple[object, ...]:
         """Project this text change to an offset-independent tuple for structural comparison."""
         return (

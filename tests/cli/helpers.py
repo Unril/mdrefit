@@ -11,6 +11,7 @@ from mdrefit.domain.intents import Operation
 from mdrefit.domain.paths import VirtualWorkspace
 from mdrefit.domain.preview import PreviewOptions
 from mdrefit.errors import MdrefitError
+from mdrefit.persistence.store import TransactionSummary
 from tests.fakes import FakeBackend, FakeWorkspace
 
 DEFAULT_CLI_DOCS: dict[str, str | bytes] = {
@@ -60,6 +61,7 @@ class MakeCli(Protocol):
         stdin: str = "",
         is_tty: bool = False,
         error: MdrefitError | None = None,
+        summaries: tuple[TransactionSummary, ...] | None = None,
     ) -> CliHarness: ...
 
 
@@ -70,6 +72,7 @@ def build_cli_harness(
     stdin: str = "",
     is_tty: bool = False,
     error: MdrefitError | None = None,
+    summaries: tuple[TransactionSummary, ...] | None = None,
 ) -> CliHarness:
     """Construct a CliHarness backed by shared in-memory FakeWorkspace/FakeBackend."""
     ws = FakeWorkspace(
@@ -85,7 +88,9 @@ def build_cli_harness(
         return ws
 
     def open_be(root: str | None) -> EditBackend:
-        return FakeBackend(ws, label=root, calls=calls, error=error)
+        return FakeBackend(
+            ws, label=root, calls=calls, error=error, summaries=summaries
+        )
 
     def serve_mcp(root: str | None) -> None:
         calls.append(("mcp", root, None))

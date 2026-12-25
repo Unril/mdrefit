@@ -12,7 +12,7 @@ See [use cases](./use-cases.md) for user workflows, [engine architecture](./arch
 | Read & inspect | `mdrefit query [ROOT]` | `query` | Unified read tool with `jq` and built-in templates (CLI adds `--meta`) |
 | Broken-link audit | `mdrefit check-links [ROOT]` | `query(template="broken_links")` | CLI adds exit codes `4`/`5` and writes `meta` to stderr |
 | Prepare / re-preview | `mdrefit prepare <op>`, `prepare EDIT_ID`, `prepare --from-json` | `prepare_edit` | Separate from apply; returns `EditResult` / `PreviewResponse` |
-| Apply & undo | `mdrefit apply EDIT_ID`, `mdrefit undo EDIT_ID` | `apply_edit`, `undo_edit` | Compact idempotent `ApplyResult` / `ApplyResponse` |
+| Apply & undo | `mdrefit apply EDIT_ID` / `-N`, `mdrefit undo EDIT_ID` / `-N` | `apply_edit`, `undo_edit` | Compact idempotent `ApplyResult` / `ApplyResponse` (CLI-only `-N` stack refs) |
 | Maintenance & server | `mdrefit status`, `mdrefit gc`, `mdrefit mcp` | _(CLI-only)_ | Keeps the MCP surface lean at 5 tools |
 
 The MCP surface exposes **5 tools** (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`) and **5 lean edit operations** (`move`, `copy`, `insert`, `remove`, `update`), while the CLI exposes all **6 edit operations** (adding `patch`, bulk pipes, audit/ignore flags, and maintenance commands).
@@ -21,12 +21,12 @@ The MCP surface exposes **5 tools** (`workspace`, `query`, `prepare_edit`, `appl
 
 - **Lean MCP surface (90/10 MCP-vs-CLI split):** Every registered tool's JSON Schema and docstrings consume LLM context on every turn.
   - Keep MCP compact (5 tools, minimal parameters and union branches, terse 1--2 line docstrings and short `Field` descriptions, `$defs`/`$ref` with `dereference_schemas=False`, compact default outputs) covering ~90% of daily interactive Markdown work.
-  - Push bulk query pipes, audit/export flags, ignored-tree sweeps, V4A `patch`, contextual `update` flags, `--max-lines`, `-F patch`, `status`, and `gc` to the CLI.
+  - Push bulk query pipes, audit/export flags, ignored-tree sweeps, V4A `patch`, contextual `update` flags, `--max-lines`, `-F patch`, `status` (default `-n 5` in table mode), CLI-only `-1`/`-N` stack refs, and `gc` to the CLI.
   - Enforce a serialized `tools/list` schema-size ceiling in `tests/mcp/`.
 - **Thin adapters over the backend:** Every mutating command and tool delegates to `Backend.prepare`, `Backend.preview_transaction`, `Backend.apply`, and `Backend.undo`. Adapters never access draft objects, internal changesets, filesystem discovery internals, or physical publication batches directly.
 - **Separate prepare from apply:** Edit operations live exclusively under `mdrefit prepare <op>` and `prepare_edit(operation=...)` (no `--apply` flag) and return an 8-hex `edit_id` without modifying workspace files.
   - Re-previewing a pending transaction or previewing a committed transaction's reversed undo diff uses `mdrefit prepare EDIT_ID` / `prepare_edit(edit_id=...)`.
-  - Applying and undoing take only `EDIT_ID` (`edit_id`) and return compact `ApplyResult` / `ApplyResponse`.
+  - Applying and undoing take `EDIT_ID` (plus CLI-only `-1`/`-N` stack refs; MCP `edit_id` stays strict 8-hex) and return compact `ApplyResult` / `ApplyResponse`.
   - Generated CLI help prints `EDIT-ID`; prose and Python examples use `EDIT_ID` / `edit_id` interchangeably.
 - **Modern MCP clients only:** Supported MCP clients are the latest versions of Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, and Antigravity (AGY) CLI/App. Modern JSON Schema `$defs`/`$ref` (`dereference_schemas=False`) and modern MCP protocol features are assumed without legacy client workarounds.
 - **Separate stdout data from stderr diagnostics (CLI):** Structured output, diffs, and raw Markdown slices go to stdout; warnings, error messages, and progress notices go to stderr so shell pipelines remain clean.
@@ -50,7 +50,7 @@ These daily interactive tasks belong in the lean 5-tool / 5-op MCP surface:
 - **Multi-file term and link-target renames:** Replace literal terms across prose or whole docs (`update(target=[...], scope="prose" | "all")`) or rewrite explicit workspace-root local link destinations (`update(scope="file_link")`).
 - **Copy reusable sections:** Clone a section subtree into another document or vacant `.md` file (`copy`) with relative-link rebasing.
 
-Intentionally CLI-only (`mdrefit`): V4A `patch`, bulk query pipes (`--from-json`, `--from-lines`), `--slurp`/`--no-ignore`/`--exclude`/`--meta`, `--include-ignored`, contextual `--before-context`/`--after-context`/`--unique`, `--max-lines`, `-F patch`, `status`, and `gc`.
+Intentionally CLI-only (`mdrefit`): V4A `patch`, bulk query pipes (`--from-json`, `--from-lines`), `--slurp`/`--no-ignore`/`--exclude`/`--meta`, `--include-ignored`, contextual `--before-context`/`--after-context`/`--unique`, `--max-lines`, `-F patch`, `status` (`-n` / `diff_stats`), `-1`/`-N` stack refs on `prepare`/`apply`/`undo`, and `gc`.
 
 ## Transaction persistence
 
@@ -255,11 +255,19 @@ Example shapes:
 Passing a full discriminated `CliEditOperation` JSON object uses `mdrefit prepare --from-json FILE|-`, while re-previewing a pending transaction or previewing a committed transaction's reversed undo diff uses the default `prepare` command (`@prepare_app.default`):
 
 ```text
-mdrefit prepare EDIT_ID [--diff stats|files|ops|trimmed|full] [--file PATH]... [--max-lines N] [-F text|json|patch]
+mdrefit prepare EDIT_ID|-N [--diff stats|files|ops|trimmed|full] [--file PATH]... [--max-lines N] [-F text|json|patch]
 mdrefit prepare --from-json FILE|- [--diff stats|files|ops|trimmed|full] [--file PATH]... [--max-lines N] [-F text|json|patch]
 ```
 
-`EDIT_ID` (shown as `EDIT-ID` in generated CLI help) and `--from-json` are mutually exclusive: passing neither or both fails with `ExitCode.INVALID_INPUT` (`2`). Any non-8-hex `edit_id` raises `InputError(INVALID_OPERATION)` (`ExitCode.INVALID_INPUT` `2`) uniformly across CLI and MCP; when `@prepare_app.default` receives one (such as a mistyped subcommand `mdrefit prepare mov`), it appends a hint listing the valid subcommands (`move`, `copy`, `insert`, `remove`, `update`, `patch`) or an 8-hex `EDIT_ID`.
+`EDIT_ID` (shown as `EDIT-ID` in generated CLI help) and `--from-json` are mutually exclusive: passing neither or both fails with `ExitCode.INVALID_INPUT` (`2`). On the CLI, `prepare`, `apply`, and `undo` accept either a stable 8-hex `edit_id` or a CLI-only relative stack index `-1`, `-2`, ... referring to the current workspace's live and `busy=1` transactions ordered by `updated_at DESC, rowid DESC` (expired non-busy rows are excluded, matching `mdrefit status`):
+
+- Direct 8-hex IDs bypass `list_records()`.
+- Cyclopts keeps default `allow_leading_hyphen=False` on `EDIT_ID` so negative numeric literals (`-1`, `-2`, `-0`) parse as positional refs while `-W PATH` after subcommands keeps working and unknown options (`--bogus`) fail with Cyclopts `UnknownOptionError` (`ExitCode.INVALID_INPUT` `2`, no subcommand hint).
+- Stack refs match strict `^-([1-9][0-9]*)$` (rejecting `-0`, `-01`, `-0x1`, `-1.5` as `InputError(INVALID_OPERATION)` / exit `2`).
+- Out-of-range `-N` (including on an empty workspace) fails with `TransactionError(EDIT_EXPIRED)` (`ExitCode.CONFLICT` `3`).
+- Malformed positional refs (`-0`, `-01`, `mov`, non-8-hex tokens) raise `InputError(INVALID_OPERATION)` (`ExitCode.INVALID_INPUT` `2`); when `@prepare_app.default` receives one (such as a mistyped subcommand `mdrefit prepare mov`), it appends a hint listing the valid subcommands (`move`, `copy`, `insert`, `remove`, `update`, `patch`), an 8-hex `EDIT_ID`, or a recent stack index (`-1`).
+- `-N` is interactive convenience only (use stable 8-hex `EDIT_ID` in scripts or concurrent MCP sessions; `apply -N` updates `updated_at`, promoting that row to `-1`).
+- MCP (`prepare_edit`, `apply_edit`, `undo_edit`), `Backend`, and `SqliteTransactionStore` accept strict 8-hex `EditId` only (zero MCP schema changes).
 
 | Command | Backend operation | Primary target input |
 | - | - | - |
@@ -352,12 +360,12 @@ Both CLI and MCP return compact `ApplyResult` / `ApplyResponse` payloads (`edit_
 
 | Command | Action |
 | - | - |
-| `mdrefit apply EDIT_ID [-F FORMAT]` | Revalidate and publish a pending ID (`status="applied"`), or verify a committed ID without writing (`status="verified"`, zeroed counts) |
-| `mdrefit undo EDIT_ID [-F FORMAT]` | Reverse a committed ID (`status="undone"`), discard a pending ID without writing (`status="discarded"`), or return `status="noop"` on an absent valid 8-hex ID |
+| `mdrefit apply EDIT_ID` / `-N` (`-F FORMAT`) | Revalidate and publish a pending ID/ref (`status="applied"`), or verify a committed ID/ref without writing (`status="verified"`, zeroed counts) |
+| `mdrefit undo EDIT_ID` / `-N` (`-F FORMAT`) | Reverse a committed ID/ref (`status="undone"`), discard a pending ID/ref without writing (`status="discarded"`), or return `status="noop"` on an absent valid 8-hex ID |
 
 Both commands accept `-F text` (default) or `-F json` (`ApplyResult`: `edit_id`, `status`, `stats`, `replacements`, `warnings`). Neither accepts `--dry-run`, `--diff`, or `-F patch`.
 
-- On `undo`, a committed reversal deletes the transaction row and cascading `payload_blobs`. Malformed (non-8-hex) IDs raise `InputError(INVALID_OPERATION)`, wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED`, and `busy=1` rows raise `MANUAL_RECOVERY`.
+- On `undo`, a committed reversal deletes the transaction row and cascading `payload_blobs`. Malformed (non-8-hex, non-`-N`, or `-0`) refs raise `InputError(INVALID_OPERATION)`, out-of-range `-N` and wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED`, and `busy=1` rows raise `MANUAL_RECOVERY`.
 
 ### MCP `apply_edit` and `undo_edit` tools
 
@@ -386,13 +394,16 @@ State inspection, garbage collection, and server startup remain CLI-only to keep
 
 | Command | Action |
 | - | - |
-| `mdrefit status [--all] [-F FORMAT]` | List pending, committed, and `MANUAL_RECOVERY` (`busy`) transactions in `~/.mdrefit/state.db` (`table` on TTY, `json` on pipes) |
+| `mdrefit status [-n N] [--all] [-F FORMAT]` | List recent live and `MANUAL_RECOVERY` (`busy`) transactions in `~/.mdrefit/state.db` (`table` on TTY default `-n 5`, `json` on pipes default all; `-n 0` for all) |
 | `mdrefit gc [--all] [--older-than DURATION] [--include-busy] [-F FORMAT]` | Sweep expired rows from `~/.mdrefit/state.db` and run `VACUUM` (`text` or `json`: `{"removed": N}`) |
 | `mdrefit mcp` | Start the [FastMCP](https://gofastmcp.com/) stdio server with `mcp.run(show_banner=False)` |
 
 Maintenance and server flag details:
 
-- **`mdrefit status`:** Calls `Backend.list_records(all_workspaces=...)` and displays `edit_id`, `workspace_root`, `status`, `busy`, `created_at`, `updated_at`, and `uncertain_paths`.
+- **`mdrefit status`:** Calls `Backend.list_records(all_workspaces=...)` (ordered by `updated_at DESC, rowid DESC`, excluding expired non-busy rows while retaining `busy=1`) and limits output via `-n` / `--limit` (`>= 0`; defaults to `5` in `table` mode and `0` [all] in `json` mode when omitted; negative values fail with `ExitCode.INVALID_INPUT` `2`).
+  - `busy=1` rows beyond `-n` are always retained in output (preserving their true `-N` stack index in single-workspace mode). When `table` output omits non-busy rows, a one-line notice is printed to stderr (`Showing X of Y transaction(s). Use -n 0 to show all.`).
+  - Table output (`-F table`, TTY default) shows compact columns `ref` (`-1`, `-2`, ...; omitted when `--all` is set), `edit_id`, `status` (`pending`/`committed`, or `busy (pending)`/`busy (committed)`), `updated_at` (`YYYY-MM-DD HH:MM:SSZ`), and `changes` (canonical un-truncated `diff_stats`, e.g. `+16 -16`). It adds `workspace_root` only with `--all`, and `uncertain_paths` only when any displayed row has non-empty `uncertain_paths`.
+  - JSON output (`-F json`, pipe default) includes `ref` (`"-1"`, `"-2"`, ... or `null` with `--all`), `edit_id`, `workspace_root`, `status`, `busy`, `diff_stats` (canonical `"+<added> -<removed>"`), `created_at`, `updated_at`, and `uncertain_paths`.
 - **`mdrefit gc`:** Calls `Backend.sweep_expired(older_than=..., include_busy=..., all_workspaces=..., compact=True)`.
   - Default retention is `1d` for non-busy rows. `--older-than` accepts `<N>s`, `<N>m`, `<N>h`, `<N>d`; negative durations fail with `InputError(INVALID_OPERATION)`.
   - `--include-busy` is strictly single-workspace under its `WorkspaceLock` (`--include-busy --all` fails with `InputError(INVALID_OPERATION)`; pass `-W PATH`).
@@ -545,7 +556,7 @@ flowchart TD
   - **Rich theme and syntax:** Route colorized formats through one shared [`rich.theme.Theme`](https://rich.readthedocs.io/en/latest/style.html#themes) and unified [`rich.console.Console`](https://rich.readthedocs.io/en/latest/console.html) factory using [`rich.syntax.Syntax`](https://rich.readthedocs.io/en/latest/syntax.html) with an `ANSISyntaxTheme` derived from `ANSI_LIGHT` (standard terminal ANSI colors 1--6 plus `bold`/`dim`/`italic`, zero `bright_*` slots, zero background padding so output adapts cleanly to dark and light terminal color schemes) and `word_wrap=True`.
   - **Format renderers:** Use `Syntax` with `"diff"` lexer directly on `EditResult.diff` (no string-splitting headers) and `"markdown"` lexer on implicit `-F raw` Markdown slices, [`rich.tree.Tree`](https://rich.readthedocs.io/en/latest/tree.html) for `-F tree`, [`rich.table.Table`](https://rich.readthedocs.io/en/latest/tables.html) for `-F table`, [`rich.highlighter.JSONHighlighter`](https://rich.readthedocs.io/en/latest/highlighting.html) for JSON/NDJSON, and declarative `RegexHighlighter` subclasses for edit summaries and link reports.
   - **Diagnostics and stderr:** Always write diagnostics and warnings (under `-F patch`) to stderr with `markup=False, highlight=False, emoji=False` so Markdown brackets are never interpreted as Rich tags, and keep JSON error payloads uncolored valid JSON.
-- **Reference generation:** [`scripts/cli_docs.py`](../scripts/cli_docs.py) imports `mdrefit.cli:app` and calls [`app.generate_docs()`](https://cyclopts.readthedocs.io/en/stable/api.html) (verified on Cyclopts 5.9.0 to automatically merge `@app.meta.default` global options under `app.name`) to maintain `dev-docs/cli-reference.md` (verified by `just cli-docs --check`).
+- **Reference generation:** [`scripts/cli_docs.py`](../scripts/cli_docs.py) imports `mdrefit.cli:app` and calls [`app.generate_docs()`](https://cyclopts.readthedocs.io/en/stable/api.html) (verified on Cyclopts 5.10.0+ to automatically merge `@app.meta.default` global options under `app.name`) to maintain `dev-docs/cli-reference.md` (verified by `just cli-docs --check`), and [`scripts/generate_docs.py`](../scripts/generate_docs.py) renders the Starlight reference pages `docs/src/content/docs/reference/{cli,mcp-tools}.md` (verified by `just docs --check`).
 - **Testing seams:** Expose `main(argv: Sequence[str] | None = None) -> int` with injectable workspace/backend factories (`CliDependencies`) so `tests/cli/` exercises parsing, exit codes, pipes, and JSON errors cleanly without spawning subprocesses, alongside real-disk end-to-end workflows in `tests/cli/test_integration_cli.py`.
 
 ### MCP implementation notes

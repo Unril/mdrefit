@@ -179,20 +179,24 @@ def _is_git_dir(path: Path) -> bool:
 
 def _opt_in_key(parts: tuple[str, ...]) -> tuple[str, ...]:
     """Normalize ignored-root opt-in keys using host filesystem casing."""
-    return tuple(part.lower() for part in parts) if case_insensitive_fs() else parts
+    return tuple(part.casefold() for part in parts) if case_insensitive_fs() else parts
 
 
 def _matches_any_glob(parts: tuple[str, ...], globs: tuple[str, ...]) -> bool:
     """Return True when parts match any exclude glob."""
-    return any(glob_matches_parts(parts, pattern) for pattern in globs)
+    ci = case_insensitive_fs()
+    return any(
+        glob_matches_parts(parts, pattern, case_insensitive=ci) for pattern in globs
+    )
 
 
 def _bypass_matches(parts: tuple[str, ...], is_dir: bool, pattern: str | None) -> bool:
     """Return True when ignore-bypass glob matches path or may match a descendant."""
     if pattern is None:
         return False
-    return glob_matches_parts(parts, pattern) or (
-        is_dir and glob_may_match_under_parts(parts, pattern)
+    ci = case_insensitive_fs()
+    return glob_matches_parts(parts, pattern, case_insensitive=ci) or (
+        is_dir and glob_may_match_under_parts(parts, pattern, case_insensitive=ci)
     )
 
 

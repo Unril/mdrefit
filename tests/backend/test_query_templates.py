@@ -345,3 +345,55 @@ def test_section_root_broken_links_does_not_leak_sibling_skipped() -> None:
     assert res.items == ()
     assert res.meta is not None
     assert res.meta.skipped == ()
+
+
+def test_malformed_and_virtual_links_classified_without_crashing() -> None:
+    """R01: malformed/virtual link targets are reported cleanly in query_vfs and plan()."""
+    from mdrefit.domain.intents import Move
+    from mdrefit.domain.paths import VfsDestination
+    from mdrefit.engine import plan
+
+    base = Snapshot(
+        {
+            Path("doc.md"): (
+                b"# Doc\n\n"
+                b"[Drive](./C:foo.md) "
+                b"[Ctrl](a%0Ab.md) "
+                b"[Win](dir\\file.md) "
+                b"[Esc](foo\\\\bar.md) "
+                b"[Missing](missing/%23%20Heading) "
+                b"[Frag](missing/%23%20Heading#frag) "
+                b"[Fm](doc.md/@frontmatter.yaml)\n"
+            ),
+            Path("other.md"): b"# Other\n",
+        }
+    )
+    fs = FileSystem(base)
+    links = query_vfs(
+        fs, VfsQuery(root=VfsPath.parse("doc.md"), template=QueryTemplate.LINKS)
+    )
+    statuses = {
+        str(cast(dict[str, object], item)["target"]): str(
+            cast(dict[str, object], item)["status"]
+        )
+        for item in links.items
+    }
+    assert statuses["dir\\file.md"] == LinkStatus.BROKEN_FILE.value
+    assert statuses["./C:foo.md"] == LinkStatus.EXTERNAL.value
+    assert statuses["a%0Ab.md"] == LinkStatus.EXTERNAL.value
+    assert statuses["foo\\\\bar.md"] == LinkStatus.BROKEN_FILE.value
+    assert statuses["missing/%23%20Heading"] == LinkStatus.BROKEN_FILE.value
+    assert statuses["doc.md/@frontmatter.yaml"] == LinkStatus.BROKEN_FILE.value
+
+    tx, cand = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse("doc.md"),
+                destination=VfsDestination(VfsPath.parse("moved.md")),
+            ),
+        ),
+        repair_links=True,
+    )
+    assert tx is not None
+    assert cand is not None

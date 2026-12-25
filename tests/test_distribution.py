@@ -306,6 +306,58 @@ def test_installed_check_links_exit_codes(
     assert path.read_bytes() == original
 
 
+def _drain_fds_once(
+    open_fds: list[int],
+    master: int,
+    wait: float,
+    output: bytearray,
+    stderr_buf: bytearray,
+) -> None:
+    """Read ready bytes from PTY master/stderr fds, dropping EOF descriptors."""
+    import select
+
+    readable, _, _ = select.select(open_fds, [], [], wait)
+    for fd in readable:
+        chunk = os.read(fd, 8192)
+        if not chunk:
+            open_fds.remove(fd)
+        elif fd == master:
+            output.extend(chunk)
+        else:
+            stderr_buf.extend(chunk)
+
+
+def _drain_pty_process(
+    proc: subprocess.Popen[bytes],
+    master: int,
+    deadline: float,
+    output: bytearray,
+    stderr_buf: bytearray,
+) -> None:
+    """Drain stdout PTY and stderr pipe until exit, enforcing deadline and reaping proc."""
+    import time
+
+    stderr_fd = proc.stderr.fileno() if proc.stderr is not None else None
+    open_fds = [master] + ([stderr_fd] if stderr_fd is not None else [])
+    try:
+        while proc.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("installed interactive preview timed out")
+            _drain_fds_once(open_fds, master, min(0.1, remaining), output, stderr_buf)
+        while open_fds:
+            prev_len = len(output) + len(stderr_buf)
+            _drain_fds_once(open_fds, master, 0.05, output, stderr_buf)
+            if len(output) + len(stderr_buf) == prev_len:
+                break
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX pseudo-terminal")
 def test_installed_interactive_preview(
     installed_executable: Path,
@@ -316,7 +368,6 @@ def test_installed_interactive_preview(
     assert os.name == "posix"  # Type checkers cannot narrow through pytest markers.
 
     import pty
-    import select
     import termios
 
     log = logging.getLogger(__name__)
@@ -336,20 +387,6 @@ def test_installed_interactive_preview(
                 os.get_terminal_size(slave),
             )
             import time
-
-            def _drain_once(
-                fds: list[int],
-                wait: float,
-            ) -> None:
-                readable, _, _ = select.select(fds, [], [], wait)
-                for fd in readable:
-                    chunk = os.read(fd, 8192)
-                    if not chunk:
-                        fds.remove(fd)
-                    elif fd == master:
-                        output.extend(chunk)
-                    else:
-                        stderr_buf.extend(chunk)
 
             deadline = time.monotonic() + 30.0
             proc = subprocess.Popen(
@@ -372,23 +409,7 @@ def test_installed_interactive_preview(
             )
             output = bytearray()
             stderr_buf = bytearray()
-            stderr_fd = proc.stderr.fileno() if proc.stderr is not None else None
-            open_fds = [master] + ([stderr_fd] if stderr_fd is not None else [])
-            while proc.poll() is None:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    proc.kill()
-                    proc.wait(timeout=5)
-                    raise TimeoutError("installed interactive preview timed out")
-                _drain_once(open_fds, min(0.1, remaining))
-            # Drain any output queued right before exit without blocking on macOS PTY EOF.
-            while open_fds:
-                prev_len = len(output) + len(stderr_buf)
-                _drain_once(open_fds, 0.05)
-                if len(output) + len(stderr_buf) == prev_len:
-                    break
-            if proc.stderr is not None:
-                proc.stderr.close()
+            _drain_pty_process(proc, master, deadline, output, stderr_buf)
             returncode = proc.returncode
             stderr_bytes = bytes(stderr_buf)
             log.info("exit=%d stderr=%r", returncode, stderr_bytes[:2048])

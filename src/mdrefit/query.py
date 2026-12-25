@@ -60,6 +60,12 @@ _CONTENT_FIELDS = frozenset({"body", "content"})
 _LINK_FIELDS = frozenset({"links"})
 _FRONTMATTER_FIELDS = frozenset({"frontmatter"})
 _LINE_SPAN_FIELDS = frozenset({"line", "end_line", "body_start", "body_end"})
+_ALL_LAZY_FIELDS = (
+    _CONTENT_FIELDS | _LINK_FIELDS | _FRONTMATTER_FIELDS | _LINE_SPAN_FIELDS
+)
+_INTROSPECTION_BUILTINS = frozenset(
+    {"keys", "keys_unsorted", "to_entries", "with_entries", "map_values"}
+)
 _SUGGESTION_LIMIT = 5
 
 
@@ -569,16 +575,32 @@ def _is_node_target(target: object, bound_vars: frozenset[str], *, slurp: bool) 
     )
 
 
-def _bound_pvar_names(patterns: object) -> frozenset[str]:
-    """Extract variable names from purejq `('pvar', name)` binding patterns."""
+def _collect_pobject_keys(entries: object, found: set[str]) -> None:
+    """Extract constant keys from purejq `('pobject', [(key_node, pat, default), ...])` entries."""
+    if not isinstance(entries, list):
+        return
+    for entry in cast(list[object], entries):
+        if isinstance(entry, tuple):
+            parts = cast(tuple[object, ...], entry)
+            if parts and (key := _const_str(parts[0])) is not None:
+                found.add(key)
+
+
+def _extract_as_patterns(
+    patterns: object, found: set[str], *, from_node: bool
+) -> frozenset[str]:
+    """Extract bound variable names and (for node targets) destructured object keys."""
     if not isinstance(patterns, list):
         return frozenset()
     names: set[str] = set()
     for pat in cast(list[object], patterns):
-        if isinstance(pat, tuple):
-            pair = cast(tuple[object, ...], pat)
-            if len(pair) == 2 and pair[0] == "pvar" and isinstance(pair[1], str):
-                names.add(pair[1])
+        if not isinstance(pat, tuple):
+            continue
+        pair = cast(tuple[object, ...], pat)
+        if len(pair) == 2 and pair[0] == "pvar" and isinstance(pair[1], str):
+            names.add(pair[1])
+        elif from_node and len(pair) == 2 and pair[0] == "pobject":
+            _collect_pobject_keys(pair[1], found)
     return frozenset(names)
 
 
@@ -599,6 +621,16 @@ def _direct_field_name(
     return None
 
 
+def _is_introspection_call(items: tuple[object, ...]) -> bool:
+    """Return True when a purejq AST node calls a whole-object introspection builtin."""
+    return (
+        len(items) >= 2
+        and items[0] == "call"
+        and isinstance(items[1], str)
+        and items[1] in _INTROSPECTION_BUILTINS
+    )
+
+
 def _collect_as_node(
     items: tuple[object, ...],
     found: set[str],
@@ -606,10 +638,10 @@ def _collect_as_node(
     *,
     slurp: bool,
 ) -> None:
-    """Propagate node-alias bindings across a purejq `as` expression."""
+    """Propagate node-alias bindings and destructured keys across a purejq `as` expression."""
     _collect_ast_fields(items[1], found, bound_vars, slurp=slurp)
     extra: frozenset[str] = (
-        _bound_pvar_names(items[2])
+        _extract_as_patterns(items[2], found, from_node=True)
         if _is_node_target(items[1], bound_vars, slurp=slurp)
         else frozenset()
     )
@@ -629,6 +661,8 @@ def _collect_ast_fields(
         if len(items) == 4 and items[0] == "as":
             _collect_as_node(items, found, bound_vars, slurp=slurp)
             return
+        if _is_introspection_call(items):
+            found.update(_ALL_LAZY_FIELDS)
         field = _direct_field_name(items, bound_vars, slurp=slurp)
         if field is not None:
             found.add(field)

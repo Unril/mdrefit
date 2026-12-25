@@ -302,3 +302,61 @@ def test_python_module_entry_point_smoke(tmp_path: Path) -> None:
     )
     assert ok.returncode == 0, ok.stderr
     assert "Café" in ok.stdout.decode("utf-8")
+
+
+def test_cli_status_and_relative_stack_refs_real_disk(atlas_dir: Path) -> None:
+    """Real-disk prepare move -> status (-1, +A -R) -> prepare -1 -> apply -1 -> undo -1."""
+    before = snapshot_tree(atlas_dir)
+
+    code, out, err = run_cli(
+        [
+            "-W",
+            str(atlas_dir),
+            "prepare",
+            "move",
+            "docs/tutorials",
+            "guides/tutorials",
+            "-F",
+            "json",
+        ]
+    )
+    assert code is ExitCode.SUCCESS, err
+    edit_id = json.loads(out)["edit_id"]
+
+    code, status_out, err = run_cli(["-W", str(atlas_dir), "status", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    rows = json.loads(status_out)
+    assert len(rows) == 1
+    assert rows[0]["ref"] == "-1"
+    assert rows[0]["edit_id"] == edit_id
+    assert rows[0]["status"] == "pending"
+    assert rows[0]["diff_stats"] == "+16 -16"
+
+    code, preview_out, err = run_cli(
+        ["-W", str(atlas_dir), "prepare", "-1", "--diff", "full", "-F", "json"]
+    )
+    assert code is ExitCode.SUCCESS, err
+    assert json.loads(preview_out)["edit_id"] == edit_id
+
+    code, apply_out, err = run_cli(["-W", str(atlas_dir), "apply", "-1", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    assert json.loads(apply_out)["status"] == "applied"
+    assert not (atlas_dir / "docs" / "tutorials").exists()
+    assert (atlas_dir / "guides" / "tutorials" / "index.md").exists()
+
+    code, status_out, err = run_cli(["-W", str(atlas_dir), "status", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    assert json.loads(status_out)[0]["status"] == "committed"
+
+    code, undo_out, err = run_cli(["-W", str(atlas_dir), "undo", "-1", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    assert json.loads(undo_out)["status"] == "undone"
+    assert snapshot_tree(atlas_dir) == before
+
+    code, status_out, err = run_cli(["-W", str(atlas_dir), "status", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    assert json.loads(status_out) == []
+
+    code, _, err = run_cli(["-W", str(atlas_dir), "undo", "-1"])
+    assert code is ExitCode.CONFLICT
+    assert "EDIT_EXPIRED" in err

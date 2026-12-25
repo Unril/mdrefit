@@ -28,7 +28,7 @@ from functools import cache
 from io import StringIO
 from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, BinaryIO, ClassVar, Literal, TextIO, cast
+from typing import BinaryIO, ClassVar, Literal, TextIO, cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 from rich.color import Color, ColorType
@@ -64,11 +64,6 @@ from ..errors import (
 )
 from ..operations import CliEditOperation, format_error_json
 from ..query import QueryMeta, VfsNode
-
-if TYPE_CHECKING:
-    from rich.highlighter import Highlighter as _Highlighter
-    from rich.syntax import ANSISyntaxTheme as _ANSISyntaxTheme
-    from rich.theme import Theme as _Theme
 
 __all__ = [
     "CLI_CONTEXT",
@@ -112,7 +107,7 @@ def _normalize_ansi_style(style: Style) -> Style:
 
 
 @cache
-def _syntax_theme() -> _ANSISyntaxTheme:
+def _syntax_theme() -> ANSISyntaxTheme:
     """Build the polarity-neutral base ANSI 1-6 Syntax theme on first colored output."""
     return ANSISyntaxTheme(
         {token: _normalize_ansi_style(style) for token, style in ANSI_LIGHT.items()}
@@ -120,7 +115,7 @@ def _syntax_theme() -> _ANSISyntaxTheme:
 
 
 @cache
-def _cli_theme() -> _Theme:
+def _cli_theme() -> Theme:
     """Build the shared mdrefit Rich Theme on first console creation."""
     return Theme(
         {
@@ -145,7 +140,7 @@ def _cli_theme() -> _Theme:
     )
 
 
-def _make_highlighter(patterns: tuple[str, ...]) -> _Highlighter:
+def _make_highlighter(patterns: tuple[str, ...]) -> Highlighter:
     """Lazily define and instantiate a RegexHighlighter using the mdrefit theme prefix."""
 
     class _MdrefitHighlighter(RegexHighlighter):
@@ -156,7 +151,7 @@ def _make_highlighter(patterns: tuple[str, ...]) -> _Highlighter:
 
 
 @cache
-def _summary_highlighter() -> _Highlighter:
+def _summary_highlighter() -> Highlighter:
     """Lazily define and instantiate the edit summary highlighter."""
     return _make_highlighter(
         (
@@ -169,7 +164,7 @@ def _summary_highlighter() -> _Highlighter:
 
 
 @cache
-def link_report_highlighter() -> _Highlighter:
+def link_report_highlighter() -> Highlighter:
     """Lazily define and instantiate the link audit report highlighter."""
     return _make_highlighter(
         (
@@ -184,7 +179,7 @@ def link_report_highlighter() -> _Highlighter:
 
 
 @cache
-def _json_highlighter() -> _Highlighter:
+def _json_highlighter() -> Highlighter:
     """Lazily instantiate Rich's JSONHighlighter on first colored JSON output."""
     return JSONHighlighter()
 
@@ -552,9 +547,7 @@ class CliContext:
                 f"Cannot combine inline {label} and {label} file.",
             )
         if file_path is not None:
-            if file_path == "-":
-                return self.stdin_stream().read()
-            return read_file_text(file_path, label=label)
+            return self._read_source_text(file_path, label=label)
         if text is not None:
             return text
         if allow_stdin and self.stdin_is_piped():

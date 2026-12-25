@@ -240,5 +240,6 @@ def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:
         repair_links=False,
     )
     committed, live = commit(base, tx)
+    assert live.files[Path("other.md")] == base.files[Path("other.md")]
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files

@@ -166,9 +166,7 @@ class _RestoreRun:
     members: list[SubtreeChange] = field(default_factory=list)
     remaining: int = 0
 
-    def after_detach(
-        self, draft: VfsDraft, gap: GapEvidence, owned: Mapping[SubtreeChange, Section]
-    ) -> None:
+    def after_detach(self, owned: Mapping[SubtreeChange, Section]) -> None:
         """Decrement remaining detaches and reinsert members at the bound gap once it reaches zero."""
         self.remaining -= 1
         if self.remaining:
@@ -350,7 +348,7 @@ def _reverse_subtree_run(
         )
         draft.record_change(reverse_endpoints(change))
         if is_deferred and change.restore_gap is not None:
-            runs[change.restore_gap].after_detach(draft, change.restore_gap, owned)
+            runs[change.restore_gap].after_detach(owned)
 
 
 def _reverse_changes(
@@ -406,12 +404,14 @@ def _verify_inverse_preconditions(
         for change in effects.write_set
         if isinstance(change, SubtreeChange) and isinstance(change.after, PlacedSection)
     }
+    expected_merged: dict[VfsPath, str] = {}
     for change in owned:
-        if change.merged_anchors:
-            verify_anchor_slugs(
-                draft.reference_documents(),
-                {item.path: item.slug for item in change.merged_anchors},
-            )
+        for item in change.merged_anchors:
+            prior = expected_merged.get(item.path)
+            if prior is not None and prior != item.slug:
+                raise ConflictError(Reason.MODIFIED, "Reviewed heading anchors changed")
+            expected_merged[item.path] = item.slug
+    verify_anchor_slugs(draft.reference_documents(), expected_merged)
     return owned
 
 

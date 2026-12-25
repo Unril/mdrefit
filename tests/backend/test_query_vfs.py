@@ -299,23 +299,20 @@ def test_query_vfs_auto_content_and_direct_body_avoid_ancestor_false_positives(
 
 
 def test_query_vfs_ast_auto_load_precision(query_snapshot: Snapshot) -> None:
-    """AST inspection avoids .body false positives and loads .frontmatter/.line at heading_depth=0."""
-    fs = FileSystem(query_snapshot)
-
+    """AST inspection avoids .body/.links false positives and auto-loads on keys/has/frontmatter/line."""
+    no_body_reader = CountingReader(query_snapshot)
     no_body = query_vfs(
-        fs,
+        no_body_reader,
         VfsQuery(
             root=VfsPath.parse("docs/guide.md"),
             heading_depth=0,
-            select='{bs: .body_start, fb: .frontmatter.body, tag: "body", body_key: (keys | index("body"))}',
+            select='{bs: .body_start, fb: .frontmatter.body, tag: "body"}',
         ),
     )
-    rec = cast(dict[str, object], no_body.items[0])
-    assert rec["bs"] == 6
-    assert rec["fb"] is None
-    assert rec["tag"] == "body"
-    assert rec["body_key"] is None
+    assert no_body.items == ({"bs": 6, "fb": None, "tag": "body"},)
+    assert no_body_reader.read == [Path("docs/guide.md")]
 
+    fs = FileSystem(query_snapshot)
     has_body = query_vfs(
         fs,
         VfsQuery(
@@ -326,15 +323,30 @@ def test_query_vfs_ast_auto_load_precision(query_snapshot: Snapshot) -> None:
     )
     assert has_body.items == (True,)
 
-    fm_only = query_vfs(
+    # R05: whole-record introspection builtins (`keys`, etc.) auto-load lazy fields.
+    keys_res = query_vfs(
         fs,
         VfsQuery(
             root=VfsPath.parse("docs/guide.md"),
             heading_depth=0,
-            select='{title: .frontmatter.title, line_key: (keys | index("line"))}',
+            select='{body_key: (keys | index("body")), line_key: (keys | index("line"))}',
         ),
     )
-    assert fm_only.items == ({"title": "Guide", "line_key": None},)
+    keys_rec = cast(dict[str, object], keys_res.items[0])
+    assert isinstance(keys_rec["body_key"], int)
+    assert isinstance(keys_rec["line_key"], int)
+
+    fm_reader = CountingReader(query_snapshot)
+    fm_only = query_vfs(
+        fm_reader,
+        VfsQuery(
+            root=VfsPath.parse("docs/guide.md"),
+            heading_depth=0,
+            select="{title: .frontmatter.title}",
+        ),
+    )
+    assert fm_only.items == ({"title": "Guide"},)
+    assert fm_reader.read == [Path("docs/guide.md")]
 
     lines = query_vfs(
         fs,

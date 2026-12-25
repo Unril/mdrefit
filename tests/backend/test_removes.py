@@ -20,6 +20,7 @@ from mdrefit.errors import (
     StorageError,
     StorageErrorCode,
 )
+from mdrefit.storage.batch import finalize_batch_evidence
 from mdrefit.storage.filesystem import (
     DirectoryAction,
     DirectoryChange,
@@ -32,7 +33,42 @@ from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevisio
 
 from .support import commit, publish
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
+
+def _commit_extraction_with_dir(
+    base: Snapshot,
+    donor: Path,
+    dest: Path,
+    dir_id: FileIdentity,
+    source_addr: str,
+) -> tuple[CommittedTransaction, Snapshot]:
+    tx, _ = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse(source_addr),
+                destination=VfsDestination(path_to_vfs(dest)),
+            ),
+        ),
+    )
+    cand = tx.revalidate(base)
+    applied_files = publish(base, cand.candidate).files
+    applied = Snapshot(
+        applied_files,
+        frozenset({dest.parent}),
+        identities={dest.parent: dir_id},
+    )
+    obs = FileSystem(applied)
+    obs.read_physical_text(donor)
+    obs.read_physical_text(dest)
+    committed = cand.commit(
+        finalize_batch_evidence(
+            cand.candidate.batch,
+            obs.guards(),
+            created={dest.parent: dir_id},
+            cleanup_warnings=(),
+        ),
+    )
+    return committed, applied
 
 
 def test_s30_remove_document_and_opaque_file_warn_and_restore_verbatim() -> None:
@@ -225,34 +261,8 @@ def test_created_directories_projected_on_logical_undo_with_f03() -> None:
     dest = Path("tutorials/setup.md")
     dir_id = FileIdentity(1, 77)
     base = Snapshot({donor: b"# Guide\n\n## Setup\n\nSteps.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("guide.md/# Guide/## Setup"),
-                destination=VfsDestination(path_to_vfs(dest)),
-            ),
-        ),
-    )
-    cand = tx.revalidate(base)
-    applied_snap = publish(base, cand.candidate)
-    applied = Snapshot(
-        applied_snap.files,
-        frozenset({Path("tutorials")}),
-        identities={Path("tutorials"): dir_id},
-    )
-    obs = FileSystem(applied)
-    obs.read_physical_text(donor)
-    obs.read_physical_text(dest)
-    from mdrefit.storage.batch import finalize_batch_evidence
-
-    committed = cand.commit(
-        finalize_batch_evidence(
-            cand.candidate.batch,
-            obs.guards(),
-            created={Path("tutorials"): dir_id},
-            cleanup_warnings=(),
-        ),
+    committed, applied = _commit_extraction_with_dir(
+        base, donor, dest, dir_id, "guide.md/# Guide/## Setup"
     )
     inv = committed.prepare_undo(FileSystem(applied)).inverse
     assert inv.batch.cleanup == {Path("tutorials"): dir_id}
@@ -375,38 +385,12 @@ def test_undo_logical_foreign_replaced_created_dir_does_not_falsely_trigger_f03(
     orig_dir_id = FileIdentity(1, 77)
     foreign_dir_id = FileIdentity(1, 88)
     base = Snapshot({donor: b"# Guide\n\n## Setup\n\nSteps.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("guide.md/# Guide/## Setup"),
-                destination=VfsDestination(path_to_vfs(dest)),
-            ),
-        ),
-    )
-    cand = tx.revalidate(base)
-    applied_files = publish(base, cand.candidate).files
-    applied = Snapshot(
-        applied_files,
-        frozenset({Path("tutorials")}),
-        identities={Path("tutorials"): orig_dir_id},
-    )
-    obs = FileSystem(applied)
-    obs.read_physical_text(donor)
-    obs.read_physical_text(dest)
-    from mdrefit.storage.batch import finalize_batch_evidence
-
-    committed = cand.commit(
-        finalize_batch_evidence(
-            cand.candidate.batch,
-            obs.guards(),
-            created={Path("tutorials"): orig_dir_id},
-            cleanup_warnings=(),
-        ),
+    committed, applied = _commit_extraction_with_dir(
+        base, donor, dest, orig_dir_id, "guide.md/# Guide/## Setup"
     )
     # Replaced tutorials/ with a foreign directory triggers MODIFIED in verify_evidence.
     replaced = Snapshot(
-        dict(applied_files) | {Path("index.md"): b"[Dir](tutorials/)\n"},
+        dict(applied.files) | {Path("index.md"): b"[Dir](tutorials/)\n"},
         frozenset({Path("tutorials")}),
         identities={Path("tutorials"): foreign_dir_id},
     )

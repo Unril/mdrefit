@@ -401,12 +401,8 @@ def _check_vacant_destinations(fs: StorageSession, effects: ChangeSet) -> None:
             isinstance(change, Relocation)
             and change.source != change.destination
             and (occupied := fs.occupied_entry(change.destination)) is not None
+            and occupied.path != change.source
             and not fs.is_same_entry(change.source, occupied.path)
-            and not (
-                change.source.as_posix().lower()
-                == change.destination.as_posix().lower()
-                and occupied.path.as_posix().lower() == change.source.as_posix().lower()
-            )
         ):
             raise ConflictError(
                 Reason.OCCUPIED, f"Destination occupied: {change.destination}"
@@ -497,13 +493,6 @@ class ValidatedUndo:
     inverse: CommitCandidate
 
 
-def _text_endpoint(change: TextChange) -> TextSlice:
-    """Return the final postimage TextSlice with retry_owner substituted when present."""
-    if change.retry_owner is not None:
-        return replace(change.after, owner=change.retry_owner)
-    return change.after
-
-
 def _verify_text_group(
     draft: VfsDraft,
     owner: VfsPath,
@@ -515,9 +504,9 @@ def _verify_text_group(
         change = group[0]
         position = verify_text_effect(draft, change)
         if change.scope is UpdateScope.FILE_LINK:
-            links.append((_text_endpoint(change), position))
+            links.append((change.committed_after, position))
         return
-    last_end = _text_endpoint(group[-1])
+    last_end = group[-1].committed_after
     draft.verify_text_owner(last_end)
     live_text = draft.text(owner, last_end.fragment)
     current = live_text
@@ -525,7 +514,7 @@ def _verify_text_group(
         target_text = live_text if change.after.source == live_text else current
         position, current = verify_text_effect_on(draft, change, target_text)
         if change.scope is UpdateScope.FILE_LINK:
-            links.append((_text_endpoint(change), position))
+            links.append((change.committed_after, position))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

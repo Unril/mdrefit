@@ -1,8 +1,9 @@
 """Isolated CLI tests for prepare/apply/undo/status/gc/mcp, durations, and operation models."""
 
 import json
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 from hypothesis import example, given
@@ -10,11 +11,12 @@ from hypothesis import strategies as st
 from pydantic import TypeAdapter, ValidationError
 
 from mdrefit.backend import Backend
-from mdrefit.cli import ExitCode
+from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import parse_duration
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
-from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
+from mdrefit.domain.preview import PreviewOptions
+from mdrefit.errors import ConflictError, EditId, InputError, InputErrorCode, Reason
 from mdrefit.operations import (
     CliCopyOp,
     CliEditOperation,
@@ -24,14 +26,14 @@ from mdrefit.operations import (
     TransferItem,
     prepare_operation,
 )
+from mdrefit.persistence.store import TransactionStatus, TransactionSummary
 from tests.assertions import raises_conflict, raises_input
+from tests.op_strategies import cli_op_payloads
 
 from .helpers import MakeCli
 
 _UNIT_SECONDS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86_400}
 _CLI_OP_ADAPTER: TypeAdapter[CliEditOperation] = TypeAdapter(CliEditOperation)
-_OP_TEXT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789/_-# ", max_size=20)
-_OP_TARGET = _OP_TEXT | st.lists(_OP_TEXT, max_size=3)
 
 
 def test_prepare_move_positional_multi_source_and_dict_json(make_cli: MakeCli) -> None:
@@ -204,7 +206,16 @@ def test_prepare_update_new_file_from_disk_and_stdin(
 @pytest.mark.parametrize(
     "bad_cmd",
     [
-        ["prepare", "update", "--from-json", "-", "--scope", "prose", "--old", "a"],
+        [
+            "prepare",
+            "update",
+            "--from-json",
+            "-",
+            "--scope",
+            "prose",
+            "--new-file",
+            "-",
+        ],
         [
             "prepare",
             "update",
@@ -219,7 +230,7 @@ def test_prepare_update_new_file_from_disk_and_stdin(
         ],
         ["prepare", "move", "--from-json", "-", "--from-lines", "-", "--to", "x.md"],
     ],
-    ids=["implicit-new-with-json", "lines-with-old-file", "json-with-lines"],
+    ids=["json-with-new-file", "lines-with-old-file", "json-with-lines"],
 )
 def test_single_stdin_consumer_rejects_conflicts(
     make_cli: MakeCli, bad_cmd: list[str]
@@ -419,71 +430,7 @@ def test_prepare_operation_rejects_invalid_updates(
         prepare_operation(backend, bad_update)
 
 
-@st.composite
-def _cli_op_payloads(draw: st.DrawFn) -> dict[str, object]:
-    op = draw(st.sampled_from(("move", "copy", "insert", "remove", "update", "patch")))
-    if draw(st.integers(min_value=0, max_value=10)) == 0:
-        return {"op": op, "unexpected_extra": 1}
-    if op == "patch":
-        return {
-            "op": "patch",
-            "target": draw(_OP_TEXT),
-            "patch": draw(st.text(max_size=60)),
-        }
-    if op == "move":
-        if draw(st.booleans()):
-            items = draw(
-                st.lists(
-                    st.fixed_dictionaries(
-                        {
-                            "source": _OP_TEXT,
-                            "destination": _OP_TEXT,
-                            "before": st.none() | _OP_TEXT,
-                        }
-                    ),
-                    max_size=3,
-                )
-            )
-            return {"op": op, "items": items, "repair_links": draw(st.booleans())}
-        return {
-            "op": op,
-            "source": draw(st.none() | _OP_TARGET),
-            "destination": draw(st.none() | _OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "repair_links": draw(st.booleans()),
-            "drop_donor_frontmatter": draw(st.booleans()),
-        }
-    if op == "copy":
-        return {
-            "op": op,
-            "source": draw(_OP_TARGET),
-            "destination": draw(_OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "repair_links": draw(st.booleans()),
-        }
-    if op == "insert":
-        return {
-            "op": op,
-            "destination": draw(_OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "content": draw(_OP_TEXT),
-            "repair_links": draw(st.booleans()),
-        }
-    if op == "remove":
-        return {"op": op, "target": draw(_OP_TARGET)}
-    return {
-        "op": op,
-        "target": draw(_OP_TARGET),
-        "scope": draw(
-            st.sampled_from(("all", "prose", "body", "heading", "file_link"))
-        ),
-        "old": draw(st.none() | _OP_TEXT),
-        "new": draw(_OP_TEXT),
-        "repair_links": draw(st.none() | st.booleans()),
-    }
-
-
-@given(payload=_cli_op_payloads())
+@given(payload=cli_op_payloads())
 def test_cli_edit_operation_model_to_intents_typed(payload: dict[str, object]) -> None:
     """Validated CLI edit operations (including PatchOp) never raise untyped exceptions."""
     intents: tuple[Operation, ...] | None = None
@@ -502,3 +449,258 @@ def test_cli_edit_operation_model_to_intents_typed(payload: dict[str, object]) -
         return
     assert intents is not None
     assert len(intents) >= 1
+
+
+def _make_summaries(
+    count: int, *, busy_index: int | None = None
+) -> tuple[TransactionSummary, ...]:
+    base = datetime(2026, 12, 25, 10, 0, tzinfo=UTC)
+    return tuple(
+        TransactionSummary(
+            edit_id=EditId(f"{i:08x}"),
+            workspace_root="/ws" if i % 2 else "/other",
+            status=TransactionStatus.PENDING if i % 2 else TransactionStatus.COMMITTED,
+            busy=(i == busy_index),
+            created_at=base - timedelta(minutes=i),
+            updated_at=base - timedelta(minutes=i),
+            uncertain_paths=("guide.md",) if i == busy_index else (),
+            diff_stats=f"+{i} -{i}",
+        )
+        for i in range(1, count + 1)
+    )
+
+
+def test_status_limits_table_keeps_busy_and_json_defaults_all(
+    make_cli: MakeCli,
+) -> None:
+    """Table mode defaults to -n 5 while keeping busy=1 rows; JSON defaults to all with ref & diff_stats."""
+    summaries = _make_summaries(7, busy_index=7)
+
+    # TTY default table: 5 recent + busy #7 kept, #6 omitted with stderr notice.
+    tty = make_cli(is_tty=True, summaries=summaries)
+    assert tty.run(["--color", "never", "status"]) is ExitCode.SUCCESS
+    table_lines = tty.out.getvalue().splitlines()
+    first_row = next(line for line in table_lines if "00000001" in line)
+    busy_row = next(line for line in table_lines if "00000007" in line)
+    assert first_row.split()[:2] == ["-1", "00000001"]
+    assert busy_row.split()[:2] == ["-7", "00000007"]
+    assert "00000005" in tty.out.getvalue()
+    assert "00000006" not in tty.out.getvalue()
+    assert "busy (pending)" in tty.out.getvalue()
+    assert "+7 -7" in tty.out.getvalue()
+    assert "Showing 6 of 7 transaction(s). Use -n 0 to show all." in tty.err.getvalue()
+
+    # -n 2 table
+    limited = make_cli(is_tty=True, summaries=summaries)
+    assert limited.run(["--color", "never", "status", "-n", "2"]) is ExitCode.SUCCESS
+    assert "00000001" in limited.out.getvalue()
+    assert "00000002" in limited.out.getvalue()
+    assert "00000003" not in limited.out.getvalue()
+    assert "00000007" in limited.out.getvalue()
+
+    # -n 2 JSON preserves stack ref "-7" on the kept busy row.
+    limited_json = make_cli(summaries=summaries)
+    assert limited_json.run(["status", "-n", "2", "-F", "json"]) is ExitCode.SUCCESS
+    limited_rows = json.loads(limited_json.out.getvalue())
+    assert [row["ref"] for row in limited_rows] == ["-1", "-2", "-7"]
+
+    # -n 0 shows all with no truncation notice.
+    unlimited = make_cli(is_tty=True, summaries=summaries)
+    assert unlimited.run(["status", "-n", "0"]) is ExitCode.SUCCESS
+    assert "00000006" in unlimited.out.getvalue()
+    assert "Showing " not in unlimited.err.getvalue()
+
+    # JSON default shows all rows with ref and diff_stats.
+    json_cli = make_cli(summaries=summaries)
+    assert json_cli.run(["status", "-F", "json"]) is ExitCode.SUCCESS
+    rows = json.loads(json_cli.out.getvalue())
+    assert len(rows) == 7
+    assert rows[0]["ref"] == "-1"
+    assert rows[0]["diff_stats"] == "+1 -1"
+    assert rows[6]["ref"] == "-7"
+
+    # --all omits ref in table and sets ref=None in JSON while including workspace_root.
+    all_json = make_cli(summaries=summaries)
+    assert all_json.run(["status", "--all", "-F", "json"]) is ExitCode.SUCCESS
+    all_rows = json.loads(all_json.out.getvalue())
+    assert all(row["ref"] is None for row in all_rows)
+    assert all_rows[0]["workspace_root"] == "/ws"
+
+    all_table = make_cli(is_tty=True, summaries=summaries)
+    assert (
+        all_table.run(["--color", "never", "status", "--all", "-n", "2"])
+        is ExitCode.SUCCESS
+    )
+    all_lines = all_table.out.getvalue().splitlines()
+    first_row = next(line for line in all_lines if "00000001" in line)
+    assert first_row.split()[:2] == ["00000001", "/ws"]
+    assert all("ref" not in line.split() for line in all_lines)
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_call"),
+    [
+        (
+            ["prepare", "-1", "--diff", "full"],
+            ("preview_transaction", None, "00000001"),
+        ),
+        (
+            ["prepare", "--diff", "full", "-1"],
+            ("preview_transaction", None, "00000001"),
+        ),
+        (["prepare", "-1", "-F", "patch"], ("preview_transaction", None, "00000001")),
+        (["prepare", "-F", "patch", "-1"], ("preview_transaction", None, "00000001")),
+        (["apply", "-1"], ("apply", None, "00000001")),
+        (["apply", "-W", "/proj", "-1"], ("apply", "/proj", "00000001")),
+        (["apply", "-2"], ("apply", None, "00000002")),
+        (["undo", "-1"], ("undo", None, "00000001")),
+    ],
+    ids=[
+        "prepare-1-diff",
+        "prepare-diff-1",
+        "prepare-1-patch",
+        "prepare-patch-1",
+        "apply-1",
+        "apply-W-1",
+        "apply-2",
+        "undo-1",
+    ],
+)
+def test_cli_stack_refs_resolve_to_edit_ids(
+    make_cli: MakeCli, argv: list[str], expected_call: tuple[str, str | None, str]
+) -> None:
+    """CLI -1/-2 stack refs resolve via list_records() across prepare, apply, and undo."""
+    cli = make_cli(summaries=_make_summaries(3))
+    assert cli.run(argv) is ExitCode.SUCCESS, cli.err.getvalue()
+    op, root, payload = cli.calls[-1]
+    assert op == expected_call[0]
+    assert root == expected_call[1]
+    if op == "preview_transaction":
+        assert isinstance(payload, tuple)
+        assert payload[0] == expected_call[2]
+    else:
+        assert payload == expected_call[2]
+
+
+@pytest.mark.parametrize("action", ["apply", "undo"])
+def test_direct_hex_id_skips_list_records(make_cli: MakeCli, action: str) -> None:
+    """Passing an explicit 8-hex edit_id bypasses list_records()."""
+    cli = make_cli()
+    assert cli.run([action, "0123abcd"]) is ExitCode.SUCCESS
+    assert [c[0] for c in cli.calls] == [action]
+
+
+def test_prepare_update_contextual_flags_and_include_ignored(
+    make_cli: MakeCli,
+) -> None:
+    """--include-ignored, --before-context, --after-context, --unique, and --file reach Backend."""
+    cli = make_cli()
+    code = cli.run(
+        [
+            "prepare",
+            "update",
+            "docs/guide.md",
+            "--scope",
+            "body",
+            "--old",
+            "old",
+            "--new",
+            "new",
+            "--before-context",
+            "pre",
+            "--after-context",
+            "post",
+            "--unique",
+            "--include-ignored",
+            "build/*.md",
+            "--file",
+            "docs/guide.md",
+            "--diff",
+            "full",
+        ]
+    )
+    assert code is ExitCode.SUCCESS, cli.err.getvalue()
+    op_name, _root, payload = cli.calls[-1]
+    assert op_name == "prepare"
+    ops, include_ignored, _repair, preview = cast(
+        tuple[tuple[Operation, ...], str | None, bool, PreviewOptions], payload
+    )
+    assert include_ignored == "build/*.md"
+    assert preview.files == (VfsPath.parse("docs/guide.md"),)
+    update = ops[0]
+    assert isinstance(update, Update)
+    assert update.context is not None
+    assert update.context.before == "pre"
+    assert update.context.after == "post"
+
+    # --unique alone also materializes UpdateContext(before="", after="").
+    unique_cli = make_cli()
+    assert (
+        unique_cli.run(
+            [
+                "prepare",
+                "update",
+                "docs/guide.md",
+                "--scope",
+                "body",
+                "--old",
+                "old",
+                "--new",
+                "new",
+                "--unique",
+            ]
+        )
+        is ExitCode.SUCCESS
+    )
+    unique_ops, _, _, _ = cast(
+        tuple[tuple[Operation, ...], str | None, bool, PreviewOptions],
+        unique_cli.calls[-1][2],
+    )
+    unique_update = unique_ops[0]
+    assert isinstance(unique_update, Update)
+    assert unique_update.context is not None
+    assert (unique_update.context.before, unique_update.context.after) == ("", "")
+
+
+def test_prepare_update_piped_stdin_conflict_and_missing_new(
+    make_cli: MakeCli,
+) -> None:
+    """R07: piped --from-json - without --new reports missing --new, not dual-stdin."""
+    missing_new_with_json = make_cli(stdin='{"path":"docs/guide.md"}\n')
+    assert (
+        missing_new_with_json.run(
+            [
+                "prepare",
+                "update",
+                "--from-json",
+                "-",
+                "--scope",
+                "prose",
+                "--old",
+                "a",
+            ]
+        )
+        is ExitCode.INVALID_INPUT
+    )
+    err = missing_new_with_json.err.getvalue().lower()
+    assert "--new" in err
+    assert "only one input may read from stdin" not in err
+
+    missing_new_cli = make_cli(stdin="")
+    assert (
+        missing_new_cli.run(["prepare", "update", "docs/guide.md", "--old", "a"])
+        is ExitCode.INVALID_INPUT
+    )
+
+
+def test_prepare_invalid_ref_does_not_create_state_db(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R08: prepare mov / malformed ref fails with INVALID_INPUT before creating state.db."""
+    state_dir = tmp_path / "isolated-state"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state_dir))
+    assert main(["-W", str(ws), "prepare", "mov"]) == ExitCode.INVALID_INPUT
+    assert not (state_dir / "state.db").exists()

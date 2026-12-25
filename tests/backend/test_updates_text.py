@@ -45,7 +45,7 @@ def test_independent_previews_in_one_body(
         validated = transactions[i].revalidate(live)
         live = publish(live, validated.candidate)
         committed_list.append(
-            validated.commit(snapshot_evidence(base, validated.candidate))
+            validated.commit(snapshot_evidence(live, validated.candidate))
         )
     assert b"Use PostgreSQL with Rust." in live.files[Path("guide.md")]
     by_idx = dict(zip(apply_order, committed_list, strict=True))
@@ -374,7 +374,7 @@ def test_prose_ignores_code_drift_through_apply_retry_and_undo(new: str) -> None
     drifted = snapshot(heading + "Note.\n\nUse Python here.\n" + code)
     validated = tx.revalidate(drifted)
     live = publish(drifted, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed = validated.commit(snapshot_evidence(drifted, validated.candidate))
     assert live == snapshot(heading + f"Note.\n\nUse {new} here.\n" + code)
 
     later_code = "\n`Python Rust`\n"
@@ -461,7 +461,7 @@ def test_contextual_eof_insert_preserves_crlf_and_shifted_undo_coordinates() -> 
 
     live = snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé")
     validated = tx.revalidate(live)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed = validated.commit(snapshot_evidence(live, validated.candidate))
     assert publish(live, validated.candidate) == snapshot(
         "## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕"
     )

@@ -218,7 +218,7 @@ class VirtualOverlay:
 
     def verify_vacant_file(self, path: VfsPath) -> None:
         """Require a path to be unoccupied with an observed ancestor directory."""
-        path.as_posix()
+        path.physical_parts()
         if self.occupied_entry(path) is not None:
             raise ConflictError(Reason.OCCUPIED, f"Target path was recreated: {path}")
         self.vacant_ancestor(path, None)

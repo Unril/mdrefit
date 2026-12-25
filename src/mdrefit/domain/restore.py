@@ -1,6 +1,6 @@
 """Section restoration, gap binding, separation, normalization, and wrapper verification."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 
 from ..errors import ConflictError, Reason
@@ -46,7 +46,7 @@ __all__ = [
     "reverse_subtree",
     "section_placement",
     "separate_section",
-    "separator_postimage",
+    "verify_separator_postimage",
     "verify_wrapper_effect",
 ]
 
@@ -326,9 +326,9 @@ def normalize_subtree(draft: VfsDraft, node: Section, level: int) -> None:
         draft.record_splice(section, Fragment.HEADING, edits)
 
 
-def separator_postimage(
+def verify_separator_postimage(
     draft: VfsDraft, after: TextSlice, owner: Owner, path: VfsPath, first_splice: int
-) -> TextSlice:
+) -> None:
     """Shift a derived separator through later splices, rejecting overlaps or drift."""
     start = after.start
     for edited, fragment, edits in draft.splices[first_splice:]:
@@ -343,13 +343,6 @@ def separator_postimage(
     source = draft.text(path, after.fragment)
     if source[start : start + len(after.value)] != after.value:
         raise ConflictError(Reason.CONSTRAINT, "Cannot prove the final move separator")
-    return replace(
-        after,
-        owner=path,
-        source=source,
-        start=start,
-        excluded=draft.exclusions(path, after.fragment, None),
-    )
 
 
 def create_stem_wrapper(

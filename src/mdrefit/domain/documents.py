@@ -25,7 +25,6 @@ from .text import (
     merge_overlapping_spans,
     missing_blank_separator,
     source_lines,
-    split_lines_keepends,
 )
 
 __all__ = [
@@ -37,8 +36,6 @@ __all__ = [
     "Section",
     "Sections",
     "TextSplice",
-    "end_line",
-    "equivalent",
     "markdown_input",
     "occurrences",
     "paths",
@@ -281,6 +278,14 @@ class Sections:
         return "".join(node.heading.source + node.body.source for node in self.walk())
 
 
+def _padded_open_fence(parsed: ParsedSource, offset: CharOffset) -> OpenFence | None:
+    """Return any open fence at `offset` in a newline-padded source, shifting line number back by 1."""
+    fence = parsed.open_fence_at(offset)
+    if fence is None:
+        return None
+    return OpenFence(fence.markup, fence.nested, LineNumber(max(1, fence.line - 1)))
+
+
 @dataclass(eq=False, slots=True)
 class Section:
     """One ordered Markdown record, owning its heading, body and child records."""
@@ -289,10 +294,6 @@ class Section:
     body: MarkdownText
     children: Sections = field(default_factory=Sections)
     in_list: bool = False
-
-    def links(self) -> tuple[Link, ...]:
-        """Return syntactic CommonMark links directly owned by this section's heading and body."""
-        return scan_links(markdown_input(self.heading.source + self.body.source))
 
     @property
     def heading_key(self) -> tuple[str, int]:
@@ -365,11 +366,9 @@ class Section:
         """Append a missing blank line, refusing unclosed code fences before a following heading."""
         source = self.render()
         parsed = ParsedSource.fragment(markdown_input(source))
-        fence = parsed.open_fence_at(CharOffset(len(parsed.text)))
+        fence = _padded_open_fence(parsed, CharOffset(len(parsed.text)))
         if fence is not None:
-            OpenFence(
-                fence.markup, fence.nested, LineNumber(max(1, fence.line - 1))
-            ).refuse()
+            fence.refuse()
         suffix = missing_blank_separator(source)
         if not suffix:
             return
@@ -398,6 +397,9 @@ class Document:
     _links_cache: tuple[str, tuple[Link, ...]] | None = field(
         default=None, init=False, repr=False
     )
+    _exclusions_cache: (
+        tuple[str, dict[tuple[Owner, Fragment], tuple[Span, ...]]] | None
+    ) = field(default=None, init=False, repr=False)
 
     @classmethod
     def parse(cls, source: str) -> Document:
@@ -422,13 +424,13 @@ class Document:
 
     def open_fence(self, prefix_end: CharOffset | None = None) -> OpenFence | None:
         """Return any unclosed code fence active at `prefix_end`, or at end of Markdown."""
-        source = self.markdown()
-        prefix = source if prefix_end is None else source[:prefix_end]
-        parsed = ParsedSource.fragment(markdown_input(prefix))
-        fence = parsed.open_fence_at(CharOffset(len(parsed.text)))
-        if fence is None:
-            return None
-        return OpenFence(fence.markup, fence.nested, LineNumber(max(1, fence.line - 1)))
+        parsed = self.parsed_markdown()
+        end = (
+            CharOffset(len(parsed.text))
+            if prefix_end is None
+            else CharOffset(prefix_end + 1)
+        )
+        return _padded_open_fence(parsed, end)
 
     @classmethod
     def from_markdown(
@@ -582,7 +584,11 @@ class Document:
 
     def prose_exclusions(self) -> dict[tuple[Owner, Fragment], tuple[Span, ...]]:
         """Map each fragment to local offsets covering inline exclusions and link targets."""
-        source = markdown_input(self.markdown())
+        raw = self.markdown()
+        cached = self._exclusions_cache
+        if cached is not None and cached[0] == raw:
+            return cached[1]
+        source = markdown_input(raw)
         scan = LinkScan.parse(source, compute_exclusions=True)
         excluded = list(scan.inline_excluded)
         excluded.extend(
@@ -608,6 +614,7 @@ class Document:
                 else ()
             )
             offset = end
+        self._exclusions_cache = (raw, result)
         return result
 
 
@@ -651,37 +658,6 @@ def occurrences(text: str, value: str, *, overlapping: bool = False) -> list[int
 def trailing_hash_closer(title: str) -> str:
     """Return an explicit closing hash marker when title ends with literal hashes."""
     return " #" if re.search(r"(?:^|[ \t])#+[ \t]*$", title) else ""
-
-
-def end_line(text: str) -> str:
-    """Append a trailing newline when `text` is nonempty and lacks one."""
-    return text + "\n" if text and not text.endswith("\n") else text
-
-
-def equivalent(first: str, second: str) -> bool:
-    """Compare Markdown ignoring single trailing spaces on unindented non-code lines."""
-
-    def normalize(text: str) -> str:
-        """Strip single trailing spaces before newlines on unindented non-code lines."""
-        parsed = ParsedSource.fragment(text)
-        protected = parsed.code_block_spans()
-        lines = split_lines_keepends(text)
-        index = 0
-        result: list[str] = []
-        for line in lines:
-            if (
-                line.endswith(" \n")
-                and not line.endswith("  \n")
-                and not line.startswith((" ", "\t"))
-                and not any(begin <= index < end for begin, end in protected)
-            ):
-                result.append(line.removesuffix(" \n") + "\n")
-            else:
-                result.append(line)
-            index += len(line)
-        return "".join(result)
-
-    return normalize(first) == normalize(second)
 
 
 def replace_document(owner: Document, result: str) -> None:

@@ -56,7 +56,7 @@ Read-only inspection runs lazily over the virtual tree (unless `include_meta=Tru
   - `include_meta=True` (automatic for `broken_links`; opt-in via CLI `--meta`) scans the full `root` subtree (or workspace `""` for `backlinks`) and reports `scanned`, `excluded` (top-most ignored/excluded paths), `skipped` (oversized `> 5 MiB`, unreadable, invalid-UTF-8, or symlink files as `"<vfs_path>: <reason>"`), and `total` (matches before pagination).
   - Referencing `.frontmatter` in `select` (or using `template="frontmatter"`) auto-loads leading frontmatter even when `heading_depth=0`.
   - In the CLI, `mdrefit query --meta` (or `--template broken_links`) writes metadata to stderr while keeping stdout JSON/NDJSON and exiting `0`. `mdrefit check-links` wraps `broken_links` and exits `4` when broken links exist or `5` when `skipped` is non-empty.
-- **Pagination:** Queries stream one record at a time with `skip`/`limit` unless `include_meta=True` or `slurp=True`. MCP `query` exposes the 8-parameter daily subset (up to `limit=100`); `--slurp`, `-I`/`--no-ignore`, `-E`/`--exclude`, and manual `--meta` are CLI-only.
+- **Pagination:** Queries stream one record at a time with `skip`/`limit` unless `include_meta=True` or `slurp=True`. MCP `query` exposes the 8-parameter daily subset (default `limit=100`, up to `1000`); `--slurp`, `-I`/`--no-ignore`, `-E`/`--exclude`, and manual `--meta` are CLI-only.
 
 See [S20](./architecture-scenarios.md#s20-query-workspace-structure-aggregate-read-slices-and-check-links) for runnable examples, [CLI and MCP read tools](./cli-mcp-design.md#read-and-inspection) for flags, and [query return formats](./architecture.md#query-return-formats-and-examples) for output shapes (`tree`, `table`, `ndjson`, `json`, `raw`).
 

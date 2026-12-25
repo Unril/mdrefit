@@ -5,6 +5,5 @@
     // Keep prose on one source line and allow repeated task subheadings.
     "MD013": false,
     "MD024": { "siblings_only": true },
-    "MD033": { "allowed_elements": ["details", "summary"] },
   },
 }

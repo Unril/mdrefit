@@ -105,6 +105,14 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
     )
     assert trailing == "tutorials/"
 
+    assert rebase_spelling(
+        "../../docs/guide.md",
+        "docs/guide.md",
+        "docs/tutorials",
+        inline=True,
+        preserve_valid=False,
+    ) == ("../guide.md", False)
+
 
 def test_scan_links_keeps_query_only_inline_link() -> None:
     """scan_links preserves query-only links such as [x](?a=1)."""

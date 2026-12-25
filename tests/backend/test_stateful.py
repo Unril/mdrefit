@@ -290,6 +290,8 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
                 return
             self.live = publish(self.live, validated.inverse)
             self.history.pop()
+            if not self.history:
+                self._removed_any = False
             event("undo_latest:ok_diverged")
             return
         validated = committed.prepare_undo(self.live)
@@ -312,8 +314,6 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
             return
         self.live = publish(self.live, validated.inverse)
         self.history.pop(pick)
-        if not self.history:
-            self._removed_any = False
         for idx in range(pick, len(self.history)):
             tx, _ = self.history[idx]
             self.history[idx] = (tx, None)
@@ -344,6 +344,9 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
 
     def teardown(self) -> None:
         target(float(self._max_history), label="history_depth")
+
+
+TestMarkdownWorkspaceMachine = MarkdownWorkspaceMachine.TestCase
 
 
 @given(

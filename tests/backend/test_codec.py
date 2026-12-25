@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from functools import cache
 from pathlib import Path
 from typing import cast
 
@@ -115,43 +116,16 @@ def _mutate_pending_record(obj: dict[str, object], case: str) -> None:
 @pytest.mark.parametrize("raw", ["{bad", "[]"], ids=["invalid-json", "root-list"])
 def test_codec_decode_rejects_malformed_json_roots(raw: str) -> None:
     """decode_record rejects unparseable JSON and non-object roots."""
-    from mdrefit.persistence.codec import decode_record
-
     with pytest.raises(StorageError) as err:
         decode_record(raw, ())
     assert err.value.code is StorageErrorCode.STORE_ERROR
 
 
-@pytest.mark.parametrize(
-    "case",
-    [
-        "unknown-kind",
-        "bad-glob",
-        "bad-repair-links",
-        "bad-src-list",
-        "bad-op-tag",
-        "bad-insert-content-type",
-        "bad-insert-content-len",
-        "bad-part-len",
-        "unsafe-segment-dotdot",
-        "empty-part-name",
-        "bad-vfs-virtual-physical",
-        "bad-update-scope",
-        "bad-update-target-type",
-        "bad-update-new-type",
-        "bad-change-tag",
-        "bad-source-idx",
-        "bad-span-len",
-        "bad-fp-pair-len",
-        "bad-fp-md-type",
-    ],
-)
+@pytest.mark.parametrize("case", sorted(_PENDING_MUTATORS))
 def test_codec_decode_rejects_corrupt_pending_payload(
     tmp_path: Path, case: str
 ) -> None:
     """decode_record rejects corrupted keys, types, paths, source indices, and spans."""
-    from mdrefit.persistence.codec import decode_record, encode_record
-
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec.db")
@@ -168,6 +142,21 @@ def test_codec_decode_rejects_corrupt_pending_payload(
     assert err.value.code is StorageErrorCode.STORE_ERROR
 
 
+def test_codec_decode_rejects_missing_blob(tmp_path: Path) -> None:
+    """decode_record rejects committed/pending records referencing missing binary blobs."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "asset.bin").write_bytes(b"\x01\x02")
+    store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec_b.db")
+    backend = _make_backend(ws, store)
+    rm_tx = backend.prepare(Remove(target=VfsPath.parse("asset.bin")))
+    rm_rec = store.require(rm_tx.edit_id)
+    rm_json, _ = encode_record(rm_rec)
+    with pytest.raises(StorageError) as blob_err:
+        decode_record(rm_json, [])
+    assert blob_err.value.code is StorageErrorCode.STORE_ERROR
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -177,30 +166,16 @@ def test_codec_decode_rejects_corrupt_pending_payload(
         "rev-trailing-dot",
         "rev-negative-digest-size",
         "rev-bogus-tag",
-        "missing-blob",
     ],
 )
-def test_codec_decode_rejects_corrupt_committed_evidence_and_blobs(
+def test_codec_decode_rejects_corrupt_committed_evidence(
     tmp_path: Path, case: str
 ) -> None:
-    """decode_record rejects unsafe evidence paths, negative digests, bogus tags, and missing blobs."""
-    from mdrefit.persistence.codec import decode_record, encode_record
-
+    """decode_record rejects unsafe evidence paths, negative digests, and bogus tags."""
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec_c.db")
     backend = _make_backend(ws, store)
-    if case == "missing-blob":
-        bin_file = ws / "asset.bin"
-        bin_file.write_bytes(b"\x01\x02")
-        rm_tx = backend.prepare(Remove(target=VfsPath.parse("asset.bin")))
-        rm_rec = store.require(rm_tx.edit_id)
-        rm_json, _ = encode_record(rm_rec)
-        with pytest.raises(StorageError) as blob_err:
-            decode_record(rm_json, [])
-        assert blob_err.value.code is StorageErrorCode.STORE_ERROR
-        return
-
     prepared = backend.prepare(_body_update())
     backend.apply(prepared.edit_id)
     committed = store.require(prepared.edit_id)
@@ -239,6 +214,7 @@ _JSON_VALUES = st.recursive(
 )
 
 
+@cache
 def _encoded_codec_fixtures() -> tuple[
     tuple[str, list[bytes]], tuple[str, list[bytes]]
 ]:
@@ -249,9 +225,6 @@ def _encoded_codec_fixtures() -> tuple[
     )
     committed, _ = commit(base, pending)
     return encode_record(pending), encode_record(committed)
-
-
-_ENCODED_PENDING, _ENCODED_COMMITTED = _encoded_codec_fixtures()
 
 
 def _mutate_record_dict(
@@ -289,8 +262,9 @@ def test_codec_corrupt_json_always_raises_store_error(payload: str) -> None:
 @given(data=st.data())
 def test_codec_mutated_real_record_fails_closed(data: st.DataObject) -> None:
     """Mutations to real encoded pending/committed records always raise STORE_ERROR."""
+    encoded_pending, encoded_committed = _encoded_codec_fixtures()
     record_json, blobs = (
-        _ENCODED_PENDING if data.draw(st.booleans()) else _ENCODED_COMMITTED
+        encoded_pending if data.draw(st.booleans()) else encoded_committed
     )
     decoded_dict = cast(dict[str, object], json.loads(record_json))
     mutated = _mutate_record_dict(data, decoded_dict)

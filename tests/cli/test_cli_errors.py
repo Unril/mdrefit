@@ -23,6 +23,7 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
+from mdrefit.persistence.store import TransactionSummary
 
 from .helpers import MakeCli
 
@@ -382,3 +383,67 @@ def test_cli_input_validation_errors(
     cli = make_cli(stdin=stdin)
     assert cli.run(argv) is expected_exit
     assert expected_err in cli.err.getvalue().lower()
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_err", "unexpected_err"),
+    [
+        (["prepare", "-0"], "invalid_operation", None),
+        (["prepare", "-01"], "invalid_operation", None),
+        (["prepare", "-1.5"], "invalid_operation", None),
+        (["prepare", "--bogus"], "unknown option", "subcommand"),
+        (["apply", "-0"], "invalid_operation", None),
+        (["undo", "-01"], "invalid_operation", None),
+        (["status", "-n", "-1"], "must be >= 0", None),
+    ],
+    ids=[
+        "prepare-zero",
+        "prepare-leading-zero",
+        "prepare-float",
+        "prepare-unknown-flag",
+        "apply-zero",
+        "undo-leading-zero",
+        "status-negative-limit",
+    ],
+)
+def test_invalid_stack_refs_and_negative_status_limit(
+    make_cli: MakeCli,
+    argv: list[str],
+    expected_err: str,
+    unexpected_err: str | None,
+) -> None:
+    """Malformed stack references, unknown options, and negative status limits emit exact errors."""
+    cli = make_cli()
+    assert cli.run(argv) is ExitCode.INVALID_INPUT
+    err = cli.err.getvalue().lower()
+    assert expected_err in err
+    if unexpected_err is not None:
+        assert unexpected_err not in err
+    if argv[0] == "prepare" and unexpected_err is None:
+        assert "subcommand" in err
+
+
+@pytest.mark.parametrize(
+    ("summaries", "argv"),
+    [
+        ((), ["apply", "-1"]),
+        ((), ["undo", "-1"]),
+        ((), ["prepare", "-1"]),
+        (None, ["apply", "-5"]),
+        (None, ["undo", "-5"]),
+    ],
+    ids=[
+        "empty-apply",
+        "empty-undo",
+        "empty-prepare",
+        "out-of-range-apply",
+        "out-of-range-undo",
+    ],
+)
+def test_out_of_range_stack_refs_return_conflict(
+    make_cli: MakeCli, summaries: tuple[TransactionSummary, ...] | None, argv: list[str]
+) -> None:
+    """Out-of-range or empty-stack -N references exit with CONFLICT (EDIT_EXPIRED)."""
+    cli = make_cli(summaries=summaries)
+    assert cli.run(argv) is ExitCode.CONFLICT
+    assert "EDIT_EXPIRED" in cli.err.getvalue()

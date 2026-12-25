@@ -465,3 +465,28 @@ def test_render_preview_truncates_oversized_summary_with_nonempty_diff() -> None
     assert result.diff == ""
     assert "truncated at 40000 characters" in result.summary
     assert "Preview truncated." in result.diff_stats
+
+
+def test_preview_options_rejects_empty_root_filter_and_matches_spaced_filenames() -> (
+    None
+):
+    """R06: root VfsPath() filter is rejected and spaced filenames filter accurately."""
+    with pytest.raises(InputError) as err:
+        PreviewOptions(files=(VfsPath(),)).validate()
+    assert err.value.code is InputErrorCode.INVALID_OPERATION
+
+    spaced = Path("docs/my guide.md")
+    other = Path("docs/other.md")
+    batch = FileBatch(
+        files=(
+            FileChange(path=spaced, before=b"old\n", after=b"new\n"),
+            FileChange(path=other, before=b"a\n", after=b"b\n"),
+        )
+    )
+    filtered = render_preview(
+        ChangeSet(write_set=()),
+        batch.to_preview(),
+        PreviewOptions(diff=DiffMode.FULL, files=(VfsPath.parse("docs/my guide.md"),)),
+    )
+    assert "my guide.md" in filtered.diff
+    assert "other.md" not in filtered.diff

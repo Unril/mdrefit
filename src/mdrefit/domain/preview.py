@@ -55,6 +55,20 @@ class DiffMode(StrEnum):
     FULL = "full"
 
 
+def _validate_filter_path(path: VfsPath) -> None:
+    """Ensure a preview file filter is a non-empty physical workspace path."""
+    if not path.parts:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "files filter must be a non-empty workspace path",
+        )
+    if any(not part.is_physical for part in path.parts):
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"files filter must be a physical workspace path: {path}",
+        )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PreviewOptions:
     """Control preview verbosity, file filtering, line cap, and untruncated patch output."""
@@ -72,11 +86,7 @@ class PreviewOptions:
                 "files filter is not supported with diff='stats'",
             )
         for path in self.files:
-            if any(not part.is_physical for part in path.parts):
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    f"files filter must be a physical workspace path: {path}",
-                )
+            _validate_filter_path(path)
         if self.max_lines is not None:
             if self.diff not in (DiffMode.TRIMMED, DiffMode.FULL):
                 raise InputError(
@@ -107,52 +117,43 @@ class Diff:
     summary: str
     diff: str
     diff_stats: str
+    compact_stats: str = ""
 
 
-def _normalize_filter(raw: str) -> str:
-    """Normalize a file or directory prefix filter to a clean POSIX path."""
-    cleaned = raw.strip().replace("\\", "/").strip("/")
-    return cleaned
-
-
-def _matches_filter(path: VfsPath, filters: tuple[str, ...]) -> bool:
-    """Match an exact POSIX file path or directory prefix against normalized filters."""
-    text = path.as_posix()
-    return any(text == item or text.startswith(f"{item}/") for item in filters if item)
+def _matches_filter(path: VfsPath, filters: tuple[VfsPath, ...]) -> bool:
+    """Match an exact physical path or directory prefix against validated filters."""
+    return any(path.has_prefix(flt) for flt in filters)
 
 
 def _filter_paths(
-    paths: tuple[VfsPath, ...], normalized: tuple[str, ...]
+    paths: tuple[VfsPath, ...], filters: tuple[VfsPath, ...]
 ) -> tuple[VfsPath, ...]:
-    """Keep only paths matching any normalized filter."""
-    return tuple(path for path in paths if _matches_filter(path, normalized))
+    """Keep only paths matching any validated filter."""
+    return tuple(path for path in paths if _matches_filter(path, filters))
 
 
 def _filter_batch(batch: BatchPreview, filters: tuple[VfsPath, ...]) -> BatchPreview:
     """Restrict preview entries to matching filters, raising INVALID_OPERATION on zero hits."""
     if not filters:
         return batch
-    normalized = tuple(_normalize_filter(item.as_posix()) for item in filters)
-    files = tuple(
-        item for item in batch.files if _matches_filter(item.path, normalized)
-    )
+    files = tuple(item for item in batch.files if _matches_filter(item.path, filters))
     relocations = tuple(
         pair
         for pair in batch.relocations
-        if _matches_filter(pair[0], normalized) or _matches_filter(pair[1], normalized)
+        if _matches_filter(pair[0], filters) or _matches_filter(pair[1], filters)
     )
-    removed_dirs = _filter_paths(batch.removed_directories, normalized)
+    removed_dirs = _filter_paths(batch.removed_directories, filters)
     if not files and not relocations and not removed_dirs:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"files filter matched no affected entries: {', '.join(normalized)}",
+            f"files filter matched no affected entries: {', '.join(item.as_posix() for item in filters)}",
         )
     return BatchPreview(
         files=files,
         relocations=relocations,
-        created_directories=_filter_paths(batch.created_directories, normalized),
+        created_directories=_filter_paths(batch.created_directories, filters),
         removed_directories=removed_dirs,
-        cleanup_directories=_filter_paths(batch.cleanup_directories, normalized),
+        cleanup_directories=_filter_paths(batch.cleanup_directories, filters),
     )
 
 
@@ -587,11 +588,19 @@ def _build_summary(
 
 
 def _apply_budget(
-    summary: str, diff_text: str, stats: str, *, line_truncated: bool, untruncated: bool
+    summary: str,
+    diff_text: str,
+    stats: str,
+    compact: str,
+    *,
+    line_truncated: bool,
+    untruncated: bool,
 ) -> Diff:
     """Enforce the 40,000-character inline ceiling (unless untruncated patch output)."""
     if untruncated:
-        return Diff(summary=summary, diff=diff_text, diff_stats=stats)
+        return Diff(
+            summary=summary, diff=diff_text, diff_stats=stats, compact_stats=compact
+        )
     over = False
     marker = f"\n... [truncated at {_PREVIEW_CHAR_LIMIT} characters]"
     if len(summary) > _PREVIEW_CHAR_LIMIT:
@@ -607,7 +616,9 @@ def _apply_budget(
         )
     if line_truncated or over:
         stats += "\nPreview truncated."
-    return Diff(summary=summary, diff=diff_text, diff_stats=stats)
+    return Diff(
+        summary=summary, diff=diff_text, diff_stats=stats, compact_stats=compact
+    )
 
 
 def _join_diff_blocks(blocks: list[list[str]]) -> list[str]:
@@ -674,11 +685,12 @@ def _render_diff_body(
     return "\n".join(all_lines), False, counts
 
 
-def _format_stats(counts: dict[VfsPath, tuple[int, int]]) -> str:
-    """Summarize total added and removed lines across counts."""
+def _format_stats(counts: dict[VfsPath, tuple[int, int]]) -> tuple[str, str]:
+    """Summarize total added and removed lines as `(display_stats, compact_stats)`."""
     total_added = sum(a for a, _ in counts.values())
     total_removed = sum(r for _, r in counts.values())
-    return f"+{total_added} -{total_removed} lines"
+    compact = f"+{total_added} -{total_removed}"
+    return f"{compact} lines", compact
 
 
 def _compute_preview_body(
@@ -703,7 +715,8 @@ def render_preview(
     preview.validate()
     if preview.diff is DiffMode.STATS:
         counts = {item.path: _count_file_lines(item) for item in batch.files}
-        return Diff(summary="", diff="", diff_stats=_format_stats(counts))
+        stats, compact = _format_stats(counts)
+        return Diff(summary="", diff="", diff_stats=stats, compact_stats=compact)
     filtered = _filter_batch(batch, preview.files)
     diff_text, truncated, counts = _compute_preview_body(batch, filtered, preview)
     summary = (
@@ -713,10 +726,12 @@ def render_preview(
             effects, filtered, counts, include_ops=preview.diff is DiffMode.OPS
         )
     )
+    stats, compact = _format_stats(counts)
     return _apply_budget(
         summary,
         diff_text,
-        _format_stats(counts),
+        stats,
+        compact,
         line_truncated=truncated,
         untruncated=preview.untruncated,
     )

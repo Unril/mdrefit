@@ -11,22 +11,18 @@ pytest.register_assert_rewrite(
     "tests.backend.support",
     "tests.cli.helpers",
     "tests.mcp.helpers",
+    "tests.smoke.installed_mcp",
 )
 
 ATLAS_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "workspace"
 
 os.environ.setdefault("HYPOTHESIS_CROSSHAIR_MAX_UNINTERESTING_ITERATIONS", "20")
 
-# The autouse _isolate_mdrefit_state_dir fixture is function-scoped.
-# @given tests needing real directories must create a fresh tempfile.TemporaryDirectory() per example.
-_COMMON_SUPPRESS = [HealthCheck.function_scoped_fixture]
-
 settings.register_profile(
     "dev",
     max_examples=50,
     stateful_step_count=12,
     deadline=None,
-    suppress_health_check=_COMMON_SUPPRESS,
 )
 settings.register_profile(
     "ci",
@@ -35,7 +31,6 @@ settings.register_profile(
     deadline=None,
     derandomize=True,
     print_blob=True,
-    suppress_health_check=_COMMON_SUPPRESS,
 )
 settings.register_profile(
     "hypofuzz",
@@ -43,7 +38,6 @@ settings.register_profile(
     max_examples=1000,
     stateful_step_count=24,
     deadline=None,
-    suppress_health_check=_COMMON_SUPPRESS,
 )
 if find_spec("hypothesis_crosshair_provider") is not None:
     settings.register_profile(
@@ -51,7 +45,7 @@ if find_spec("hypothesis_crosshair_provider") is not None:
         backend="crosshair",
         max_examples=50,
         deadline=None,
-        suppress_health_check=[HealthCheck.too_slow, *_COMMON_SUPPRESS],
+        suppress_health_check=[HealthCheck.too_slow],
     )
 settings.register_profile(
     "debug",
@@ -59,7 +53,6 @@ settings.register_profile(
     stateful_step_count=8,
     deadline=None,
     verbosity=Verbosity.verbose,
-    suppress_health_check=_COMMON_SUPPRESS,
 )
 settings.load_profile(os.getenv("HYPOTHESIS_PROFILE", "dev"))
 

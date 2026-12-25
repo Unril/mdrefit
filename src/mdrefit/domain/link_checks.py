@@ -7,7 +7,7 @@ from enum import StrEnum
 from urllib.parse import quote, unquote
 
 from ..errors import ConflictError, Reason
-from .changes import AnchorChange, AnchorTarget, TextSlice
+from .changes import TextSlice
 from .documents import Document, Fragment, Owner, Section, markdown_input, paths
 from .edits import CharOffset
 from .links import Link, posix_parent, target_path
@@ -23,7 +23,6 @@ __all__ = [
     "anchor_slug",
     "collect_addresses",
     "collect_anchors",
-    "compute_anchor_changes",
     "definition_target",
     "document_occurrences",
     "effective_definitions",
@@ -64,6 +63,18 @@ type ReferenceDocuments = Mapping[VfsPath, Document]
 type DefinitionTarget = tuple[str, str, bool]
 
 
+def _posix_to_vfs(raw: str) -> VfsPath | None:
+    """Convert a normalized relative POSIX path string to VfsPath, or None if escaping/invalid."""
+    if (
+        any(ch in raw for ch in ("\x00", "\r", "\n"))
+        or raw.startswith(("/", "\\"))
+        or ":" in raw.split("/", 1)[0]
+        or ".." in raw.split("/")
+    ):
+        return None
+    return VfsPath.from_posix(raw)
+
+
 def resolve_local_path(
     link: Link, document: VfsPath
 ) -> tuple[str, VfsPath | None] | None:
@@ -72,9 +83,7 @@ def resolve_local_path(
     raw = target_path(link.spelling, posix_parent(origin)) if link.spelling else origin
     if raw is None:
         return None
-    if raw.startswith(("/", "\\")) or ".." in raw.split("/"):
-        return raw, None
-    return raw, VfsPath.from_posix(raw)
+    return raw, _posix_to_vfs(raw)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -86,14 +95,7 @@ class Occurrence:
     document: VfsPath
     link: Link
     resolved_posix: str
-
-    @property
-    def target(self) -> VfsPath | None:
-        """Convert the resolved POSIX path to a VfsPath, returning None if escaping or absolute."""
-        raw = self.resolved_posix
-        if raw.startswith(("/", "\\")) or ".." in raw.split("/"):
-            return None
-        return VfsPath.from_posix(raw)
+    target: VfsPath | None = None
 
     @property
     def key(self) -> tuple[Owner, Fragment, CharOffset]:
@@ -133,25 +135,6 @@ def collect_anchors(
     return result
 
 
-def compute_anchor_changes(
-    before_anchors: Mapping[VfsPath, str], documents: ReferenceDocuments
-) -> tuple[AnchorChange, ...]:
-    """Compare pre-edit address->slug map against current documents for shifted heading anchors."""
-    addresses = collect_addresses(documents)
-    current = {
-        addresses[owner]: slug
-        for owner, (_, slug) in collect_anchors(documents).items()
-    }
-    return tuple(
-        AnchorChange(
-            before=AnchorTarget(path=path, slug=prior),
-            after=AnchorTarget(path=path, slug=after),
-        )
-        for path, prior in before_anchors.items()
-        if (after := current.get(path)) is not None and after != prior
-    )
-
-
 def anchor_slug(fragment: str) -> str:
     """Strip a leading '#' and percent-decode a link fragment into a heading slug."""
     return unquote(fragment.removeprefix("#"))
@@ -188,6 +171,7 @@ def document_occurrences(path: VfsPath, document: Document) -> Iterator[Occurren
             document=path,
             link=offset_in_fragment(link, -offset),
             resolved_posix=resolved[0],
+            target=resolved[1],
         )
 
 
@@ -306,14 +290,8 @@ def project_definition_target(
 ) -> DefinitionTarget:
     """Map one pre-merge definition target onto its post-merge receiver anchor when consumed."""
     destination, suffix, trailing_slash = target
-    if (
-        trailing_slash
-        or destination.startswith(("/", "\\"))
-        or ":" in destination.split("/", 1)[0]
-        or ".." in destination.split("/")
-    ):
+    if trailing_slash or (donor := _posix_to_vfs(destination)) is None:
         return target
-    donor = VfsPath.from_posix(destination)
     if (root := merged.get(donor)) is None:
         return target
     query, sep, frag = suffix.partition("#")

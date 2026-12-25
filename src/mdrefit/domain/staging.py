@@ -61,7 +61,6 @@ class StagedDraft:
     """Structured result of staging operations into a validated draft."""
 
     draft: VfsDraft
-    owners: tuple[Owner, ...]
     anchor_changes: tuple[AnchorChange, ...]
     cleanup_dirs: tuple[VfsPath, ...] = ()
     matched_operations: tuple[Operation, ...] = ()
@@ -146,7 +145,7 @@ def _fragment_target_doc(
     target = resolved[1] if resolved is not None else None
     if target is None or target in loaded:
         return None
-    entry = draft.resolve(target)
+    entry = draft.resolve_physical(target)
     if entry is None or entry.kind is not VfsEntryKind.DOCUMENT:
         return None
     owner = draft.resolve_owner(target)
@@ -239,7 +238,6 @@ def _stage_once(
     workspace: EditWorkspace,
     operations: tuple[Operation, ...],
     *,
-    substitutions: tuple[Update, ...],
     repair_links: bool,
     include_ignored_glob: str | None,
     cleanup_dirs: tuple[VfsPath, ...],
@@ -248,12 +246,18 @@ def _stage_once(
     VfsDraft,
     TransferTracker,
     ReferenceIndex | None,
-    tuple[Owner, ...],
     tuple[AnchorChange, ...],
     tuple[Operation, ...],
 ]:
     """Run one staging pass and return draft state alongside shifted anchors and matched ops."""
     draft = VfsDraft(workspace, include_ignored_glob=include_ignored_glob)
+    if not force_discover:
+        _warn_ignored_operands(
+            draft,
+            operations,
+            repair_links=repair_links,
+            include_ignored_glob=include_ignored_glob,
+        )
     transfers = TransferTracker(draft)
     operands = draft.resolve_operand_files(operation_targets(operations))
     discover = force_discover or needs_backlinks(operations) or bool(cleanup_dirs)
@@ -276,13 +280,11 @@ def _stage_once(
         if not force_discover and _tracks_anchors(operations)
         else {}
     )
-    selected, matched = _stage_request(
-        draft, transfers, index, operations, substitutions
-    )
+    matched = _stage_request(draft, transfers, index, operations)
     anchor_changes = (
         _diff_anchor_snapshots(before_anchors, draft) if before_anchors else ()
     )
-    return draft, transfers, index, selected, anchor_changes, matched
+    return draft, transfers, index, anchor_changes, matched
 
 
 _IGNORED_REPAIR_WARNING = (
@@ -352,41 +354,31 @@ def stage(
     workspace: EditWorkspace,
     operations: tuple[Operation, ...],
     *,
-    substitutions: tuple[Update, ...] = (),
     repair_links: bool = True,
     include_ignored_glob: str | None = None,
     cleanup_dirs: tuple[VfsPath, ...] = (),
 ) -> StagedDraft:
     """Stage operations with lazy link resolution, rebinding backlinks only when required."""
-    probe = VfsDraft(workspace, include_ignored_glob=include_ignored_glob)
-    _warn_ignored_operands(
-        probe,
-        operations,
-        repair_links=repair_links,
-        include_ignored_glob=include_ignored_glob,
-    )
-    ignored_warnings = tuple(probe.warnings)
-    draft, transfers, index, selected, anchor_changes, matched = _stage_once(
+    draft, transfers, index, anchor_changes, matched = _stage_once(
         workspace,
         operations,
-        substitutions=substitutions,
         repair_links=repair_links,
         include_ignored_glob=include_ignored_glob,
         cleanup_dirs=cleanup_dirs,
     )
     if anchor_changes and not needs_backlinks(operations) and not cleanup_dirs:
+        ignored_warnings = tuple(draft.warnings)
         # Bind backlinks to their pre-edit owners before replaying over the same observations.
-        draft, transfers, index, selected, _, matched = _stage_once(
+        draft, transfers, index, _, matched = _stage_once(
             workspace,
             operations,
-            substitutions=substitutions,
             repair_links=repair_links,
             include_ignored_glob=include_ignored_glob,
             cleanup_dirs=cleanup_dirs,
             force_discover=True,
         )
-    for warning in ignored_warnings:
-        draft.warn(warning)
+        for warning in ignored_warnings:
+            draft.warn(warning)
     cleaned = _finalize_staged(
         draft,
         transfers,
@@ -396,7 +388,6 @@ def stage(
     )
     return StagedDraft(
         draft=draft,
-        owners=selected,
         anchor_changes=anchor_changes,
         cleanup_dirs=cleaned,
         matched_operations=matched,
@@ -570,13 +561,11 @@ def _stage_request(
     transfers: TransferTracker,
     index: ReferenceIndex | None,
     operations: tuple[Operation, ...],
-    substitutions: tuple[Update, ...],
-) -> tuple[tuple[Owner, ...], tuple[Operation, ...]]:
-    """Dispatch patch hunks or grouped operations and return resolved owners and matched ops."""
+) -> tuple[Operation, ...]:
+    """Dispatch patch hunks or grouped operations and return matched operations."""
     if is_hunk_group(operations):
         _patch_body(draft, tuple(op for op in operations if isinstance(op, Update)))
-        return (), operations
-    selected = tuple(draft.resolve_owner(sub.target) for sub in substitutions)
+        return operations
     donors, destinations, removed_sections = _prepare_group_transfers(
         draft, transfers, operations
     )
@@ -603,7 +592,7 @@ def _stage_request(
     if multi_literal_update and not matched:
         raise ConflictError(Reason.MISSING, "Replacement text missing")
     transfers.finalize_extraction_runs()
-    return selected, matched
+    return matched
 
 
 def _patch_body(draft: VfsDraft, updates: tuple[Update, ...]) -> None:

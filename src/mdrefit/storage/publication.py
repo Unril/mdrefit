@@ -329,7 +329,7 @@ class BatchPublisher:
                 actual is not None
                 and expected is not None
                 and actual.same_publication(expected)
-                and matches_disk_casing(target, target)
+                and matches_disk_casing(target)
             ):
                 if read_current(self.root, target) == actual:
                     target.unlink()

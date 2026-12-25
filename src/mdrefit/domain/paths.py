@@ -1,8 +1,6 @@
 """Pure virtual workspace addressing, virtual tails, glob matching, and workspace read views."""
 
-import fnmatch
 import glob
-import os
 import posixpath
 import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -142,24 +140,37 @@ def _glob_pattern_parts(pattern: str) -> tuple[str, ...]:
 
 
 @lru_cache(maxsize=64)
-def _compile_glob(pattern: str) -> re.Pattern[str]:
+def _compile_glob(pattern: str, *, case_insensitive: bool = False) -> re.Pattern[str]:
     """Compile a normalized workspace-relative glob into a cached regex."""
     normalized = "/".join(_glob_pattern_parts(pattern))
-    if os.name == "nt":
-        normalized = normalized.lower()
     regex = glob.translate(normalized, recursive=True, include_hidden=True, seps="/")
-    return re.compile(regex)
+    return re.compile(regex, re.IGNORECASE if case_insensitive else 0)
 
 
-def glob_matches_parts(parts: tuple[str, ...], pattern: str) -> bool:
+@lru_cache(maxsize=128)
+def _compile_glob_segment(
+    segment: str, *, case_insensitive: bool = False
+) -> re.Pattern[str]:
+    """Compile one path-segment glob pattern into a cached regex."""
+    regex = glob.translate(segment, recursive=False, include_hidden=True, seps="/")
+    return re.compile(regex, re.IGNORECASE if case_insensitive else 0)
+
+
+def glob_matches_parts(
+    parts: tuple[str, ...], pattern: str, *, case_insensitive: bool = False
+) -> bool:
     """Report whether relative path segments match a workspace-relative glob pattern."""
-    target = "/".join(parts)
-    if os.name == "nt":
-        target = target.lower()
-    return _compile_glob(pattern).fullmatch(target) is not None
+    return (
+        _compile_glob(pattern, case_insensitive=case_insensitive).fullmatch(
+            "/".join(parts)
+        )
+        is not None
+    )
 
 
-def glob_may_match_under_parts(parts: tuple[str, ...], pattern: str) -> bool:
+def glob_may_match_under_parts(
+    parts: tuple[str, ...], pattern: str, *, case_insensitive: bool = False
+) -> bool:
     """Return True when a descendant under `parts` could match a workspace-relative glob."""
     glob_parts = _glob_pattern_parts(pattern)
     recursive = "**" in glob_parts
@@ -167,7 +178,10 @@ def glob_may_match_under_parts(parts: tuple[str, ...], pattern: str) -> bool:
     if not recursive and len(parts) >= len(glob_parts):
         return False
     return all(
-        fnmatch.fnmatch(part, segment)
+        _compile_glob_segment(segment, case_insensitive=case_insensitive).fullmatch(
+            part
+        )
+        is not None
         for part, segment in zip(
             parts[:prefix_len], glob_parts[:prefix_len], strict=False
         )
@@ -438,14 +452,22 @@ class VfsPath:
                 raise ConflictError(Reason.CONSTRAINT, f"Invalid virtual path: {self}")
         return self, VirtualTail()
 
-    def matches_glob(self, pattern: str) -> bool:
+    def matches_glob(self, pattern: str, *, case_insensitive: bool = False) -> bool:
         """Report whether this path's segments match a workspace-relative glob pattern."""
-        return glob_matches_parts(tuple(part.name for part in self.parts), pattern)
+        return glob_matches_parts(
+            tuple(part.name for part in self.parts),
+            pattern,
+            case_insensitive=case_insensitive,
+        )
 
-    def glob_may_match_under(self, pattern: str) -> bool:
+    def glob_may_match_under(
+        self, pattern: str, *, case_insensitive: bool = False
+    ) -> bool:
         """Return True when a descendant under this path could match a glob pattern."""
         return glob_may_match_under_parts(
-            tuple(part.name for part in self.parts), pattern
+            tuple(part.name for part in self.parts),
+            pattern,
+            case_insensitive=case_insensitive,
         )
 
     @classmethod
@@ -568,6 +590,10 @@ class VfsView(Protocol):
 
     def resolve(self, path: VfsPath) -> VfsEntry | None:
         """Resolve an entry, returning None when absent or raising on missing parents or ambiguity."""
+        ...
+
+    def resolve_physical(self, path: VfsPath) -> VfsEntry | None:
+        """Resolve a physical file or directory without traversing virtual nodes; None on invalid/absent."""
         ...
 
     def list_children(

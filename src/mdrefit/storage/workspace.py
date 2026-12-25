@@ -337,8 +337,13 @@ def resolve_rename_path(root: Path, path: str) -> Path:
                 StorageErrorCode.SYMLINK_UNSUPPORTED,
                 f"cannot rename through '{current}'.",
             )
-    resolve_path(root, path)
-    return candidate.parent.resolve() / candidate.name
+    parent_resolved = candidate.parent.resolve()
+    if not parent_resolved.is_relative_to(root):
+        raise StorageError(
+            StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
+            f"invalid rename path '{path}'.",
+        )
+    return parent_resolved / candidate.name
 
 
 def _parse_ignore_lines(raw: bytes, path: Path) -> tuple[str, ...]:
@@ -626,9 +631,10 @@ def case_insensitive_fs() -> bool:
     return Path("A") == Path("a")
 
 
-def matches_disk_casing(actual: Path, expected: Path) -> bool:
+def matches_disk_casing(actual: Path, expected: Path | None = None) -> bool:
     """Return True when non-Windows or when actual resolves to expected's exact casing."""
-    return os.name != "nt" or actual.resolve().parts == expected.parts
+    target = actual if expected is None else expected
+    return os.name != "nt" or actual.resolve().parts == target.parts
 
 
 def _check_current_path(root: Path, path: Path) -> None:
@@ -649,7 +655,7 @@ def read_current(root: Path, path: Path) -> FileRevision:
     """Read the revision of a path that still resolves safely within the workspace."""
     _check_current_path(root, path)
     revision = read_revision(path)
-    if not matches_disk_casing(path, path):
+    if not matches_disk_casing(path):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
             f"path '{path.name}' casing does not match disk.",
@@ -667,7 +673,7 @@ def read_optional_current(
     except FileNotFoundError, NotADirectoryError:
         return None
     revision = read_revision(path)
-    if check_casing and not matches_disk_casing(path, path):
+    if check_casing and not matches_disk_casing(path):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
             f"path '{path.name}' casing does not match disk.",

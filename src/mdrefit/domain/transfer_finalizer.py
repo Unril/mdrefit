@@ -17,7 +17,7 @@ from .changes import (
 from .documents import Fragment, Owner, Section
 from .edits import CharOffset, Edit
 from .paths import VfsPath
-from .restore import separate_section, separator_postimage
+from .restore import separate_section, verify_separator_postimage
 from .vfs import ChangeSlot, VfsDraft
 
 __all__ = [
@@ -81,7 +81,7 @@ class TransferFinalizer:
         parent: Owner,
         index: int,
         node: Section,
-        before: PlacedSection | None = None,
+        before: PlacedSection | GapEvidence | None = None,
         *,
         consumed: ConsumedDocument | None = None,
         restore_gap: GapEvidence | None = None,
@@ -211,7 +211,7 @@ class TransferFinalizer:
         )
         slot.change = replace(
             change,
-            after=self._draft.placed(node),
+            after=self._draft.placed(node, addresses=addresses),
             final_donor=addresses[donor] if donor is not None else None,
             merged_anchors=anchors,
         )
@@ -223,11 +223,12 @@ class TransferFinalizer:
                 continue
             change = slot.change
             assert isinstance(change, TextChange)
-            final = separator_postimage(
-                self._draft, change.after, owner, addresses[owner], first_splice
+            final_owner = addresses[owner]
+            verify_separator_postimage(
+                self._draft, change.after, owner, final_owner, first_splice
             )
-            if final.owner != change.after.owner:
-                slot.change = replace(change, retry_owner=final.owner)
+            if final_owner != change.after.owner:
+                slot.change = replace(change, retry_owner=final_owner)
 
     def finalize(
         self, merged_anchors: Mapping[VfsPath, tuple[AnchorTarget, ...]]
@@ -235,7 +236,7 @@ class TransferFinalizer:
         """Finalize placed subtree postimages and separators."""
         addresses = (
             self._draft.addresses()
-            if self._move_donors or self._move_separators
+            if self._placed or self._move_donors or self._move_separators
             else {}
         )
         for slot, node in self._placed:

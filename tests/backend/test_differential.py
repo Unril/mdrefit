@@ -1,6 +1,7 @@
 """Differential fuzzing comparing mdrefit against a plain-string reference workspace."""
 
 import posixpath
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,11 @@ _NOTES_CYCLE = ("notes.md", "sub/notes.md", "a/b/notes.md")
 
 def _slug(title: str) -> str:
     return title.lower().replace(" ", "-")
+
+
+def _normalize_section_gaps(raw: bytes) -> bytes:
+    """Normalize single/double LF before H2 headings and trailing EOF newlines."""
+    return re.sub(rb"\n\n?(?=## )", b"\n\n", raw.rstrip(b"\n"))
 
 
 def _rel_href(from_doc: str, to_doc: str) -> str:
@@ -370,11 +376,9 @@ class DifferentialWorkspaceMachine(RuleBasedStateMachine):
             assert b"\r" not in actual_raw
             assert actual_raw.endswith(b"\n")
             assert b"\n\n\n" not in actual_raw
-            # Literal Insert/Remove preserve minimal single-LF boundaries on neighbors,
-            # so compare exact LF non-empty lines and reject CRLF/excess blanks.
-            actual_lines = [line for line in actual_raw.split(b"\n") if line]
-            expected_lines = [line for line in exp_raw.split(b"\n") if line]
-            assert actual_lines == expected_lines
+            assert _normalize_section_gaps(actual_raw) == _normalize_section_gaps(
+                exp_raw
+            )
 
 
 TestDifferentialWorkspaceMachine = DifferentialWorkspaceMachine.TestCase

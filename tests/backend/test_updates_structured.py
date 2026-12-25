@@ -24,8 +24,6 @@ from mdrefit.storage.filesystem import (
 
 from .support import commit, publish
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
-
 
 def snapshot(text: str) -> Snapshot:
     return Snapshot({Path("guide.md"): text.encode()})

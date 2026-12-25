@@ -10,7 +10,7 @@ __lazy_modules__ = [
 import re
 import sys
 from collections.abc import Sequence
-from contextvars import ContextVar
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib.metadata import version
 from typing import Annotated, Literal, cast
@@ -18,10 +18,18 @@ from typing import Annotated, Literal, cast
 from cyclopts import App, CycloptsError, Group, Parameter, validators
 from pydantic import ValidationError
 
-from ..backend import DiffMode
+from ..backend import DiffMode, EditBackend, TransactionSummary
 from ..domain.intents import UpdateScope
 from ..domain.paths import VfsEntryKind, VfsPath, VirtualWorkspace
-from ..errors import EditId, InputError, InputErrorCode, MdrefitError
+from ..errors import (
+    EditId,
+    InputError,
+    InputErrorCode,
+    MdrefitError,
+    TransactionCode,
+    TransactionError,
+    is_valid_edit_id,
+)
 from ..operations import (
     CliCopyOp,
     CliEditOperation,
@@ -65,7 +73,7 @@ _EDIT_GROUP = Group("Edit", sort_key=2)
 _TX_GROUP = Group("Transactions", sort_key=3)
 _SERVER_GROUP = Group("Server", sort_key=4)
 
-_EDIT_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+_STACK_REF_RE = re.compile(r"^-([1-9][0-9]*)$")
 _PREPARE_SUBCOMMANDS = "move, copy, insert, remove, update, patch"
 
 _QueryFormat = Literal["tree", "ndjson", "json", "table", "raw"]
@@ -115,11 +123,15 @@ _RootArg = Annotated[
 ]
 _OptionalEditIdArg = Annotated[
     str | None,
-    Parameter(help="Existing 8-hex edit ID to re-preview."),
+    Parameter(
+        help="Existing 8-hex edit ID or recent stack index (e.g. -1) to re-preview."
+    ),
 ]
 _EditIdArg = Annotated[
     str,
-    Parameter(help="8-hex transaction ID returned by prepare."),
+    Parameter(
+        help="8-hex edit ID returned by prepare, or recent stack index (e.g. -1)."
+    ),
 ]
 _MoveSourcesArg = Annotated[
     str,
@@ -163,7 +175,7 @@ app.meta.suppress_keyboard_interrupt = False
 
 prepare_app = App(
     name="prepare",
-    help="Prepare an edit preview or re-preview an existing 8-hex edit ID.",
+    help="Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -1).",
     group=_EDIT_GROUP,
     result_action="return_value",
     exit_on_error=False,
@@ -171,18 +183,6 @@ prepare_app = App(
     suppress_keyboard_interrupt=False,
 )
 app.command(prepare_app)
-
-
-@dataclass(slots=True)
-class _InvocationState:
-    """Mutable per-invocation holder so main() sees Cyclopts-parsed global flags."""
-
-    ctx: CliContext
-
-
-_INVOCATION_STATE: ContextVar[_InvocationState | None] = ContextVar(
-    "mdrefit_cli_invocation", default=None
-)
 
 
 @Parameter(name="*")
@@ -245,23 +245,17 @@ def _meta(
         color=color,
         deps=parent.deps,
     )
-    state = _INVOCATION_STATE.get()
-    if state is not None:
-        state.ctx = ctx
-    token = CLI_CONTEXT.set(ctx)
-    try:
-        if not tokens:
-            return ctx.report_message_error(
-                "missing command. Use mdrefit --help.",
-                code="INVALID_OPERATION",
-                error_name="InputError",
-                exit_code=ExitCode.INVALID_INPUT,
-            )
-        out = ctx.make_console(markup=True)
-        err = ctx.make_console(for_stderr=True, markup=True)
-        return app(tokens, console=out, error_console=err)
-    finally:
-        CLI_CONTEXT.reset(token)
+    CLI_CONTEXT.set(ctx)
+    if not tokens:
+        return ctx.report_message_error(
+            "missing command. Use mdrefit --help.",
+            code="INVALID_OPERATION",
+            error_name="InputError",
+            exit_code=ExitCode.INVALID_INPUT,
+        )
+    out = ctx.make_console(markup=True)
+    err = ctx.make_console(for_stderr=True, markup=True)
+    return app(tokens, console=out, error_console=err)
 
 
 def _emit_query_items(
@@ -641,6 +635,36 @@ def _run_prepare_op(
     return ExitCode.SUCCESS
 
 
+def _parse_edit_ref(ref: str, *, include_prepare_hint: bool = False) -> EditId | int:
+    """Validate an 8-hex edit ID or CLI-only relative stack index (-1, -2, ...) without opening storage."""
+    if is_valid_edit_id(ref):
+        return EditId(ref)
+    if match := _STACK_REF_RE.fullmatch(ref):
+        return int(match.group(1))
+    if include_prepare_hint:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Invalid edit ID {ref!r}. Pass an 8-hex EDIT_ID, a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+        )
+    raise InputError(
+        InputErrorCode.INVALID_OPERATION,
+        f"Invalid edit ID {ref!r}. Expected an 8-hex EDIT_ID or recent index (e.g. -1).",
+    )
+
+
+def _resolve_edit_ref(backend: EditBackend, parsed: EditId | int) -> EditId:
+    """Resolve a pre-validated EditId or positive stack index against workspace transactions."""
+    if isinstance(parsed, str):
+        return EditId(parsed)
+    summaries = backend.list_records(all_workspaces=False)
+    if parsed > len(summaries):
+        raise TransactionError(
+            TransactionCode.EDIT_EXPIRED,
+            f"No transaction at index -{parsed} (workspace has {len(summaries)} transaction(s)).",
+        )
+    return summaries[parsed - 1].edit_id
+
+
 @prepare_app.default
 def cmd_prepare_default(
     edit_id: _OptionalEditIdArg = None,
@@ -651,13 +675,13 @@ def cmd_prepare_default(
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Re-preview an 8-hex edit ID or prepare a JSON edit operation (mutually exclusive with subcommands)."""
+    """Re-preview an edit ID / stack index (-1) or prepare a JSON edit operation (mutually exclusive with subcommands)."""
     ctx = active_context()
     opts = preview_opts or PreviewFlagOptions()
     if (edit_id is None) == (from_json is None):
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Pass either an 8-hex EDIT_ID, --from-json, or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+            f"Pass either an 8-hex EDIT_ID, a recent index (e.g. -1), --from-json, or a subcommand ({_PREPARE_SUBCOMMANDS}).",
         )
     preview = resolve_preview_options(
         diff=opts.diff,
@@ -666,21 +690,12 @@ def cmd_prepare_default(
         output_format=opts.output_format,
     )
     if from_json is not None:
-        op = ctx.parse_single_operation_json(from_json)
-        result = prepare_operation(
-            ctx.deps.open_backend(ctx.workspace), op, preview=preview
-        )
-        ctx.emit_edit_result(result, output_format=opts.output_format)
-        return ExitCode.SUCCESS
+        return _run_prepare_op(ctx, ctx.parse_single_operation_json(from_json), opts)
     assert edit_id is not None
-    if not _EDIT_ID_RE.fullmatch(edit_id):
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {edit_id!r}. Pass an 8-hex EDIT_ID or a subcommand ({_PREPARE_SUBCOMMANDS}).",
-        )
-    result = ctx.deps.open_backend(ctx.workspace).preview_transaction(
-        EditId(edit_id), preview=preview
-    )
+    parsed = _parse_edit_ref(edit_id, include_prepare_hint=True)
+    backend = ctx.deps.open_backend(ctx.workspace)
+    resolved = _resolve_edit_ref(backend, parsed)
+    result = backend.preview_transaction(resolved, preview=preview)
     ctx.emit_edit_result(result, output_format=opts.output_format)
     return ExitCode.SUCCESS
 
@@ -981,22 +996,19 @@ def cmd_prepare_update(
         )
         if flag
     ]
-    allow_implicit_stdin = new is None and new_file is None and ctx.stdin_is_piped()
-    if allow_implicit_stdin and stdin_uses:
-        stdin_uses.append("implicit stdin (--new)")
     validate_single_stdin(*stdin_uses)
-    target_list = _resolve_simple_targets(ctx, targets, from_json, from_lines)
-    old_text = ctx.resolve_text_arg(
-        old, old_file, allow_stdin=False, required=False, label="--old"
-    )
     new_text = ctx.resolve_text_arg(
         new,
         new_file,
-        allow_stdin=not (from_json == "-" or from_lines == "-" or old_file == "-"),
+        allow_stdin=not bool(stdin_uses),
         required=True,
         label="--new",
     )
     assert new_text is not None
+    target_list = _resolve_simple_targets(ctx, targets, from_json, from_lines)
+    old_text = ctx.resolve_text_arg(
+        old, old_file, allow_stdin=False, required=False, label="--old"
+    )
     op = CliUpdateOp(
         op="update",
         target=target_list,
@@ -1046,12 +1058,10 @@ def _run_tx_command(
 ) -> ExitCode:
     """Execute backend apply or undo and emit its compact result."""
     ctx = active_context()
+    parsed = _parse_edit_ref(edit_id)
     backend = ctx.deps.open_backend(ctx.workspace)
-    result = (
-        backend.apply(EditId(edit_id))
-        if action == "apply"
-        else backend.undo(EditId(edit_id))
-    )
+    resolved = _resolve_edit_ref(backend, parsed)
+    result = backend.apply(resolved) if action == "apply" else backend.undo(resolved)
     ctx.emit_apply_result(result, output_format=output_format)
     return ExitCode.SUCCESS
 
@@ -1060,7 +1070,7 @@ def _run_tx_command(
 def cmd_apply(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Apply a pending 8-hex edit ID, or verify if already committed."""
+    """Apply a pending edit ID or stack index (e.g. -1), or verify if already committed."""
     return _run_tx_command(edit_id, "apply", output_format)
 
 
@@ -1068,13 +1078,75 @@ def cmd_apply(
 def cmd_undo(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Undo a committed 8-hex edit ID, discard pending, or no-op if absent."""
+    """Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if absent ID."""
     return _run_tx_command(edit_id, "undo", output_format)
+
+
+def _select_status_rows(
+    summaries: Sequence[TransactionSummary], limit: int
+) -> tuple[list[tuple[int, TransactionSummary]], int]:
+    """Slice recent summaries while keeping any busy MANUAL_RECOVERY rows visible."""
+    indexed = list(enumerate(summaries, start=1))
+    if limit <= 0 or len(indexed) <= limit:
+        return indexed, 0
+    selected = indexed[:limit] + [pair for pair in indexed[limit:] if pair[1].busy]
+    return selected, len(indexed) - len(selected)
+
+
+def _format_status_json_rows(
+    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
+) -> list[dict[str, object]]:
+    """Build structured JSON rows for mdrefit status."""
+    return [
+        {
+            "ref": None if all_workspaces else f"-{idx}",
+            "edit_id": s.edit_id,
+            "workspace_root": s.workspace_root,
+            "status": s.status.value,
+            "busy": s.busy,
+            "diff_stats": s.diff_stats,
+            "created_at": s.created_at.isoformat(),
+            "updated_at": s.updated_at.isoformat(),
+            "uncertain_paths": list(s.uncertain_paths),
+        }
+        for idx, s in selected
+    ]
+
+
+def _format_status_table_rows(
+    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
+) -> list[dict[str, object]]:
+    """Build compact terminal table rows for mdrefit status."""
+    show_uncertain = any(s.uncertain_paths for _, s in selected)
+    rows: list[dict[str, object]] = []
+    for idx, s in selected:
+        status_label = f"busy ({s.status.value})" if s.busy else s.status.value
+        row: dict[str, object] = {}
+        if not all_workspaces:
+            row["ref"] = f"-{idx}"
+        row["edit_id"] = s.edit_id
+        if all_workspaces:
+            row["workspace_root"] = s.workspace_root
+        row["status"] = status_label
+        row["updated_at"] = s.updated_at.strftime("%Y-%m-%d %H:%M:%SZ")
+        row["changes"] = s.diff_stats
+        if show_uncertain:
+            row["uncertain_paths"] = list(s.uncertain_paths)
+        rows.append(row)
+    return rows
 
 
 @app.command(name="status", group=_TX_GROUP)
 def cmd_status(
     *,
+    limit: Annotated[
+        int | None,
+        Parameter(
+            name=["-n", "--limit"],
+            validator=validators.Number(gte=0),
+            help="Maximum entries to show (default: 5 in table, all in JSON; 0 for all).",
+        ),
+    ] = None,
     all_workspaces: Annotated[
         bool,
         Parameter(
@@ -1089,30 +1161,28 @@ def cmd_status(
         ),
     ] = None,
 ) -> ExitCode:
-    """List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
+    """List recent live and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
     ctx = active_context()
     fmt = output_format or ("table" if ctx.stdout_is_tty() else "json")
+    effective_limit = (5 if fmt == "table" else 0) if limit is None else limit
     summaries = ctx.deps.open_backend(ctx.workspace).list_records(
         all_workspaces=all_workspaces
     )
-    rows = [
-        {
-            "edit_id": s.edit_id,
-            "workspace_root": s.workspace_root,
-            "status": s.status.value,
-            "busy": s.busy,
-            "created_at": s.created_at.isoformat(),
-            "updated_at": s.updated_at.isoformat(),
-            "uncertain_paths": list(s.uncertain_paths),
-        }
-        for s in summaries
-    ]
+    selected, omitted = _select_status_rows(summaries, effective_limit)
     if fmt == "json":
-        ctx.write_stdout_json(rows)
+        ctx.write_stdout_json(
+            _format_status_json_rows(selected, all_workspaces=all_workspaces)
+        )
     else:
-        table = build_table(rows)
+        table = build_table(
+            _format_status_table_rows(selected, all_workspaces=all_workspaces)
+        )
         if table is not None:
             ctx.write_renderable(table, end="\n")
+        if omitted > 0:
+            ctx.write_diagnostic(
+                f"Showing {len(selected)} of {len(summaries)} transaction(s). Use -n 0 to show all."
+            )
     return ExitCode.SUCCESS
 
 
@@ -1184,41 +1254,40 @@ def main(
 ) -> ExitCode:
     """Execute CLI arguments (excluding executable name) and return ExitCode."""
     tokens = sys.argv[1:] if argv is None else list(argv)
-    state = _InvocationState(
-        CliContext(deps=CliDependencies() if deps is None else deps)
-    )
+    initial_ctx = CliContext(deps=CliDependencies() if deps is None else deps)
     if not tokens:
-        return state.ctx.report_message_error(
+        return initial_ctx.report_message_error(
             "missing command. Use mdrefit --help.",
             code="INVALID_OPERATION",
             error_name="InputError",
             exit_code=ExitCode.INVALID_INPUT,
         )
-    state_token = _INVOCATION_STATE.set(state)
-    ctx_token = CLI_CONTEXT.set(state.ctx)
+    ctx_token = CLI_CONTEXT.set(initial_ctx)
     try:
-        out = state.ctx.make_console(markup=True)
-        err = state.ctx.make_console(for_stderr=True, markup=True)
+        out = initial_ctx.make_console(markup=True)
+        err = initial_ctx.make_console(for_stderr=True, markup=True)
         return _coerce_exit_code(app.meta(tokens, console=out, error_console=err))
     except (CycloptsError, ValidationError) as error:
-        return state.ctx.report_message_error(
+        return active_context().report_message_error(
             str(error),
             code="INVALID_OPERATION",
             error_name="InputError",
             exit_code=ExitCode.INVALID_INPUT,
         )
     except MdrefitError as error:
-        return state.ctx.report_error(error)
+        return active_context().report_error(error)
     except OSError as error:
-        return state.ctx.report_message_error(
+        return active_context().report_message_error(
             str(error),
             code="IO_ERROR",
             error_name="OSError",
             exit_code=ExitCode.FAILURE,
         )
     except KeyboardInterrupt:
-        state.ctx.write_diagnostic("mdrefit: interrupted", style="mdrefit.warning")
+        active_context().write_diagnostic(
+            "mdrefit: interrupted", style="mdrefit.warning"
+        )
         return ExitCode.INTERRUPTED
     finally:
-        CLI_CONTEXT.reset(ctx_token)
-        _INVOCATION_STATE.reset(state_token)
+        with suppress(ValueError):
+            CLI_CONTEXT.reset(ctx_token)

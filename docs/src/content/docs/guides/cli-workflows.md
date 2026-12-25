@@ -26,8 +26,19 @@ Common query fields vary by entry `kind`:
 | - | - |
 | All entries | `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth` |
 | Files and documents | `stem`, `suffix`, `size` (non-Markdown files omit text/heading fields) |
-| Documents | `frontmatter`, `content`, `body`, `links` |
-| Sections | `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `content`, `body`, `links` |
+| Documents | `frontmatter` (parsed YAML 1.2/TOML mapping or `null`), `content`, `body` (preamble), `links` |
+| Sections | `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line` (1-based inclusive), `body_start`, `body_end`, `content`, `body`, `links` |
+
+Each item in `.links[]` (and rows emitted by `--template links` / `--template broken-links`) exposes:
+
+| Field | Description |
+| - | - |
+| `source`, `document` | Owning section or document `VfsPath` and containing document path |
+| `target`, `fragment` | Raw link destination string and optional `#fragment` slug |
+| `resolved` | Resolved workspace `VfsPath`, or `null` for external/malformed targets |
+| `kind` | `"link"`, `"image"`, or `"definition"` |
+| `status` | `"ok"`, `"broken_file"`, `"broken_fragment"`, `"external"`, or `"skipped"` |
+| `line` | 1-based source line number |
 
 Filter nodes, bind variables, aggregate with `--slurp`, or emit metadata to stderr with `--meta`:
 
@@ -71,7 +82,7 @@ mdrefit prepare copy "docs/guide.md/# Guide/## Setup" docs/tutorials/setup.md
 Move a section before a sibling heading inside the same or another document:
 
 ```sh
-mdrefit prepare move "docs/guide.md/# Guide/## FAQ" docs/guide.md/# Guide --before "## Troubleshooting"
+mdrefit prepare move "docs/guide.md/# Guide/## FAQ" "docs/guide.md/# Guide" --before "## Troubleshooting"
 ```
 
 ## Insert sections and manage frontmatter
@@ -150,14 +161,20 @@ mdrefit query docs/assets --heading-depth 0 -s 'select(.kind == "file" and .size
   | mdrefit prepare remove --from-json -
 ```
 
-## Inspect previews and export patches
+## Inspect previews, recent edits, and export patches
 
 Tune preview detail with `--diff stats|files|ops|trimmed|full` (default `files`), filter entries with repeatable `--file`, override the default 40-line cap with `--max-lines`, or export an uncolored unified diff suitable for `git apply`:
 
 ```sh
-mdrefit prepare 2e50d8e9 --diff full --file docs/guide.md --max-lines 80
-mdrefit prepare 2e50d8e9 -F patch > edit.patch
+mdrefit status
+mdrefit status -n 0
+mdrefit prepare -1 --diff full --file docs/guide.md --max-lines 80
+mdrefit prepare -1 -F patch > edit.patch
+mdrefit apply -1
+mdrefit undo -1
 ```
+
+`mdrefit status` shows live and `busy=1` transactions ordered newest first (`-n 5` by default in table mode; all rows by default in `-F json`; `-n 0` shows all). Any `busy=1` (`MANUAL_RECOVERY`) row stays visible even beyond `-n`. Stack indices (`-1`, `-2`, ...) are CLI-only interactive shorthand; use explicit 8-hex `edit_id`s in scripts, concurrent MCP sessions, and MCP tool calls (`apply -N` updates `updated_at`, promoting that row to `-1`).
 
 ## Audit links in CI
 

@@ -10,8 +10,9 @@ from typing import Protocol
 
 from .domain.intents import Operation
 from .domain.paths import VirtualWorkspace
-from .domain.preview import DiffMode, PreviewOptions
+from .domain.preview import Diff, DiffMode, PreviewOptions
 from .engine import (
+    CommitCandidate,
     CommittedTransaction,
     PendingTransaction,
     plan,
@@ -35,7 +36,7 @@ from .storage.batch import FileBatch
 from .storage.filesystem import FileSystem, StorageSession
 from .storage.fs_staging import defer_sigint
 from .storage.locks import WorkspaceLock, check_cancellation
-from .storage.workspace import resolve_workspace_detail, resolve_workspace_root
+from .storage.workspace import resolve_workspace_detail
 
 __all__ = [
     "ApplyResult",
@@ -180,7 +181,7 @@ class EditBackend(Protocol):
     def list_records(
         self, *, all_workspaces: bool = False
     ) -> tuple[TransactionSummary, ...]:
-        """Return transaction summaries scoped to this workspace, or all when requested."""
+        """Return non-expired (plus busy=1) transaction summaries ordered newest-first (`updated_at DESC, rowid DESC`)."""
         ...
 
     def sweep_expired(
@@ -230,15 +231,36 @@ def _translate_conflict[T](code: TransactionCode, action: Callable[[], T]) -> T:
         raise TransactionError(code, str(err), reason=err.reason) from err
 
 
-def _resolve_root(roots: WorkspaceRoots) -> Path:
-    """Resolve a WorkspaceRoots specification into a canonical Path."""
-    return resolve_workspace_root(
+def _resolve_detail(roots: WorkspaceRoots) -> tuple[Path, str]:
+    """Resolve a WorkspaceRoots specification into `(canonical_path, source_label)`."""
+    return resolve_workspace_detail(
         explicit=roots.explicit,
         explicit_source=roots.explicit_source,
         client=roots.client,
         client_source=roots.client_source,
         cwd=roots.cwd,
         require_absolute=roots.require_absolute,
+    )
+
+
+def _resolve_root(roots: WorkspaceRoots) -> Path:
+    """Resolve a WorkspaceRoots specification into a canonical Path."""
+    return _resolve_detail(roots)[0]
+
+
+def _edit_result(
+    edit_id: EditId, mode: PreviewMode, candidate: CommitCandidate, rendered: Diff
+) -> EditResult:
+    """Construct a public EditResult from a planned/revalidated CommitCandidate and rendered Diff."""
+    return EditResult(
+        edit_id=edit_id,
+        mode=mode,
+        summary=rendered.summary,
+        diff=rendered.diff,
+        warnings=candidate.effects.warnings,
+        stats=FileChangeStats.from_batch(candidate.batch),
+        replacements=candidate.effects.replacements,
+        diff_stats=rendered.diff_stats,
     )
 
 
@@ -292,14 +314,7 @@ class Backend:
         roots: WorkspaceRoots = _DEFAULT_ROOTS,
     ) -> WorkspaceInfo:
         """Resolve a workspace root and return WorkspaceInfo without creating state."""
-        resolved, source = resolve_workspace_detail(
-            explicit=roots.explicit,
-            explicit_source=roots.explicit_source,
-            client=roots.client,
-            client_source=roots.client_source,
-            cwd=roots.cwd,
-            require_absolute=roots.require_absolute,
-        )
+        resolved, source = _resolve_detail(roots)
         return WorkspaceInfo(root=str(resolved), source=source)
 
     def open_workspace(self) -> VirtualWorkspace:
@@ -309,7 +324,7 @@ class Backend:
     def list_records(
         self, *, all_workspaces: bool = False
     ) -> tuple[TransactionSummary, ...]:
-        """Return persisted transaction summaries for this workspace or all workspaces."""
+        """Return non-expired (plus busy=1) summaries ordered newest-first (`updated_at DESC, rowid DESC`)."""
         scope = None if all_workspaces else self._store.workspace_root
         return self._store.list_records(workspace_root=scope)
 
@@ -364,17 +379,8 @@ class Backend:
                 include_ignored_glob=include_ignored_glob,
             )
             rendered = candidate.render_preview(preview)
-            edit_id = self._store.register(pending)
-            return EditResult(
-                edit_id=edit_id,
-                mode=PreviewMode.PREVIEW,
-                summary=rendered.summary,
-                diff=rendered.diff,
-                warnings=candidate.effects.warnings,
-                stats=FileChangeStats.from_batch(candidate.batch),
-                replacements=candidate.effects.replacements,
-                diff_stats=rendered.diff_stats,
-            )
+            edit_id = self._store.register(pending, diff_stats=rendered.compact_stats)
+            return _edit_result(edit_id, PreviewMode.PREVIEW, candidate, rendered)
 
     def preview_transaction(
         self,
@@ -402,16 +408,7 @@ class Backend:
                 candidate = validated_undo.inverse
                 mode = PreviewMode.UNDO_PREVIEW
             rendered = candidate.render_preview(preview)
-            return EditResult(
-                edit_id=edit_id,
-                mode=mode,
-                summary=rendered.summary,
-                diff=rendered.diff,
-                warnings=candidate.effects.warnings,
-                stats=FileChangeStats.from_batch(candidate.batch),
-                replacements=candidate.effects.replacements,
-                diff_stats=rendered.diff_stats,
-            )
+            return _edit_result(edit_id, mode, candidate, rendered)
 
     def _verify_committed(
         self, edit_id: EditId, tx: CommittedTransaction, session: StorageSession
@@ -481,11 +478,21 @@ class Backend:
             )
             check_cancellation()
             with self._store.publication(edit_id) as guard, defer_sigint():
-                evidence = (
-                    session.publish(validated_undo.inverse.batch)
-                    if validated_undo.inverse.has_writes
-                    else None
-                )
+                try:
+                    evidence = (
+                        session.publish(validated_undo.inverse.batch)
+                        if validated_undo.inverse.has_writes
+                        else None
+                    )
+                except TransactionError as err:
+                    if err.code is TransactionCode.FILE_CHANGED:
+                        raise TransactionError(
+                            TransactionCode.UNDO_FILE_CHANGED,
+                            str(err).removeprefix("FILE_CHANGED: "),
+                            reason=err.reason,
+                            uncertain_paths=err.uncertain_paths,
+                        ) from err
+                    raise
                 guard.mark_published()
                 guard.complete_undo()
             effects = validated_undo.inverse.effects

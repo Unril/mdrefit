@@ -27,8 +27,6 @@ from mdrefit.storage.filesystem import (
 
 from .support import commit, move_file, publish, snapshot_evidence
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
-
 
 def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
     donor, receiver = Path("guide.md"), Path("tutorials.md")

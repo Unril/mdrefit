@@ -72,9 +72,9 @@ def raises_transaction(
 
 
 def snapshot_tree(root: Path) -> dict[str, bytes]:
-    """Capture workspace files as {relative_posix_path: raw_bytes}, excluding .mdrefit."""
+    """Capture all workspace files as {relative_posix_path: raw_bytes}."""
     return {
         path.relative_to(root).as_posix(): path.read_bytes()
         for path in sorted(root.rglob("*"))
-        if path.is_file() and ".mdrefit" not in path.relative_to(root).parts
+        if path.is_file()
     }

@@ -2,7 +2,6 @@
 
 import json
 import logging
-import re
 import secrets
 import sqlite3
 from collections.abc import Callable, Generator
@@ -23,6 +22,7 @@ from ..errors import (
     StorageErrorCode,
     TransactionCode,
     TransactionError,
+    is_valid_edit_id,
 )
 from ..storage.locks import is_cancellation
 from ..storage.workspace import (
@@ -46,8 +46,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 5
-_EDIT_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+SCHEMA_VERSION: int = 6
 _MAX_ID_ATTEMPTS: int = 16
 _BUSY_TIMEOUT_MS: int = 5000
 _OPPORTUNISTIC_TIMEOUT_MS: int = 50
@@ -61,6 +60,7 @@ CREATE TABLE transactions (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     uncertain_paths TEXT NOT NULL,
+    diff_stats TEXT NOT NULL DEFAULT '',
     payload BLOB NOT NULL
 )
 """
@@ -96,6 +96,7 @@ class TransactionSummary:
     created_at: datetime
     updated_at: datetime
     uncertain_paths: tuple[str, ...] = ()
+    diff_stats: str = ""
 
 
 class PublicationGuard(Protocol):
@@ -122,7 +123,7 @@ class TransactionStore(Protocol):
         """Canonical workspace root key scoped by this store instance."""
         ...
 
-    def register(self, tx: PendingTransaction) -> EditId:
+    def register(self, tx: PendingTransaction, *, diff_stats: str = "") -> EditId:
         """Persist a new pending transaction and return its allocated 8-hex EditId."""
         ...
 
@@ -145,7 +146,7 @@ class TransactionStore(Protocol):
     def list_records(
         self, *, workspace_root: str | None = None
     ) -> tuple[TransactionSummary, ...]:
-        """Return transaction summaries scoped to workspace_root, or all workspaces when None."""
+        """Return live and busy transaction summaries ordered by updated_at DESC, rowid DESC."""
         ...
 
     def sweep_expired(
@@ -169,7 +170,7 @@ def _generate_edit_id() -> EditId:
 
 
 def _validate_edit_id(edit_id: EditId) -> EditId:
-    if not _EDIT_ID_RE.fullmatch(edit_id):
+    if not is_valid_edit_id(edit_id):
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
             f"Malformed edit ID '{edit_id}'. Expected 8 lowercase hexadecimal characters.",
@@ -271,6 +272,30 @@ def _is_edit_id_collision(exc: sqlite3.IntegrityError) -> bool:
     )
 
 
+@contextmanager
+def _immediate(conn: sqlite3.Connection) -> Generator[sqlite3.Connection]:
+    """Run a BEGIN IMMEDIATE transaction with COMMIT and safe ROLLBACK on failure."""
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield conn
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+
+
+def _insert_blobs(
+    conn: sqlite3.Connection, edit_id: EditId, blobs: list[bytes]
+) -> None:
+    """Persist binary payload blobs keyed by ordinal for edit_id."""
+    if blobs:
+        conn.executemany(
+            "INSERT INTO payload_blobs (edit_id, ordinal, data) VALUES (?, ?, ?)",
+            [(edit_id, idx, data) for idx, data in enumerate(blobs)],
+        )
+
+
 class SqliteTransactionStore:
     """Lock-free SQLite + JSONB transaction store backing `~/.mdrefit/state.db`."""
 
@@ -325,15 +350,8 @@ class SqliteTransactionStore:
     def _transaction(
         self, action: str, *, timeout_ms: int = _BUSY_TIMEOUT_MS
     ) -> Generator[sqlite3.Connection]:
-        with self._connection(action, timeout_ms=timeout_ms) as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                yield conn
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+        with self._connection(action, timeout_ms=timeout_ms) as conn, _immediate(conn):
+            yield conn
 
     def _check_row_access(
         self, edit_id: EditId, ws: str, busy: int, uncertain_raw: str
@@ -349,16 +367,10 @@ class SqliteTransactionStore:
     def _ensure_schema(self) -> None:
         with self._connection(f"on '{self._db_path}'") as conn:
             conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate(conn):
                 version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                 if version != SCHEMA_VERSION:
                     self._reset_schema(conn, version)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
 
     def _reset_schema(self, conn: sqlite3.Connection, found_version: int) -> None:
         """Reset tables on PRAGMA user_version mismatch, failing closed if any busy=1 row exists."""
@@ -406,18 +418,14 @@ class SqliteTransactionStore:
             return
         cutoff = (normalize_utc(self._clock()) - self._ttl).isoformat()
         try:
-            with closing(self._connect(timeout_ms=_OPPORTUNISTIC_TIMEOUT_MS)) as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                try:
-                    conn.execute(
-                        "DELETE FROM transactions WHERE workspace_root = ? AND busy = 0 AND updated_at < ?",
-                        (self._workspace_root, cutoff),
-                    )
-                    conn.execute("COMMIT")
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
-                    raise
+            with (
+                closing(self._connect(timeout_ms=_OPPORTUNISTIC_TIMEOUT_MS)) as conn,
+                _immediate(conn),
+            ):
+                conn.execute(
+                    "DELETE FROM transactions WHERE workspace_root = ? AND busy = 0 AND updated_at < ?",
+                    (self._workspace_root, cutoff),
+                )
         except sqlite3.OperationalError:
             return
 
@@ -428,44 +436,35 @@ class SqliteTransactionStore:
         now: str,
         json_text: str,
         blobs: list[bytes],
+        diff_stats: str,
     ) -> bool:
         """Attempt one atomic pending insert; return False only on edit_id PK collision."""
-        conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute(
-                "INSERT INTO transactions (edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths, payload) "
-                "VALUES (?, ?, ?, 0, ?, ?, '[]', jsonb(?))",
-                (
-                    edit_id,
-                    self._workspace_root,
-                    TransactionStatus.PENDING.value,
-                    now,
-                    now,
-                    json_text,
-                ),
-            )
-            if blobs:
-                conn.executemany(
-                    "INSERT INTO payload_blobs (edit_id, ordinal, data) VALUES (?, ?, ?)",
-                    [(edit_id, idx, data) for idx, data in enumerate(blobs)],
+            with _immediate(conn):
+                conn.execute(
+                    "INSERT INTO transactions (edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths, diff_stats, payload) "
+                    "VALUES (?, ?, ?, 0, ?, ?, '[]', ?, jsonb(?))",
+                    (
+                        edit_id,
+                        self._workspace_root,
+                        TransactionStatus.PENDING.value,
+                        now,
+                        now,
+                        diff_stats,
+                        json_text,
+                    ),
                 )
-            conn.execute("COMMIT")
+                _insert_blobs(conn, edit_id, blobs)
             return True
         except sqlite3.IntegrityError as exc:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
             if _is_edit_id_collision(exc):
                 return False
             raise StorageError(
                 StorageErrorCode.STORE_ERROR,
                 f"Failed to persist transaction: {exc}",
             ) from exc
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
 
-    def register(self, tx: PendingTransaction) -> EditId:
+    def register(self, tx: PendingTransaction, *, diff_stats: str = "") -> EditId:
         """Persist a new pending transaction with collision retry and return its 8-hex EditId."""
         self._opportunistic_sweep()
         json_text, blobs = encode_record(tx)
@@ -473,7 +472,9 @@ class SqliteTransactionStore:
         with self._connection("registering edit") as conn:
             for _ in range(_MAX_ID_ATTEMPTS):
                 edit_id = _validate_edit_id(self._id_generator())
-                if self._try_insert_pending(conn, edit_id, now, json_text, blobs):
+                if self._try_insert_pending(
+                    conn, edit_id, now, json_text, blobs, diff_stats
+                ):
                     return edit_id
         raise StorageError(
             StorageErrorCode.STORE_ERROR, "Failed to allocate a unique 8-hex EditId."
@@ -597,11 +598,7 @@ class SqliteTransactionStore:
                     f"Lost transaction row '{edit_id}' on commit.",
                 )
             conn.execute("DELETE FROM payload_blobs WHERE edit_id = ?", (edit_id,))
-            if blobs:
-                conn.executemany(
-                    "INSERT INTO payload_blobs (edit_id, ordinal, data) VALUES (?, ?, ?)",
-                    [(edit_id, idx, data) for idx, data in enumerate(blobs)],
-                )
+            _insert_blobs(conn, edit_id, blobs)
 
     def _finish_undo(self, edit_id: EditId) -> None:
         with self._transaction(f"undoing '{edit_id}'") as conn:
@@ -676,31 +673,39 @@ class SqliteTransactionStore:
     def list_records(
         self, *, workspace_root: str | None = None
     ) -> tuple[TransactionSummary, ...]:
-        """Return transaction summaries scoped to workspace_root, or all workspaces when None."""
+        """Return live and busy transaction summaries ordered by updated_at DESC, rowid DESC."""
         with self._connection("listing records") as conn:
             if workspace_root is None:
                 rows = conn.execute(
-                    "SELECT edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths "
-                    "FROM transactions ORDER BY updated_at DESC, edit_id"
+                    "SELECT edit_id, workspace_root, status, busy, diff_stats, created_at, updated_at, uncertain_paths "
+                    "FROM transactions ORDER BY updated_at DESC, rowid DESC"
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths "
-                    "FROM transactions WHERE workspace_root = ? ORDER BY updated_at DESC, edit_id",
+                    "SELECT edit_id, workspace_root, status, busy, diff_stats, created_at, updated_at, uncertain_paths "
+                    "FROM transactions WHERE workspace_root = ? ORDER BY updated_at DESC, rowid DESC",
                     (workspace_root,),
                 ).fetchall()
-        return tuple(
-            TransactionSummary(
-                edit_id=EditId(str(edit_id)),
-                workspace_root=str(ws),
-                status=TransactionStatus(str(status)),
-                busy=bool(busy),
-                created_at=_parse_ts(str(created)),
-                updated_at=_parse_ts(str(updated)),
-                uncertain_paths=_parse_uncertain(str(uncertain)),
+        now = normalize_utc(self._clock())
+        summaries: list[TransactionSummary] = []
+        for edit_id, ws, status, busy, diff_stats, created, updated, uncertain in rows:
+            is_busy = bool(busy)
+            updated_at = _parse_ts(str(updated))
+            if not is_busy and _is_expired(updated_at, now, self._ttl):
+                continue
+            summaries.append(
+                TransactionSummary(
+                    edit_id=EditId(str(edit_id)),
+                    workspace_root=str(ws),
+                    status=TransactionStatus(str(status)),
+                    busy=is_busy,
+                    created_at=_parse_ts(str(created)),
+                    updated_at=updated_at,
+                    uncertain_paths=_parse_uncertain(str(uncertain)),
+                    diff_stats=str(diff_stats),
+                )
             )
-            for edit_id, ws, status, busy, created, updated, uncertain in rows
-        )
+        return tuple(summaries)
 
     _SWEEP_SQL: ClassVar[dict[tuple[bool, bool, bool, bool], str]] = {
         # (has_ws, has_cutoff, include_busy, immediate_busy=include_busy and older_than is None)
@@ -799,15 +804,9 @@ class SqliteTransactionStore:
             return 0
         sql, params = plan
         with self._connection("sweeping transactions") as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with _immediate(conn):
                 cur = conn.execute(sql, params)
                 deleted = max(cur.rowcount, 0)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
             if compact:
                 conn.execute("VACUUM")
         return deleted

@@ -27,21 +27,37 @@ Browse the [documentation](https://unril.github.io/mdrefit/) ([CLI reference](ht
 
 ## Preview, apply, and undo
 
-Every mutating command runs under `mdrefit prepare` without modifying files on disk and returns an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`). Transaction state lives in a single global SQLite store (`~/.mdrefit/state.db`, overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect records or `mdrefit gc` to sweep expired entries sooner. No `.mdrefit/` folder or lock file is created inside user workspaces.
+Every mutating command runs under `mdrefit prepare` without modifying files on disk and returns an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`). Transaction state lives in a single global SQLite store (`~/.mdrefit/state.db`, overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect recent edits with short stack indices (`-1`, `-2`, ...), or `mdrefit gc` to sweep expired entries sooner. No `.mdrefit/` folder or lock file is created inside user workspaces.
 
 ```sh
 mdrefit query guide.md -F tree
 mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
-mdrefit prepare <edit_id> --diff full
-mdrefit apply <edit_id>
-mdrefit undo <edit_id>
+mdrefit status
+mdrefit prepare -1 --diff full
+mdrefit apply -1
+mdrefit undo -1
 ```
+
+`-1`, `-2`, ... are CLI-only shorthand pointing at the current workspace's recent edits from `mdrefit status` (stable 8-hex `edit_id`s work everywhere and stay required on MCP).
 
 Link repair is enabled by default for moves, copies, inserts, and heading renames (opt out with `--no-repair-links`). Pass `--diff stats|files|ops|trimmed|full` (default `files`) to tune preview detail, or `-F patch` to emit an uncolored untruncated unified diff suitable for `git apply`. Re-preview a pending `edit_id` or inspect a committed edit's reversed undo diff with `mdrefit prepare <edit_id>`.
 
-### Example: move a folder and repair links
+### Example: query resolved links by section, then move a folder
 
-On a copy of the sample workspace (`tests/fixtures/workspace/`), moving `docs/tutorials` to `guides/tutorials` previews all moved files and automatic inbound link updates before touching disk:
+On a copy of the sample workspace (`tests/fixtures/workspace/`), first find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested depths, ignoring code blocks and `.gitignore`d files, and pinning each match to its CommonMark `VfsPath` and line span -- hard to assemble with `rg` + `jq` alone):
+
+```sh
+mdrefit query docs -s 'select(.kind == "section" and .level == 2 and ((.links // []) | any(.resolved == "notes/decisions.md"))) | {section: .path, lines: "\(.line)-\(.end_line)", links: ([.links[] | select(.status == "ok") | .resolved] | unique)}'
+```
+
+```json
+{"section":"docs/archive/old-guide.md/# Old guide/## Historical approach","lines":"5-10","links":["notes/decisions.md"]}
+{"section":"docs/concepts/index.md/# Concepts/## Example questions","lines":"32-38","links":["notes/decisions.md"]}
+{"section":"docs/concepts/notes.md/# Notes/## Ownership","lines":"33-37","links":["notes/decisions.md"]}
+{"section":"docs/index.md/# Index/## Other material","lines":"13-21","links":["docs/archive/old-guide.md","notes/decisions.md","notes/glossary.md","notes/inventory.txt"]}
+```
+
+Now move `docs/tutorials` to `guides/tutorials` to preview all relocated files and automatic inbound link updates before touching disk:
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
@@ -64,14 +80,22 @@ Stats: +16 -16 lines
 Edit ID: 2e50d8e9
 ```
 
-Apply and undo use the returned `edit_id` (output shown below the commands):
+Inspect the recent-edit stack with `mdrefit status` (defaults to 5 rows on a TTY; `-n 0` shows all):
 
 ```sh
-mdrefit apply 2e50d8e9
+mdrefit status
+# ref  edit_id   status   updated_at            changes
+# -1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
+```
+
+Apply and undo with `-1` (or the explicit 8-hex `edit_id` `2e50d8e9`):
+
+```sh
+mdrefit apply -1
 # Applied: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
 
-mdrefit undo 2e50d8e9
+mdrefit undo -1
 # Undone: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
 ```
@@ -96,7 +120,7 @@ Results go to stdout (`-F tree`, `table`, `ndjson`, `json`, or `raw`), while `--
 | 0 | Success |
 | 1 | File, storage, store, symlink, or recovery failure |
 | 2 | Invalid input |
-| 3 | Edit conflict (or zero matches with `-e` / `--exit-status`) |
+| 3 | Edit conflict, expired/wrong-workspace/out-of-range ref, or zero matches with `-e` / `--exit-status` |
 | 4 | Broken local links |
 | 5 | Incomplete link scan (skipped files), when no broken links were found |
 | 130 | Interrupted |
@@ -109,7 +133,7 @@ Launch `mdrefit mcp` from the target workspace, set `MCP_WORKSPACE_ROOT` to its 
 
 > **Pre-release notice:** `0.1.0` is not yet on PyPI. Until it is published, use `uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp` (or `uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp` from a local checkout).
 
-CLI registration (Claude Code, Codex CLI, Grok CLI — shown using the Git URL for pre-release):
+CLI registration (Claude Code, Codex CLI, Grok CLI -- shown using the Git URL for pre-release):
 
 ```sh
 claude mcp add --scope user mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
@@ -117,7 +141,7 @@ codex mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit
 grok mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
-JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), and Pi CLI (`.mcp.json` or `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`) — shown for a local checkout:
+JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), and Pi CLI (`.mcp.json` or `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`) -- shown for a local checkout:
 
 ```json
 {
@@ -154,7 +178,7 @@ Omit `env` if the client starts inside the workspace or if you pass `workspace` 
 
 ## Platform and safety notes
 
-- **Workspace scans:** Ignore rules and cache directory names match case-insensitively on Windows and case-sensitively elsewhere. They do not inspect Git's `core.ignoreCase` or per-volume settings (for example, `build/` can miss `BUILD/` on a case-insensitive macOS volume). Review previews before applying.
+- **Workspace scans:** Ignore rules match case-insensitively on Windows and case-sensitively elsewhere. They do not inspect Git's `core.ignoreCase` or per-volume settings (for example, `build/` can miss `BUILD/` on a case-insensitive macOS volume). Review previews before applying.
 - **Concurrent file moves:** Avoid creating files at either end of a move while `mdrefit` applies or reverses it. On POSIX, another process can race into the destination after the final check.
 - **Windows file metadata:** Applying or undoing an edit replaces the file. On NTFS, this removes alternate data streams such as `Zone.Identifier`. Undo restores Markdown content only.
 

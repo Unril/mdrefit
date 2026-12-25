@@ -17,7 +17,7 @@ from mdrefit.engine import plan
 from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import CountingReader, commit, move_file, publish, snapshot_evidence
 
 
 def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots() -> (
@@ -668,15 +668,20 @@ def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
 
 def test_document_splice_skips_reference_index_per_contract() -> None:
     path = Path("guide.md")
+    other = Path("other.md")
     source = b"## First\n\nEnd.\n\n## Next\n\n[Ref](target.md)\n"
-    base = Snapshot({path: source, Path("target.md"): b"# Target\n"})
+    base = Snapshot(
+        {path: source, Path("target.md"): b"# Target\n", other: b"# Other\n"}
+    )
     operation = Update(
         target=path_to_vfs(path),
         scope=UpdateScope.ALL,
         old="End.\n\n## Next\n\n",
         new="End.\n\n## Next\n\n```\n",
     )
-    tx, _ = plan(base, (operation,))
+    reader = CountingReader(base)
+    tx, _ = plan(reader, (operation,))
+    assert other not in reader.read
     committed, live = commit(base, tx)
     assert b"```\n[Ref](target.md)" in live.files[path]
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
@@ -705,7 +710,14 @@ def test_case_only_directory_rename_repairs_descendant_links() -> None:
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
-def test_split_reference_warning_tracks_parsed_reference_links_only() -> None:
+@pytest.mark.parametrize(
+    ("section", "expect_warning"),
+    [("## Code", False), ("## Ref", True), ("## Img", True)],
+    ids=["code", "ref", "img"],
+)
+def test_split_reference_warning_tracks_parsed_reference_links_only(
+    section: str, expect_warning: bool
+) -> None:
     base = Snapshot(
         {
             Path("a.md"): (
@@ -717,32 +729,7 @@ def test_split_reference_warning_tracks_parsed_reference_links_only() -> None:
             Path("b.md"): b"# B\n",
         }
     )
-    _tx_code, tx_code_cand = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("a.md/# A/## Code"),
-                destination=VfsDestination(VfsPath.parse("b.md")),
-            ),
-        ),
-    )
-    assert not any("reference definition" in w for w in tx_code_cand.effects.warnings)
-
-
-@pytest.mark.parametrize("section", ["## Ref", "## Img"], ids=["ref", "img"])
-def test_split_reference_warning_fires_for_ref_and_img_sections(section: str) -> None:
-    base = Snapshot(
-        {
-            Path("a.md"): (
-                b"# A\n\n## Code\n\n`matrix[i][j]`\n\n"
-                b"## Ref\n\nSee [shortcut].\n\n"
-                b"## Img\n\n![pic][shortcut]\n\n"
-                b"## Footer\n\n[shortcut]: b.md\n"
-            ),
-            Path("b.md"): b"# B\n",
-        }
-    )
-    _tx_ref, tx_ref_cand = plan(
+    _tx, tx_cand = plan(
         base,
         (
             Move(
@@ -751,7 +738,8 @@ def test_split_reference_warning_fires_for_ref_and_img_sections(section: str) ->
             ),
         ),
     )
-    assert any("reference definition" in w for w in tx_ref_cand.effects.warnings)
+    has_warning = any("reference definition" in w for w in tx_cand.effects.warnings)
+    assert has_warning is expect_warning
 
 
 def test_file_link_with_context_raises_invalid_operation() -> None:

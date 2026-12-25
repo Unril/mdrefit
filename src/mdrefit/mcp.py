@@ -1,9 +1,11 @@
 """Expose the lean 5-tool FastMCP server with scoped workspace state and DI support."""
 
+import os
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
+from functools import cache
 from importlib.metadata import version
-from typing import Annotated, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, cast
 from urllib.parse import unquote, urlparse
 
 import anyio
@@ -287,7 +289,9 @@ def _decode_root_uri(value: str) -> str:
     path = unquote(parsed.path)
     netloc = unquote(parsed.netloc)
     if netloc and netloc.lower() != "localhost":
-        return f"//{netloc}{path}"
+        if os.name == "nt":
+            return f"//{netloc}{path}"
+        return value
     if len(path) >= 3 and path[0] == "/" and path[2] == ":":
         path = path[1:]
     return path
@@ -550,13 +554,26 @@ def create_server(deps: McpDependencies | None = None) -> FastMCP:
     return server
 
 
-mcp = create_server()
+if TYPE_CHECKING:
+    mcp: FastMCP
+
+
+@cache
+def _get_default_server() -> FastMCP:
+    """Lazily construct and cache the default FastMCP server instance."""
+    return create_server()
+
+
+def __getattr__(name: str) -> object:
+    if name == "mcp":
+        return _get_default_server()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def run_server(*, workspace: str | None = None) -> None:
     """Start the FastMCP stdio server with optional default workspace pin."""
     server = (
-        mcp
+        _get_default_server()
         if workspace is None
         else create_server(McpDependencies(default_workspace=workspace))
     )

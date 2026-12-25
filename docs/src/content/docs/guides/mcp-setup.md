@@ -110,7 +110,7 @@ Every read and edit tool accepts an optional per-call `workspace` override (abso
 5. Working directory metadata sent by the MCP client (`_meta`) (`"client"` / `"client_cwd"`).
 6. Server process `cwd` (`"cwd"`).
 
-Call `workspace()` with no arguments to inspect the resolved root and source, `workspace(path="/abs/path")` to set a session override, or `workspace(reset=True)` to clear it.
+Call `workspace()` with no arguments to inspect the resolved root and source, `workspace(path="/abs/path")` to set a session override, or `workspace(reset=true)` to clear it (JSON boolean `reset: true`).
 
 ## Typical agent workflow
 

@@ -1099,7 +1099,7 @@ query(root="docs", max_depth=1, heading_depth=None)
 # 2. File tree only (heading_depth=0 opens zero Markdown files; compact 2-3 key summaries by default)
 query(root="docs", max_depth=None, heading_depth=0)
 
-# 3. Stream per-node jq filter across docs/ (buffered up to limit=100 per page)
+# 3. Stream per-node jq filter across docs/ (default limit=100 per page, up to 1000)
 query(
     root="docs",
     select='select(.kind == "section" and .title == "FAQ") | .path',

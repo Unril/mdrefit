@@ -85,64 +85,49 @@ def row_count(db_path: Path, edit_id: EditId) -> int:
 
 
 class DelegatingGuard:
-    """Wrap PublicationGuard to record and optionally fail completion."""
+    """Wrap PublicationGuard to optionally fail completion."""
 
     def __init__(
         self,
         inner: PublicationGuard,
         *,
-        events: list[str] | None,
         on_complete: Callable[[str], None] | None,
     ) -> None:
         self._inner = inner
-        self._events = events
         self._on_complete = on_complete
 
     def mark_published(self) -> None:
-        if self._events is not None:
-            self._events.append("mark_published")
         self._inner.mark_published()
 
     def complete_commit(self, committed: CommittedTransaction) -> None:
-        if self._events is not None:
-            self._events.append("complete_commit")
         if self._on_complete is not None:
             self._on_complete("commit")
         self._inner.complete_commit(committed)
 
     def complete_undo(self) -> None:
-        if self._events is not None:
-            self._events.append("complete_undo")
         if self._on_complete is not None:
             self._on_complete("undo")
         self._inner.complete_undo()
 
 
 class DelegatingStore:
-    """Forward TransactionStore calls with optional event recording and failure hooks."""
+    """Forward TransactionStore calls with optional completion failure hooks."""
 
     def __init__(
         self,
         inner: SqliteTransactionStore,
         *,
-        events: list[str] | None = None,
         on_complete: Callable[[str], None] | None = None,
     ) -> None:
         self.inner = inner
-        self.events = events
         self.on_complete = on_complete
 
     @property
     def workspace_root(self) -> str:
         return self.inner.workspace_root
 
-    def _record(self, event: str) -> None:
-        if self.events is not None:
-            self.events.append(event)
-
-    def register(self, tx: PendingTransaction) -> EditId:
-        self._record("register")
-        return self.inner.register(tx)
+    def register(self, tx: PendingTransaction, *, diff_stats: str = "") -> EditId:
+        return self.inner.register(tx, diff_stats=diff_stats)
 
     def require(self, edit_id: EditId) -> TransactionRecord:
         return self.inner.require(edit_id)
@@ -175,9 +160,5 @@ class DelegatingStore:
 
     @contextmanager
     def publication(self, edit_id: EditId) -> Generator[PublicationGuard]:
-        self._record("pub_enter")
         with self.inner.publication(edit_id) as guard:
-            yield DelegatingGuard(
-                guard, events=self.events, on_complete=self.on_complete
-            )
-        self._record("pub_exit")
+            yield DelegatingGuard(guard, on_complete=self.on_complete)

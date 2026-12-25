@@ -23,9 +23,7 @@ def match_update(
     """Collect replacement edits per fragment, falling back to full document text when cross-boundary."""
     owner = draft.resolve_owner(operation.target)
     exclusions = (
-        draft.document_prose_exclusions(
-            draft.documents[draft.physical_file(operation.target)]
-        )
+        draft.documents[draft.physical_file(operation.target)].prose_exclusions()
         if operation.scope == UpdateScope.PROSE
         else {}
     )

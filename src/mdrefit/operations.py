@@ -55,6 +55,35 @@ class _StrictModel(BaseModel):
 
     model_config = ConfigDict(extra="forbid", defer_build=True)
 
+    def preview_options(self) -> tuple[bool, str | None]:
+        """Return `(repair_links, include_ignored_glob)`."""
+        repair = getattr(self, "repair_links", True)
+        include_ignored = getattr(self, "include_ignored_glob", None)
+        return (True if repair is None else bool(repair)), (
+            include_ignored if isinstance(include_ignored, str) else None
+        )
+
+
+class _PairedTransferOp(_StrictModel):
+    """Shared transfer shape for MoveOp and CliCopyOp."""
+
+    source: str | list[str] | None = Field(default=None, description="Source path(s)")
+    items: list[TransferItem] | None = Field(default=None, description="Paired moves")
+    destination: str | None = Field(default=None, description="Target path")
+    before: str | None = Field(default=None, description="Sibling anchor")
+    repair_links: bool = Field(default=True, description="Repair links")
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        _validate_transfer_shape(self.source, self.items, self.destination, self.before)
+        return self
+
+
+class _CliIgnoreOp(_StrictModel):
+    """Mixin adding CLI-only include_ignored_glob."""
+
+    include_ignored_glob: str | None = None
+
 
 class TransferItem(_StrictModel):
     """Paired source and destination entry for grouped move or copy operations."""
@@ -302,23 +331,13 @@ def _update_intents(
 # ---------------------------------------------------------------------------
 
 
-class MoveOp(_StrictModel):
+class MoveOp(_PairedTransferOp):
     """Move files, directories, sections, or grouped items."""
 
     op: Literal["move"]
-    source: str | list[str] | None = Field(default=None, description="Source path(s)")
-    items: list[TransferItem] | None = Field(default=None, description="Paired moves")
-    destination: str | None = Field(default=None, description="Target path")
-    before: str | None = Field(default=None, description="Sibling anchor")
-    repair_links: bool = Field(default=True, description="Repair links")
     drop_donor_frontmatter: bool = Field(
         default=False, description="Drop source frontmatter"
     )
-
-    @model_validator(mode="after")
-    def _check(self) -> Self:
-        _validate_transfer_shape(self.source, self.items, self.destination, self.before)
-        return self
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Move intents."""
@@ -329,10 +348,6 @@ class MoveOp(_StrictModel):
             self.before,
             self.drop_donor_frontmatter,
         )
-
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, None
 
 
 class CopyOp(_StrictModel):
@@ -348,10 +363,6 @@ class CopyOp(_StrictModel):
         """Translate into Insert intents from source VfsPaths."""
         return _copy_intents(self.source, None, self.destination, self.before)
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, None
-
 
 class InsertOp(_StrictModel):
     """Insert section, new file, or frontmatter interior."""
@@ -366,10 +377,6 @@ class InsertOp(_StrictModel):
         """Translate into one literal Insert intent."""
         return _insert_intents(self.destination, self.before, self.content)
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, None
-
 
 class RemoveOp(_StrictModel):
     """Remove directory, file, frontmatter, or section node(s)."""
@@ -380,10 +387,6 @@ class RemoveOp(_StrictModel):
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Remove intents."""
         return _remove_intents(self.target)
-
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return True, None
 
 
 class UpdateOp(_StrictModel):
@@ -402,10 +405,6 @@ class UpdateOp(_StrictModel):
             self.target, self.scope, self.old, self.new, self.repair_links
         )
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return (True if self.repair_links is None else self.repair_links), None
-
 
 type McpEditOperation = Annotated[
     MoveOp | CopyOp | InsertOp | RemoveOp | UpdateOp,
@@ -418,68 +417,34 @@ type McpEditOperation = Annotated[
 # ---------------------------------------------------------------------------
 
 
-class CliMoveOp(MoveOp):
+class CliMoveOp(MoveOp, _CliIgnoreOp):
     """CLI move operation adding include_ignored_glob."""
 
-    include_ignored_glob: str | None = None
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, self.include_ignored_glob
-
-
-class CliCopyOp(_StrictModel):
+class CliCopyOp(_PairedTransferOp, _CliIgnoreOp):
     """CLI copy operation adding paired items and include_ignored_glob."""
 
     op: Literal["copy"]
-    source: str | list[str] | None = None
-    items: list[TransferItem] | None = None
-    destination: str | None = None
-    before: str | None = None
-    repair_links: bool = True
-    include_ignored_glob: str | None = None
-
-    @model_validator(mode="after")
-    def _check(self) -> Self:
-        _validate_transfer_shape(self.source, self.items, self.destination, self.before)
-        return self
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Insert intents from source VfsPaths."""
         return _copy_intents(self.source, self.items, self.destination, self.before)
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, self.include_ignored_glob
 
-
-class CliInsertOp(InsertOp):
+class CliInsertOp(InsertOp, _CliIgnoreOp):
     """CLI insert operation adding include_ignored_glob."""
 
-    include_ignored_glob: str | None = None
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return self.repair_links, self.include_ignored_glob
-
-
-class CliRemoveOp(RemoveOp):
+class CliRemoveOp(RemoveOp, _CliIgnoreOp):
     """CLI remove operation adding include_ignored_glob."""
 
-    include_ignored_glob: str | None = None
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return True, self.include_ignored_glob
-
-
-class CliUpdateOp(UpdateOp):
+class CliUpdateOp(UpdateOp, _CliIgnoreOp):
     """CLI update operation adding contextual match fields and include_ignored_glob."""
 
     before_context: str | None = None
     after_context: str | None = None
     unique: bool = False
-    include_ignored_glob: str | None = None
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Validate update rules and translate into Update intents."""
@@ -494,12 +459,6 @@ class CliUpdateOp(UpdateOp):
             unique=self.unique,
         )
 
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return `(repair_links, include_ignored_glob)`."""
-        return (
-            True if self.repair_links is None else self.repair_links
-        ), self.include_ignored_glob
-
 
 class PatchOp(_StrictModel):
     """CLI-only atomic V4A patch targeting a section body or post-frontmatter document."""
@@ -511,10 +470,6 @@ class PatchOp(_StrictModel):
     def to_intents(self) -> tuple[Operation, ...]:
         """Parse and translate this V4A patch into ordered Update intents."""
         return parse_v4a(VfsPath.parse(self.target), self.patch)
-
-    def preview_options(self) -> tuple[bool, str | None]:
-        """Return default preview options for V4A patches."""
-        return True, None
 
 
 type CliEditOperation = Annotated[

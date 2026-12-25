@@ -28,7 +28,7 @@ from mdrefit.domain.text import (
     split_lines_keepends,
 )
 from mdrefit.domain.v4a import parse_v4a
-from mdrefit.errors import ConflictError, InputError, InputErrorCode
+from mdrefit.errors import InputError, InputErrorCode
 
 _SPAN_ITEM = st.tuples(
     st.integers(min_value=0, max_value=120),
@@ -238,6 +238,10 @@ def test_glob_pruning_positive_and_negative_examples() -> None:
     assert glob_may_match_under_parts(("docs",), "docs/**/*.md") is True
     assert glob_may_match_under_parts(("docs", "sub"), "docs/**/*.md") is True
     assert glob_may_match_under_parts(("notes",), "docs/**/*.md") is False
+    # R04: glob.translate + re.IGNORECASE avoids Windows fnmatch normcase lowering [Z-a] to [z-a].
+    assert glob_matches_parts(("_foo.md",), "[Z-a]*.md", case_insensitive=True) is True
+    assert glob_matches_parts(("Foo.md",), "[a-z]*.md", case_insensitive=True) is True
+    assert glob_matches_parts(("Foo.md",), "[a-z]*.md", case_insensitive=False) is False
 
 
 @given(
@@ -356,23 +360,33 @@ def test_document_parse_accepts_standard_document() -> None:
 
 @given(source=st.text(alphabet=st.sampled_from(_MD_ADV_CHARS), max_size=80))
 def test_document_parse_adversarial_lf_text_never_crashes(source: str) -> None:
-    """Adversarial LF Markdown text either round-trips losslessly or raises ConflictError."""
-    doc: Document | None = None
-    conflicted = False
-    try:
-        doc = Document.parse(source)
-    except ConflictError:
-        conflicted = True
-    if conflicted:
-        event("doc:conflict")
-        return
-    event("doc:parsed")
-    assert doc is not None
+    """Adversarial LF Markdown text always parses and round-trips losslessly."""
+    doc = Document.parse(source)
     target(float(len(doc.children)), label="adv_section_count")
     assert doc.render() == source
 
 
-@given(source=st.text(alphabet=st.sampled_from(_MD_ADV_CHARS), max_size=100))
+_LINK_TOKEN_STRATEGY = st.lists(
+    st.one_of(
+        st.sampled_from(
+            (
+                "[label](other.md)",
+                "[label](other.md#anchor)",
+                "![img](pic.png)",
+                "[ref][id]",
+                "[id]: other.md\n",
+                "`code [x](y.md)`",
+                "\n",
+                " ",
+            )
+        ),
+        st.text(alphabet=st.sampled_from(_MD_ADV_CHARS), max_size=12),
+    ),
+    max_size=10,
+).map("".join)
+
+
+@given(source=_LINK_TOKEN_STRATEGY)
 def test_scan_links_bounds_never_crash(source: str) -> None:
     """Syntactic link scanning never crashes and keeps every span inside source bounds."""
     links = scan_links(source)
@@ -383,7 +397,17 @@ def test_scan_links_bounds_never_crash(source: str) -> None:
         assert link.line >= 1
 
 
-@given(raw=st.text(max_size=120))
+@st.composite
+def _v4a_candidate(draw: st.DrawFn) -> str:
+    if draw(st.booleans()):
+        return draw(st.text(max_size=120))
+    heading = draw(_PLAIN_WORD)
+    old = draw(_PLAIN_WORD)
+    new = draw(_PLAIN_WORD)
+    return f"@@ # {heading}\n-{old}\n+{new}\n"
+
+
+@given(raw=_v4a_candidate())
 def test_v4a_parse_arbitrary_input_typed_errors(raw: str) -> None:
     """Arbitrary V4A patch strings either produce updates or raise INVALID_OPERATION."""
     target_path = VfsPath.parse("guide.md")

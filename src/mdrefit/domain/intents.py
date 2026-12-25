@@ -185,7 +185,7 @@ class Update:
 
     @property
     def is_trackable(self) -> bool:
-        """Report whether replacement counts should be tracked directly (excludes metadata, hunks, headings, and file-link rewrites)."""
+        """Report whether target_counts tracks external match-set drift (excludes metadata, hunks, headings, and file-link rewrites)."""
         return (
             self.old is not None
             and not self.target.is_metadata

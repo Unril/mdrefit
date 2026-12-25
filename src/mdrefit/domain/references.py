@@ -3,6 +3,7 @@
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = ["markdown_it.token"]
 
+import posixpath
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -84,12 +85,11 @@ class LinkRepairs:
 
 @dataclass(frozen=True, slots=True)
 class Reference:
-    """Initial binding of an occurrence to its target section, path presence, and dangling state."""
+    """Initial binding of an occurrence to its target section and path presence."""
 
     occurrence: Occurrence
     section: Section | None
     path_present: bool
-    dangling: bool
 
 
 def _sources(documents: ReferenceDocuments) -> dict[tuple[Owner, Fragment], str]:
@@ -113,10 +113,10 @@ def _fragment_offsets(documents: ReferenceDocuments) -> FragmentOffsets:
 
 
 def _path_present(view: VfsView, path: VfsPath | None, spelling: str) -> bool:
-    """Check that path exists and trailing-slash spellings resolve only to directories."""
+    """Check that physical path exists and trailing-slash spellings resolve only to directories."""
     if path is None:
         return False
-    entry = view.resolve(path)
+    entry = view.resolve_physical(path)
     return entry is not None and (
         entry.kind == VfsEntryKind.DIRECTORY or not spelling.endswith("/")
     )
@@ -139,8 +139,8 @@ def _file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
         raise ConflictError(
             Reason.CONSTRAINT, "FILE_LINK needs workspace-relative file paths"
         )
-    old.as_posix()
-    new.as_posix()
+    old.physical_parts()
+    new.physical_parts()
     return old, new
 
 
@@ -184,6 +184,29 @@ def _reference_use_owners(documents: ReferenceDocuments) -> set[Section]:
     return owners
 
 
+def _same_dir_rename_spelling(
+    spelling: str,
+    old_target: str,
+    target_file: str,
+    origin_parent: str,
+    relative: str,
+) -> str:
+    """Preserve a valid explicit ./ or redundant prefix during a same-directory rename."""
+    if (
+        not spelling
+        or spelling.endswith("/")
+        or posix_parent(old_target) != posix_parent(target_file)
+    ):
+        return relative
+    prefix, separator, _ = spelling.rpartition("/")
+    if not separator:
+        return relative
+    candidate = prefix + separator + relative.rsplit("/", 1)[-1]
+    return (
+        candidate if target_path(candidate, origin_parent) == target_file else relative
+    )
+
+
 def _destination(
     occurrence: Occurrence,
     origin: VfsPath,
@@ -194,8 +217,16 @@ def _destination(
     link = occurrence.link
     if not link.spelling and target == origin:
         return link.query + fragment
+    old_origin_parent = posix_parent(occurrence.document.as_posix())
     origin_parent = posix_parent(origin.as_posix())
-    target_file = target.as_posix() if target is not None else occurrence.resolved_posix
+    target_file = (
+        target.as_posix()
+        if target is not None and all(part.is_physical for part in target.parts)
+        else occurrence.resolved_posix
+    )
+    same_relative = posixpath.relpath(
+        occurrence.resolved_posix or ".", old_origin_parent or "."
+    ) == posixpath.relpath(target_file or ".", origin_parent or ".")
     relative, use_angle = rebase_spelling(
         link.spelling,
         target_file,
@@ -203,20 +234,16 @@ def _destination(
         inline=link.is_inline,
         angle=link.angle,
         encode=True,
+        preserve_valid=same_relative,
     )
-    # A same-directory rename may retain an explicit ./ or a redundant path
-    # prefix when it remains a correct spelling of the new destination.
-    if (
-        link.spelling
-        and posix_parent(occurrence.resolved_posix) == posix_parent(target_file)
-        and not link.spelling.endswith("/")
-    ):
-        prefix, separator, _ = link.spelling.rpartition("/")
-        if separator:
-            candidate = prefix + separator + relative.rsplit("/", 1)[-1]
-            resolved = target_path(candidate, origin_parent)
-            if resolved is not None and resolved == target_file:
-                relative = candidate
+    if old_origin_parent == origin_parent:
+        relative = _same_dir_rename_spelling(
+            link.spelling,
+            occurrence.resolved_posix,
+            target_file,
+            origin_parent,
+            relative,
+        )
     inner = relative + link.query + fragment
     return f"<{inner}>" if use_angle else inner
 
@@ -417,10 +444,7 @@ class ReferenceIndex:
                 else None
             )
             present = _path_present(view, occurrence.target, link.spelling)
-            dangling = not present or _unresolved_fragment(
-                link.fragment, occurrence.target, documents, anchors
-            )
-            self.references.append(Reference(occurrence, section, present, dangling))
+            self.references.append(Reference(occurrence, section, present))
         self._reference_uses = _reference_use_owners(documents)
         self._expected: list[_Expected] = []
         self._edits: tuple[ReferenceEdit, ...] = ()
@@ -710,12 +734,22 @@ class ReferenceIndex:
             occurrence.key: occurrence for occurrence in link_occurrences(documents)
         }
         anchors = collect_anchors(documents)
+        edits_by_key: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(
+            list
+        )
+        for item in self._edits:
+            edits_by_key[(item.owner, item.fragment)].append(item.edit)
         unchanged: set[tuple[Owner, Fragment, CharOffset]] = set()
         for expected in self._expected:
             old = expected.occurrence
             if old.owner not in addresses:
                 continue
-            found = self._verify_repair(expected, actual, anchors)
+            found = self._verify_repair(
+                expected,
+                actual,
+                anchors,
+                edits_by_key.get((old.owner, old.fragment), ()),
+            )
             if old.spelling == found.spelling and old.owner in self.addresses:
                 unchanged.add(found.key)
         return tuple(found for key, found in actual.items() if key not in unchanged)
@@ -725,15 +759,12 @@ class ReferenceIndex:
         expected: _Expected,
         actual: Mapping[tuple[Owner, Fragment, CharOffset], Occurrence],
         anchors: Mapping[Section, tuple[VfsPath, str]],
+        owner_edits: Sequence[Edit],
     ) -> Occurrence:
         """Verify one expected link survived edit application with matching target, spelling, and heading identity."""
         old = expected.occurrence
         start = old.link.start + sum(
-            edit.edit.delta
-            for edit in self._edits
-            if edit.owner is old.owner
-            and edit.fragment == old.fragment
-            and edit.edit.end <= old.link.start
+            edit.delta for edit in owner_edits if edit.end <= old.link.start
         )
         found = actual.get((old.owner, old.fragment, CharOffset(start)))
         if found is None or (found.spelling, found.target) != (

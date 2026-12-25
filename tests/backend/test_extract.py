@@ -27,8 +27,6 @@ from mdrefit.storage.filesystem import (
 
 from .support import commit, publish, snapshot_evidence
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
-
 
 def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
     guide, directory = Path("guide.md"), Path("docs")

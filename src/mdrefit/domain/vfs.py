@@ -1,14 +1,14 @@
 """Maintain a draft's Markdown document tree, fragment splices and change ledger."""
 
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from operator import attrgetter
 
 from more_itertools import unique_everseen
 
 from .._compat import freeze
-from ..errors import ConflictError, Reason
+from ..errors import ConflictError, Reason, StorageError, StorageErrorCode
 from .changes import (
     Change,
     ChangeSet,
@@ -119,9 +119,6 @@ class VfsDraft:
         self.raw_files: dict[VfsPath, bytes] = {}
         self._format_sources: dict[VfsPath, VfsPath] = {}
         self._validated: dict[VfsPath, str] = {}
-        self._exclusions_cache: dict[
-            Document, tuple[str, dict[tuple[Owner, Fragment], tuple[Span, ...]]]
-        ] = {}
         self._slots: list[ChangeSlot] = []
         self._placed_slots: list[tuple[ChangeSlot, Section]] = []
         self._moves: list[ResolvedMove] = []
@@ -132,21 +129,6 @@ class VfsDraft:
     def record_format_source(self, target: VfsPath, donor: VfsPath) -> None:
         """Record donor as the line-ending and BOM source for a newly created target document."""
         self._format_sources[target] = donor
-
-    @property
-    def removed(self) -> set[VfsPath]:
-        """Expose the draft's live set of removed virtual physical paths."""
-        return self._overlay.removed
-
-    @property
-    def created_directories(self) -> list[VfsPath]:
-        """Expose explicitly restored directory paths queued in the overlay."""
-        return self._overlay.created_directories
-
-    @property
-    def removed_directories(self) -> list[VfsPath]:
-        """Expose explicitly removed directory paths queued in the overlay."""
-        return self._overlay.removed_directories
 
     def record_change(self, change: Change) -> ChangeSlot:
         """Append a staged logical change and return its cancellable ledger slot."""
@@ -196,10 +178,6 @@ class VfsDraft:
         """Append a draft warning to be surfaced in the finalized ChangeSet."""
         self.warnings.append(message)
 
-    def origin_of(self, path: VfsPath) -> VfsPath | None:
-        """Map a staged path back through active relocations, or None if moved away."""
-        return self._overlay.origin_of(path)
-
     def active_relocations(self) -> tuple[Relocation, ...]:
         """Return active physical relocations staged in this draft."""
         return tuple(self._overlay.relocations)
@@ -226,8 +204,8 @@ class VfsDraft:
                 )
             src = op.source
             dst = op.destination.path
-            src.as_posix()
-            dst.as_posix()
+            src.physical_parts()
+            dst.physical_parts()
             pairs.append((src, dst))
         self._overlay.validate_relocations(tuple(pairs))
 
@@ -302,10 +280,12 @@ class VfsDraft:
         """Collect all overlay entries under root in sorted depth-first order."""
         return tuple(self._overlay.walk_physical(root, include_ignored=include_ignored))
 
-    def create_document(self, physical: VfsPath, text: str = "") -> Document:
+    def create_document(
+        self, physical: VfsPath, content: str | Document = ""
+    ) -> Document:
         """Mark a physical path created in the overlay and cache its parsed document."""
         self._overlay.created.add(physical)
-        doc = Document.parse(text)
+        doc = content if isinstance(content, Document) else Document.parse(content)
         self.documents[physical] = doc
         return doc
 
@@ -336,8 +316,8 @@ class VfsDraft:
 
     def relocate(self, source: VfsPath, destination: VfsPath) -> None:
         """Stage a workspace-relative move, rejecting exact self-addressed moves."""
-        source.as_posix()
-        destination.as_posix()
+        source.physical_parts()
+        destination.physical_parts()
         if source == destination:
             raise ConflictError(
                 Reason.CONSTRAINT, f"Source and destination are identical: {source}"
@@ -348,18 +328,7 @@ class VfsDraft:
             raise ConflictError(
                 Reason.CONSTRAINT, "Cannot relocate a directory into itself"
             )
-        target = self._overlay.occupied_entry(destination)
-        if target is not None and target.path != source:
-            raise ConflictError(Reason.OCCUPIED, "Physical destination occupied")
-        ancestor = destination.parent
-        while True:
-            if self._overlay.blocked_parent(ancestor):
-                raise ConflictError(
-                    Reason.OCCUPIED, "Destination ancestor is a file or alias"
-                )
-            if not ancestor.parts:
-                break
-            ancestor = ancestor.parent
+        self._overlay.vacant_ancestor(destination, source)
         self._apply_relocation(Relocation(source=source, destination=destination))
 
     def _apply_relocation(self, move: Relocation) -> None:
@@ -427,11 +396,24 @@ class VfsDraft:
             raise ConflictError(Reason.MISSING, f"Document missing: {physical}")
         return self._resolve_in_document(path, physical, inner)
 
+    def resolve_physical(self, path: VfsPath) -> VfsEntry | None:
+        """Resolve a physical file or directory without traversing virtual nodes; None on invalid/absent."""
+        if any(not part.is_physical for part in path.parts):
+            return None
+        try:
+            return self._overlay.resolve_physical(path)
+        except StorageError as err:
+            if err.code not in (
+                StorageErrorCode.PATH_RESERVED,
+                StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
+            ):
+                raise
+            return None
+
     def _select_with_suggestions(
         self,
         doc: Document,
         physical: VfsPath,
-        inner: VirtualTail,
         parent: Owner,
         part: VfsPathPart,
     ) -> Section:
@@ -462,7 +444,7 @@ class VfsDraft:
             )
         parent: Owner = doc
         for part in inner[:-1]:
-            parent = self._select_with_suggestions(doc, physical, inner, parent, part)
+            parent = self._select_with_suggestions(doc, physical, parent, part)
         if parent.children.find(inner[-1]) is None:
             return None
         return VfsEntry(path, VfsEntryKind.SECTION)
@@ -577,7 +559,7 @@ class VfsDraft:
             format_sources=freeze(self._format_sources),
         )
 
-    def _metadata_owner(
+    def metadata_owner(
         self, path: VfsPath
     ) -> tuple[VfsPath, Document, FrontmatterFormat]:
         """Load the document backing a frontmatter path and return its path, document and format."""
@@ -596,7 +578,7 @@ class VfsDraft:
         if entry is None:
             raise ConflictError(Reason.MISSING, f"Entry missing: {path}")
         if entry.kind == VfsEntryKind.FRONTMATTER:
-            _, owner, _ = self._metadata_owner(path)
+            _, owner, _ = self.metadata_owner(path)
             return owner.metadata_lines()[1]
         if entry.kind == VfsEntryKind.SECTION:
             return self.resolve_owner(path).render()
@@ -614,7 +596,7 @@ class VfsDraft:
         doc = self._load_document(physical)
         owner: Owner = doc
         for part in inner:
-            owner = self._select_with_suggestions(doc, physical, inner, owner, part)
+            owner = self._select_with_suggestions(doc, physical, owner, part)
         return owner
 
     def reference_documents(self) -> dict[VfsPath, Document]:
@@ -631,28 +613,49 @@ class VfsDraft:
 
     def parent(self, section: Section) -> Owner:
         """Locate the loaded owner whose direct children contain the given section."""
-        return next(owner for owner in self.addresses() if section in owner.children)
+        for doc in self.documents.values():
+            if section in doc.children:
+                return doc
+            for node in doc.children.walk():
+                if section in node.children:
+                    return node
+        raise StopIteration
 
-    def gap(self, parent: Owner, index: int, *, skip: bool = False) -> GapEvidence:
+    def gap(
+        self,
+        parent: Owner,
+        index: int,
+        *,
+        skip: bool = False,
+        addresses: Mapping[Owner, VfsPath] | None = None,
+    ) -> GapEvidence:
         """Capture parent and neighbor evidence around a child slot, optionally skipping the slot node."""
-        addresses = self.addresses()
+        resolved = self.addresses() if addresses is None else addresses
         children = parent.children
         right_index = index + int(skip)
         return GapEvidence(
-            parent=addresses[parent],
-            left=addresses[children[index - 1]].parts[-1] if index else None,
-            right=addresses[children[right_index]].parts[-1]
+            parent=resolved[parent],
+            left=resolved[children[index - 1]].parts[-1] if index else None,
+            right=resolved[children[right_index]].parts[-1]
             if right_index < len(children)
             else None,
         )
 
-    def placed(self, section: Section) -> PlacedSection:
+    def placed(
+        self,
+        section: Section,
+        *,
+        addresses: Mapping[Owner, VfsPath] | None = None,
+    ) -> PlacedSection:
         """Snapshot a live section's address, rendered text, and surrounding gap."""
+        resolved = self.addresses() if addresses is None else addresses
         parent = self.parent(section)
         return PlacedSection(
-            part=self.addresses()[section].parts[-1],
+            part=resolved[section].parts[-1],
             source=section.render(),
-            gap=self.gap(parent, parent.children.index(section), skip=True),
+            gap=self.gap(
+                parent, parent.children.index(section), skip=True, addresses=resolved
+            ),
         )
 
     def validate_structure(self) -> None:
@@ -915,15 +918,9 @@ class VfsDraft:
             if fragment == Fragment.HEADING:
                 addresses = self.addresses()
 
-    def metadata_owner(
-        self, path: VfsPath
-    ) -> tuple[VfsPath, Document, FrontmatterFormat]:
-        """Resolve a frontmatter path to its physical file, loaded document, and format."""
-        return self._metadata_owner(path)
-
     def write_metadata(self, path: VfsPath, text: str) -> None:
         """Replace a document's entire frontmatter span as an exact splice."""
-        physical, _, _ = self._metadata_owner(path)
+        physical, _, _ = self.metadata_owner(path)
         original = self.text(physical, Fragment.FRONTMATTER)
         self.splice(
             physical,
@@ -932,22 +929,6 @@ class VfsDraft:
             replay_mode=ReplayMode.EXACT,
         )
 
-    def document_prose_exclusions(
-        self, doc: Document
-    ) -> dict[tuple[Owner, Fragment], tuple[Span, ...]]:
-        """Return prose exclusion spans cached by the document's current Markdown source."""
-        return self._cached_prose_exclusions(doc)
-
-    def _cached_prose_exclusions(
-        self, doc: Document
-    ) -> dict[tuple[Owner, Fragment], tuple[Span, ...]]:
-        source = doc.markdown()
-        cached = self._exclusions_cache.get(doc)
-        if cached is None or cached[0] != source:
-            cached = (source, doc.prose_exclusions())
-            self._exclusions_cache[doc] = cached
-        return cached[1]
-
     def exclusions(
         self, path: VfsPath, fragment: Fragment, scope: UpdateScope | None
     ) -> tuple[Span, ...]:
@@ -955,4 +936,4 @@ class VfsDraft:
         if scope != UpdateScope.PROSE:
             return ()
         doc = self.documents[self.physical_file(path)]
-        return self._cached_prose_exclusions(doc)[self.resolve_owner(path), fragment]
+        return doc.prose_exclusions()[self.resolve_owner(path), fragment]

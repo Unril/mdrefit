@@ -1,5 +1,6 @@
 """Unified mdrefit error hierarchy, typed error codes, and EditId handle."""
 
+import re
 from enum import StrEnum
 from typing import NewType
 
@@ -18,12 +19,19 @@ __all__ = [
     "StorageErrorCode",
     "TransactionCode",
     "TransactionError",
+    "is_valid_edit_id",
 ]
 
 MAX_FILE_BYTES: int = 5 * 1024 * 1024
 MAX_FILE_SIZE_MESSAGE: str = f"file exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB"
 MAX_UNDO_PAYLOAD_BYTES: int = 20 * 1024 * 1024
 EditId = NewType("EditId", str)
+_EDIT_ID_RE = re.compile(r"^[0-9a-f]{8}$")
+
+
+def is_valid_edit_id(raw: str) -> bool:
+    """Return True when raw is a lowercase 8-hex transaction ID."""
+    return _EDIT_ID_RE.fullmatch(raw) is not None
 
 
 class MdrefitError(Exception):

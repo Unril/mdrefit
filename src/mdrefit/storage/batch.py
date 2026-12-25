@@ -435,9 +435,10 @@ class FileBatch:
         for change in self.files:
             if change.path.parts in moved_dests:
                 continue
-            if change.before is None:
+            action = _file_action(change)
+            if action is CommittedFileAction.CREATED:
                 added += 1
-            elif change.after is None:
+            elif action is CommittedFileAction.DELETED:
                 deleted += 1
             else:
                 modified += 1

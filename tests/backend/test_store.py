@@ -11,9 +11,11 @@ import pytest
 
 from mdrefit.backend import (
     ApplyStatus,
+    DiffMode,
     EditId,
     FileChangeStats,
     PreviewMode,
+    PreviewOptions,
     TransactionStatus,
 )
 from mdrefit.domain.intents import Remove, Update, UpdateScope
@@ -26,6 +28,7 @@ from mdrefit.errors import (
     CommitError,
     InputError,
     InputErrorCode,
+    Reason,
     StorageError,
     StorageErrorCode,
     TransactionCode,
@@ -230,13 +233,13 @@ def test_publication_guard_clears_busy_pre_publish_and_retains_post_publish(
     def fail_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
         raise CommitError("rolled back cleanly")
 
-    monkeypatch.setattr(FileSystem, "publish", fail_publish)
-    with pytest.raises(CommitError):
-        _make_backend(ws, raw_store).apply(first.edit_id)
+    with monkeypatch.context() as mp:
+        mp.setattr(FileSystem, "publish", fail_publish)
+        with pytest.raises(CommitError):
+            _make_backend(ws, raw_store).apply(first.edit_id)
     assert raw_store.list_records()[0].busy is False
 
     # Post-mark_published failure leaves busy=1 persisted.
-    monkeypatch.undo()
     second = _make_backend(ws, raw_store).prepare(_body_update())
 
     def fail_complete(_phase: str) -> None:
@@ -538,3 +541,76 @@ def test_store_lost_row_on_finish_commit_and_undo(tmp_path: Path) -> None:
         with pytest.raises(StorageError) as commit_err:
             guard.complete_commit(committed_payload)
     assert commit_err.value.code is StorageErrorCode.STORE_ERROR
+
+
+def test_store_diff_stats_and_list_records_ttl_and_rowid_order(
+    tmp_path: Path,
+) -> None:
+    """list_records persists canonical +A -R diff_stats, filters expired non-busy rows, and breaks ties by rowid DESC."""
+    ws = tmp_path / "ws"
+    lines = "\n".join(f"line-{i:02d}" for i in range(60))
+    _write_text(ws / "doc.md", f"# Guide\n\n{lines}\n")
+    now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
+    store = _make_store(
+        ws, ids=["00000002", "ffffffff", "00000001"], clock=lambda: now[0]
+    )
+    backend = _make_backend(ws, store)
+
+    # First edit at same timestamp (truncated preview must NOT leak "\nPreview truncated." into diff_stats).
+    first = backend.prepare(
+        _body_update("line-00", "changed-00"),
+        preview=PreviewOptions(diff=DiffMode.FULL, max_lines=1),
+    )
+    assert "Preview truncated." in first.diff_stats
+    # Non-monotonic IDs at identical timestamp must sort by rowid DESC, not edit_id lexicographically.
+    second = backend.prepare(_body_update("line-01", "changed-01"))
+    third = backend.prepare(_body_update("line-02", "changed-02"))
+    listed = store.list_records(workspace_root=store.workspace_root)
+    assert [s.edit_id for s in listed] == [
+        third.edit_id,
+        second.edit_id,
+        first.edit_id,
+    ]
+    assert [str(s.edit_id) for s in listed] == ["00000001", "ffffffff", "00000002"]
+    assert all(s.diff_stats == "+1 -1" for s in listed)
+    assert "\n" not in listed[2].diff_stats
+
+    # Advance past TTL and mark the older first row busy=1: list_records omits expired non-busy without deleting.
+    now[0] += timedelta(days=2)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute(
+            "UPDATE transactions SET busy = 1 WHERE edit_id = ?",
+            (str(first.edit_id),),
+        )
+        conn.commit()
+    after_ttl = store.list_records(workspace_root=store.workspace_root)
+    assert [s.edit_id for s in after_ttl] == [first.edit_id]
+    assert after_ttl[0].busy is True
+    # Pure read: expired non-busy row remains in SQLite until swept.
+    assert _row_count(store.db_path, second.edit_id) == 1
+
+
+def test_backend_undo_translates_toctou_file_changed_to_undo_file_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R03: pre-write FILE_CHANGED during undo publication translates to UNDO_FILE_CHANGED."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(ws)
+    backend = _make_backend(ws, store)
+    prepared = backend.prepare(_body_update())
+    backend.apply(prepared.edit_id)
+
+    def fail_undo_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
+        raise TransactionError(
+            TransactionCode.FILE_CHANGED,
+            "external change right before undo write",
+            reason=Reason.MODIFIED,
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(FileSystem, "publish", fail_undo_publish)
+        with pytest.raises(TransactionError) as err:
+            backend.undo(prepared.edit_id)
+    assert err.value.code is TransactionCode.UNDO_FILE_CHANGED
+    assert store.list_records()[0].status is TransactionStatus.COMMITTED

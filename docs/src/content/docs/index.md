@@ -27,13 +27,26 @@ hero:
 
 ## Quick example
 
-Move a folder and preview all relocated files plus automatic inbound link updates before touching disk:
+Find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested directories, ignoring code blocks and `.gitignore`d files, and pinning each hit to its CommonMark `VfsPath` and line span -- hard to assemble with `rg` + `jq` alone):
+
+```sh
+mdrefit query docs -s 'select(.kind == "section" and .level == 2 and ((.links // []) | any(.resolved == "notes/decisions.md"))) | {section: .path, lines: "\(.line)-\(.end_line)", links: ([.links[] | select(.status == "ok") | .resolved] | unique)}'
+```
+
+```json
+{"section":"docs/archive/old-guide.md/# Old guide/## Historical approach","lines":"5-10","links":["notes/decisions.md"]}
+{"section":"docs/concepts/index.md/# Concepts/## Example questions","lines":"32-38","links":["notes/decisions.md"]}
+{"section":"docs/concepts/notes.md/# Notes/## Ownership","lines":"33-37","links":["notes/decisions.md"]}
+{"section":"docs/index.md/# Index/## Other material","lines":"13-21","links":["docs/archive/old-guide.md","notes/decisions.md","notes/glossary.md","notes/inventory.txt"]}
+```
+
+Now move a folder and preview all relocated files plus automatic inbound link updates before touching disk:
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-Preview output (sample workspace; `derived` marks files updated automatically to repair links for the move):
+Preview output (using a copy of `tests/fixtures/workspace/`; `derived` marks files updated automatically to repair links for the move):
 
 ```text
 docs/concepts/index.md (+1 -1, derived)
@@ -50,14 +63,18 @@ Stats: +16 -16 lines
 Edit ID: 2e50d8e9
 ```
 
-Apply and undo use the returned `edit_id`:
+Inspect recent edits with `mdrefit status`, then apply and undo using the CLI shorthand `-1` (or the explicit 8-hex `edit_id` `2e50d8e9`):
 
 ```sh
-mdrefit apply 2e50d8e9
+mdrefit status
+# ref  edit_id   status   updated_at            changes
+# -1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
+
+mdrefit apply -1
 # Applied: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
 
-mdrefit undo 2e50d8e9
+mdrefit undo -1
 # Undone: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
 ```

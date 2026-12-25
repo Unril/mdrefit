@@ -10,7 +10,6 @@ from mdrefit.domain.documents import (
     Fragment,
     Heading,
     MarkdownText,
-    equivalent,
     replace_document,
 )
 from mdrefit.domain.edits import CharOffset
@@ -238,13 +237,6 @@ def test_document_open_fence_tracks_closure_prefix_end_and_frontmatter() -> None
     assert with_frontmatter.open_fence() == OpenFence(
         markup="```", nested=False, line=LineNumber(2)
     )
-
-
-def test_equivalent_treats_only_lf_as_line_break() -> None:
-    """equivalent does not strip spaces before Unicode/control line breaks."""
-    assert equivalent("hello \nworld\n", "hello\nworld\n") is True
-    assert equivalent("hello \u2028world\n", "hello\u2028world\n") is False
-    assert equivalent("hello \fworld\n", "hello\fworld\n") is False
 
 
 def test_vfs_draft_outputs_excludes_cleaned_directories_from_removed_files() -> None:

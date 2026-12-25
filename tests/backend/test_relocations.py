@@ -1,6 +1,5 @@
 """Single and grouped physical file/directory relocation tests."""
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
 from pathlib import Path
 
 import pytest
@@ -60,16 +59,7 @@ def test_s09_grouped_physical_relocations_repair_mutual_and_shared_links() -> No
     )
     committed.verify_applied(live)
     restored = publish(live, committed.prepare_undo(live).inverse)
-    assert restored.files[readme] == base.files[readme]
-    assert restored.files[logo] == base.files[logo]
-    assert (
-        restored.files[setup]
-        == b"# Setup\n\nSee [Usage](usage.md) and ![Logo](../docs/assets/logo.png).\n"
-    )
-    assert (
-        restored.files[usage]
-        == b"# Usage\n\nSee [Setup](setup.md) and ![Logo](../docs/assets/logo.png).\n"
-    )
+    assert restored.files == base.files
 
 
 def test_s09_grouped_physical_relocations_without_link_repair_are_metadata_only() -> (
@@ -441,3 +431,55 @@ def test_physical_case_only_move_preserves_spelling() -> None:
         path.as_posix()
         for path in publish(live, committed.prepare_undo(live).inverse).files
     ] == ["Readme.md"]
+
+
+def test_same_depth_sibling_directory_move_rebases_redundant_parent_prefixes() -> None:
+    """Moving to a same-depth sibling dir rebases redundant ../../docs/ links and preserves unchanged relatives."""
+    base = Snapshot(
+        {
+            Path("guides/tutorials/index.md"): (
+                b"# Tutorials\n\n"
+                b"[Guide](../../docs/guide.md) "
+                b"[Organize](./organize.md) "
+                b"[Review](../../notes/review.txt)\n"
+            ),
+            Path("guides/tutorials/organize.md"): b"# Organize\n",
+            Path("docs/guide.md"): b"# Guide\n",
+            Path("notes/review.txt"): b"review",
+        }
+    )
+    tx, _ = plan(
+        base,
+        (move_file(Path("guides/tutorials"), Path("docs/tutorials")),),
+        repair_links=True,
+    )
+    committed, live = commit(base, tx)
+    assert live.files[Path("docs/tutorials/index.md")] == (
+        b"# Tutorials\n\n"
+        b"[Guide](../guide.md) "
+        b"[Organize](./organize.md) "
+        b"[Review](../../notes/review.txt)\n"
+    )
+    restored = publish(live, committed.prepare_undo(live).inverse)
+    assert restored.files == base.files
+
+
+def test_posix_case_colliding_external_creation_refuses_relocation() -> None:
+    """R09: revalidate rejects when a distinct entry exists at the target casing."""
+    from mdrefit.domain.paths import VfsEntry, VfsEntryKind
+
+    class _CollidingFs(FileSystem):
+        def occupied_entry(self, path: VfsPath) -> VfsEntry | None:
+            if path == VfsPath.parse("README.md"):
+                return VfsEntry(VfsPath.parse("README.md"), VfsEntryKind.DOCUMENT)
+            return super().occupied_entry(path)
+
+        def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
+            del first, second
+            return False
+
+    base = Snapshot({Path("readme.md"): b"# A\n"})
+    tx, _ = plan(base, (move_file(Path("readme.md"), Path("README.md")),))
+    with pytest.raises(ConflictError) as err:
+        tx.revalidate(_CollidingFs(base))
+    assert err.value.reason is Reason.OCCUPIED

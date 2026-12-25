@@ -57,7 +57,6 @@ class ParsedHeading:
     body_start: LineIndex
     body_end: LineIndex
     end: LineIndex
-    ends_in_fence: bool
 
     @property
     def atx(self) -> str:
@@ -174,7 +173,6 @@ def _sections_from_tokens(
     """Reuse a block parse without retaining its mutable tokens in the index."""
     if list_items is None:
         list_items, _ = _walk_list_items(tokens)
-    fence_ends = {t.require_map()[1] for t in tokens if t.type == "fence"}
     result: list[ParsedHeading] = []
     # Walking backwards makes the next heading at each level known. The nearest
     # heading ends the body, while only a peer or ancestor ends the section.
@@ -203,7 +201,6 @@ def _sections_from_tokens(
                     body_start=body_start,
                     body_end=min(next_start),
                     end=end,
-                    ends_in_fence=end in fence_ends,
                 )
             )
             next_start[level - 1] = start

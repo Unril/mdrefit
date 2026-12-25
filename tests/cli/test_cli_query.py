@@ -333,3 +333,100 @@ def test_colored_query_and_check_links_emit_ansi(
     assert "\x1b[" in links_cli.out.getvalue()
     assert "broken_fragment in docs/b.md" in links_cli.out.getvalue()
     assert "broken_file" in links_cli.out.getvalue()
+
+
+def test_query_flags_no_ignore_exclude_and_jq_vars(make_cli: MakeCli) -> None:
+    """--no-ignore/-I, --exclude/-E, and valid --arg/--argjson filter results end-to-end."""
+    docs: dict[str, str | bytes] = {
+        "docs/a.md": "# A\n\nAlpha.\n",
+        "docs/skip.md": "# Skip\n\nSkipped.\n",
+        "docs/ignored.md": "# Ignored\n\nHidden.\n",
+    }
+    ignored = frozenset({"docs/ignored.md"})
+
+    default_cli = make_cli(docs=docs, ignored=ignored)
+    assert (
+        default_cli.run(
+            [
+                "query",
+                "docs",
+                "--heading-depth",
+                "0",
+                "-E",
+                "**/skip.md",
+                "-s",
+                'select(.kind == "document") | .path',
+                "-F",
+                "raw",
+            ]
+        )
+        == ExitCode.SUCCESS
+    )
+    assert default_cli.out.getvalue().splitlines() == ["docs/a.md"]
+
+    include_cli = make_cli(docs=docs, ignored=ignored)
+    assert (
+        include_cli.run(
+            [
+                "query",
+                "docs",
+                "--heading-depth",
+                "0",
+                "-I",
+                "--arg",
+                "want",
+                "ignored.md",
+                "--argjson",
+                "depth",
+                "1",
+                "-s",
+                "select(.name == $want and .fs_depth == $depth) | .path",
+                "-F",
+                "raw",
+            ]
+        )
+        == ExitCode.SUCCESS
+    )
+    assert include_cli.out.getvalue().splitlines() == ["docs/ignored.md"]
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        ". as {$body} | $body",
+        ". as {links: $l} | $l | length",
+        'keys | any(. == "body")',
+    ],
+    ids=["as-shorthand-body", "as-named-links", "keys-introspection"],
+)
+def test_query_auto_loads_lazy_fields_for_as_destructuring_and_keys(
+    make_cli: MakeCli, expr: str
+) -> None:
+    """R05: purejq object destructuring and introspection builtins auto-enable lazy fields."""
+    docs: dict[str, str | bytes] = {
+        "docs/a.md": "Preamble text.\n\n# A\n\nSee [B](b.md).\n",
+        "docs/b.md": "# B\n",
+    }
+    cli = make_cli(docs=docs)
+    assert (
+        cli.run(
+            [
+                "query",
+                "docs/a.md",
+                "--heading-depth",
+                "0",
+                "-s",
+                expr,
+                "-F",
+                "json",
+            ]
+        )
+        == ExitCode.SUCCESS
+    ), cli.err.getvalue()
+    result = json.loads(cli.out.getvalue())
+    if expr.startswith(". as {$body}"):
+        assert result == ["Preamble text.\n\n"]
+    elif expr.startswith(". as {links:"):
+        assert result == [1]
+    else:
+        assert result == [True]

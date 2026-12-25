@@ -1,6 +1,6 @@
 """repair_links=False opt-out, ignored-operand warnings, and physical move link policies."""
 
-# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
+# Isolated reference repair policies and opt-out behaviors.
 from pathlib import Path
 
 import pytest
@@ -81,7 +81,7 @@ def test_c04_heading_rename_repair_links_false_warns_and_allows_late_backlinks()
     )
     validated = tx.revalidate(with_late)
     assert [f.path for f in validated.candidate.batch.files] == [guide]
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed = validated.commit(snapshot_evidence(with_late, validated.candidate))
     live = publish(with_late, validated.candidate)
     assert live.files[guide] == b"## Setup\n\nBody.\n"
     assert live.files[index] == base.files[index]

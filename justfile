@@ -111,7 +111,7 @@ deps *options:
 
 # Enforce layered architecture and quality checks with pyscn.
 arch *options:
-    @uv run --locked --group dev pyscn check src {{ args }}
+    @uv run --locked pyscn check src {{ args }}
 
 # Audit production code and save a JSON report, e.g. just pyscn --select clones,deps
 pyscn *options:

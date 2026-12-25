@@ -256,7 +256,7 @@ class DocumentMerger:
         drop_donor_frontmatter: bool = False,
     ) -> None:
         """Merge direct eligible Markdown files from source in filename order into target."""
-        source.as_posix()
+        source.physical_parts()
         target_file = self._draft.physical_file(target)
         _check_directory_not_self_contained(self._draft, source, target_file)
         donor_paths = _eligible_directory_donors(self._draft, source)

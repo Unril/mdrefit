@@ -94,23 +94,26 @@ In a scratch directory containing a `guide.md` with a `# Setup` heading:
    mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
    ```
 
-2. Inspect the full unified diff for that pending transaction without creating a new edit:
+2. Inspect the full unified diff for that pending transaction without creating a new edit (use `-1` for the most recent edit, or pass the explicit 8-hex ID `2e50d8e9`):
 
    ```sh
-   mdrefit prepare 2e50d8e9 --diff full
+   mdrefit status
+   mdrefit prepare -1 --diff full
    ```
 
 3. Apply the reviewed edit to disk:
 
    ```sh
-   mdrefit apply 2e50d8e9
+   mdrefit apply -1
    ```
 
-4. Reverse the committed edit (or discard a pending `edit_id` that has not been applied yet):
+4. Reverse the committed edit (or discard a pending edit that has not been applied yet):
 
    ```sh
-   mdrefit undo 2e50d8e9
+   mdrefit undo -1
    ```
+
+Stack indices (`-1`, `-2`, ...) are CLI-only shorthand matching `mdrefit status` (defaults to 5 rows in a terminal, `-n 0` for all). Full 8-hex `edit_id`s work identically everywhere and remain required in scripts, concurrent MCP sessions, and MCP tool calls.
 
 Transaction state lives under `~/.mdrefit/state.db` (overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect active records or `mdrefit gc` to sweep expired entries and compact the database.
 

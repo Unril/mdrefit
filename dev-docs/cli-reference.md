@@ -38,14 +38,14 @@ Inspect and refactor Markdown documents.
 
 **Edit**:
 
-- [`prepare`](#mdrefit-prepare): Prepare an edit preview or re-preview an existing 8-hex edit ID.
+- [`prepare`](#mdrefit-prepare): Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -1).
 
 **Transactions**:
 
-- [`apply`](#mdrefit-apply): Apply a pending 8-hex edit ID, or verify if already committed.
+- [`apply`](#mdrefit-apply): Apply a pending edit ID or stack index (e.g. -1), or verify if already committed.
 - [`gc`](#mdrefit-gc): Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db) and compact with VACUUM.
-- [`status`](#mdrefit-status): List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
-- [`undo`](#mdrefit-undo): Undo a committed 8-hex edit ID, discard pending, or no-op if absent.
+- [`status`](#mdrefit-status): List recent live and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
+- [`undo`](#mdrefit-undo): Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if absent ID.
 
 **Server**:
 
@@ -57,7 +57,7 @@ Inspect and refactor Markdown documents.
 mdrefit prepare COMMAND [OPTIONS] [ARGS]
 ```
 
-Prepare an edit preview or re-preview an existing 8-hex edit ID.
+Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -1).
 
 **Commands**:
 
@@ -73,7 +73,7 @@ Prepare an edit preview or re-preview an existing 8-hex edit ID.
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: Existing 8-hex edit ID to re-preview.
+- `EDIT-ID, --edit-id`: Existing 8-hex edit ID or recent stack index (e.g. -1) to re-preview.
 - `--from-json STR`: Read one edit operation JSON object from file or '-'.
 - `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
@@ -278,14 +278,14 @@ Audit Markdown files for broken local links and heading fragments.
 mdrefit apply [OPTIONS] EDIT-ID
 ```
 
-Apply a pending 8-hex edit ID, or verify if already committed.
+Apply a pending edit ID or stack index (e.g. -1), or verify if already committed.
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: 8-hex transaction ID returned by prepare. **[required]**
+- `EDIT-ID, --edit-id`: 8-hex edit ID returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit undo
@@ -294,14 +294,14 @@ Apply a pending 8-hex edit ID, or verify if already committed.
 mdrefit undo [OPTIONS] EDIT-ID
 ```
 
-Undo a committed 8-hex edit ID, discard pending, or no-op if absent.
+Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if absent ID.
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: 8-hex transaction ID returned by prepare. **[required]**
+- `EDIT-ID, --edit-id`: 8-hex edit ID returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit status
@@ -310,13 +310,14 @@ Undo a committed 8-hex edit ID, discard pending, or no-op if absent.
 mdrefit status [OPTIONS]
 ```
 
-List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
+List recent live and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
+- `--limit, -n INT`: Maximum entries to show (default: 5 in table, all in JSON; 0 for all).
 - `--all`: List records across all workspaces. _[default: False]_
 - `--output-format, -F CHOICE`: Output format (table or json). _[choices: table, json]_
 

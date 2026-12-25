@@ -41,7 +41,6 @@ from .restore import (
     create_stem_wrapper,
     normalize_subtree,
     section_placement,
-    separate_section,
 )
 from .transfer_finalizer import TransferFinalizer
 from .vfs import VfsDraft
@@ -60,17 +59,8 @@ def _insert_section_at(
 ) -> None:
     """Separate, insert node, and register placement."""
     before = draft.gap(parent, index)
-    setext = "\n" in node.heading.source.rstrip("\n")
-    separated = separate_section(draft, parent, index, node, blank_before=setext)
-    finalizer.register_separators(separated)
-    parent.children.insert(
-        node,
-        before=parent.children[index] if index < len(parent.children) else None,
-    )
-    change_slot = draft.record_change(
-        SubtreeChange(before=before, after=draft.placed(node))
-    )
-    finalizer.register_placed(change_slot, node)
+    setext = "\n" in node.heading.source.removesuffix("\n")
+    finalizer.place_transfer(parent, index, node, before, blank_before=setext)
 
 
 def _destination(
@@ -121,7 +111,7 @@ def _move_physical(
     if before is not None:
         raise ConflictError(Reason.CONSTRAINT, "Physical move cannot select a sibling")
     target = destination.path
-    target.as_posix()
+    target.physical_parts()
     if destination.kind == VfsEntryKind.DIRECTORY and source != target:
         target = target.child(source.name)
     draft.relocate(source, target)
@@ -150,12 +140,13 @@ def _remove_section_node(
     draft: VfsDraft, finalizer: TransferFinalizer, node: Section
 ) -> None:
     """Detach a validated non-list section node and record its restorable gap and run slot."""
-    before = draft.placed(node)
+    addresses = draft.addresses()
+    before = draft.placed(node, addresses=addresses)
     draft.documents[draft.physical_file(before.path)].check_subtree(node)
     parent = draft.parent(node)
     index = parent.children.index(node)
     parent.children.remove(node)
-    gap = draft.gap(parent, index)
+    gap = draft.gap(parent, index, addresses=addresses)
     slot = draft.record_change(
         SubtreeChange(
             before=before,
@@ -258,7 +249,7 @@ class _PhysicalRemovals:
 
     def remove_file(self, source: VfsPath) -> None:
         """Remove a document or opaque file and retain exact bytes for undo."""
-        source.as_posix()
+        source.physical_parts()
         raw = self._draft.read_physical_bytes(source)
         self._charge_removed_bytes(len(raw))
         self._draft.remove_physical_file(source)
@@ -298,7 +289,7 @@ class _PhysicalRemovals:
 
     def remove_directory(self, source: VfsPath) -> None:
         """Remove a physical directory subtree after symlink-first and .gitignore checks."""
-        source.as_posix()
+        source.physical_parts()
         if not source.parts:
             raise ConflictError(Reason.CONSTRAINT, "Cannot remove workspace root")
         entries = self._draft.physical_entries(source, include_ignored=True)
@@ -361,12 +352,12 @@ class TransferTracker:
         return _parse_insert_document(content)
 
     def _insert_full_document(
-        self, content: str, target: VacantDestination, before: VfsPathPart | None
+        self, parsed: Document, target: VacantDestination, before: VfsPathPart | None
     ) -> None:
         """Create a full Markdown document (frontmatter, preamble, 0..N roots) at a vacant path."""
         if before is not None:
             raise ConflictError(Reason.MISSING, "A vacant document has no siblings")
-        doc = self._draft.create_document(target.path, content)
+        doc = self._draft.create_document(target.path, parsed)
         rendered = doc.render()
         self._draft.record_change(
             PhysicalChange(
@@ -376,26 +367,6 @@ class TransferTracker:
                 files=(RemovedFile(path=target.path, raw=rendered.encode("utf-8")),),
             )
         )
-
-    def _maybe_insert_full_document(
-        self, operation: Insert, target: ResolvedDestination, before: VfsPathPart | None
-    ) -> Section | bool:
-        """Handle full-document Insert into a vacant `.md` file; return parsed single Section or bool."""
-        if not (
-            isinstance(operation.content, str)
-            and isinstance(target, VacantDestination)
-            and target.kind == VfsEntryKind.DOCUMENT
-        ):
-            return False
-        parsed = Document.parse(operation.content)
-        if (
-            parsed.frontmatter is None
-            and not parsed.body.source
-            and len(parsed.children) == 1
-        ):
-            return parsed.children[0]
-        self._insert_full_document(operation.content, target, before)
-        return True
 
     def _prepare_insert_node(
         self,
@@ -424,17 +395,7 @@ class TransferTracker:
         normalize_subtree(self._draft, node, 2)
         wrapper = self._extraction_wrappers[target_file]
         index = len(wrapper.children)
-        before = self._draft.gap(wrapper, index)
-        setext = "\n" in node.heading.source.removesuffix("\n")
-        separated = separate_section(
-            self._draft, wrapper, index, node, blank_before=setext
-        )
-        self._finalizer.register_separators(separated)
-        wrapper.children.insert(node)
-        change_slot = self._draft.record_change(
-            SubtreeChange(before=before, after=self._draft.placed(node))
-        )
-        self._finalizer.register_placed(change_slot, node)
+        _insert_section_at(self._draft, self._finalizer, wrapper, index, node)
 
     def insert(self, operation: Insert) -> None:
         """Stage a metadata, full-document, or subtree insertion, recording duplicates."""
@@ -450,10 +411,22 @@ class TransferTracker:
         if target.kind == VfsEntryKind.FRONTMATTER:
             _insert_metadata(self._draft, operation, target)
             return
-        full_doc = self._maybe_insert_full_document(operation, target, slot.before)
-        if full_doc is True:
-            return
-        preparsed = full_doc if isinstance(full_doc, Section) else None
+        preparsed: Section | None = None
+        if (
+            isinstance(operation.content, str)
+            and isinstance(target, VacantDestination)
+            and target.kind == VfsEntryKind.DOCUMENT
+        ):
+            parsed = Document.parse(operation.content)
+            if (
+                parsed.frontmatter is None
+                and not parsed.body.source
+                and len(parsed.children) == 1
+            ):
+                preparsed = parsed.children[0]
+            else:
+                self._insert_full_document(parsed, target, slot.before)
+                return
         node = self._prepare_insert_node(operation.content, target, preparsed=preparsed)
         parent, index = _destination(
             self._draft, target, slot.before, node.heading.level
@@ -529,7 +502,7 @@ class TransferTracker:
         if not self._extraction_wrappers:
             return None
         try:
-            destination.as_posix()
+            destination.physical_parts()
         except ConflictError:
             return None
         return destination if destination in self._extraction_wrappers else None

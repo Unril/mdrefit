@@ -39,7 +39,7 @@ Companion docs:
 | Domain & frontmatter | `Fragment`, `VfsPathPart`, `VirtualTail`, `VfsPath`, `FrontmatterFormat`, `Frontmatter`, `Heading`, `MarkdownText`, `Sections`, `Section`, `Document` | [Virtual addresses, document model, and frontmatter](#virtual-addresses-document-model-and-frontmatter) |
 | Coordinates & evidence | `CharOffset`, `LineIndex`, `LineNumber`, `Span`, `Edit`, `TextSlice`, `GapEvidence`, `PlacedSection` | [Source coordinates and logical evidence](#source-coordinates-and-logical-evidence) |
 | Virtual workspace & draft | `VfsEntryKind`, `VfsEntry`, `VirtualWorkspace`, `EditWorkspace`, `VfsView`, `VfsDraft`, `StagedDraft` | [Virtual workspace port and draft](#virtual-workspace-port-and-draft) |
-| References & links | `LinkKind`, `Link`, `Occurrence`, `ReferenceEdit`, `LinkRepairs`, `RepairPlan`, `ReferenceIndex`, `compute_anchor_changes`, `verify_anchor_slugs` | [Reference resolution](#reference-resolution) |
+| References & links | `LinkKind`, `Link`, `Occurrence`, `ReferenceEdit`, `LinkRepairs`, `RepairPlan`, `ReferenceIndex`, `verify_anchor_slugs` | [Reference resolution](#reference-resolution) |
 | Operations & V4A | `VfsDestination`, `Move`, `Insert`, `Remove`, `UpdateScope`, `HunkConstraints`, `UpdateContext`, `Update`, `MoveKind`, `ResolvedMove`, `parse_v4a` | [Operations](#operations), [Move endpoints](#move-endpoints), [Update scope](#update-scope), [Update examples and V4A translation](#update-examples-and-v4a-translation) |
 | Changesets & tx states | `TextChange`, `WrapperChange`, `ConsumedDocument`, `SubtreeChange`, `Relocation`, `PhysicalChange`, `ChangeSet`, `CommitCandidate`, `ReviewFingerprint`, `PendingTransaction`, `ValidatedCommit`, `CommittedTransaction`, `ValidatedUndo`, `plan` | [Logical changesets and immutable transactions](#logical-changesets-and-immutable-transactions) |
 | Physical storage & IR | `MAX_FILE_BYTES`, `MAX_UNDO_PAYLOAD_BYTES`, `BatchSpec`, `FileWriteSpec`, `FileRemoveSpec`, `WriteOrderSpec`, `FileTextFormat`, `FileGuard`, `FileRevision`, `FsMove`, `FileBatch`, `PhysicalEvidence`, `StorageSession`, `WorkspaceLock`, `FileSystem` | [Physical storage and guarded publication](#physical-storage-and-guarded-publication) |
@@ -160,7 +160,7 @@ classDiagram
     accDescr: Backend coordinating WorkspaceLock, TransactionStore publication guard, immutable transaction type-states, Preview, and StorageSession compiling FileBatch into opaque PhysicalEvidence.
     class TransactionStore {
         <<interface>>
-        +register(tx)
+        +register(tx, diff_stats)
         +require(edit_id)
         +get_if_present(edit_id)
         +discard(edit_id)
@@ -902,9 +902,6 @@ class ReferenceIndex:
     ) -> tuple[Occurrence, ...]: ...  # Return bindings invalidated after mutation
 
 
-def compute_anchor_changes(
-    before_anchors: Mapping[VfsPath, str], documents: ReferenceDocuments
-) -> tuple[AnchorChange, ...]: ...
 def verify_anchor_slugs(
     documents: ReferenceDocuments, expected: Mapping[VfsPath, str]
 ) -> None: ...
@@ -918,7 +915,7 @@ Key reference rules:
 | - | - |
 | `query_vfs` with link template or `.links` in `select` | Resolves VFS links; opens target documents for slugs only on non-empty `#fragment` targets of `DOCUMENT` entries |
 | Structural `Move`, `Remove`, `Update(HEADING)` | Resolves and binds `ReferenceIndex` (see `check_safety()` / `propose_repairs()` below) |
-| `Insert` (including `copy`) | Checks `compute_anchor_changes` in memory over operand documents first; skips workspace-wide backlink scans when `anchor_changes` is empty, and binds `ReferenceIndex` when anchors shift |
+| `Insert` (including `copy`) | Compares pre/post document heading slugs in memory over operand documents first; skips workspace-wide backlink scans when no anchors shift, and binds `ReferenceIndex` when anchors shift |
 | Cross-file `copy` with `repair_links=True`, no anchor shift | Binds and rebases only links inside the copied subtree without scanning unrelated workspace backlinks |
 | `Update(FILE_LINK)` | Uses lexical matching via `explicit()` (`update(scope="file_link")` has no `repair_links` flag and always rewrites matched destinations) |
 | Pure `BODY`/`PROSE`/`@frontmatter.*`, `Update(ALL)`, document/section-body `patch`, non-shifting literal `Insert`, `repair_links=False` pure relocation | Skips `ReferenceIndex` binding and VFS `resolve()` checks entirely; emits no unrelated pre-existing broken-link warnings |
@@ -1808,7 +1805,7 @@ Ordered publication, Windows mechanics, and compensation:
 
 ```py
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 5
+SCHEMA_VERSION: int = 6
 
 
 class PublicationGuard(Protocol):
@@ -1845,12 +1842,13 @@ class TransactionSummary:
     created_at: datetime
     updated_at: datetime
     uncertain_paths: tuple[str, ...] = ()
+    diff_stats: str = ""  # Canonical un-truncated "+<added> -<removed>" (distinct from EditResult.diff_stats)
 
 
 class TransactionStore(Protocol):
     """Lock-free persistence port for pending and committed transactions with TTL and busy guards."""
 
-    def register(self, tx: PendingTransaction) -> EditId: ...
+    def register(self, tx: PendingTransaction, *, diff_stats: str = "") -> EditId: ...
     def require(self, edit_id: EditId) -> TransactionRecord: ...
     def get_if_present(
         self, edit_id: EditId
@@ -1865,7 +1863,9 @@ class TransactionStore(Protocol):
     ) -> AbstractContextManager[PublicationGuard]: ...
     def list_records(
         self, *, workspace_root: str | None = None
-    ) -> tuple[TransactionSummary, ...]: ...
+    ) -> tuple[
+        TransactionSummary, ...
+    ]: ...  # Ordered by updated_at DESC, rowid DESC; pure read excluding expired non-busy rows (busy=1 retained)
     def sweep_expired(
         self,
         *,
@@ -1967,7 +1967,9 @@ class EditBackend(Protocol):
     def open_workspace(self) -> VirtualWorkspace: ...
     def list_records(
         self, *, all_workspaces: bool = False
-    ) -> tuple[TransactionSummary, ...]: ...
+    ) -> tuple[
+        TransactionSummary, ...
+    ]: ...  # Ordered by updated_at DESC, rowid DESC; excludes expired non-busy rows (busy=1 retained)
     def sweep_expired(
         self,
         *,
@@ -2068,6 +2070,7 @@ SQLite schema and concurrency (`WAL`):
   - `busy INTEGER NOT NULL`: publication guard flag (`0` or `1`).
   - `created_at TEXT NOT NULL` and `updated_at TEXT NOT NULL`: UTC ISO-8601 timestamps.
   - `uncertain_paths TEXT NOT NULL`: JSON list of paths requiring manual recovery.
+  - `diff_stats TEXT NOT NULL DEFAULT ''`: canonical un-truncated `+<added> -<removed>` line delta displayed by `mdrefit status` without decoding `JSONB` (distinct from `EditResult.diff_stats`, which appends `" lines"` and optional `"\nPreview truncated."`).
   - `payload BLOB NOT NULL`: SQLite `JSONB`.
 - `payload_blobs` child table: `edit_id TEXT NOT NULL`, `ordinal INTEGER NOT NULL`, `data BLOB NOT NULL`, `PRIMARY KEY (edit_id, ordinal)`, `FOREIGN KEY (edit_id) REFERENCES transactions(edit_id) ON DELETE CASCADE`.
   - Stores only binary `RemovedFile.raw` payloads natively and cascades deletes automatically whenever a row is deleted.
@@ -2107,7 +2110,7 @@ Store lifecycle edge-case matrix (precedence order for matching rows: `malformed
 | `require(edit_id)` | Raises `INVALID_OPERATION` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Returns `PendingTransaction` | Returns `CommittedTransaction` | Raises `MANUAL_RECOVERY` |
 | `get_if_present(edit_id)` | Raises `INVALID_OPERATION` | Returns `None` | Raises `EDIT_EXPIRED` | Returns `None` | Returns `PendingTransaction` | Returns `CommittedTransaction` | Raises `MANUAL_RECOVERY` |
 | `discard(edit_id)` | Raises `INVALID_OPERATION` | No-op (returns `None`) | Raises `EDIT_EXPIRED` | Deletes (no-op) | Deletes row & blobs | Deletes row & blobs | Raises `MANUAL_RECOVERY` |
-| `list_records()` | N/A | N/A | Filtered unless `all_workspaces=True` | Included until swept | Included (`status="pending"`) | Included (`status="committed"`) | Included (`busy=True`, `uncertain_paths`) |
+| `list_records()` | N/A | N/A | Filtered unless `all_workspaces=True` | Excluded (pure read; `busy=1` retained) | Included (`status="pending"`) | Included (`status="committed"`) | Included (`busy=True`, `uncertain_paths`) |
 | `Backend.apply(edit_id)` | Raises `INVALID_OPERATION` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Revalidates, publishes & returns `APPLIED` | Verifies & returns `ApplyStatus.VERIFIED` | Raises `MANUAL_RECOVERY` |
 | `Backend.undo(edit_id)` | Raises `INVALID_OPERATION` | Returns `ApplyStatus.NOOP` | Raises `EDIT_EXPIRED` | Returns `NOOP` | Deletes row & returns `DISCARDED` | Reverses, deletes row & returns `UNDONE` | Raises `MANUAL_RECOVERY` |
 | `preview_transaction(edit_id)` | Raises `INVALID_OPERATION` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Raises `EDIT_EXPIRED` | Returns `PREVIEW` | Returns `UNDO_PREVIEW` | Raises `MANUAL_RECOVERY` |

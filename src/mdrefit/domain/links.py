@@ -445,11 +445,19 @@ def target_path(target: str, parent: str) -> str | None:
         target = unquote(target, errors="strict")
     except UnicodeDecodeError:
         return None
-    if target.startswith(("/", "\\")) or ":" in target.split("/", 1)[0]:
+    if (
+        any(ch in target for ch in ("\x00", "\r", "\n"))
+        or target.startswith(("/", "\\"))
+        or ":" in target.split("/", 1)[0]
+    ):
         return None
     joined = f"{parent}/{target}" if parent else target
     normalized = posixpath.normpath(joined)
-    return "" if normalized == "." else normalized
+    if normalized == ".":
+        return ""
+    if normalized.startswith(("/", "\\")) or ":" in normalized.split("/", 1)[0]:
+        return None
+    return normalized
 
 
 def _destination_pattern(*, inline: bool, use_angle: bool) -> str:
@@ -477,10 +485,10 @@ def rebase_spelling(
     inline: bool,
     angle: bool = False,
     encode: bool = False,
+    preserve_valid: bool = True,
 ) -> tuple[str, bool]:
     """Compute a valid relative Markdown spelling and angle-bracket flag for final from parent."""
-    current = target_path(target, parent)
-    if current is not None and current == final:
+    if preserve_valid and target_path(target, parent) == final:
         return target, angle
     relative = posixpath.relpath(final or ".", parent or ".")
     use_angle = angle or any(c in relative for c in " ()")

@@ -11,7 +11,14 @@ from mdrefit.backend import (
     PreviewMode,
 )
 from mdrefit.domain.intents import Operation
-from mdrefit.domain.paths import VfsEntry, VfsEntryKind, VfsPath, VirtualWorkspace
+from mdrefit.domain.paths import (
+    VfsEntry,
+    VfsEntryKind,
+    VfsPath,
+    VirtualWorkspace,
+    glob_matches_parts,
+    glob_may_match_under_parts,
+)
 from mdrefit.domain.preview import PreviewOptions
 from mdrefit.errors import EditId, MdrefitError, StorageError, StorageErrorCode
 from mdrefit.persistence.store import TransactionStatus, TransactionSummary
@@ -57,6 +64,33 @@ class FakeWorkspace:
             return VfsEntry(path, VfsEntryKind.DIRECTORY)
         return None
 
+    def _is_entry_excluded(
+        self,
+        entry_path: VfsPath,
+        *,
+        is_dir: bool,
+        include_ignored: bool,
+        include_ignored_glob: str | None,
+        exclude_globs: tuple[str, ...],
+        on_excluded: Callable[[VfsPath], None] | None,
+    ) -> bool:
+        parts = entry_path.physical_parts()
+        if any(glob_matches_parts(parts, pat) for pat in exclude_globs):
+            if on_excluded is not None:
+                on_excluded(entry_path)
+            return True
+        if include_ignored or str(entry_path) not in self._ignored:
+            return False
+        opted_in = include_ignored_glob is not None and (
+            glob_matches_parts(parts, include_ignored_glob)
+            or (is_dir and glob_may_match_under_parts(parts, include_ignored_glob))
+        )
+        if not opted_in:
+            if on_excluded is not None:
+                on_excluded(entry_path)
+            return True
+        return False
+
     def list_children(
         self,
         path: VfsPath,
@@ -67,7 +101,7 @@ class FakeWorkspace:
         on_skipped: Callable[[VfsPath, str], None] | None = None,
         on_excluded: Callable[[VfsPath], None] | None = None,
     ) -> tuple[VfsEntry, ...]:
-        del include_ignored_glob, exclude_globs, on_skipped
+        del on_skipped
         prefix = f"{path}/" if str(path) else ""
         seen_dirs: set[str] = set()
         entries: list[VfsEntry] = []
@@ -77,27 +111,37 @@ class FakeWorkspace:
             rest = name[len(prefix) :]
             if "/" in rest:
                 child_dir = rest.split("/", 1)[0]
-                full_dir = prefix + child_dir
-                if child_dir not in seen_dirs:
-                    seen_dirs.add(child_dir)
-                    if not include_ignored and full_dir in self._ignored:
-                        if on_excluded is not None:
-                            on_excluded(VfsPath.parse(full_dir))
-                        continue
-                    entries.append(
-                        VfsEntry(VfsPath.parse(full_dir), VfsEntryKind.DIRECTORY)
-                    )
+                if child_dir in seen_dirs:
+                    continue
+                seen_dirs.add(child_dir)
+                dir_path = VfsPath.parse(prefix + child_dir)
+                if self._is_entry_excluded(
+                    dir_path,
+                    is_dir=True,
+                    include_ignored=include_ignored,
+                    include_ignored_glob=include_ignored_glob,
+                    exclude_globs=exclude_globs,
+                    on_excluded=on_excluded,
+                ):
+                    continue
+                entries.append(VfsEntry(dir_path, VfsEntryKind.DIRECTORY))
             else:
-                if not include_ignored and name in self._ignored:
-                    if on_excluded is not None:
-                        on_excluded(VfsPath.parse(name))
+                file_path = VfsPath.parse(name)
+                if self._is_entry_excluded(
+                    file_path,
+                    is_dir=False,
+                    include_ignored=include_ignored,
+                    include_ignored_glob=include_ignored_glob,
+                    exclude_globs=exclude_globs,
+                    on_excluded=on_excluded,
+                ):
                     continue
                 raw = self._docs[name]
                 size = len(raw) if isinstance(raw, bytes) else len(raw.encode("utf-8"))
                 kind = (
                     VfsEntryKind.DOCUMENT if name.endswith(".md") else VfsEntryKind.FILE
                 )
-                entries.append(VfsEntry(VfsPath.parse(name), kind, size=size))
+                entries.append(VfsEntry(file_path, kind, size=size))
         return tuple(entries)
 
     def is_ignored(self, path: VfsPath) -> bool:
@@ -106,7 +150,12 @@ class FakeWorkspace:
     def read_text(self, path: VfsPath) -> str:
         raw = self._docs[str(path)]
         if isinstance(raw, bytes):
-            raise StorageError(StorageErrorCode.DECODE_ERROR, f"Bad UTF-8: {path}")
+            try:
+                return raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise StorageError(
+                    StorageErrorCode.DECODE_ERROR, f"Bad UTF-8: {path}"
+                ) from exc
         return raw
 
     def read_bytes(self, path: VfsPath) -> bytes:
@@ -131,6 +180,7 @@ class FakeBackend:
         undo_diff: str = DEFAULT_UNDO_DIFF,
         preview_warnings: tuple[str, ...] = ("heads-up",),
         undo_warnings: tuple[str, ...] = ("undo-warn",),
+        summaries: tuple[TransactionSummary, ...] | None = None,
     ) -> None:
         self._workspace = workspace
         self._label = label
@@ -143,6 +193,7 @@ class FakeBackend:
         self._undo_diff = undo_diff
         self._preview_warnings = preview_warnings
         self._undo_warnings = undo_warnings
+        self._summaries = summaries
 
     def open_workspace(self) -> VirtualWorkspace:
         return self._workspace
@@ -153,6 +204,8 @@ class FakeBackend:
         self._calls.append(("status", self._label, all_workspaces))
         if self._error is not None:
             raise self._error
+        if self._summaries is not None:
+            return self._summaries
         now = datetime(2026, 12, 25, 4, 0, tzinfo=UTC)
         return (
             TransactionSummary(
@@ -163,6 +216,7 @@ class FakeBackend:
                 created_at=now,
                 updated_at=now,
                 uncertain_paths=(),
+                diff_stats="+1 -1",
             ),
         )
 

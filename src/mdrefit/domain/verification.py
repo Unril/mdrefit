@@ -1,7 +1,6 @@
 """Pure virtual operation group validation and reviewed-edit verification."""
 
 from collections.abc import Iterable
-from dataclasses import replace
 
 from ..errors import ConflictError, Reason
 from .changes import (
@@ -169,11 +168,7 @@ def verify_text_effect_on(
     draft: VfsDraft, change: TextChange, text: str
 ) -> tuple[CharOffset, str]:
     """Verify one committed text effect against `text` and return `(start, prior_text)`."""
-    end = (
-        replace(change.after, owner=change.retry_owner)
-        if change.retry_owner is not None
-        else change.after
-    )
+    end = change.committed_after
     excluded = draft.exclusions(end.owner, end.fragment, change.scope)
     if text == end.source or change.replay_mode is ReplayMode.EXACT:
         start = exact_position(text, end, change.context)
@@ -186,11 +181,7 @@ def verify_text_effect_on(
 
 def verify_text_effect(draft: VfsDraft, change: TextChange) -> CharOffset:
     """Locate and validate a committed text effect, using local-context matching on drifted text."""
-    end = (
-        replace(change.after, owner=change.retry_owner)
-        if change.retry_owner is not None
-        else change.after
-    )
+    end = change.committed_after
     draft.verify_text_owner(end)
     text = draft.text(end.owner, end.fragment)
     start, _ = verify_text_effect_on(draft, change, text)

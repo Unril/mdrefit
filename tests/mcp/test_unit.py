@@ -7,7 +7,6 @@ from typing import cast
 import pytest
 from fastmcp import Client, Context
 from hypothesis import event, example, given
-from hypothesis import strategies as st
 from pydantic import TypeAdapter, ValidationError
 
 from mdrefit.backend import EditBackend, WorkspaceInfo, WorkspaceRoots
@@ -34,12 +33,11 @@ from mdrefit.mcp import (
 )
 from mdrefit.operations import McpEditOperation
 from tests.fakes import FakeBackend, FakeWorkspace
+from tests.op_strategies import mcp_op_payloads
 
 from .helpers import call_error_payload, call_ok
 
 _MCP_OP_ADAPTER: TypeAdapter[McpEditOperation] = TypeAdapter(McpEditOperation)
-_OP_TEXT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789/_-# ", max_size=20)
-_OP_TARGET = _OP_TEXT | st.lists(_OP_TEXT, max_size=3)
 
 
 def _make_deps(
@@ -455,64 +453,6 @@ async def test_workspace_override_survives_unentered_lifespan() -> None:
     assert inspected["override_active"] is True
 
 
-@st.composite
-def _mcp_op_payloads(draw: st.DrawFn) -> dict[str, object]:
-    op = draw(st.sampled_from(("move", "copy", "insert", "remove", "update")))
-    if draw(st.integers(min_value=0, max_value=10)) == 0:
-        return {"op": op, "unexpected_extra": 1}
-    if op == "move":
-        if draw(st.booleans()):
-            items = draw(
-                st.lists(
-                    st.fixed_dictionaries(
-                        {
-                            "source": _OP_TEXT,
-                            "destination": _OP_TEXT,
-                            "before": st.none() | _OP_TEXT,
-                        }
-                    ),
-                    max_size=3,
-                )
-            )
-            return {"op": op, "items": items, "repair_links": draw(st.booleans())}
-        return {
-            "op": op,
-            "source": draw(st.none() | _OP_TARGET),
-            "destination": draw(st.none() | _OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "repair_links": draw(st.booleans()),
-            "drop_donor_frontmatter": draw(st.booleans()),
-        }
-    if op == "copy":
-        return {
-            "op": op,
-            "source": draw(_OP_TARGET),
-            "destination": draw(_OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "repair_links": draw(st.booleans()),
-        }
-    if op == "insert":
-        return {
-            "op": op,
-            "destination": draw(_OP_TEXT),
-            "before": draw(st.none() | _OP_TEXT),
-            "content": draw(_OP_TEXT),
-            "repair_links": draw(st.booleans()),
-        }
-    if op == "remove":
-        return {"op": op, "target": draw(_OP_TARGET)}
-    return {
-        "op": op,
-        "target": draw(_OP_TARGET),
-        "scope": draw(
-            st.sampled_from(("all", "prose", "body", "heading", "file_link"))
-        ),
-        "old": draw(st.none() | _OP_TEXT),
-        "new": draw(_OP_TEXT),
-        "repair_links": draw(st.none() | st.booleans()),
-    }
-
-
 @example(
     payload={
         "op": "copy",
@@ -522,7 +462,7 @@ def _mcp_op_payloads(draw: st.DrawFn) -> dict[str, object]:
         "repair_links": False,
     }
 )
-@given(payload=_mcp_op_payloads())
+@given(payload=mcp_op_payloads())
 def test_mcp_edit_operation_model_to_intents_typed(payload: dict[str, object]) -> None:
     """Validated MCP edit operations produce intents or raise typed validation/conflict errors."""
     intents: tuple[Operation, ...] | None = None
@@ -545,3 +485,26 @@ def test_mcp_edit_operation_model_to_intents_typed(payload: dict[str, object]) -
     event("mcp_op:valid")
     assert intents is not None
     assert len(intents) >= 1
+
+
+def test_decode_root_uri_rejects_malformed_authority_on_posix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R10: non-empty non-localhost authority in file://relative/path stays raw on POSIX."""
+    monkeypatch.setattr("mdrefit.mcp.os.name", "posix")
+    uri_ctx = cast(
+        Context,
+        SimpleNamespace(
+            request_context=SimpleNamespace(
+                meta={
+                    "x-codex-turn-metadata": {
+                        "workspaces": {
+                            "file://relative/path": {},
+                            "file://localhost/srv/ws": {},
+                        }
+                    }
+                }
+            )
+        ),
+    )
+    assert discover_client_roots(uri_ctx) == ("file://relative/path", "/srv/ws")

@@ -23,9 +23,10 @@ Every mutating operation moves through explicit transaction states stored by `(e
 
 Invalid `edit_id` handling:
 
-- **Malformed ID** (not 8 hex characters): raises `INVALID_OPERATION` on every command.
-- **Absent or expired ID**: raises `EDIT_EXPIRED` on `apply` and re-preview; `undo` returns `noop`.
+- **Malformed ID** (not 8 hex characters, or invalid CLI stack ref such as `-0` / `-01`): raises `INVALID_OPERATION` on every command.
+- **Absent, expired, or out-of-range `-N` ref**: raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo -N`; `undo` on a genuinely absent valid 8-hex ID returns `noop`.
 - **Wrong-workspace ID** (valid ID belonging to another workspace): raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo`.
+- **CLI-only stack indices (`-1`, `-2`, ...):** `mdrefit status` assigns `-1`, `-2`, ... to live and `busy=1` workspace transactions ordered by `updated_at DESC, rowid DESC` (excluding expired non-busy rows). MCP tools accept strict 8-hex `edit_id` only.
 
 ## Global state directory
 
@@ -81,10 +82,12 @@ To resolve a `MANUAL_RECOVERY` record:
    ```json
    [
      {
+       "ref": "-1",
        "edit_id": "2e50d8e9",
        "workspace_root": "/path/to/workspace",
        "status": "committed",
        "busy": true,
+       "diff_stats": "+16 -16",
        "created_at": "2026-12-25T19:00:00+00:00",
        "updated_at": "2026-12-25T19:00:05+00:00",
        "uncertain_paths": ["docs/guide.md", "docs/index.md"]
@@ -104,7 +107,7 @@ To resolve a `MANUAL_RECOVERY` record:
 
 ## Platform and filesystem notes
 
-- **Symlinks:** Edit operations refuse symlinks unconditionally with `SYMLINK_UNSUPPORTED`. Read-only link audits (`check-links`) skip symlinks and report exit `5` when no broken links are found.
-- **Ignore-rule case sensitivity:** `.gitignore` rules and cache directory names match case-insensitively on Windows and case-sensitively elsewhere. `mdrefit` does not inspect Git's `core.ignoreCase` or per-volume settings (for example, `build/` can miss `BUILD/` on a case-insensitive macOS volume). Review previews before applying.
+- **Symlinks:** Edit operations refuse symlinks unconditionally with `SYMLINK_UNSUPPORTED`. Read-only link audits (`check-links`) skip symlinks and report exit `5` when skipped files occur with zero broken links found.
+- **Ignore-rule case sensitivity:** `.gitignore` rules match case-insensitively on Windows and case-sensitively elsewhere. `mdrefit` does not inspect Git's `core.ignoreCase` or per-volume settings (for example, `build/` can miss `BUILD/` on a case-insensitive macOS volume). Review previews before applying.
 - **Concurrent file moves:** Avoid creating files at either end of a move while `mdrefit` applies or reverses it. On POSIX, another process can race into the destination after the final check.
 - **Windows file metadata:** Applying or undoing an edit replaces the file. On NTFS, this removes alternate data streams such as `Zone.Identifier`. Undo restores Markdown content only.
