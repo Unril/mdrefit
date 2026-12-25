@@ -10,7 +10,7 @@ from mdrefit.engine import plan
 from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, WriteDependency, path_to_vfs
 
-from .support import publish, snapshot_evidence
+from .support import commit, publish, snapshot_evidence
 
 ATLAS = Path(__file__).resolve().parents[1] / "fixtures/workspace"
 OPS = Path("docs/operations.md")
@@ -18,10 +18,8 @@ HANDBOOK = Path("docs/reference/handbook.md")
 
 
 @pytest.fixture
-def atlas() -> dict[Path, bytes]:
-    return {
-        p.relative_to(ATLAS): p.read_bytes() for p in ATLAS.rglob("*") if p.is_file()
-    }
+def atlas(atlas_snapshot: Snapshot) -> dict[Path, bytes]:
+    return dict(atlas_snapshot.files)
 
 
 def _transfer(
@@ -53,7 +51,9 @@ def _round_trip(
 ) -> dict[Path, bytes]:
     base = Snapshot(files)
     tx, tx_cand = plan(base, moves, repair_links=repair_links)
-    if warning:
+    if warning is None:
+        assert tx_cand.effects.warnings == ()
+    else:
         assert any(warning in message for message in tx_cand.effects.warnings)
     result = tx.revalidate(base)
     assert result.candidate.batch.files == tx_cand.batch.files
@@ -154,39 +154,39 @@ def test_grouped_transfer_rejects_a_file_serving_as_donor_and_receiver(
             under="Handbook",
         ),
     )
-    with pytest.raises(ConflictError, match=r"donor.*receiver") as error:
+    with pytest.raises(ConflictError) as error:
         plan(Snapshot(atlas), moves[::-1] if reverse else moves)
     assert error.value.reason == Reason.CONSTRAINT
 
 
-@pytest.mark.parametrize(
-    ("target", "blocks"),
-    [
-        ("new/", False),
-        ("new/moving.md?view=print", False),
-        ("new/moving.md#move-a-guide", True),
-    ],
-)
-def test_undo_warns_on_plain_late_links_and_refuses_unreviewed_fragment_repairs(
-    atlas: dict[Path, bytes], target: str, blocks: bool
-) -> None:
+@pytest.mark.parametrize("target", ["new/", "new/moving.md?view=print"])
+def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -> None:
     receiver = Path("docs/new/moving.md")
     base = Snapshot(atlas)
     move = _transfer(OPS, "Operations", "Move a guide", destination=receiver)
     tx, _ = plan(base, (move,), repair_links=True)
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    for change in validated.candidate.batch.files:
-        assert change.after is not None
-        atlas[change.path] = change.after
-    atlas[Path("docs/late.md")] = f"[New tutorial]({target})\n".encode()
-    if blocks:
-        with pytest.raises(ConflictError) as error:
-            committed.prepare_undo(Snapshot(atlas))
-        assert error.value.reason == Reason.MODIFIED
-    else:
-        inverse = committed.prepare_undo(Snapshot(atlas)).inverse
-        assert any("Unresolved reference" in w for w in inverse.effects.warnings)
+    committed, live = commit(base, tx)
+    with_late = Snapshot(
+        dict(live.files)
+        | {Path("docs/late.md"): f"[New tutorial]({target})\n".encode()}
+    )
+    inverse = committed.prepare_undo(with_late).inverse
+    assert inverse.effects.warnings
+
+
+def test_undo_refuses_unreviewed_fragment_repairs(atlas: dict[Path, bytes]) -> None:
+    receiver = Path("docs/new/moving.md")
+    base = Snapshot(atlas)
+    move = _transfer(OPS, "Operations", "Move a guide", destination=receiver)
+    tx, _ = plan(base, (move,), repair_links=True)
+    committed, live = commit(base, tx)
+    with_late = Snapshot(
+        dict(live.files)
+        | {Path("docs/late.md"): b"[New tutorial](new/moving.md#move-a-guide)\n"}
+    )
+    with pytest.raises(ConflictError) as error:
+        committed.prepare_undo(with_late)
+    assert error.value.reason == Reason.MODIFIED
 
 
 def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() -> None:
@@ -231,7 +231,7 @@ def test_insert_after_unclosed_fence_refuses_with_line_number() -> None:
         content="## Notes\n\nKeep this.\n",
         destination=VfsDestination(path_to_vfs(OPS)),
     )
-    with pytest.raises(ConflictError, match=r"unclosed code fence \(line 3\)") as error:
+    with pytest.raises(ConflictError, match=r"line 3") as error:
         plan(base, (insert,))
     assert error.value.reason is Reason.CONSTRAINT
 

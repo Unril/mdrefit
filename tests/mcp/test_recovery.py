@@ -1,6 +1,5 @@
 """Integration tests for MCP conflict detection, idempotent retry, expiry, and manual recovery."""
 
-import json
 import os
 import sqlite3
 from contextlib import closing
@@ -10,8 +9,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
-from mdrefit.errors import Reason, TransactionCode, TransactionError
-from mdrefit.mcp import format_mcp_error
+from mdrefit.errors import TransactionCode, TransactionError
 from mdrefit.storage.batch import FileBatch, PhysicalEvidence
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.locks import WorkspaceLock
@@ -21,121 +19,9 @@ from .helpers import call_error_payload, call_ok
 _ZERO_STATS = {"modified": 0, "added": 0, "deleted": 0, "moved": 0}
 
 
-async def test_mcp_file_changed_idempotent_retry_discard_and_noop_undo(
-    mcp_client: Client[FastMCPTransport], workspace: Path
-) -> None:
-    """Verify pending discard, FILE_CHANGED, verified retry, UNDO_FILE_CHANGED, NOOP undo, and wrong-workspace."""
-    guide = workspace / "guide.md"
-    guide.write_text("# Guide\n\nOriginal body.\n", encoding="utf-8")
-
-    # Undo on pending ID discards it immediately without writing disk.
-    pending_discard = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "update",
-                "target": "guide.md/# Guide",
-                "scope": "body",
-                "old": "Original",
-                "new": "Discarded",
-            }
-        },
-    )
-    discarded = await call_ok(
-        mcp_client, "undo_edit", {"edit_id": pending_discard["edit_id"]}
-    )
-    assert discarded["status"] == "discarded"
-    assert discarded["stats"] == _ZERO_STATS
-    assert guide.read_text(encoding="utf-8") == "# Guide\n\nOriginal body.\n"
-
-    # Undo on absent valid 8-hex ID returns NOOP idempotently.
-    noop = await call_ok(mcp_client, "undo_edit", {"edit_id": "01234567"})
-    assert noop["status"] == "noop"
-    assert noop["stats"] == _ZERO_STATS
-
-    # External edit before apply fails with FILE_CHANGED.
-    pending = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "update",
-                "target": "guide.md/# Guide",
-                "scope": "body",
-                "old": "Original",
-                "new": "Updated",
-            }
-        },
-    )
-    guide.write_text("# Guide\n\nExternally edited.\n", encoding="utf-8")
-    stale = await call_error_payload(
-        mcp_client, "apply_edit", {"edit_id": pending["edit_id"]}
-    )
-    assert stale["error"] == "TransactionError"
-    assert stale["code"] == "FILE_CHANGED"
-    assert stale["reason"] == "missing"
-
-    # Fresh edit applies and retries idempotently without writing.
-    fresh = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "update",
-                "target": "guide.md/# Guide",
-                "scope": "body",
-                "old": "Externally",
-                "new": "Cleanly",
-            }
-        },
-    )
-    applied = await call_ok(mcp_client, "apply_edit", {"edit_id": fresh["edit_id"]})
-    assert applied["status"] == "applied"
-    applied_bytes = guide.read_bytes()
-    assert b"Cleanly edited." in applied_bytes
-
-    verified = await call_ok(mcp_client, "apply_edit", {"edit_id": fresh["edit_id"]})
-    assert verified["status"] == "verified"
-    assert verified["stats"] == _ZERO_STATS
-    assert guide.read_bytes() == applied_bytes
-
-    # Wrong-workspace valid 8-hex ID fails fast with EDIT_EXPIRED on apply, undo, and prepare_edit.
-    other_ws = workspace.parent / "other_ws"
-    other_ws.mkdir()
-    for tool_name in ("apply_edit", "undo_edit", "prepare_edit"):
-        wrong = await call_error_payload(
-            mcp_client,
-            tool_name,
-            {"edit_id": fresh["edit_id"], "workspace": str(other_ws)},
-        )
-        assert wrong["error"] == "TransactionError"
-        assert wrong["code"] == "EDIT_EXPIRED"
-
-    # External drift before undo fails with UNDO_FILE_CHANGED.
-    guide.write_text("# Guide\n\nRewritten after commit.\n", encoding="utf-8")
-    undo_drift = await call_error_payload(
-        mcp_client, "undo_edit", {"edit_id": fresh["edit_id"]}
-    )
-    assert undo_drift["error"] == "TransactionError"
-    assert undo_drift["code"] == "UNDO_FILE_CHANGED"
-
-    # Absent edit_id on apply_edit reports EDIT_EXPIRED.
-    expired = await call_error_payload(
-        mcp_client, "apply_edit", {"edit_id": "deadbeef"}
-    )
-    assert expired["error"] == "TransactionError"
-    assert expired["code"] == "EDIT_EXPIRED"
-
-
-async def test_mcp_manual_recovery_persists_busy_in_sqlite(
-    mcp_client: Client[FastMCPTransport],
-    workspace: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Uncertain post-write verification persists busy=1 in global SQLite state.db."""
-    guide = workspace / "guide.md"
-    guide.write_text("# Guide\n\nAlpha.\n", encoding="utf-8")
+async def _prepare_body_edit(
+    mcp_client: Client[FastMCPTransport], old: str, new: str
+) -> str:
     preview = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -144,57 +30,129 @@ async def test_mcp_manual_recovery_persists_busy_in_sqlite(
                 "op": "update",
                 "target": "guide.md/# Guide",
                 "scope": "body",
-                "old": "Alpha.",
-                "new": "Beta.",
+                "old": old,
+                "new": new,
             }
         },
     )
+    return str(preview["edit_id"])
 
-    from mdrefit.errors import StorageError, StorageErrorCode
-    from mdrefit.persistence.store import SqliteTransactionStore
 
-    def fail_finish_commit(
-        _self: SqliteTransactionStore, _edit_id: object, _committed: object
-    ) -> None:
-        raise StorageError(
-            StorageErrorCode.STORE_ERROR, "Simulated post-publish SQLite failure."
-        )
+async def test_mcp_undo_discards_pending_and_noops_absent_id(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """undo_edit discards pending IDs without disk writes and NOOPs absent valid 8-hex IDs."""
+    guide = workspace / "guide.md"
+    guide.write_text("# Guide\n\nOriginal body.\n", encoding="utf-8")
 
-    monkeypatch.setattr(SqliteTransactionStore, "_finish_commit", fail_finish_commit)
-    err = await call_error_payload(
-        mcp_client, "apply_edit", {"edit_id": preview["edit_id"]}
+    pending_id = await _prepare_body_edit(mcp_client, "Original", "Discarded")
+    discarded = await call_ok(mcp_client, "undo_edit", {"edit_id": pending_id})
+    assert discarded["status"] == "discarded"
+    assert discarded["stats"] == _ZERO_STATS
+    assert guide.read_text(encoding="utf-8") == "# Guide\n\nOriginal body.\n"
+
+    noop = await call_ok(mcp_client, "undo_edit", {"edit_id": "01234567"})
+    assert noop["status"] == "noop"
+    assert noop["stats"] == _ZERO_STATS
+
+
+async def test_mcp_apply_rejects_external_edit_with_file_changed(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """External modification before apply fails with FILE_CHANGED and Reason.MISSING."""
+    guide = workspace / "guide.md"
+    guide.write_text("# Guide\n\nOriginal body.\n", encoding="utf-8")
+
+    pending_id = await _prepare_body_edit(mcp_client, "Original", "Updated")
+    guide.write_text("# Guide\n\nExternally edited.\n", encoding="utf-8")
+    stale = await call_error_payload(mcp_client, "apply_edit", {"edit_id": pending_id})
+    assert stale["error"] == "TransactionError"
+    assert stale["code"] == "FILE_CHANGED"
+    assert stale["reason"] == "missing"
+
+    expired = await call_error_payload(
+        mcp_client, "apply_edit", {"edit_id": "deadbeef"}
     )
+    assert expired["error"] == "TransactionError"
+    assert expired["code"] == "EDIT_EXPIRED"
+
+
+async def test_mcp_apply_retry_verifies_idempotently_and_undo_detects_drift(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """Re-applying a committed edit returns verified without writing; undo rejects post-commit drift."""
+    guide = workspace / "guide.md"
+    guide.write_text("# Guide\n\nExternally edited.\n", encoding="utf-8")
+
+    edit_id = await _prepare_body_edit(mcp_client, "Externally", "Cleanly")
+    applied = await call_ok(mcp_client, "apply_edit", {"edit_id": edit_id})
+    assert applied["status"] == "applied"
+    applied_bytes = guide.read_bytes()
+    assert b"Cleanly edited." in applied_bytes
+
+    verified = await call_ok(mcp_client, "apply_edit", {"edit_id": edit_id})
+    assert verified["status"] == "verified"
+    assert verified["stats"] == _ZERO_STATS
+    assert guide.read_bytes() == applied_bytes
+
+    guide.write_text("# Guide\n\nRewritten after commit.\n", encoding="utf-8")
+    undo_drift = await call_error_payload(mcp_client, "undo_edit", {"edit_id": edit_id})
+    assert undo_drift["error"] == "TransactionError"
+    assert undo_drift["code"] == "UNDO_FILE_CHANGED"
+
+
+@pytest.mark.parametrize("tool_name", ["apply_edit", "undo_edit", "prepare_edit"])
+async def test_mcp_wrong_workspace_id_fails_fast_with_edit_expired(
+    mcp_client: Client[FastMCPTransport], workspace: Path, tool_name: str
+) -> None:
+    """A valid 8-hex ID belonging to another workspace fails fast with EDIT_EXPIRED."""
+    guide = workspace / "guide.md"
+    guide.write_text("# Guide\n\nAlpha.\n", encoding="utf-8")
+    edit_id = await _prepare_body_edit(mcp_client, "Alpha", "Beta")
+
+    other_ws = workspace.parent / "other_ws"
+    other_ws.mkdir()
+    wrong = await call_error_payload(
+        mcp_client, tool_name, {"edit_id": edit_id, "workspace": str(other_ws)}
+    )
+    assert wrong["error"] == "TransactionError"
+    assert wrong["code"] == "EDIT_EXPIRED"
+
+
+async def test_mcp_manual_recovery_persists_busy_in_sqlite(
+    mcp_client: Client[FastMCPTransport],
+    workspace: Path,
+) -> None:
+    """Uncertain post-write verification persists busy=1 in global SQLite state.db."""
+    guide = workspace / "guide.md"
+    guide.write_text("# Guide\n\nAlpha.\n", encoding="utf-8")
+    edit_id = await _prepare_body_edit(mcp_client, "Alpha.", "Beta.")
+
+    db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_commit_update "
+            "BEFORE UPDATE OF status ON transactions "
+            "WHEN NEW.status = 'committed' "
+            "BEGIN SELECT RAISE(ABORT, 'Simulated post-publish SQLite failure.'); END;"
+        )
+        conn.commit()
+
+    err = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert err["error"] == "TransactionError"
     assert err["code"] == "MANUAL_RECOVERY"
     assert not (workspace / ".mdrefit").exists()
 
-    db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
     with closing(sqlite3.connect(db_path)) as conn:
         row = conn.execute(
-            "SELECT busy FROM transactions WHERE edit_id = ?",
-            (preview["edit_id"],),
+            "SELECT busy FROM transactions WHERE edit_id = ?", (edit_id,)
         ).fetchone()
     assert row == (1,)
 
-    # Subsequent apply_edit and undo_edit reject the busy=1 row with MANUAL_RECOVERY.
     for tool_name in ("apply_edit", "undo_edit"):
-        blocked = await call_error_payload(
-            mcp_client, tool_name, {"edit_id": preview["edit_id"]}
-        )
+        blocked = await call_error_payload(mcp_client, tool_name, {"edit_id": edit_id})
         assert blocked["error"] == "TransactionError"
         assert blocked["code"] == "MANUAL_RECOVERY"
-
-    with_paths = json.loads(
-        format_mcp_error(
-            TransactionError(
-                TransactionCode.MANUAL_RECOVERY,
-                "Recovery uncertain",
-                reason=Reason.MODIFIED,
-                uncertain_paths=("guide.md",),
-            )
-        )
-    )
-    assert with_paths["uncertain_paths"] == ["guide.md"]
 
 
 async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_id(
@@ -206,7 +164,6 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
     guide = workspace / "guide.md"
     guide.write_text("# Guide\n\nAlpha.\n", encoding="utf-8")
 
-    # Malformed edit_id rejected cleanly as InputError(INVALID_OPERATION).
     for tool_name in ("apply_edit", "undo_edit", "prepare_edit"):
         bad_id = await call_error_payload(
             mcp_client, tool_name, {"edit_id": "not-hex!"}
@@ -214,21 +171,8 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
         assert bad_id["error"] == "InputError"
         assert bad_id["code"] == "INVALID_OPERATION"
 
-    preview = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "update",
-                "target": "guide.md/# Guide",
-                "scope": "body",
-                "old": "Alpha.",
-                "new": "Beta.",
-            }
-        },
-    )
+    edit_id = await _prepare_body_edit(mcp_client, "Alpha.", "Beta.")
 
-    # WORKSPACE_BUSY when another writer holds WorkspaceLock.
     def busy_enter(_self: WorkspaceLock) -> WorkspaceLock:
         raise TransactionError(
             TransactionCode.WORKSPACE_BUSY, "Another edit holds the workspace lock."
@@ -236,13 +180,10 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
 
     with monkeypatch.context() as mp:
         mp.setattr(WorkspaceLock, "__enter__", busy_enter)
-        busy = await call_error_payload(
-            mcp_client, "apply_edit", {"edit_id": preview["edit_id"]}
-        )
+        busy = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert busy["error"] == "TransactionError"
     assert busy["code"] == "WORKSPACE_BUSY"
 
-    # uncertain_paths propagated end-to-end from apply_edit.
     def uncertain_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
         raise TransactionError(
             TransactionCode.MANUAL_RECOVERY,
@@ -251,9 +192,20 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
         )
 
     monkeypatch.setattr(FileSystem, "publish", uncertain_publish)
-    err = await call_error_payload(
-        mcp_client, "apply_edit", {"edit_id": preview["edit_id"]}
-    )
+    err = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert err["error"] == "TransactionError"
     assert err["code"] == "MANUAL_RECOVERY"
     assert err["uncertain_paths"] == ["guide.md"]
+
+    db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
+    with closing(sqlite3.connect(db_path)) as conn:
+        row = conn.execute(
+            "SELECT busy, uncertain_paths FROM transactions WHERE edit_id = ?",
+            (edit_id,),
+        ).fetchone()
+    assert row == (1, '["guide.md"]')
+
+    follow_up = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
+    assert follow_up["error"] == "TransactionError"
+    assert follow_up["code"] == "MANUAL_RECOVERY"
+    assert follow_up["uncertain_paths"] == ["guide.md"]

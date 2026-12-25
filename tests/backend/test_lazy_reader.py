@@ -19,8 +19,13 @@ from mdrefit.domain.paths import (
 from mdrefit.domain.staging import stage_draft
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, Reason, StorageError, StorageErrorCode
-from mdrefit.storage import workspace as workspace_mod
+from mdrefit.errors import (
+    MAX_FILE_BYTES,
+    ConflictError,
+    Reason,
+    StorageError,
+    StorageErrorCode,
+)
 from mdrefit.storage.batch import BatchSpec, finalize_batch_evidence
 from mdrefit.storage.filesystem import (
     FileBatch,
@@ -31,47 +36,16 @@ from mdrefit.storage.filesystem import (
     StorageSession,
     path_to_vfs,
     verify_physical_guards,
-    vfs_to_path,
 )
-from mdrefit.storage.workspace import FileIdentity, FileRevision, resolve_path
+from mdrefit.storage.workspace import (
+    FileIdentity,
+    FileRevision,
+    IgnoreCache,
+    resolve_path,
+)
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import CountingReader, commit, move_file, publish, snapshot_evidence
 from .support import section_update as update
-
-
-class CountingReader(FileSystem):
-    def __init__(self, base: Snapshot) -> None:
-        super().__init__(base)
-        self.listed: list[Path] = []
-        self.read: list[Path] = []
-
-    def list_children(
-        self,
-        path: VfsPath,
-        *,
-        include_ignored: bool = False,
-        include_ignored_glob: str | None = None,
-        exclude_globs: tuple[str, ...] = (),
-        on_skipped: Callable[[VfsPath, str], None] | None = None,
-        on_excluded: Callable[[VfsPath], None] | None = None,
-    ) -> tuple[VfsEntry, ...]:
-        self.listed.append(vfs_to_path(path))
-        return super().list_children(
-            path,
-            include_ignored=include_ignored,
-            include_ignored_glob=include_ignored_glob,
-            exclude_globs=exclude_globs,
-            on_skipped=on_skipped,
-            on_excluded=on_excluded,
-        )
-
-    def list_physical_directory(self, path: Path) -> tuple[FsEntry, ...]:
-        self.listed.append(path)
-        return super().list_physical_directory(path)
-
-    def read_physical_text(self, path: Path) -> str:
-        self.read.append(path)
-        return super().read_physical_text(path)
 
 
 def test_virtual_reads_list_only_requested_dirs_and_parse_on_demand(
@@ -363,8 +337,9 @@ def test_list_directory_skips_symlinks_while_resolve_rejects_them(
     assert [entry.path for entry in fs.list_physical_directory(Path())] == [
         Path("guide.md")
     ]
-    with pytest.raises(StorageError, match="SYMLINK_UNSUPPORTED"):
+    with pytest.raises(StorageError) as sym_err:
         fs.resolve_physical(Path("alias.md"))
+    assert sym_err.value.code is StorageErrorCode.SYMLINK_UNSUPPORTED
 
 
 def test_move_records_verified_physical_evidence_on_commit() -> None:
@@ -442,21 +417,25 @@ def test_is_ignored_rejects_paths_outside_workspace_before_reading_gitignore(
     ws = tmp_path / "ws"
     ws.mkdir()
     fs = FileSystem(ws)
-    with pytest.raises(StorageError, match="Unsafe workspace path"):
+    with pytest.raises(StorageError) as outside_err:
         fs.is_physical_ignored(Path("../foo/bar.md"))
+    assert outside_err.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
     (tmp_path / ".gitignore").write_bytes(b"\xff\xfe")
-    with pytest.raises(StorageError, match="Unsafe workspace path"):
+    with pytest.raises(StorageError) as outside_err2:
         fs.is_physical_ignored(Path("../outside.md"))
+    assert outside_err2.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
 
 
 def test_filesystem_caches_and_guards_distinguish_case_only_paths() -> None:
     fs = FileSystem(Snapshot({Path("docs/Guide.md"): b"# Guide\n"}))
     assert fs.read_physical_text(Path("docs/Guide.md")) == "# Guide\n"
-    with pytest.raises(StorageError, match="Not a text file"):
+    with pytest.raises(StorageError) as text_err:
         fs.read_physical_text(Path("docs/guide.md"))
+    assert text_err.value.code is StorageErrorCode.IO_ERROR
     assert fs.list_physical_directory(Path("docs"))
-    with pytest.raises(StorageError, match="Not a directory"):
+    with pytest.raises(StorageError) as dir_err:
         fs.list_physical_directory(Path("DOCS"))
+    assert dir_err.value.code is StorageErrorCode.INVALID_WORKSPACE
 
     guarded = FileSystem(Snapshot({Path("docs/guide.md"): b"# Guide\n"}))
     assert guarded.resolve_physical(Path("docs/Guide.md")) is None
@@ -471,8 +450,9 @@ def test_filesystem_caches_and_guards_distinguish_case_only_paths() -> None:
 @pytest.mark.parametrize("raw", [b"foo\\\n", b"\xff\xfe"], ids=["escape", "utf8"])
 def test_snapshot_is_ignored_validates_gitignore_rules(raw: bytes) -> None:
     fs = FileSystem(Snapshot({Path(".gitignore"): raw, Path("guide.md"): b"# Guide\n"}))
-    with pytest.raises(StorageError, match=r"\.gitignore"):
+    with pytest.raises(StorageError) as ign_err:
         fs.is_physical_ignored(Path("guide.md"))
+    assert ign_err.value.code is StorageErrorCode.IO_ERROR
 
 
 def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refresh() -> (
@@ -642,13 +622,14 @@ def test_ignore_cache_reads_gitignore_once_per_directory(
         (docs / name).write_text("# Doc\n", encoding="utf-8")
 
     reads: list[Path] = []
-    orig_read = workspace_mod._read_ignore_file  # pyright: ignore[reportPrivateUsage]
+    orig_read_bytes = Path.read_bytes
 
-    def tracked_read(base: Path) -> tuple[str, ...]:
-        reads.append(base)
-        return orig_read(base)
+    def tracked_read_bytes(self: Path) -> bytes:
+        if self.name == ".gitignore":
+            reads.append(self)
+        return orig_read_bytes(self)
 
-    monkeypatch.setattr(workspace_mod, "_read_ignore_file", tracked_read)
+    monkeypatch.setattr(Path, "read_bytes", tracked_read_bytes)
 
     fs = FileSystem(tmp_path)
     visible = fs.list_children(VfsPath.parse("docs"))
@@ -864,3 +845,36 @@ def test_nested_git_dir_excluded_and_opted_in_root_honored_by_is_physical_ignore
     listed = fs.list_children(VfsPath.parse("ignored"))
     assert [e.path.as_posix() for e in listed] == ["ignored/note.md"]
     assert fs.is_physical_ignored(Path("ignored/note.md")) is False
+
+
+def test_resolve_path_gitignore_inheritance_and_file_limits(tmp_path: Path) -> None:
+    """resolve_path blocks .., malformed/parent .gitignore works, and size/dir reads fail cleanly."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    with pytest.raises(StorageError) as out_err:
+        resolve_path(ws.resolve(), "../outside.md")
+    assert out_err.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
+
+    bad_ign_ws = tmp_path / "bad_ign"
+    bad_ign_ws.mkdir()
+    (bad_ign_ws / ".gitignore").write_text("trailing\\\n", encoding="utf-8")
+    with pytest.raises(StorageError) as ign_err:
+        IgnoreCache(bad_ign_ws.resolve()).is_ignored(Path("a.md"), is_dir=False)
+    assert ign_err.value.code is StorageErrorCode.IO_ERROR
+
+    parent = tmp_path / "repo"
+    nested = parent / "ignored_sub" / "nested"
+    nested.mkdir(parents=True)
+    (parent / ".gitignore").write_text("ignored_sub/\n*.log\n", encoding="utf-8")
+    (nested / "app.log").write_text("log", encoding="utf-8")
+    assert IgnoreCache(nested.resolve()).is_ignored(Path("app.log"), is_dir=False)
+
+    real_ws = tmp_path / "limits_ws"
+    (real_ws / "sub").mkdir(parents=True)
+    (real_ws / "huge.bin").write_bytes(b"a" * (MAX_FILE_BYTES + 1))
+    fs = FileSystem(real_ws)
+    with pytest.raises(StorageError) as big_err:
+        fs.read_bytes(VfsPath.parse("huge.bin"))
+    assert big_err.value.code is StorageErrorCode.FILE_TOO_LARGE
+    with pytest.raises(ValueError, match="Cannot read directory"):
+        fs.read_text(VfsPath.parse("sub"))

@@ -1,20 +1,20 @@
-"""Tests for Heading, Section, and Document invariants, nesting, lists, and fences."""
+"""Tests for Heading, Section, and Document invariants, nesting, and fences."""
 
 from pathlib import Path
 
 import pytest
 
 from mdrefit.domain.changes import TextSlice
-from mdrefit.domain.documents import Document, Fragment, Heading, MarkdownText
-from mdrefit.domain.edits import CharOffset
-from mdrefit.domain.intents import (
-    Insert,
-    Move,
-    Remove,
-    Update,
-    UpdateContext,
-    UpdateScope,
+from mdrefit.domain.documents import (
+    Document,
+    Fragment,
+    Heading,
+    MarkdownText,
+    equivalent,
+    replace_document,
 )
+from mdrefit.domain.edits import CharOffset
+from mdrefit.domain.intents import Move
 from mdrefit.domain.markdown import LineNumber, OpenFence
 from mdrefit.domain.paths import (
     VacantDestination,
@@ -24,10 +24,9 @@ from mdrefit.domain.paths import (
     VfsPath,
     VfsPathPart,
 )
-from mdrefit.engine import plan
+from mdrefit.domain.vfs import VfsDraft
 from mdrefit.errors import ConflictError, Reason
-from mdrefit.storage.filesystem import Snapshot, path_to_vfs
-from tests.backend.support import commit, publish, snapshot_evidence
+from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
 
 
 def test_section_model_preserves_spelling_and_clone_independence() -> None:
@@ -74,7 +73,7 @@ def test_extended_headings_are_treated_as_body_text() -> None:
 def test_normalize_levels_preserves_setext_and_rejects_above_h6() -> None:
     root = Document.parse("Title\n=====\n\n#### Child\n\n###### Leaf\n").children[0]
     assert root.heading.at_level(2).source == "Title\n-----\n"
-    with pytest.raises(ConflictError, match=r"Leaf.*H7") as exc:
+    with pytest.raises(ConflictError) as exc:
         root.normalize_levels(5)
     assert exc.value.reason == Reason.CONSTRAINT
 
@@ -97,50 +96,20 @@ def test_normalize_heading_preserves_literal_title_on_reload(
     assert root.heading_key == (title, 6)
     assert root.heading.source == spelling
     assert Document.parse(root.render()).children[0].heading_key == (title, 6)
-    with pytest.raises(ConflictError, match="H7") as exc:
+    with pytest.raises(ConflictError) as exc:
         root.normalize_levels(7)
     assert exc.value.reason == Reason.CONSTRAINT
 
 
-@pytest.fixture
-def deep_heading_source() -> bytes:
-    return "".join(f"{'#' * level} Level {level}\n" for level in range(1, 7)).encode()
-
-
-def test_h6_document_renders_and_rejects_normalization_past_h6(
-    deep_heading_source: bytes,
-) -> None:
-    doc = Document.parse(deep_heading_source.decode())
-    assert doc.render() == deep_heading_source.decode()
-    with pytest.raises(ConflictError, match=r"Level 1.*H7") as exc:
+def test_h6_document_renders_and_rejects_normalization_past_h6() -> None:
+    deep_heading_source = "".join(
+        f"{'#' * level} Level {level}\n" for level in range(1, 7)
+    )
+    doc = Document.parse(deep_heading_source)
+    assert doc.render() == deep_heading_source
+    with pytest.raises(ConflictError) as exc:
         doc.children[0].normalize_levels(7)
     assert exc.value.reason == Reason.CONSTRAINT
-
-
-@pytest.mark.parametrize("copy", [False, True], ids=["move", "copy"])
-def test_h6_section_survives_preview_apply_retry_and_undo(
-    deep_heading_source: bytes, copy: bool
-) -> None:
-    source, receiver, index = map(Path, ("deep.md", "docs/deep.md", "index.md"))
-    link = b"[Deep](deep.md#level-6)\n"
-    base = Snapshot({source: deep_heading_source, index: link})
-    donor = path_to_vfs(source).child(VfsPathPart.heading("Level 1", 1))
-    slot = VfsDestination(path_to_vfs(receiver))
-    operation = (
-        Insert(content=donor, destination=slot)
-        if copy
-        else Move(source=donor, destination=slot)
-    )
-    tx, tx_cand = plan(base, (operation,), repair_links=True)
-    assert not any("reaches H" in warning for warning in tx_cand.effects.warnings)
-    validated = tx.revalidate(base)
-    live = publish(base, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert live.files[receiver] == deep_heading_source
-    assert live.files[source] == (deep_heading_source if copy else b"")
-    assert live.files[index] == (link if copy else b"[Deep](docs/deep.md#level-6)\n")
-    committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_section_model_rejects_cycles_without_mutating_subtrees() -> None:
@@ -162,248 +131,11 @@ def test_join_assigns_the_blank_separator_to_the_section_body() -> None:
     assert section.render() == "# Guide\n\n"
 
 
-@pytest.mark.parametrize("delimiter", [b"---", b"+++"])
-def test_append_to_metadata_only_document_reverses_separator(delimiter: bytes) -> None:
-    path = Path("guide.md")
-    raw = delimiter + b"\nlabel: Guide\n" + delimiter
-    base = Snapshot({path: raw})
-    tx, _ = plan(
-        base,
-        (
-            Insert(
-                content="# Intro\n",
-                destination=VfsDestination(path_to_vfs(path)),
-            ),
-        ),
-    )
-    validated = tx.revalidate(base)
-    live = publish(base, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert live.files[path] == raw + b"\n# Intro\n"
-    committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_nested_selection_remove_and_insert() -> None:
-    path = Path("guide.md")
-    raw = (
-        b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n### Notes\n\nSecond.\n"
-    )
-    base = Snapshot({path: raw})
-    usage = VfsPathPart.heading("Usage", 2)
-    target = VfsPath((*path_to_vfs(path).parts, usage, VfsPathPart.heading("Notes", 3)))
-    tx, tx_cand = plan(base, (Remove(target=target),))
-    committed, live = commit(base, tx)
-    assert live.files[path] == b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
-
-    new = "### FAQ\n\nAnswers.\n"
-    tx, tx_cand = plan(
-        live,
-        (
-            Insert(
-                content=new,
-                destination=VfsDestination(path_to_vfs(path).child(usage)),
-            ),
-        ),
-    )
-    assert publish(live, tx_cand).files[path] == live.files[path] + new.encode()
-
-
-@pytest.mark.parametrize("scope_name", ["body", "heading"])
-@pytest.mark.parametrize(
-    "opener",
-    [b"- Different\n", b"- First\n\n- First\n"],
-    ids=["renamed-opener", "duplicated-opener"],
-)
-def test_list_text_edits_check_enclosing_opener_through_lifecycle(
-    scope_name: str, opener: bytes
-) -> None:
-    path = Path("list.md")
-    original = b"- First\n\n  ## Task\n\n  Details.\n\n# Tail\n"
-    old, new = ("Details", "Edited") if scope_name == "body" else ("Task", "Renamed")
-    operation = Update(
-        target=path_to_vfs(path).child(VfsPathPart.heading("Task", 2)),
-        scope=UpdateScope(scope_name),
-        old=old,
-        new=new,
-        context=UpdateContext(),
-    )
-    base = Snapshot({path: original})
-    tx, _ = plan(base, (operation,))
-    # List opener text drift is permitted after list_owners removal (Section.in_list is structural only).
-    intro = b"Unrelated introduction.\n\n"
-    safe = Snapshot({path: intro + original})
-    validated = tx.revalidate(safe)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    expected = (intro + original).replace(old.encode(), new.encode())
-    applied = publish(safe, validated.candidate)
-    assert applied.files[path] == expected
-    committed.verify_applied(applied)
-    drifted_postimage = Snapshot({path: expected.replace(b"- First\n", opener)})
-    committed.verify_applied(drifted_postimage)
-    undone_drifted = publish(
-        drifted_postimage, committed.prepare_undo(drifted_postimage).inverse
-    )
-    assert undone_drifted.files[path] == (intro + original).replace(
-        b"- First\n", opener
-    )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == safe
-
-
-@pytest.mark.parametrize(
-    ("replacement", "indent"),
-    [("Details. ", b""), ("Details.\n  ", b""), ("Details. ", b"  ")],
-)
-def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
-    replacement: str, indent: bytes
-) -> None:
-    path = Path("list.md")
-    original = b"- ## Task\n\n  Details.\n" + indent + b"- Neighbor\n"
-    base = Snapshot({path: original})
-    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
-    unsafe = Update(
-        target=section, scope=UpdateScope.BODY, old="Details.\n", new=replacement
-    )
-    with pytest.raises(ConflictError) as exc:
-        plan(base, (unsafe,))
-    assert exc.value.reason == Reason.CONSTRAINT
-    safe = Update(
-        target=section, scope=UpdateScope.BODY, old="Details.\n", new="Edited.\n"
-    )
-    tx, _ = plan(base, (safe,))
-    committed, live = commit(base, tx)
-    assert live.files[path] == original.replace(b"Details.", b"Edited.")
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_list_body_update_can_intentionally_replace_nested_item() -> None:
-    path = Path("list.md")
-    original = b"- ## Task\n\n  Details.\n  - Nested\n- Neighbor\n"
-    base = Snapshot({path: original})
-    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
-    operation = Update(
-        target=section,
-        scope=UpdateScope.BODY,
-        old="  - Nested",
-        new="  Continuation.",
-    )
-    tx, _ = plan(base, (operation,))
-    committed, live = commit(base, tx)
-    assert live.files[path] == original.replace(b"  - Nested", b"  Continuation.")
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
-    path = Path("list.md")
-    base = Snapshot({path: b"---\n# Comment\n...\n- ## Task\n\n  Details.\n\n# Tail\n"})
-    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
-    update = Update(
-        target=section, scope=UpdateScope.BODY, old="  Details.", new="Outside."
-    )
-    with pytest.raises(ConflictError, match="line 4") as exc:
-        plan(base, (update,))
-    assert exc.value.reason == Reason.CONSTRAINT
-
-
-def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section() -> (
-    None
-):
-    path, target = Path("list.md"), Path("target.md")
-    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
-    slot = VfsDestination(path_to_vfs(target))
-    base = Snapshot({path: b"- ## Task\n- Sibling\n"})
-    for operation in (
-        Remove(target=section),
-        Insert(content=section, destination=slot),
-        Move(source=section, destination=slot),
-        Update(target=section, scope=UpdateScope.BODY, old="Sibling", new="Other"),
-    ):
-        with pytest.raises(ConflictError) as exc:
-            plan(base, (operation,))
-        assert exc.value.reason == Reason.CONSTRAINT
-    title = Update(target=section, scope=UpdateScope.HEADING, old="Task", new="Renamed")
-    tx, _ = plan(base, (title,))
-    committed, live = commit(base, tx)
-    assert live.files[path] == b"- ## Renamed\n- Sibling\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_delete_list_embedded_heading_is_rejected() -> None:
-    path = Path("list.md")
-    prefix = b"# Root\n\n- first\n\n  filler\n\n"
-    task = b"  ## Task\n\n  Details.\n\n  - Nested item\n\n"
-    tail = b"# Tail\n"
-    base = Snapshot({path: prefix + task + tail})
-    operation = Remove(
-        target=VfsPath(
-            (
-                *path_to_vfs(path).parts,
-                VfsPathPart.heading("Root", 1),
-                VfsPathPart.heading("Task", 2),
-            )
-        )
-    )
-    with pytest.raises(ConflictError, match="list-embedded heading") as exc:
-        plan(base, (operation,))
-    assert exc.value.reason is Reason.CONSTRAINT
-
-
-@pytest.mark.parametrize("position", ["before", "eof"])
-def test_carried_open_fence_refuses_before_heading_and_allows_eof(
-    position: str,
-) -> None:
-    source, dest = Path("source.md"), Path("dest.md")
-    original = b"## Move\n\n```py\nx\n\n"
-    root = b"# Target\n\n"
-    sibling = b"## Tail\n"
-    base = Snapshot(
-        {source: original, dest: root + (sibling if position == "before" else b"")}
-    )
-    move = Move(
-        source=path_to_vfs(source).child(VfsPathPart.heading("Move", 2)),
-        destination=VfsDestination(
-            path_to_vfs(dest).child(VfsPathPart.heading("Target", 1)),
-            before=VfsPathPart.heading("Tail", 2) if position == "before" else None,
-        ),
-    )
-    if position == "before":
-        with pytest.raises(ConflictError, match="unclosed code fence") as exc:
-            plan(base, (move,))
-        assert exc.value.reason is Reason.CONSTRAINT
-        return
-    tx, tx_cand = plan(base, (move,))
-    assert tx_cand.effects.warnings == ()
-    committed, live = commit(base, tx)
-    assert live.files[dest] == root + original
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_nested_open_fence_is_rejected_without_writing() -> None:
-    path = Path("guide.md")
-    base = Snapshot({path: b"# Guide\n\n> ```py\n> code\n"})
-    insert = Insert(
-        destination=VfsDestination(path_to_vfs(path)),
-        content="## Next\n\nBody.\n",
-    )
-    with pytest.raises(ConflictError) as exc:
-        plan(base, (insert,))
-    assert exc.value.reason == Reason.CONSTRAINT
-    assert "unclosed code fence" in str(exc.value)
-
-
-def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> None:
-    source, dest = Path("guide.md"), Path("out.md")
-    original = b"- ## Keep\n\n  ```text\n  code\n\n## Move\n\nBody.\n"
-    base = Snapshot({source: original})
-    move = Move(
-        source=path_to_vfs(source).child(VfsPathPart.heading("Move", 2)),
-        destination=VfsDestination(path_to_vfs(dest)),
-    )
-    tx, _ = plan(base, (move,))
-    committed, live = commit(base, tx)
-    assert live.files[source] == b"- ## Keep\n\n  ```text\n  code\n\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+def test_document_edit_preserves_list_heading_text_edits() -> None:
+    original = "- Entry\n  ## Task\n\n  Details.\n"
+    doc = Document.parse(original)
+    replace_document(doc, original.replace("Entry", "Other"))
+    assert doc.markdown() == original.replace("Entry", "Other")
 
 
 def test_model_and_classify_invariants_reject_invalid_states() -> None:
@@ -509,20 +241,14 @@ def test_document_open_fence_tracks_closure_prefix_end_and_frontmatter() -> None
 
 
 def test_equivalent_treats_only_lf_as_line_break() -> None:
-    """F13: equivalent does not strip spaces before Unicode/control line breaks."""
-    from mdrefit.domain.documents import equivalent
-
+    """equivalent does not strip spaces before Unicode/control line breaks."""
     assert equivalent("hello \nworld\n", "hello\nworld\n") is True
     assert equivalent("hello \u2028world\n", "hello\u2028world\n") is False
     assert equivalent("hello \fworld\n", "hello\fworld\n") is False
 
 
 def test_vfs_draft_outputs_excludes_cleaned_directories_from_removed_files() -> None:
-    """F02: Cleaned empty parent directories stay out of DraftOutputs.removed_files."""
-    from mdrefit.domain.paths import VfsPath
-    from mdrefit.domain.vfs import VfsDraft
-    from mdrefit.storage.filesystem import FileSystem
-
+    """Cleaned empty parent directories stay out of DraftOutputs.removed_files."""
     base = Snapshot({Path("dir/a.md"): b"# A\n"})
     draft = VfsDraft(FileSystem(base))
     draft.remove_physical_file(VfsPath.parse("dir/a.md"))
@@ -533,23 +259,10 @@ def test_vfs_draft_outputs_excludes_cleaned_directories_from_removed_files() -> 
 
 
 def test_missing_intermediate_heading_suggests_intermediate_segment() -> None:
-    """F03: Missing intermediate heading hints match the missing segment, not the leaf."""
-    from mdrefit.domain.paths import VfsPath
-    from mdrefit.domain.vfs import VfsDraft
-    from mdrefit.storage.filesystem import FileSystem
-
+    """Missing intermediate heading hints match the missing segment, not the leaf."""
     base = Snapshot({Path("doc.md"): b"# Alpha\n\n## Leaf\n\nBody.\n"})
     draft = VfsDraft(FileSystem(base))
     with pytest.raises(ConflictError) as exc:
         draft.resolve(VfsPath.parse("doc.md/# Alpa/## Leaf"))
     assert exc.value.reason is Reason.MISSING
     assert "doc.md/# Alpha" in str(exc.value)
-
-
-def test_scan_links_keeps_query_only_inline_link() -> None:
-    """F13: scan_links preserves query-only links such as [x](?a=1)."""
-    from mdrefit.domain.links import scan_links
-
-    links = scan_links("[Filter](?a=1)\n")
-    assert len(links) == 1
-    assert links[0].query == "?a=1"

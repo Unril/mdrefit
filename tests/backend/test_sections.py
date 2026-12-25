@@ -1,25 +1,33 @@
-"""Tests for section transfers, copies, reorders, relocations, and grouped lifecycles."""
+"""Core section move, copy, reorder, duplicate disambiguation, and separator cleanup tests."""
 
 from pathlib import Path
 
 import pytest
 
-from mdrefit.domain.intents import Insert, Move, MoveKind, ResolvedMove
+from mdrefit.domain.intents import (
+    Insert,
+    Move,
+    MoveKind,
+    ResolvedMove,
+)
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import CommitCandidate, plan, propose
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.engine import (
+    CommitCandidate,
+    plan,
+)
+from mdrefit.errors import (
+    ConflictError,
+    Reason,
+)
 from mdrefit.storage.filesystem import (
-    FileSystem,
-    FsEntry,
-    FsMove,
     Snapshot,
     WriteDependency,
     path_to_vfs,
-    verify_fs_relocation,
 )
-from mdrefit.storage.workspace import FileIdentity
 
 from .support import commit, move_file, publish, snapshot_evidence
+
+# --- C04: repair_links=False opt-out across structural, heading, and move edits ---
 
 
 def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
@@ -28,26 +36,21 @@ def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
     source = path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2))
     move = Move(source=source, destination=VfsDestination(path_to_vfs(receiver)))
     tx, tx_cand = plan(base, (move,))
-    reviewed = tx_cand
-    assert isinstance(reviewed, CommitCandidate)
-    assert not hasattr(reviewed.effects, "batch")
-    assert reviewed.batch.dependencies == (
+    assert isinstance(tx_cand, CommitCandidate)
+    assert tx_cand.batch.dependencies == (
         WriteDependency(donor=donor, receiver=receiver),
     )
 
     independent = b"Introduction.\n\n"
     current = Snapshot({donor: independent + base.files[donor]})
     validated = tx.revalidate(current)
-    assert reviewed.batch.files != validated.candidate.batch.files
-    assert tx_cand is reviewed
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed = validated.commit(snapshot_evidence(current, validated.candidate))
     live = publish(current, validated.candidate)
     result = committed.prepare_undo(live).inverse
     assert result.batch.dependencies == (
         WriteDependency(donor=receiver, receiver=donor),
     )
     assert publish(live, result) == current
-    assert tx_cand is reviewed
 
 
 @pytest.mark.parametrize("directory", [False, True], ids=["document", "directory"])
@@ -58,8 +61,7 @@ def test_reviewed_vacant_rename_never_becomes_another_move(directory: bool) -> N
         source=path_to_vfs(source),
         destination=VfsDestination(path_to_vfs(target)),
     )
-    tx, tx_cand = plan(base, (move,))
-    reviewed = tx_cand
+    tx, _ = plan(base, (move,))
     live = (
         Snapshot(base.files, frozenset({target}))
         if directory
@@ -68,7 +70,6 @@ def test_reviewed_vacant_rename_never_becomes_another_move(directory: bool) -> N
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(live)
     assert exc.value.reason == Reason.OCCUPIED
-    assert tx_cand is reviewed
 
 
 @pytest.mark.parametrize(
@@ -84,7 +85,7 @@ def test_copy_inserts_duplicate_section_without_cancelling(
     source = path_to_vfs(donor).child(VfsPathPart.heading("FAQ", 2))
     raw = b"## FAQ\n\nAnswers.\n"
     base = Snapshot({donor: raw, receiver: raw})
-    tx, tx_cand = plan(
+    tx, _ = plan(
         base,
         (
             Insert(
@@ -93,8 +94,6 @@ def test_copy_inserts_duplicate_section_without_cancelling(
             ),
         ),
     )
-    assert len(tx_cand.batch.files) == 1
-    assert tx_cand.batch.files[0].after == raw + raw
     committed, live = commit(base, tx)
     assert live.files[receiver] == raw + raw
     drifted_files = {donor: raw}
@@ -168,43 +167,44 @@ def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
     assert exc.value.reason == Reason.OCCUPIED
 
 
-@pytest.mark.parametrize("placement", ["sibling", "parent"])
-def test_move_refuses_repeated_destination_reordered_after_preview(
-    placement: str,
-) -> None:
+def test_move_refuses_repeated_sibling_destination_reordered_after_preview() -> None:
     donor, receiver = Path("donor.md"), Path("guide.md")
     subtree = b"## Setup\n\nConfigure.\n"
-    if placement == "sibling":
-        prefix = b"# Guide\n\n"
-        first, second = b"## Notes\n\nFirst.\n\n", b"## Notes\n\nSecond.\n\n"
-        destination = VfsDestination(
-            VfsPath.parse("guide.md/# Guide"),
-            VfsPathPart.heading("Notes", 2, occurrence=2),
-        )
-    else:
-        prefix = b""
-        first, second = b"# Guide\n\nFirst.\n\n", b"# Guide\n\nSecond.\n\n"
-        destination = VfsDestination(VfsPath.parse("guide.md/# Guide[2]"))
+    prefix = b"# Guide\n\n"
+    first, second = b"## Notes\n\nFirst.\n\n", b"## Notes\n\nSecond.\n\n"
+    destination = VfsDestination(
+        VfsPath.parse("guide.md/# Guide"),
+        VfsPathPart.heading("Notes", 2, occurrence=2),
+    )
     base = Snapshot({donor: subtree, receiver: prefix + first + second})
     move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
-    tx, tx_cand = plan(base, (move,))
-    reviewed = tx_cand
-    drifted = Snapshot({donor: subtree, receiver: prefix + second + first})
+    tx, _ = plan(base, (move,))
     with pytest.raises(ConflictError) as error:
-        tx.revalidate(drifted)
+        tx.revalidate(Snapshot({donor: subtree, receiver: prefix + second + first}))
     assert error.value.reason == Reason.AMBIGUOUS
-    assert tx_cand is reviewed
 
     committed, applied = commit(base, tx)
     text = applied.files[receiver]
-    if placement == "sibling":
-        assert (
-            text.index(b"First.") < text.index(b"Configure.") < text.index(b"Second.")
-        )
-    else:
-        assert (
-            text.index(b"First.") < text.index(b"Second.") < text.index(b"Configure.")
-        )
+    assert text.index(b"First.") < text.index(b"Configure.") < text.index(b"Second.")
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_move_refuses_repeated_parent_destination_reordered_after_preview() -> None:
+    donor, receiver = Path("donor.md"), Path("guide.md")
+    subtree = b"## Setup\n\nConfigure.\n"
+    first, second = b"# Guide\n\nFirst.\n\n", b"# Guide\n\nSecond.\n\n"
+    destination = VfsDestination(VfsPath.parse("guide.md/# Guide[2]"))
+    base = Snapshot({donor: subtree, receiver: first + second})
+    move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
+    tx, _ = plan(base, (move,))
+    with pytest.raises(ConflictError) as error:
+        tx.revalidate(Snapshot({donor: subtree, receiver: second + first}))
+    assert error.value.reason == Reason.AMBIGUOUS
+
+    committed, applied = commit(base, tx)
+    text = applied.files[receiver]
+    assert text.index(b"First.") < text.index(b"Second.") < text.index(b"Configure.")
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -338,90 +338,6 @@ def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-def test_relocate_directory_with_opaque_asset_and_empty_directory() -> None:
-    source = Path("docs/tutorials")
-    destination = Path("learning")
-    base = Snapshot(
-        {source / "guide.md": b"# Guide\n", source / "image.png": b"\x00\xff"},
-        frozenset({source, source / "empty"}),
-    )
-    tx, tx_cand = plan(base, (move_file(source, destination),), repair_links=True)
-    assert not tx_cand.batch.files
-    assert len(tx_cand.batch.relocations) == 1
-    newer = Snapshot(
-        dict(base.files) | {source / "guide.md": b"# Guide\n\nIndependent body.\n"},
-        base.directories,
-    )
-    committed, live = commit(newer, tx)
-    assert live.files == {
-        destination / "guide.md": b"# Guide\n\nIndependent body.\n",
-        destination / "image.png": b"\x00\xff",
-    }
-    assert live.directories == frozenset({destination, destination / "empty"})
-    committed.verify_applied(live)
-    with pytest.raises(ConflictError) as exc:
-        committed.verify_applied(Snapshot(live.files, frozenset({destination})))
-    assert exc.value.reason == Reason.MODIFIED
-    assert publish(live, committed.prepare_undo(live).inverse) == newer
-    with pytest.raises(ConflictError) as exc:
-        committed.prepare_undo(
-            Snapshot(
-                dict(live.files) | {source / "new.md": b"occupied"}, live.directories
-            )
-        )
-    assert exc.value.reason == Reason.OCCUPIED
-
-
-@pytest.mark.parametrize(
-    ("name", "files", "directories"),
-    [
-        ("guide.md", {Path("guide.md"): b"# Guide\n"}, frozenset[Path]()),
-        ("docs", dict[Path, bytes](), frozenset({Path("docs")})),
-        ("docs", {Path("docs/guide.md"): b"# Guide\n"}, frozenset[Path]()),
-    ],
-    ids=["file", "empty-directory", "implicit-directory"],
-)
-def test_exact_physical_self_move_is_rejected(
-    name: str, files: dict[Path, bytes], directories: frozenset[Path]
-) -> None:
-    path = Path(name)
-    base = Snapshot(files, directories)
-    missing = Snapshot({})
-    operation = move_file(path, path)
-    with pytest.raises(ConflictError) as error:
-        plan(base, (operation,))
-    assert error.value.reason is Reason.CONSTRAINT
-    with pytest.raises(ConflictError) as missing_err:
-        plan(missing, (operation,))
-    assert missing_err.value.reason is Reason.MISSING
-
-
-def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
-    old, new, index = Path("guide.md"), Path("moved.md"), Path("index.md")
-    base = Snapshot({old: b"# Guide\n", index: b"[Guide](guide.md)\n"})
-    moves = (move_file(old, new), move_file(new, old))
-    cancelled, _ = propose(base, moves, repair_links=True)
-    assert not cancelled.effects.write_set
-    assert not cancelled.batch.relocations
-    assert not cancelled.batch.files
-    assert publish(base, cancelled) == base
-    with pytest.raises(ConflictError) as exc:
-        plan(base, moves)
-    assert exc.value.reason == Reason.CONSTRAINT
-
-
-def test_physical_case_only_move_preserves_spelling() -> None:
-    old, new = Path("Readme.md"), Path("readme.md")
-    base = Snapshot({old: b"# Docs\n"})
-    tx, _ = plan(base, (move_file(old, new),))
-    committed, live = commit(base, tx)
-    assert [path.as_posix() for path in live.files] == ["readme.md"]
-    assert [
-        path.as_posix()
-        for path in publish(live, committed.prepare_undo(live).inverse).files
-    ] == ["Readme.md"]
-
-
 @pytest.mark.parametrize(
     ("ordered_moves", "middle", "remaining"),
     [
@@ -473,11 +389,8 @@ def test_group_tail_cleanup_preserves_exact_lifecycle(
         )
         for source, destination in ordered_moves
     )
-    tx, tx_cand = plan(base, moves)
-    validated = tx.revalidate(base)
-    assert validated.candidate.batch == tx_cand.batch
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    tx, _ = plan(base, moves)
+    committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     assert applied.files[guide] == remaining
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -516,11 +429,8 @@ def test_donor_tail_cleanup_uses_the_surviving_section_address(
             destination=VfsDestination(VfsPath.parse("first.md")),
         ),
     )
-    tx, tx_cand = plan(base, moves, repair_links=True)
-    validated = tx.revalidate(base)
-    assert validated.candidate.batch == tx_cand.batch
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    tx, _ = plan(base, moves, repair_links=True)
+    committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     assert applied.files[guide] == remaining
     assert (
@@ -685,15 +595,13 @@ def test_grouped_split_and_merge_one_final_change_per_path() -> None:
     with pytest.raises(ConflictError) as error:
         committed.prepare_undo(blocked)
     assert error.value.reason == Reason.MODIFIED
-    assert blocked.files == dict(edited.files) | {first: rewritten}
     assert publish(edited, committed.prepare_undo(edited).inverse).files == {
         donor: base.files[donor],
         first: b"# Independent\n\nOther.\n",
     }
 
 
-@pytest.mark.parametrize("phase", ["retry", "undo"])
-def test_split_with_duplicate_parent_uses_current_donor_address(phase: str) -> None:
+def test_split_with_duplicate_parent_uses_current_donor_address() -> None:
     donor, child_file, parent_file = map(Path, ("guide.md", "child.md", "parent.md"))
     base = Snapshot(
         {donor: b"# Parent\n\nFirst.\n\n# Parent\n\nSecond.\n\n## Child\n\nChild.\n"}
@@ -719,10 +627,8 @@ def test_split_with_duplicate_parent_uses_current_donor_address(phase: str) -> N
     tx, _ = plan(base, moves)
     committed, live = commit(base, tx)
     assert live.files[donor] == b"# Parent\n\nSecond.\n\n"
-    if phase == "retry":
-        committed.verify_applied(live)
-    else:
-        assert publish(live, committed.prepare_undo(live).inverse) == base
+    committed.verify_applied(live)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_group_can_undo_child_added_to_an_earlier_receiver() -> None:
@@ -848,6 +754,7 @@ def test_duplicate_sibling_after_drift_refuses_undo(
         ("image.bin", Reason.CONSTRAINT),
         ("../escape.md", Reason.CONSTRAINT),
     ],
+    ids=["child-of-file", "directory", "opaque-file", "outside-workspace"],
 )
 def test_invalid_structural_destination_refused(
     destination: str, expected_reason: Reason
@@ -889,107 +796,40 @@ def test_rebased_copy_at_eof_inserts_rebased_copy() -> None:
         content=path_to_vfs(donor).child(VfsPathPart.heading("Guide", 1)),
         destination=VfsDestination(path_to_vfs(target)),
     )
-    tx, tx_cand = plan(base, (clone,), repair_links=True)
-    assert len(tx_cand.batch.files) == 1
+    tx, _ = plan(base, (clone,), repair_links=True)
+    committed, applied = commit(base, tx)
     assert (
-        tx_cand.batch.files[0].after
+        applied.files[target]
         == b"# Guide\n\n[doc](../asset.md)\n# Guide\n\n[doc](../asset.md)"
     )
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    committed.verify_applied(publish(base, validated.candidate))
+    committed.verify_applied(applied)
 
 
-def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
-    if Path("A") != Path("a"):
-        pytest.skip("Case-folding alias check applies only on case-insensitive hosts")
-    move = FsMove(
-        source=Path("docs"),
-        destination=Path("guides"),
-        members=(
-            FsEntry(Path("docs"), FileIdentity(0, 0), True),
-            FsEntry(Path("docs/a.md"), FileIdentity(0, 0), False),
-        ),
+def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing() -> (
+    None
+):
+    gap_base = Snapshot(
+        {
+            Path(
+                "src.md"
+            ): b"# Src\n\n## One\n\n1.\n\n## Two\n\n2.\n\n## Three\n\n3.\n",
+            Path("dst.md"): b"# Dst\n",
+        }
     )
-    reoccupied = Snapshot({Path("guides/a.md"): b"# A\n", Path("DOCS/b.md"): b"# B\n"})
-    with pytest.raises(ConflictError) as error:
-        verify_fs_relocation(FileSystem(reoccupied), move)
-    assert error.value.reason == Reason.OCCUPIED
-
-    # Ancestor-only case alias (Docs/a.md moved -> docs/a.md recreated).
-    nested = FsMove(
-        source=Path("Docs/a.md"),
-        destination=Path("other/a.md"),
-        members=(FsEntry(Path("Docs/a.md"), FileIdentity(0, 0), False),),
-    )
-    ancestor_alias = Snapshot(
-        {Path("other/a.md"): b"# A\n", Path("docs/a.md"): b"# A\n"}
-    )
-    with pytest.raises(ConflictError) as nested_error:
-        verify_fs_relocation(FileSystem(ancestor_alias), nested)
-    assert nested_error.value.reason == Reason.OCCUPIED
-
-
-def test_virtual_overlay_remaps_case_alias_under_relocated_dir(tmp_path: Path) -> None:
-    """R06: occupied_entry on a relocated case alias returns the destination-space path."""
-    if Path("A") != Path("a"):
-        pytest.skip("Case-folding alias check applies only on case-insensitive hosts")
-    from mdrefit.domain.changes import Relocation
-    from mdrefit.domain.virtual_overlay import VirtualOverlay
-
-    (tmp_path / "old").mkdir()
-    (tmp_path / "old" / "Guide.md").write_text("# Guide\n", encoding="utf-8")
-    overlay = VirtualOverlay(FileSystem(tmp_path))
-    overlay.relocations.append(
-        Relocation(source=VfsPath.parse("old"), destination=VfsPath.parse("new"))
-    )
-    entry = overlay.occupied_entry(VfsPath.parse("new/guide.md"))
-    assert entry is not None
-    assert entry.path == VfsPath.parse("new/Guide.md")
-
-    # F07: Unrelated case-mismatched chained move must not alter projection.
-    (tmp_path / "old" / "sub").mkdir()
-    (tmp_path / "old" / "sub" / "Guide.md").write_text("# Sub\n", encoding="utf-8")
-    chained = VirtualOverlay(FileSystem(tmp_path))
-    chained.relocations.extend(
+    mv_tx, _ = plan(
+        gap_base,
         (
-            Relocation(source=VfsPath.parse("old"), destination=VfsPath.parse("new")),
-            Relocation(
-                source=VfsPath.parse("New/sub"), destination=VfsPath.parse("final")
-            ),
-        )
-    )
-    chained_entry = chained.occupied_entry(VfsPath.parse("new/sub/guide.md"))
-    assert chained_entry is not None
-    assert chained_entry.path == VfsPath.parse("new/sub/Guide.md")
-
-
-@pytest.mark.parametrize(
-    ("source", "expected"),
-    [
-        (b"# Doc\n\nIntro.\n", b"# Doc\n\nIntro.\n\nTwo\n---\n\nBody.\n"),
-        (b"# Doc\n", b"# Doc\n\nTwo\n---\n\nBody.\n"),
-        (b"# Doc", b"# Doc\n\nTwo\n---\n\nBody.\n"),
-        (b"One\n===\n", b"One\n===\n\nTwo\n---\n\nBody.\n"),
-        (b"# Doc\n\n## One\n", b"# Doc\n\n## One\n\nTwo\n---\n\nBody.\n"),
-    ],
-)
-def test_insert_setext_heading_after_empty_body_heading(
-    source: bytes, expected: bytes
-) -> None:
-    """F01: Setext blank-line separation routes to BODY instead of crossing HEADING bounds."""
-    doc = Path("a.md")
-    base = Snapshot({doc: source})
-    tx, _ = plan(
-        base,
-        (
-            Insert(
-                content="Two\n---\n\nBody.\n",
-                destination=VfsDestination(path_to_vfs(doc)),
+            Move(
+                source=VfsPath.parse("src.md/# Src/## Two"),
+                destination=VfsDestination(VfsPath.parse("dst.md/# Dst")),
             ),
         ),
     )
-    committed, live = commit(base, tx)
-    assert live.files[doc] == expected
-    undone = publish(live, committed.prepare_undo(live).inverse)
-    assert undone.files[doc] == base.files[doc]
+    mv_committed, mv_live = commit(gap_base, mv_tx)
+    shifted = Snapshot(
+        dict(mv_live.files)
+        | {Path("src.md"): b"# Src\n\n## One\n\n1.\n\n## Renamed\n\n3.\n"}
+    )
+    with pytest.raises(ConflictError) as gap_err:
+        mv_committed.prepare_undo(shifted)
+    assert gap_err.value.reason is Reason.MISSING

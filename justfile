@@ -73,6 +73,14 @@ benchmark-compare +reports:
 mutate +options:
     @uv run --locked --group test mutmut {{ args }}
 
+# Run continuous coverage-guided HypoFuzz on Hypothesis tests (Ctrl-C to stop).
+fuzz *options:
+    @uv run --locked --group fuzz hypothesis fuzz {{ args }}
+
+# Run pure-Python property tests with the hypothesis-crosshair Z3 symbolic backend.
+crosshair *options:
+    @uv run --locked --group fuzz pytest -q -rfEs --tb=short -m crosshair --hypothesis-profile=crosshair {{ args }}
+
 # Format Python with Ruff and Markdown, JS/TS, and config files with dprint.
 format:
     uv run --locked ruff format .

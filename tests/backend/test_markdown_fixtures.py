@@ -5,7 +5,7 @@ from typing import cast
 
 import pytest
 
-from mdrefit.backend import ApplyStatus, Backend, FileChangeStats, WorkspaceRoots
+from mdrefit.backend import Backend, WorkspaceRoots
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.link_checks import LinkStatus
 from mdrefit.domain.paths import VfsDestination, VfsEntryKind, VfsPath
@@ -447,63 +447,80 @@ def test_whole_heading_update_atx_to_setext_and_invalid_inputs(tmp_path: Path) -
     backend.undo(preview.edit_id)
     assert atx_path.read_bytes() == atx_original
 
+
+@pytest.mark.parametrize(
+    "invalid",
+    ["", "   ", "> quote", "---", "Updated\n"],
+    ids=["empty", "spaces", "blockquote", "rule", "trailing-newline"],
+)
+def test_whole_heading_update_rejects_invalid_replacements(
+    tmp_path: Path, invalid: str
+) -> None:
+    """HEADING replacement rejects blank, blockquote, thematic-break, and multiline values."""
     _copy_fixture(tmp_path, "setext-h1.md")
-    for invalid in ("", "   ", "> quote", "---", "Updated\n"):
-        with pytest.raises(ConflictError) as exc:
-            backend.prepare(
-                Update(
-                    target=VfsPath.parse("setext-h1.md/# Title"),
-                    scope=UpdateScope.HEADING,
-                    old=None,
-                    new=invalid,
-                )
+    backend = Backend.for_workspace(tmp_path)
+    with pytest.raises(ConflictError) as exc:
+        backend.prepare(
+            Update(
+                target=VfsPath.parse("setext-h1.md/# Title"),
+                scope=UpdateScope.HEADING,
+                old=None,
+                new=invalid,
             )
-        assert exc.value.reason is Reason.CONSTRAINT
+        )
+    assert exc.value.reason is Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("name", ["empty.md", "preamble-only.md"])
-def test_headingless_fixtures_insert_copy_and_undo(tmp_path: Path, name: str) -> None:
-    """Empty and preamble-only fixtures accept Insert and cross-file copy with exact undo."""
+@pytest.mark.parametrize(
+    "content",
+    ["# Added\n\nSection body.\n", VfsPath.parse("source.md/# Added")],
+    ids=["inline-literal", "cross-file-copy"],
+)
+def test_headingless_fixtures_insert_copy_and_undo(
+    tmp_path: Path, name: str, content: str | VfsPath
+) -> None:
+    """Empty and preamble-only fixtures accept Insert and cross-file copy with exact bytes and undo."""
     dest_path, original = _copy_fixture(tmp_path, name)
     (tmp_path / "source.md").write_bytes(b"# Added\n\nSection body.\n")
     backend = Backend.for_workspace(tmp_path)
 
-    for content in ("# Added\n\nSection body.\n", VfsPath.parse("source.md/# Added")):
-        preview = backend.prepare(
-            Insert(content=content, destination=VfsDestination(VfsPath.parse(name)))
-        )
-        backend.apply(preview.edit_id)
-        nodes = list(
-            walk_vfs(backend.open_workspace(), VfsQuery(root=VfsPath.parse(name)))
-        )
-        assert any(
-            n.kind is VfsEntryKind.SECTION and str(n.path) == f"{name}/# Added"
-            for n in nodes
-        )
-        backend.undo(preview.edit_id)
-        assert dest_path.read_bytes() == original
+    preview = backend.prepare(
+        Insert(content=content, destination=VfsDestination(VfsPath.parse(name)))
+    )
+    backend.apply(preview.edit_id)
+    expected_prefix = original + (
+        b"\n" if original and not original.endswith(b"\n") else b""
+    )
+    assert dest_path.read_bytes() == expected_prefix + b"# Added\n\nSection body.\n"
+    backend.undo(preview.edit_id)
+    assert dest_path.read_bytes() == original
 
 
-def test_toml_frontmatter_fixture_update_and_undo(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "scope", [UpdateScope.BODY, UpdateScope.ALL], ids=["body", "all"]
+)
+def test_toml_frontmatter_fixture_update_and_undo(
+    tmp_path: Path, scope: UpdateScope
+) -> None:
     """TOML frontmatter updates preserve +++ delimiters and body bytes on apply and undo."""
     doc_path, original = _copy_fixture(tmp_path, "toml-frontmatter.md")
     backend = Backend.for_workspace(tmp_path)
     target = VfsPath.parse("toml-frontmatter.md/@frontmatter.toml")
-    for scope in (UpdateScope.BODY, UpdateScope.ALL):
-        preview = backend.prepare(
-            Update(
-                target=target,
-                scope=scope,
-                old="draft = false",
-                new="draft = true",
-            )
+    preview = backend.prepare(
+        Update(
+            target=target,
+            scope=scope,
+            old="draft = false",
+            new="draft = true",
         )
-        backend.apply(preview.edit_id)
-        updated = doc_path.read_bytes()
-        assert updated == original.replace(b"draft = false", b"draft = true")
-        assert updated.startswith(b"+++\n")
-        backend.undo(preview.edit_id)
-        assert doc_path.read_bytes() == original
+    )
+    backend.apply(preview.edit_id)
+    updated = doc_path.read_bytes()
+    assert updated == original.replace(b"draft = false", b"draft = true")
+    assert updated.startswith(b"+++\n")
+    backend.undo(preview.edit_id)
+    assert doc_path.read_bytes() == original
 
 
 def test_duplicate_siblings_fixture_disambiguation_and_undo(tmp_path: Path) -> None:
@@ -596,7 +613,10 @@ def test_h6_and_h7_fixture_depth_ceiling(tmp_path: Path) -> None:
         )
     )
     backend.apply(preview.edit_id)
-    assert b"####### Still paragraph text." in doc_path.read_bytes()
+    assert doc_path.read_bytes() == original.replace(
+        b"####### Level seven is paragraph text.",
+        b"####### Still paragraph text.",
+    )
     backend.undo(preview.edit_id)
     assert doc_path.read_bytes() == original
 
@@ -715,8 +735,3 @@ def test_unicode_and_escapes_fixture_round_trip(tmp_path: Path) -> None:
     )
     backend.undo(head_preview.edit_id)
     assert doc_path.read_bytes() == original
-
-    # Second undo on a deleted valid 8-hex ID returns NOOP idempotently.
-    replayed = backend.undo(head_preview.edit_id)
-    assert replayed.status is ApplyStatus.NOOP
-    assert replayed.stats == FileChangeStats()

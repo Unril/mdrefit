@@ -11,10 +11,10 @@ from .helpers import call_error_payload, call_ok
 
 
 @pytest.mark.usefixtures("atlas_workspace")
-async def test_mcp_query_summary_full_pagination_and_auto_content(
+async def test_mcp_query_summary_and_lazy_pagination(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """query returns compact summaries by default, full records on select='.', and paginates lazily."""
+    """query returns compact summaries by default and paginates lazily with next_skip."""
     summary_page = await call_ok(
         mcp_client,
         "query",
@@ -54,16 +54,41 @@ async def test_mcp_query_summary_full_pagination_and_auto_content(
     assert len(second_page["items"]) == 3
     assert not (set(first_page["items"]) & set(second_page["items"]))
 
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_mcp_query_full_record_omits_unloaded_nulls(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    """select='.' returns non-null document node fields at heading_depth=0."""
     full = await call_ok(
         mcp_client,
         "query",
         {"root": "docs/setup.md", "heading_depth": 0, "select": "."},
     )
     rec = full["items"][0]
+    assert set(rec) == {
+        "path",
+        "kind",
+        "name",
+        "parent",
+        "fs_depth",
+        "heading_depth",
+        "stem",
+        "suffix",
+        "size",
+        "document",
+    }
     assert rec["path"] == "docs/setup.md"
+    assert rec["document"] == "docs/setup.md"
     assert rec["suffix"] == ".md"
-    assert all(val is not None for val in rec.values())
+    assert rec["kind"] == "document"
 
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_mcp_query_auto_loads_section_body_for_select(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    """Referencing .body in select auto-loads section body text."""
     needle = await call_ok(
         mcp_client,
         "query",
@@ -75,10 +100,9 @@ async def test_mcp_query_summary_full_pagination_and_auto_content(
     assert needle["items"] == ["docs/setup.md/# Setup/## Install"]
 
 
-async def test_mcp_query_all_four_templates_and_guards(
-    mcp_client: Client[FastMCPTransport], workspace: Path
+def _seed_query_template_workspace(
+    workspace: Path, *, include_bad: bool = False
 ) -> None:
-    """broken_links, links, backlinks, and frontmatter templates work with pagination and guards."""
     (workspace / ".gitignore").write_text("hidden.md\n", encoding="utf-8")
     (workspace / "hidden.md").write_text("# Hidden\n", encoding="utf-8")
     (workspace / "a.md").write_text(
@@ -91,11 +115,17 @@ async def test_mcp_query_all_four_templates_and_guards(
         "# B\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n",
         encoding="utf-8",
     )
-    (workspace / "bad.md").write_bytes(b"\xff\xfe")
     (workspace / "assets").mkdir()
     (workspace / "assets" / "pic.png").write_bytes(b"\x89PNG\xff")
+    if include_bad:
+        (workspace / "bad.md").write_bytes(b"\xff\xfe")
 
-    # broken_links auto-enables meta and paginates.
+
+async def test_mcp_query_broken_links_paginates_with_meta(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """broken_links auto-enables meta, reports skipped/excluded, and paginates."""
+    _seed_query_template_workspace(workspace, include_bad=True)
     page1 = await call_ok(
         mcp_client, "query", {"template": "broken_links", "skip": 0, "limit": 2}
     )
@@ -119,7 +149,12 @@ async def test_mcp_query_all_four_templates_and_guards(
     all_targets = {item["target"] for item in (*page1["items"], *page2["items"])}
     assert all_targets == {"missing-1.md", "missing-2.md", "missing-3.md"}
 
-    # links + select chaining (use root='a.md' so bad.md does not fail closed).
+
+async def test_mcp_query_links_frontmatter_and_backlinks_templates(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """links, frontmatter, backlinks, and explicit ignored roots work without fixture mutation."""
+    _seed_query_template_workspace(workspace, include_bad=False)
     external = await call_ok(
         mcp_client,
         "query",
@@ -148,14 +183,11 @@ async def test_mcp_query_all_four_templates_and_guards(
         "meta": None,
     }
 
-    # frontmatter template.
     fm = await call_ok(mcp_client, "query", {"root": "a.md", "template": "frontmatter"})
     assert fm["items"] == [
         {"path": "a.md", "frontmatter": {"title": "Alpha", "status": "draft"}}
     ]
 
-    # backlinks on exact duplicate section slug (remove bad.md so non-meta scan succeeds).
-    (workspace / "bad.md").unlink()
     back = await call_ok(
         mcp_client,
         "query",
@@ -165,7 +197,6 @@ async def test_mcp_query_all_four_templates_and_guards(
         ("a.md", "notes-1")
     ]
 
-    # Explicitly naming a .gitignore'd root auto-opts it in.
     ignored = await call_ok(
         mcp_client,
         "query",
@@ -173,10 +204,15 @@ async def test_mcp_query_all_four_templates_and_guards(
     )
     assert ignored["items"] == ["hidden.md"]
 
-    # Validation guards.
-    with pytest.raises(ToolError):
+
+async def test_mcp_query_validation_guards_and_past_end(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """limit bounds, past-end pagination, and missing-root suggestions fail/return cleanly."""
+    _seed_query_template_workspace(workspace, include_bad=False)
+    with pytest.raises(ToolError, match=r"limit"):
         await mcp_client.call_tool("query", {"limit": 0})
-    with pytest.raises(ToolError):
+    with pytest.raises(ToolError, match=r"limit"):
         await mcp_client.call_tool("query", {"limit": 1001})
 
     past_end = await call_ok(

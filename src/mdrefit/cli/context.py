@@ -912,7 +912,13 @@ def parse_duration(raw: str) -> timedelta:
             f"Duration must be non-negative, got {raw!r}.",
         )
     unit = match.group(2)
-    return timedelta(seconds=amount * _DURATION_SECONDS[unit])
+    try:
+        return timedelta(seconds=amount * _DURATION_SECONDS[unit])
+    except OverflowError as exc:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Duration out of range: {raw!r}.",
+        ) from exc
 
 
 def parse_jq_vars(

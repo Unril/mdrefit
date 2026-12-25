@@ -1,6 +1,11 @@
 import pytest
 
-from mdrefit.domain.links import LinkKind, scan_links
+from mdrefit.domain.documents import Document
+from mdrefit.domain.links import LinkKind, rebase_spelling, scan_links
+from mdrefit.domain.paths import VfsPath, VfsView
+from mdrefit.domain.references import ReferenceIndex, RepairPlan
+from mdrefit.domain.vfs import VfsDraft
+from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
 
 
 @pytest.mark.parametrize("stop", [" ", "\u2003", "<", ">"])
@@ -74,8 +79,6 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
     None
 ):
     """Ignore escaped/broken links safely and preserve angle-brackets and trailing slashes."""
-    from mdrefit.domain.links import rebase_spelling
-
     ignored = (
         r"\![alt](a.md) \[text](b.md) [line1"
         "\n\nline2](c.md) [multi](d\ne.md) [ok](f.md)\n"
@@ -101,3 +104,41 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
         inline=True,
     )
     assert trailing == "tutorials/"
+
+
+def test_scan_links_keeps_query_only_inline_link() -> None:
+    """scan_links preserves query-only links such as [x](?a=1)."""
+    links = scan_links("[Filter](?a=1)\n")
+    assert len(links) == 1
+    assert links[0].query == "?a=1"
+
+
+def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
+    guide, index, hidden = (
+        VfsPath.parse(path) for path in ("guide.md", "index.md", "hidden.md")
+    )
+    draft = VfsDraft(
+        FileSystem(
+            Snapshot(
+                {
+                    vfs_to_path(guide): b"# Topic\n",
+                    vfs_to_path(index): b"[Guide](guide.md#topic)\n",
+                    vfs_to_path(hidden): b"[Hidden](guide.md#topic)\n",
+                }
+            )
+        )
+    )
+    owner = draft.resolve_owner(guide)
+    referrer = draft.resolve_owner(index)
+    draft.resolve_owner(hidden)  # A prior unrelated query must not add bindings.
+    assert isinstance(owner, Document)
+    assert isinstance(referrer, Document)
+    documents = {guide: owner, index: referrer}
+    view: VfsView = draft
+    bindings = ReferenceIndex(view, documents)
+    section = owner.children[0]
+    owner.set_heading(section, section.heading.with_source("# Details\n"))
+    repairs = bindings.propose_repairs(view, RepairPlan(documents=documents))
+    assert len(repairs.edits) == 1
+    assert repairs.edits[0].owner is referrer
+    assert referrer.render() == "[Guide](guide.md#topic)\n"

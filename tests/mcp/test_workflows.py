@@ -1,43 +1,36 @@
 """End-to-end integration workflows across all 5 lean MCP edit operations and restarts."""
 
-import os
-import sqlite3
 from collections.abc import Callable
-from contextlib import AbstractAsyncContextManager, closing
+from contextlib import AbstractAsyncContextManager
 from pathlib import Path
 
+import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
-from .helpers import call_ok
+from tests.assertions import snapshot_tree
+
+from .helpers import call_ok, tx_exists
 
 
-def _snapshot_tree(root: Path) -> dict[str, bytes]:
-    return {
-        path.relative_to(root).as_posix(): path.read_bytes()
-        for path in sorted(root.rglob("*"))
-        if path.is_file() and ".mdrefit" not in path.relative_to(root).parts
-    }
+def _seed_src_dir(workspace: Path) -> Path:
+    (workspace / "src_dir").mkdir()
+    doc = workspace / "src_dir" / "guide.md"
+    doc.write_text(
+        "---\ntitle: Guide\n---\n\n# Guide\n\nSee [A](other.md) and foo bar foo.\n\n"
+        "## One\n\nFirst.\n\n## Two\n\nSecond.\n",
+        encoding="utf-8",
+    )
+    (workspace / "src_dir" / "other.md").write_text("# Other\n", encoding="utf-8")
+    (workspace / "index.md").write_text("[G](src_dir/guide.md)\n", encoding="utf-8")
+    return doc
 
 
-def _tx_exists(edit_id: str) -> bool:
-    db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
-    if not db_path.exists():
-        return False
-    with closing(sqlite3.connect(db_path)) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM transactions WHERE edit_id = ?", (edit_id,)
-        ).fetchone()
-    return row is not None
-
-
-async def test_mcp_move_extract_items_dir_rename_and_drop_frontmatter(
+async def test_mcp_extract_section_repreview_apply_and_undo(
     mcp_client: Client[FastMCPTransport], atlas_workspace: Path
 ) -> None:
-    """Exercise section extraction, grouped items, directory rename with backlinks, and drop_donor_frontmatter."""
-    before = _snapshot_tree(atlas_workspace)
-
-    # 1. Extract section from docs/setup.md with link repair + re-preview + undo_preview + undo.
+    """Section extraction supports re-preview, link repair, undo_preview, and exact undo."""
+    before = snapshot_tree(atlas_workspace)
     preview = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -80,9 +73,14 @@ async def test_mcp_move_extract_items_dir_rename_and_drop_frontmatter(
 
     undone = await call_ok(mcp_client, "undo_edit", {"edit_id": preview["edit_id"]})
     assert undone["status"] == "undone"
-    assert _snapshot_tree(atlas_workspace) == before
+    assert snapshot_tree(atlas_workspace) == before
 
-    # 2. Grouped items move + undo.
+
+async def test_mcp_grouped_items_move_and_undo(
+    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+) -> None:
+    """Grouped move items extract multiple sections and undo cleanly."""
+    before = snapshot_tree(atlas_workspace)
     items_preview = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -106,9 +104,14 @@ async def test_mcp_move_extract_items_dir_rename_and_drop_frontmatter(
     assert (atlas_workspace / "docs" / "reqs.md").exists()
     assert (atlas_workspace / "docs" / "inst.md").exists()
     await call_ok(mcp_client, "undo_edit", {"edit_id": items_preview["edit_id"]})
-    assert _snapshot_tree(atlas_workspace) == before
+    assert snapshot_tree(atlas_workspace) == before
 
-    # 3. Directory rename in place with backlink repair + undo (S08).
+
+async def test_mcp_directory_rename_repairs_backlinks_and_undoes(
+    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+) -> None:
+    """Renaming a directory repairs inbound links and restores the snapshot on undo."""
+    before = snapshot_tree(atlas_workspace)
     dir_preview = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -127,14 +130,19 @@ async def test_mcp_move_extract_items_dir_rename_and_drop_frontmatter(
     broken_after = await call_ok(mcp_client, "query", {"template": "broken_links"})
     assert broken_after["meta"]["total"] == 0
     await call_ok(mcp_client, "undo_edit", {"edit_id": dir_preview["edit_id"]})
-    assert _snapshot_tree(atlas_workspace) == before
+    assert snapshot_tree(atlas_workspace) == before
 
-    # 4. drop_donor_frontmatter on document merge.
+
+async def test_mcp_move_drop_donor_frontmatter_and_undo(
+    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+) -> None:
+    """drop_donor_frontmatter strips donor metadata on merge and restores it on undo."""
     donor = atlas_workspace / "donor.md"
     recv = atlas_workspace / "recv.md"
     donor.write_text("---\ntitle: Donor\n---\n\n# Donor\n\nBody.\n", encoding="utf-8")
     recv.write_text("# Recv\n", encoding="utf-8")
-    with_donor = _snapshot_tree(atlas_workspace)
+    before = snapshot_tree(atlas_workspace)
+
     merge_preview = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -154,38 +162,65 @@ async def test_mcp_move_extract_items_dir_rename_and_drop_frontmatter(
     assert "# Donor" in merged
     assert "Body." in merged
     await call_ok(mcp_client, "undo_edit", {"edit_id": merge_preview["edit_id"]})
-    assert _snapshot_tree(atlas_workspace) == with_donor
+    assert snapshot_tree(atlas_workspace) == before
 
 
-async def test_mcp_copy_insert_remove_and_update_workflows(
+async def test_mcp_copy_section_and_multi_section_wrapper_and_undo(
     mcp_client: Client[FastMCPTransport], workspace: Path
 ) -> None:
-    """Exercise copy, insert, remove, and update (including whole-fragment & multi-match)."""
-    guide = workspace / "guide.md"
-    guide.write_text(
-        "# Guide\n\nIntro line.\n\n## Alpha\n\nOld alpha.\n\n### Leaf\n\nLeaf body.\n",
-        encoding="utf-8",
-    )
-    before = _snapshot_tree(workspace)
+    """Single copy promotes to H1; copying 2 sections creates a # <stem> wrapper."""
+    _seed_src_dir(workspace)
+    before = snapshot_tree(workspace)
 
-    # Copy section into vacant file (promotes to H1).
     copy_p = await call_ok(
         mcp_client,
         "prepare_edit",
         {
             "operation": {
                 "op": "copy",
-                "source": "guide.md/# Guide/## Alpha",
-                "destination": "alpha.md",
+                "source": "src_dir/guide.md/# Guide/## One",
+                "destination": "one.md",
             }
         },
     )
     await call_ok(mcp_client, "apply_edit", {"edit_id": copy_p["edit_id"]})
-    assert (workspace / "alpha.md").read_text(encoding="utf-8").startswith("# Alpha\n")
+    assert (workspace / "one.md").read_text(encoding="utf-8").startswith("# One\n")
     await call_ok(mcp_client, "undo_edit", {"edit_id": copy_p["edit_id"]})
-    assert _snapshot_tree(workspace) == before
+    assert snapshot_tree(workspace) == before
 
-    # Insert frontmatter + update body + whole-fragment update (old omitted).
+    wrap_p = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {
+            "operation": {
+                "op": "copy",
+                "source": [
+                    "src_dir/guide.md/# Guide/## One",
+                    "src_dir/guide.md/# Guide/## Two",
+                ],
+                "destination": "bundle.md",
+            }
+        },
+    )
+    await call_ok(mcp_client, "apply_edit", {"edit_id": wrap_p["edit_id"]})
+    bundle_text = (workspace / "bundle.md").read_text(encoding="utf-8")
+    assert bundle_text.startswith("# bundle\n")
+    assert "## One" in bundle_text
+    assert "## Two" in bundle_text
+    await call_ok(mcp_client, "undo_edit", {"edit_id": wrap_p["edit_id"]})
+    assert snapshot_tree(workspace) == before
+
+
+async def test_mcp_insert_and_update_frontmatter_and_whole_body(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """Insert frontmatter, update its field, and replace a whole section body with old omitted."""
+    guide = workspace / "guide.md"
+    guide.write_text(
+        "# Guide\n\nIntro line.\n\n## Alpha\n\nOld alpha.\n\n### Leaf\n\nLeaf body.\n",
+        encoding="utf-8",
+    )
+
     fm_p = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -214,7 +249,9 @@ async def test_mcp_copy_insert_remove_and_update_workflows(
         },
     )
     await call_ok(mcp_client, "apply_edit", {"edit_id": fm_upd["edit_id"]})
-    assert "status: published" in guide.read_text(encoding="utf-8")
+    fm_text = guide.read_text(encoding="utf-8")
+    assert "status: published" in fm_text
+    assert "status: active" not in fm_text
 
     whole_p = await call_ok(
         mcp_client,
@@ -229,114 +266,19 @@ async def test_mcp_copy_insert_remove_and_update_workflows(
         },
     )
     await call_ok(mcp_client, "apply_edit", {"edit_id": whole_p["edit_id"]})
-    assert "Replaced alpha." in guide.read_text(encoding="utf-8")
-
-    # Full-doc insert + remove + undo.
-    ins_doc = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "insert",
-                "destination": "note.md",
-                "content": "---\ntitle: Note\n---\n\n# Note\n\nHi.\n",
-            }
-        },
-    )
-    await call_ok(mcp_client, "apply_edit", {"edit_id": ins_doc["edit_id"]})
-    note = workspace / "note.md"
-    assert note.exists()
-    note_bytes = note.read_bytes()
-    rem_p = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {"operation": {"op": "remove", "target": "note.md"}},
-    )
-    await call_ok(mcp_client, "apply_edit", {"edit_id": rem_p["edit_id"]})
-    assert not note.exists()
-    await call_ok(mcp_client, "undo_edit", {"edit_id": rem_p["edit_id"]})
-    assert note.read_bytes() == note_bytes
+    whole_text = guide.read_text(encoding="utf-8")
+    assert "Replaced alpha." in whole_text
+    assert "Old alpha." not in whole_text
+    assert "### Leaf" in whole_text
 
 
-async def test_mcp_cross_restart_sqlite_persistence(
-    open_client: Callable[[], AbstractAsyncContextManager[Client[FastMCPTransport]]],
-    atlas_workspace: Path,
-) -> None:
-    """Preview in client 1, apply in client 2, and undo in client 3 via global SQLite state.db."""
-    before = _snapshot_tree(atlas_workspace)
-
-    async with open_client() as client1:
-        preview = await call_ok(
-            client1,
-            "prepare_edit",
-            {
-                "operation": {
-                    "op": "update",
-                    "target": "docs/guide.md/# Guide/## First steps",
-                    "scope": "body",
-                    "old": "Complete",
-                    "new": "Finish",
-                }
-            },
-        )
-    edit_id = preview["edit_id"]
-    assert not (atlas_workspace / ".mdrefit").exists()
-    assert _tx_exists(edit_id)
-
-    async with open_client() as client2:
-        applied = await call_ok(client2, "apply_edit", {"edit_id": edit_id})
-    assert applied["status"] == "applied"
-    assert "Finish [Setup]" in (atlas_workspace / "docs" / "guide.md").read_text(
-        encoding="utf-8"
-    )
-    assert _tx_exists(edit_id)
-
-    async with open_client() as client3:
-        undone = await call_ok(client3, "undo_edit", {"edit_id": edit_id})
-    assert undone["status"] == "undone"
-    assert _snapshot_tree(atlas_workspace) == before
-    assert not _tx_exists(edit_id)
-
-
-async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
+async def test_mcp_insert_full_doc_and_before_anchor_and_undo(
     mcp_client: Client[FastMCPTransport], workspace: Path
 ) -> None:
-    """Exercise 2+ copy wrapper, before anchor, repair_links=False, heading/file_link updates, and remove."""
-    (workspace / "src_dir").mkdir()
-    doc = workspace / "src_dir" / "guide.md"
-    doc.write_text(
-        "---\ntitle: Guide\n---\n\n# Guide\n\nSee [A](other.md) and foo bar foo.\n\n"
-        "## One\n\nFirst.\n\n## Two\n\nSecond.\n",
-        encoding="utf-8",
-    )
-    (workspace / "src_dir" / "other.md").write_text("# Other\n", encoding="utf-8")
-    (workspace / "index.md").write_text("[G](src_dir/guide.md)\n", encoding="utf-8")
-    before = _snapshot_tree(workspace)
+    """Full-doc insert+remove+undo and before-anchor section insertion round-trip cleanly."""
+    doc = _seed_src_dir(workspace)
+    before = snapshot_tree(workspace)
 
-    # 1. Copy 2 sections into one vacant .md -> creates # <stem> wrapper.
-    wrap_p = await call_ok(
-        mcp_client,
-        "prepare_edit",
-        {
-            "operation": {
-                "op": "copy",
-                "source": [
-                    "src_dir/guide.md/# Guide/## One",
-                    "src_dir/guide.md/# Guide/## Two",
-                ],
-                "destination": "bundle.md",
-            }
-        },
-    )
-    await call_ok(mcp_client, "apply_edit", {"edit_id": wrap_p["edit_id"]})
-    bundle_text = (workspace / "bundle.md").read_text(encoding="utf-8")
-    assert bundle_text.startswith("# bundle\n")
-    assert "## One" in bundle_text
-    assert "## Two" in bundle_text
-    await call_ok(mcp_client, "undo_edit", {"edit_id": wrap_p["edit_id"]})
-    assert _snapshot_tree(workspace) == before
-
-    # 2. before anchor insertion + multi-match prose update + undo.
     ins_p = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -353,7 +295,39 @@ async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
     text_after = doc.read_text(encoding="utf-8")
     assert text_after.index("## Zero") < text_after.index("## One")
     await call_ok(mcp_client, "undo_edit", {"edit_id": ins_p["edit_id"]})
-    assert _snapshot_tree(workspace) == before
+    assert snapshot_tree(workspace) == before
+
+    ins_doc = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {
+            "operation": {
+                "op": "insert",
+                "destination": "note.md",
+                "content": "---\ntitle: Note\n---\n\n# Note\n\nHi.\n",
+            }
+        },
+    )
+    await call_ok(mcp_client, "apply_edit", {"edit_id": ins_doc["edit_id"]})
+    note = workspace / "note.md"
+    note_bytes = note.read_bytes()
+    rem_p = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {"operation": {"op": "remove", "target": "note.md"}},
+    )
+    await call_ok(mcp_client, "apply_edit", {"edit_id": rem_p["edit_id"]})
+    assert not note.exists()
+    await call_ok(mcp_client, "undo_edit", {"edit_id": rem_p["edit_id"]})
+    assert note.read_bytes() == note_bytes
+
+
+async def test_mcp_update_prose_heading_and_file_link_and_undo(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """Multi-match prose, heading rename, and file_link updates apply and undo cleanly."""
+    doc = _seed_src_dir(workspace)
+    before = snapshot_tree(workspace)
 
     multi_p = await call_ok(
         mcp_client,
@@ -372,9 +346,8 @@ async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
     await call_ok(mcp_client, "apply_edit", {"edit_id": multi_p["edit_id"]})
     assert "baz bar baz." in doc.read_text(encoding="utf-8")
     await call_ok(mcp_client, "undo_edit", {"edit_id": multi_p["edit_id"]})
-    assert _snapshot_tree(workspace) == before
+    assert snapshot_tree(workspace) == before
 
-    # 3. Update heading + file_link + move with repair_links=False.
     hdr_p = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -388,8 +361,11 @@ async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
         },
     )
     await call_ok(mcp_client, "apply_edit", {"edit_id": hdr_p["edit_id"]})
-    assert "## First Section" in doc.read_text(encoding="utf-8")
+    hdr_text = doc.read_text(encoding="utf-8")
+    assert "## First Section" in hdr_text
+    assert "## One" not in hdr_text
     await call_ok(mcp_client, "undo_edit", {"edit_id": hdr_p["edit_id"]})
+    assert snapshot_tree(workspace) == before
 
     link_p = await call_ok(
         mcp_client,
@@ -405,9 +381,19 @@ async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
         },
     )
     await call_ok(mcp_client, "apply_edit", {"edit_id": link_p["edit_id"]})
-    assert "[A](target.md)" in doc.read_text(encoding="utf-8")
+    link_text = doc.read_text(encoding="utf-8")
+    assert "[A](target.md)" in link_text
+    assert "[A](other.md)" not in link_text
     await call_ok(mcp_client, "undo_edit", {"edit_id": link_p["edit_id"]})
+    assert snapshot_tree(workspace) == before
 
+
+async def test_mcp_move_repair_links_false_leaves_backlinks_and_undoes(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """move with repair_links=False leaves inbound links untouched and undoes cleanly."""
+    _seed_src_dir(workspace)
+    before = snapshot_tree(workspace)
     move_norep = await call_ok(
         mcp_client,
         "prepare_edit",
@@ -426,25 +412,76 @@ async def test_mcp_copy_wrapper_before_anchor_heading_link_and_repair_opt_out(
         encoding="utf-8"
     )
     await call_ok(mcp_client, "undo_edit", {"edit_id": move_norep["edit_id"]})
-    assert _snapshot_tree(workspace) == before
+    assert snapshot_tree(workspace) == before
 
-    # 4. Remove section, frontmatter, and directory with undo.
-    for target in (
+
+async def test_mcp_cross_restart_sqlite_persistence(
+    open_client: Callable[[], AbstractAsyncContextManager[Client[FastMCPTransport]]],
+    atlas_workspace: Path,
+) -> None:
+    """Preview in client 1, apply in client 2, and undo in client 3 via global SQLite state.db."""
+    before = snapshot_tree(atlas_workspace)
+
+    async with open_client() as client1:
+        preview = await call_ok(
+            client1,
+            "prepare_edit",
+            {
+                "operation": {
+                    "op": "update",
+                    "target": "docs/guide.md/# Guide/## First steps",
+                    "scope": "body",
+                    "old": "Complete",
+                    "new": "Finish",
+                }
+            },
+        )
+    edit_id = preview["edit_id"]
+    assert not (atlas_workspace / ".mdrefit").exists()
+    assert tx_exists(edit_id)
+
+    async with open_client() as client2:
+        applied = await call_ok(client2, "apply_edit", {"edit_id": edit_id})
+    assert applied["status"] == "applied"
+    assert "Finish [Setup]" in (atlas_workspace / "docs" / "guide.md").read_text(
+        encoding="utf-8"
+    )
+    assert tx_exists(edit_id)
+
+    async with open_client() as client3:
+        undone = await call_ok(client3, "undo_edit", {"edit_id": edit_id})
+    assert undone["status"] == "undone"
+    assert snapshot_tree(atlas_workspace) == before
+    assert not tx_exists(edit_id)
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
         "src_dir/guide.md/# Guide/## Two",
         "src_dir/guide.md/@frontmatter.yaml",
         "src_dir",
-    ):
-        rem_p = await call_ok(
-            mcp_client,
-            "prepare_edit",
-            {"operation": {"op": "remove", "target": target}},
-        )
-        await call_ok(mcp_client, "apply_edit", {"edit_id": rem_p["edit_id"]})
-        if target == "src_dir":
-            assert not (workspace / "src_dir").exists()
-        elif "@frontmatter" in target:
-            assert not doc.read_text(encoding="utf-8").startswith("---\n")
-        else:
-            assert "## Two" not in doc.read_text(encoding="utf-8")
-        await call_ok(mcp_client, "undo_edit", {"edit_id": rem_p["edit_id"]})
-        assert _snapshot_tree(workspace) == before
+    ],
+    ids=["section", "frontmatter", "directory"],
+)
+async def test_mcp_remove_and_undo_restores_snapshot(
+    mcp_client: Client[FastMCPTransport], workspace: Path, target: str
+) -> None:
+    """remove + undo restores exact bytes for section, frontmatter, and directory targets."""
+    doc = _seed_src_dir(workspace)
+    before = snapshot_tree(workspace)
+
+    rem_p = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {"operation": {"op": "remove", "target": target}},
+    )
+    await call_ok(mcp_client, "apply_edit", {"edit_id": rem_p["edit_id"]})
+    if target == "src_dir":
+        assert not (workspace / "src_dir").exists()
+    elif "@frontmatter" in target:
+        assert not doc.read_text(encoding="utf-8").startswith("---\n")
+    else:
+        assert "## Two" not in doc.read_text(encoding="utf-8")
+    await call_ok(mcp_client, "undo_edit", {"edit_id": rem_p["edit_id"]})
+    assert snapshot_tree(workspace) == before

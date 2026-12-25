@@ -10,8 +10,6 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from fastmcp.exceptions import ToolError
 
-from mdrefit.errors import CommitError, TransactionCode, TransactionError
-from mdrefit.mcp import format_mcp_error, mcp
 from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
 
 from .helpers import call_error_payload, call_ok
@@ -25,17 +23,17 @@ EXPECTED_TOOLS = {
 }
 
 
-async def test_mcp_tool_surface_annotations_and_schemas(
+async def test_mcp_server_metadata_and_schema_size_ceilings(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """Server exposes exact 5 lean tools with schema ceilings, annotations, and no ctx leak."""
+    """Server exposes exact 5 lean tools with $defs/$ref and schema size ceilings."""
     raw_tools = await mcp_client.list_tools()
     tools = {tool.name: tool for tool in raw_tools}
     assert set(tools) == EXPECTED_TOOLS
     assert mcp_client.server_info is not None
     assert mcp_client.server_info.name == "mdrefit"
     assert mcp_client.server_info.version == version("mdrefit")
-    assert mcp.instructions
+    assert mcp_client.instructions
 
     edit_schema = tools["prepare_edit"].input_schema
     assert "$defs" in edit_schema
@@ -45,31 +43,63 @@ async def test_mcp_tool_surface_annotations_and_schemas(
     )
     assert len(total_list_json) < 15000
 
+
+async def test_mcp_tool_annotations_and_common_schema_invariants(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    """All 5 tools hide ctx, set open_world_hint=False, and expose accurate annotations."""
+    tools = {tool.name: tool for tool in await mcp_client.list_tools()}
     for tool in tools.values():
         assert "ctx" not in tool.input_schema.get("properties", {})
         assert tool.input_schema.get("additionalProperties") is not True
         assert tool.output_schema is not None
         assert tool.annotations is not None
         assert tool.annotations.open_world_hint is False
+
     assert tools["apply_edit"].input_schema.get("required") == ["edit_id"]
     assert tools["undo_edit"].input_schema.get("required") == ["edit_id"]
-
-    ws_ann = tools["workspace"].annotations
-    assert ws_ann is not None
-    assert ws_ann.read_only_hint is False
-    assert ws_ann.destructive_hint is False
-    assert ws_ann.idempotent_hint is True
     assert {"path", "reset"} <= set(tools["workspace"].input_schema["properties"])
-
     for name in EXPECTED_TOOLS - {"workspace"}:
         assert "workspace" in tools[name].input_schema["properties"]
 
+    ws_ann = tools["workspace"].annotations
+    assert ws_ann is not None
+    assert (ws_ann.read_only_hint, ws_ann.destructive_hint, ws_ann.idempotent_hint) == (
+        False,
+        False,
+        True,
+    )
     query_ann = tools["query"].annotations
     assert query_ann is not None
-    assert query_ann.read_only_hint is True
-    assert query_ann.destructive_hint is False
-    assert query_ann.idempotent_hint is True
-    assert set(tools["query"].input_schema["properties"]) == {
+    assert (
+        query_ann.read_only_hint,
+        query_ann.destructive_hint,
+        query_ann.idempotent_hint,
+    ) == (True, False, True)
+    prepare_ann = tools["prepare_edit"].annotations
+    assert prepare_ann is not None
+    assert (
+        prepare_ann.read_only_hint,
+        prepare_ann.destructive_hint,
+        prepare_ann.idempotent_hint,
+    ) == (False, False, False)
+    for name in ("apply_edit", "undo_edit"):
+        ann = tools[name].annotations
+        assert ann is not None
+        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint) == (
+            False,
+            True,
+            True,
+        )
+
+
+async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    """query stays at 8 params and prepare_edit exposes exactly the 5 lean edit ops."""
+    tools = {tool.name: tool for tool in await mcp_client.list_tools()}
+    q_props = tools["query"].input_schema["properties"]
+    assert set(q_props) == {
         "root",
         "max_depth",
         "heading_depth",
@@ -79,7 +109,6 @@ async def test_mcp_tool_surface_annotations_and_schemas(
         "limit",
         "workspace",
     }
-    q_props = tools["query"].input_schema["properties"]
     assert q_props["limit"]["minimum"] == 1
     assert q_props["limit"]["maximum"] == 1000
     assert q_props["skip"]["minimum"] == 0
@@ -91,26 +120,14 @@ async def test_mcp_tool_surface_annotations_and_schemas(
         ]
         assert branch[0]["minimum"] == 0
 
-    prepare_ann = tools["prepare_edit"].annotations
-    assert prepare_ann is not None
-    assert prepare_ann.read_only_hint is False
-    assert prepare_ann.destructive_hint is False
-    assert prepare_ann.idempotent_hint is False
-    assert set(tools["prepare_edit"].input_schema["properties"]) == {
+    edit_schema = tools["prepare_edit"].input_schema
+    assert set(edit_schema["properties"]) == {
         "operation",
         "edit_id",
         "diff",
         "files",
         "workspace",
     }
-
-    for name in ("apply_edit", "undo_edit"):
-        ann = tools[name].annotations
-        assert ann is not None
-        assert ann.read_only_hint is False
-        assert ann.destructive_hint is True
-        assert ann.idempotent_hint is True
-
     defs = edit_schema["$defs"]
     op_prop = edit_schema["properties"]["operation"]
     op_branch = next(item for item in op_prop["anyOf"] if "$ref" in item)
@@ -134,14 +151,12 @@ async def test_mcp_validation_and_structured_error_payloads(
     """extra='forbid' rejects unknown/CLI-only fields and MdrefitErrors serialize cleanly."""
     (workspace / "guide.md").write_text("# Guide\n\nBody.\n", encoding="utf-8")
 
-    # CLI-only patch op rejected on MCP.
     with pytest.raises(ToolError, match=r"patch"):
         await mcp_client.call_tool(
             "prepare_edit",
             {"operation": {"op": "patch", "target": "guide.md", "patch": ""}},
         )
 
-    # operation and edit_id are mutually exclusive.
     both_err = await call_error_payload(
         mcp_client,
         "prepare_edit",
@@ -157,7 +172,6 @@ async def test_mcp_validation_and_structured_error_payloads(
     assert neither_err["error"] == "InputError"
     assert neither_err["code"] == "INVALID_OPERATION"
 
-    # Empty files list and files+diff='stats' rejected.
     empty_files = await call_error_payload(
         mcp_client,
         "prepare_edit",
@@ -175,28 +189,6 @@ async def test_mcp_validation_and_structured_error_payloads(
         },
     )
     assert stats_files["code"] == "INVALID_OPERATION"
-
-    # Update operation semantic guards.
-    bad_ops: tuple[dict[str, object], ...] = (
-        {"op": "update", "target": "guide.md", "scope": "prose", "new": "x"},
-        {"op": "update", "target": "guide.md", "scope": "body", "old": "", "new": "x"},
-        {"op": "update", "target": "guide.md", "scope": "body", "old": "a", "new": "a"},
-        {
-            "op": "update",
-            "target": "guide.md",
-            "scope": "body",
-            "old": "a",
-            "new": "b",
-            "repair_links": False,
-        },
-        {"op": "remove", "target": []},
-    )
-    for bad_op in bad_ops:
-        err = await call_error_payload(
-            mcp_client, "prepare_edit", {"operation": bad_op}
-        )
-        assert err["error"] == "InputError"
-        assert err["code"] == "INVALID_OPERATION"
 
     input_err = await call_error_payload(
         mcp_client, "query", {"select": "select(broken"}
@@ -219,6 +211,42 @@ async def test_mcp_validation_and_structured_error_payloads(
     bad_id = await call_error_payload(mcp_client, "apply_edit", {"edit_id": "not-hex"})
     assert bad_id["error"] == "InputError"
     assert bad_id["code"] == "INVALID_OPERATION"
+
+
+@pytest.mark.parametrize(
+    "bad_op",
+    [
+        {"op": "update", "target": "guide.md", "scope": "prose", "new": "x"},
+        {"op": "update", "target": "guide.md", "scope": "body", "old": "", "new": "x"},
+        {"op": "update", "target": "guide.md", "scope": "body", "old": "a", "new": "a"},
+        {
+            "op": "update",
+            "target": "guide.md",
+            "scope": "body",
+            "old": "a",
+            "new": "b",
+            "repair_links": False,
+        },
+        {"op": "remove", "target": []},
+    ],
+    ids=[
+        "missing-old-prose",
+        "empty-old-body",
+        "noop-replacement",
+        "repair-links-on-update",
+        "empty-remove-list",
+    ],
+)
+async def test_mcp_prepare_edit_rejects_invalid_operations(
+    mcp_client: Client[FastMCPTransport],
+    workspace: Path,
+    bad_op: dict[str, object],
+) -> None:
+    """prepare_edit rejects invalid update/remove combinations with INVALID_OPERATION."""
+    (workspace / "guide.md").write_text("# Guide\n\nBody.\n", encoding="utf-8")
+    err = await call_error_payload(mcp_client, "prepare_edit", {"operation": bad_op})
+    assert err["error"] == "InputError"
+    assert err["code"] == "INVALID_OPERATION"
 
 
 async def test_mcp_codex_metadata_root_selection(
@@ -272,8 +300,6 @@ async def test_mcp_codex_metadata_root_selection(
     assert storage_err["error"] == "StorageError"
     assert storage_err["code"] == "INVALID_WORKSPACE"
 
-    # QR-F04 / TR-F09: workspace() reports unresolved instead of crashing on multi-root metadata,
-    # and MCP_WORKSPACE_ROOT takes precedence over multi-root metadata.
     unresolved = await call_ok(
         mcp_client,
         "workspace",
@@ -294,22 +320,6 @@ async def test_mcp_codex_metadata_root_selection(
     assert env_wins["workspace"] == str(ws_b.resolve())
     assert env_wins["source"] == "env"
     monkeypatch.delenv(WORKSPACE_ROOT_ENV, raising=False)
-
-    commit_payload = json.loads(
-        format_mcp_error(
-            CommitError("write failed", path="a.md", cleanup_warnings=("w1",))
-        )
-    )
-    assert commit_payload["error"] == "CommitError"
-    assert commit_payload["code"] == "WRITE_FAILED"
-    assert commit_payload["path"] == "a.md"
-    assert commit_payload["cleanup_warnings"] == ["w1"]
-
-    busy_payload = json.loads(
-        format_mcp_error(TransactionError(TransactionCode.WORKSPACE_BUSY, "locked"))
-    )
-    assert busy_payload["error"] == "TransactionError"
-    assert busy_payload["code"] == "WORKSPACE_BUSY"
 
 
 async def test_mcp_read_only_tools_do_not_create_state_dir(
@@ -395,7 +405,6 @@ async def test_mcp_workspace_tool_and_per_call_override_real_disk(
     assert applied["status"] == "applied"
     assert "Updated B." in (ws_b / "beta.md").read_text(encoding="utf-8")
 
-    # Per-call workspace hits ws_a without changing it-b's stored override.
     assert (
         await call_ok(
             mcp_client,

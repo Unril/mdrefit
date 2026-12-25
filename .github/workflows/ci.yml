@@ -106,6 +106,8 @@ jobs:
             sha256sum -c SHA256SUMS
           fi
       - name: Run native tests with branch coverage
+        env:
+          HYPOTHESIS_PROFILE: ci
         run: >-
           uv run --locked --group test pytest -q -rs
           --cov=mdrefit --cov-branch --cov-report=term-missing --cov-report=xml

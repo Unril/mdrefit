@@ -1,31 +1,22 @@
-"""Isolated MCP unit tests using DI doubles with zero disk I/O and zero real Backend."""
+"""Isolated MCP unit tests using shared DI doubles and operation schema fuzzing."""
 
 import threading
-from collections.abc import Awaitable, Callable
-from datetime import timedelta
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from fastmcp import Client, Context
+from hypothesis import event, example, given
+from hypothesis import strategies as st
+from pydantic import TypeAdapter, ValidationError
 
-from mdrefit.backend import (
-    ApplyResult,
-    ApplyStatus,
-    EditBackend,
-    EditResult,
-    FileChangeStats,
-    PreviewMode,
-    WorkspaceInfo,
-    WorkspaceRoots,
-)
+from mdrefit.backend import EditBackend, WorkspaceInfo, WorkspaceRoots
 from mdrefit.domain.intents import Operation
-from mdrefit.domain.paths import VfsEntry, VfsEntryKind, VfsPath, VirtualWorkspace
+from mdrefit.domain.paths import VirtualWorkspace
 from mdrefit.domain.preview import PreviewOptions
 from mdrefit.errors import (
     CommitError,
     ConflictError,
-    EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
@@ -37,175 +28,18 @@ from mdrefit.errors import (
 )
 from mdrefit.mcp import (
     McpDependencies,
+    WorkspaceState,
     create_server,
     discover_client_roots,
 )
-from mdrefit.persistence.store import TransactionSummary
+from mdrefit.operations import McpEditOperation
+from tests.fakes import FakeBackend, FakeWorkspace
 
 from .helpers import call_error_payload, call_ok
 
-_DEFAULT_PREVIEW = PreviewOptions()
-
-
-class FakeWorkspace:
-    """In-memory VirtualWorkspace double serving pre-canned Markdown documents."""
-
-    def __init__(self, docs: dict[str, str]) -> None:
-        self._docs = docs
-
-    def resolve(
-        self,
-        path: VfsPath,
-        *,
-        on_skipped: Callable[[VfsPath, str], None] | None = None,
-    ) -> VfsEntry | None:
-        del on_skipped
-        key = str(path)
-        if not key:
-            return VfsEntry(path, VfsEntryKind.DIRECTORY)
-        if key in self._docs:
-            return VfsEntry(path, VfsEntryKind.DOCUMENT, size=len(self._docs[key]))
-        return None
-
-    def list_children(
-        self,
-        path: VfsPath,
-        *,
-        include_ignored: bool = False,
-        include_ignored_glob: str | None = None,
-        exclude_globs: tuple[str, ...] = (),
-        on_skipped: Callable[[VfsPath, str], None] | None = None,
-        on_excluded: Callable[[VfsPath], None] | None = None,
-    ) -> tuple[VfsEntry, ...]:
-        del (
-            include_ignored,
-            include_ignored_glob,
-            exclude_globs,
-            on_skipped,
-            on_excluded,
-        )
-        if str(path):
-            return ()
-        return tuple(
-            VfsEntry(
-                VfsPath.parse(name), VfsEntryKind.DOCUMENT, size=len(self._docs[name])
-            )
-            for name in sorted(self._docs)
-        )
-
-    def is_ignored(self, path: VfsPath) -> bool:
-        del path
-        return False
-
-    def read_text(self, path: VfsPath) -> str:
-        return self._docs[str(path)]
-
-    def read_bytes(self, path: VfsPath) -> bytes:
-        return self._docs[str(path)].encode("utf-8")
-
-
-class FakeBackend:
-    """In-memory EditBackend double recording invocations and returning stubbed results."""
-
-    def __init__(
-        self,
-        workspace: VirtualWorkspace,
-        *,
-        label: str,
-        calls: list[tuple[str, str, object]],
-        error: MdrefitError | None = None,
-    ) -> None:
-        self._workspace = workspace
-        self._label = label
-        self._calls = calls
-        self._error = error
-
-    def open_workspace(self) -> VirtualWorkspace:
-        return self._workspace
-
-    def list_records(
-        self, *, all_workspaces: bool = False
-    ) -> tuple[TransactionSummary, ...]:
-        del all_workspaces
-        return ()
-
-    def sweep_expired(
-        self,
-        *,
-        older_than: timedelta | None = None,
-        include_busy: bool = False,
-        all_workspaces: bool = False,
-        compact: bool = False,
-    ) -> int:
-        del older_than, include_busy, all_workspaces, compact
-        return 0
-
-    def prepare(
-        self,
-        *operations: Operation,
-        include_ignored_glob: str | None = None,
-        repair_links: bool = True,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
-    ) -> EditResult:
-        self._calls.append(("prepare", self._label, (operations, preview.diff)))
-        if self._error is not None:
-            raise self._error
-        del include_ignored_glob, repair_links
-        return EditResult(
-            edit_id=EditId("abcdef01"),
-            mode=PreviewMode.PREVIEW,
-            summary=f"preview:{self._label}",
-            diff="",
-            warnings=("warn-1",),
-            stats=FileChangeStats(modified=1),
-            replacements=1,
-            diff_stats="+1 -1 lines",
-        )
-
-    def preview_transaction(
-        self,
-        edit_id: EditId,
-        *,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
-    ) -> EditResult:
-        self._calls.append(
-            ("preview_transaction", self._label, (str(edit_id), preview.diff))
-        )
-        if self._error is not None:
-            raise self._error
-        return EditResult(
-            edit_id=edit_id,
-            mode=PreviewMode.UNDO_PREVIEW,
-            summary=f"undo_preview:{self._label}",
-            diff="",
-            warnings=(),
-            stats=FileChangeStats(modified=1),
-            replacements=1,
-            diff_stats="+1 -1 lines",
-        )
-
-    def apply(self, edit_id: EditId) -> ApplyResult:
-        self._calls.append(("apply", self._label, str(edit_id)))
-        if self._error is not None:
-            raise self._error
-        return ApplyResult(
-            edit_id=edit_id,
-            status=ApplyStatus.APPLIED,
-            stats=FileChangeStats(modified=1),
-            replacements=1,
-            warnings=(),
-        )
-
-    def undo(self, edit_id: EditId) -> ApplyResult:
-        self._calls.append(("undo", self._label, str(edit_id)))
-        if self._error is not None:
-            raise self._error
-        return ApplyResult(
-            edit_id=edit_id,
-            status=ApplyStatus.UNDONE,
-            stats=FileChangeStats(modified=1),
-            warnings=(),
-        )
+_MCP_OP_ADAPTER: TypeAdapter[McpEditOperation] = TypeAdapter(McpEditOperation)
+_OP_TEXT = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789/_-# ", max_size=20)
+_OP_TARGET = _OP_TEXT | st.lists(_OP_TEXT, max_size=3)
 
 
 def _make_deps(
@@ -215,8 +49,8 @@ def _make_deps(
     fallback_workspace: str | None = None,
     fallback_source: str = "cwd",
     error: MdrefitError | None = None,
-) -> tuple[McpDependencies, list[tuple[str, str, object]]]:
-    calls: list[tuple[str, str, object]] = []
+) -> tuple[McpDependencies, list[tuple[str, str | None, object]]]:
+    calls: list[tuple[str, str | None, object]] = []
 
     def resolve(roots: WorkspaceRoots) -> WorkspaceInfo:
         if roots.explicit is not None:
@@ -258,6 +92,13 @@ def _make_deps(
             label=info.root,
             calls=calls,
             error=error,
+            edit_id="abcdef01",
+            summary=f"preview:{info.root}",
+            undo_summary=f"undo_preview:{info.root}",
+            diff="",
+            undo_diff="",
+            preview_warnings=("warn-1",),
+            undo_warnings=(),
         )
 
     deps = McpDependencies(
@@ -317,14 +158,14 @@ async def test_workspace_tool_get_set_reset_and_error_isolation() -> None:
         assert cleared["override_active"] is False
 
 
-async def test_workspace_conversation_scope_and_per_call_override() -> None:
-    """Overrides isolate by conversation_id, and per-call workspace wins without mutating state."""
+async def test_workspace_conversation_override_applies_independently() -> None:
+    """Workspace overrides isolate cleanly by conversation_id and reset independently."""
     workspaces = {
         "/ws/default": {"d.md": "# D\n"},
-        "/ws/a": {"a.md": "# A\n\n[ok](a.md)\n"},
-        "/ws/b": {"b.md": "# B\n\n[bad](missing.md) [ext](https://example.com)\n"},
+        "/ws/a": {"a.md": "# A\n"},
+        "/ws/b": {"b.md": "# B\n"},
     }
-    deps, calls = _make_deps(workspaces, fallback_workspace="/ws/default")
+    deps, _ = _make_deps(workspaces, fallback_workspace="/ws/default")
     server = create_server(deps)
     meta_a = {"antigravity.google/conversation_id": "conv-a"}
     meta_b = {"antigravity.google/conversation_id": "conv-b"}
@@ -336,6 +177,25 @@ async def test_workspace_conversation_scope_and_per_call_override() -> None:
         assert (await call_ok(client, "workspace", meta=meta_a))["workspace"] == "/ws/a"
         assert (await call_ok(client, "workspace", meta=meta_b))["workspace"] == "/ws/b"
         assert (await call_ok(client, "workspace"))["workspace"] == "/ws/default"
+
+        reset_a = await call_ok(client, "workspace", {"reset": True}, meta=meta_a)
+        assert reset_a["workspace"] == "/ws/default"
+        assert (await call_ok(client, "workspace", meta=meta_b))["workspace"] == "/ws/b"
+
+
+async def test_workspace_per_call_override_does_not_mutate_session() -> None:
+    """Per-call workspace routes query/edit calls to that root without mutating stored override."""
+    workspaces = {
+        "/ws/default": {"d.md": "# D\n"},
+        "/ws/a": {"a.md": "# A\n\n[ok](a.md)\n"},
+        "/ws/b": {"b.md": "# B\n\n[bad](missing.md) [ext](https://example.com)\n"},
+    }
+    deps, calls = _make_deps(workspaces, fallback_workspace="/ws/default")
+    server = create_server(deps)
+    meta_a = {"antigravity.google/conversation_id": "conv-a"}
+
+    async with Client(server) as client:
+        await call_ok(client, "workspace", {"path": "/ws/a"}, meta=meta_a)
 
         vfs_page = await call_ok(
             client,
@@ -394,17 +254,23 @@ async def test_workspace_conversation_scope_and_per_call_override() -> None:
             meta=meta_a,
         )
         assert undone["status"] == "undone"
-
         assert (await call_ok(client, "workspace", meta=meta_a))["workspace"] == "/ws/a"
-        reset_a = await call_ok(client, "workspace", {"reset": True}, meta=meta_a)
-        assert reset_a["workspace"] == "/ws/default"
-        assert (await call_ok(client, "workspace", meta=meta_b))["workspace"] == "/ws/b"
 
     recorded = {(op, label) for op, label, _ in calls}
     assert ("prepare", "/ws/b") in recorded
     assert ("preview_transaction", "/ws/b") in recorded
     assert ("apply", "/ws/b") in recorded
     assert ("undo", "/ws/b") in recorded
+    by_op = {op: arg for op, label, arg in calls if label == "/ws/b"}
+    assert by_op["apply"] == "abcdef01"
+    assert by_op["undo"] == "abcdef01"
+    preview_arg = cast(tuple[str, PreviewOptions], by_op["preview_transaction"])
+    assert preview_arg[0] == "abcdef01"
+    prep_ops = cast(
+        tuple[tuple[Operation, ...], str | None, bool, PreviewOptions],
+        by_op["prepare"],
+    )[0]
+    assert len(prep_ops) == 1
 
 
 async def test_workspace_precedence_and_codex_roots() -> None:
@@ -484,6 +350,9 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
             FakeWorkspace({"a.md": "# A\n\nBody.\n"}),
             label="/ws/a",
             calls=[],
+            edit_id="abcdef01",
+            diff="",
+            undo_diff="",
         )
 
     deps = McpDependencies(
@@ -570,19 +439,109 @@ async def test_mcp_error_serialization_via_di_backend(
 async def test_workspace_override_survives_unentered_lifespan() -> None:
     """Fallback WorkspaceState persists overrides even if lifespan_context returns fresh {}."""
     deps, _ = _make_deps({"/ws/a": {"a.md": "# A\n"}}, fallback_workspace=None)
-    server = create_server(deps)
-    workspace_tool = await server.get_tool("workspace")
-    assert workspace_tool is not None
-
-    fake_ctx = SimpleNamespace(request_context=None, lifespan_context={})
-    fn = cast(
-        Callable[..., Awaitable[dict[str, object]]],
-        getattr(workspace_tool, "fn"),  # noqa: B009
-    )
-    updated = await fn(fake_ctx, path="/ws/a")
+    fallback = WorkspaceState()
+    fake_ctx = cast(Context, SimpleNamespace(request_context=None, lifespan_context={}))
+    state = WorkspaceState.for_context(fake_ctx, fallback)
+    updated = await state.set_override(deps, "default", "/ws/a")
     assert updated["workspace"] == "/ws/a"
     assert updated["override_active"] is True
-    fake_ctx_fresh = SimpleNamespace(request_context=None, lifespan_context={})
-    inspected = await fn(fake_ctx_fresh)
+
+    fake_ctx_fresh = cast(
+        Context, SimpleNamespace(request_context=None, lifespan_context={})
+    )
+    state_fresh = WorkspaceState.for_context(fake_ctx_fresh, fallback)
+    inspected = await state_fresh.inspect(fake_ctx_fresh, deps, "default")
     assert inspected["workspace"] == "/ws/a"
     assert inspected["override_active"] is True
+
+
+@st.composite
+def _mcp_op_payloads(draw: st.DrawFn) -> dict[str, object]:
+    op = draw(st.sampled_from(("move", "copy", "insert", "remove", "update")))
+    if draw(st.integers(min_value=0, max_value=10)) == 0:
+        return {"op": op, "unexpected_extra": 1}
+    if op == "move":
+        if draw(st.booleans()):
+            items = draw(
+                st.lists(
+                    st.fixed_dictionaries(
+                        {
+                            "source": _OP_TEXT,
+                            "destination": _OP_TEXT,
+                            "before": st.none() | _OP_TEXT,
+                        }
+                    ),
+                    max_size=3,
+                )
+            )
+            return {"op": op, "items": items, "repair_links": draw(st.booleans())}
+        return {
+            "op": op,
+            "source": draw(st.none() | _OP_TARGET),
+            "destination": draw(st.none() | _OP_TEXT),
+            "before": draw(st.none() | _OP_TEXT),
+            "repair_links": draw(st.booleans()),
+            "drop_donor_frontmatter": draw(st.booleans()),
+        }
+    if op == "copy":
+        return {
+            "op": op,
+            "source": draw(_OP_TARGET),
+            "destination": draw(_OP_TEXT),
+            "before": draw(st.none() | _OP_TEXT),
+            "repair_links": draw(st.booleans()),
+        }
+    if op == "insert":
+        return {
+            "op": op,
+            "destination": draw(_OP_TEXT),
+            "before": draw(st.none() | _OP_TEXT),
+            "content": draw(_OP_TEXT),
+            "repair_links": draw(st.booleans()),
+        }
+    if op == "remove":
+        return {"op": op, "target": draw(_OP_TARGET)}
+    return {
+        "op": op,
+        "target": draw(_OP_TARGET),
+        "scope": draw(
+            st.sampled_from(("all", "prose", "body", "heading", "file_link"))
+        ),
+        "old": draw(st.none() | _OP_TEXT),
+        "new": draw(_OP_TEXT),
+        "repair_links": draw(st.none() | st.booleans()),
+    }
+
+
+@example(
+    payload={
+        "op": "copy",
+        "source": ["", ""],
+        "destination": "",
+        "before": None,
+        "repair_links": False,
+    }
+)
+@given(payload=_mcp_op_payloads())
+def test_mcp_edit_operation_model_to_intents_typed(payload: dict[str, object]) -> None:
+    """Validated MCP edit operations produce intents or raise typed validation/conflict errors."""
+    intents: tuple[Operation, ...] | None = None
+    conflict_reason: Reason | None = None
+    failed_validation = False
+    try:
+        model = _MCP_OP_ADAPTER.validate_python(payload)
+        intents = model.to_intents()
+    except ValidationError, InputError:
+        failed_validation = True
+    except ConflictError as exc:
+        conflict_reason = exc.reason
+    if failed_validation:
+        event("mcp_op:invalid")
+        return
+    if conflict_reason is not None:
+        event("mcp_op:conflict")
+        assert conflict_reason in (Reason.AMBIGUOUS, Reason.CONSTRAINT)
+        return
+    event("mcp_op:valid")
+    assert intents is not None
+    assert len(intents) >= 1

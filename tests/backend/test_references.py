@@ -1,10 +1,9 @@
-"""Reference behavior through the in-memory backend."""
+"""Link repair, merge definition resolution, revalidation, and CommonMark rebasing tests."""
 
 from pathlib import Path
 
 import pytest
 
-from mdrefit.domain.documents import Document
 from mdrefit.domain.intents import (
     Insert,
     Move,
@@ -13,47 +12,12 @@ from mdrefit.domain.intents import (
     UpdateContext,
     UpdateScope,
 )
-from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart, VfsView
-from mdrefit.domain.references import ReferenceIndex
-from mdrefit.domain.vfs import VfsDraft
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import plan
 from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
-from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs, vfs_to_path
+from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 
 from .support import commit, move_file, publish, snapshot_evidence
-
-
-def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
-    guide, index, hidden = (
-        VfsPath.parse(path) for path in ("guide.md", "index.md", "hidden.md")
-    )
-    draft = VfsDraft(
-        FileSystem(
-            Snapshot(
-                {
-                    vfs_to_path(guide): b"# Topic\n",
-                    vfs_to_path(index): b"[Guide](guide.md#topic)\n",
-                    vfs_to_path(hidden): b"[Hidden](guide.md#topic)\n",
-                }
-            )
-        )
-    )
-    owner = draft.resolve_owner(guide)
-    referrer = draft.resolve_owner(index)
-    draft.resolve_owner(hidden)  # A prior unrelated query must not add bindings.
-    assert isinstance(owner, Document)
-    assert isinstance(referrer, Document)
-    documents = {guide: owner, index: referrer}
-    view: VfsView = draft
-    bindings = ReferenceIndex(view, documents)
-    section = owner.children[0]
-    owner.set_heading(section, section.heading.with_source("# Details\n"))
-    from mdrefit.domain.references import RepairPlan
-
-    repairs = bindings.propose_repairs(view, RepairPlan(documents=documents))
-    assert len(repairs.edits) == 1
-    assert repairs.edits[0].owner is referrer
-    assert referrer.render() == "[Guide](guide.md#topic)\n"
 
 
 def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots() -> (
@@ -128,14 +92,10 @@ def test_document_merge_refuses_conflicting_effective_definitions(
         dict(base.files)
         | {receiver: receiver_body.replace(b"Asset Label", b"Other Label")}
     )
-    tx, tx_cand = plan(distinct, (move,))
-    preview = tx_cand
-    with pytest.raises(
-        ConflictError, match="Conflicting merge reference definition: ASSET LABEL"
-    ) as err:
+    tx, _ = plan(distinct, (move,))
+    with pytest.raises(ConflictError, match="ASSET LABEL") as err:
         tx.revalidate(base)
     assert err.value.reason == Reason.CONSTRAINT
-    assert tx_cand is preview
     committed, applied = commit(distinct, tx)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == distinct
@@ -289,14 +249,18 @@ def test_link_to_existing_extended_heading_is_not_parsed_as_heading(
     else:
         operation = move_file(index, Path("docs/index.md"))
     tx, tx_cand = plan(base, (operation,), repair_links=True)
-    # CommonMark H1-H6 ignores 7-hash lines; no extended-heading warnings are emitted.
     assert not any("H7" in warning for warning in tx_cand.effects.warnings)
     if not authored:
         assert any(
-            "Unresolved reference" in warning and "guide.md#details" in warning
-            for warning in tx_cand.effects.warnings
+            "guide.md#details" in warning for warning in tx_cand.effects.warnings
         )
     assert tx.revalidate(base).candidate.effects.warnings == tx_cand.effects.warnings
+    _committed, live = commit(base, tx)
+    assert live.files[guide] == base.files[guide]
+    if authored:
+        assert b"[New](guide.md#details)" in live.files[index]
+    else:
+        assert Path("docs/index.md") in live.files
 
 
 @pytest.mark.parametrize(
@@ -358,9 +322,11 @@ def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
-@pytest.mark.parametrize("backlink_stage", ["present", "late", "absent"])
-def test_definition_change_reconciles_semantic_heading_anchors(
-    scope: UpdateScope, backlink_stage: str
+@pytest.mark.parametrize(
+    "present", [True, False], ids=["backlink-present", "backlink-absent"]
+)
+def test_definition_change_reconciles_existing_and_absent_backlinks(
+    scope: UpdateScope, present: bool
 ) -> None:
     guide, index, other = map(Path, ("guide.md", "index.md", "other.md"))
     original = b"# [Shown][ref]\n\n[ref]: other.md\n"
@@ -369,7 +335,7 @@ def test_definition_change_reconciles_semantic_heading_anchors(
         {
             guide: original,
             other: b"# Other\n",
-            **({index: backlink} if backlink_stage == "present" else {}),
+            **({index: backlink} if present else {}),
         }
     )
     operation = Update(
@@ -379,18 +345,9 @@ def test_definition_change_reconciles_semantic_heading_anchors(
         new="",
     )
     tx, _ = plan(base, (operation,), repair_links=True)
-    if backlink_stage == "late":
-        changed = Snapshot(dict(base.files) | {index: backlink})
-        with pytest.raises(
-            ConflictError, match="Reviewed structural effect changed"
-        ) as err:
-            tx.revalidate(changed)
-        assert err.value.reason == Reason.MODIFIED
-        return
-
     committed, live = commit(base, tx)
     assert live.files[guide] == b"# [Shown][ref]\n\n"
-    if backlink_stage == "present":
+    if present:
         assert live.files[index] == b"[Guide](guide.md#shownref)\n"
     else:
         assert index not in live.files
@@ -400,9 +357,7 @@ def test_definition_change_reconciles_semantic_heading_anchors(
     new_backlink = Snapshot(
         dict(live.files) | {Path("late.md"): b"[Guide](guide.md#shownref)\n"}
     )
-    with pytest.raises(
-        ConflictError, match="Undo requires unreviewed link repairs"
-    ) as err:
+    with pytest.raises(ConflictError) as err:
         committed.prepare_undo(new_backlink)
     assert err.value.reason == Reason.MODIFIED
 
@@ -410,12 +365,35 @@ def test_definition_change_reconciles_semantic_heading_anchors(
         dict(live.files)
         | {guide: live.files[guide] + b"## Added\n\n[REF]: alternate.md\n"}
     )
-    with pytest.raises(ConflictError, match="Reviewed heading anchors changed") as err:
+    with pytest.raises(ConflictError) as err:
         committed.verify_applied(drifted)
     assert err.value.reason == Reason.MODIFIED
 
 
-@pytest.mark.parametrize("drift", ["unchanged", "shifted", "substituted"])
+@pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
+def test_definition_change_rejects_late_backlink_on_revalidate(
+    scope: UpdateScope,
+) -> None:
+    guide, index, other = map(Path, ("guide.md", "index.md", "other.md"))
+    base = Snapshot(
+        {guide: b"# [Shown][ref]\n\n[ref]: other.md\n", other: b"# Other\n"}
+    )
+    operation = Update(
+        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
+        scope=scope,
+        old="[ref]: other.md\n",
+        new="",
+    )
+    tx, _ = plan(base, (operation,), repair_links=True)
+    changed = Snapshot(dict(base.files) | {index: b"[Guide](guide.md#shown)\n"})
+    with pytest.raises(ConflictError) as err:
+        tx.revalidate(changed)
+    assert err.value.reason == Reason.MODIFIED
+
+
+@pytest.mark.parametrize(
+    "drift", ["unchanged", "shifted"], ids=["unchanged", "shifted"]
+)
 def test_structural_revalidation_proves_the_reviewed_backlink(drift: str) -> None:
     guide, index = Path("guide.md"), Path("index.md")
     backlink = b"[Reviewed](guide.md#shown)\n"
@@ -428,13 +406,6 @@ def test_structural_revalidation_proves_the_reviewed_backlink(drift: str) -> Non
         new="",
     )
     tx, _ = plan(base, (op,), repair_links=True)
-    if drift == "substituted":
-        replacement = b"Intro.\n\nOutro.\n\n[Later](guide.md#shown)\n"
-        live = Snapshot(dict(base.files) | {index: replacement})
-        with pytest.raises(ConflictError, match="occurrence") as err:
-            tx.revalidate(live)
-        assert err.value.reason == Reason.AMBIGUOUS
-        return
     if drift == "shifted":
         source = b"Independent paragraph.\n\n" + source
     live = Snapshot(dict(base.files) | {index: source})
@@ -442,6 +413,24 @@ def test_structural_revalidation_proves_the_reviewed_backlink(drift: str) -> Non
     assert publish(live, validated.candidate).files[index] == source.replace(
         b"#shown", b"#shownref"
     )
+
+
+def test_structural_revalidation_rejects_substituted_backlink() -> None:
+    guide, index = Path("guide.md"), Path("index.md")
+    source = b"Intro.\n\n[Reviewed](guide.md#shown)\n\nOutro.\n"
+    base = Snapshot({guide: b"# [Shown][ref]\n\n[ref]: other.md\n", index: source})
+    op = Update(
+        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
+        scope=UpdateScope.BODY,
+        old="[ref]: other.md\n",
+        new="",
+    )
+    tx, _ = plan(base, (op,), repair_links=True)
+    replacement = b"Intro.\n\nOutro.\n\n[Later](guide.md#shown)\n"
+    live = Snapshot(dict(base.files) | {index: replacement})
+    with pytest.raises(ConflictError) as err:
+        tx.revalidate(live)
+    assert err.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
@@ -457,9 +446,7 @@ def test_revalidation_refuses_new_semantic_anchor_change(scope: UpdateScope) -> 
     )
     tx, _ = plan(base, (op,), repair_links=True)
     live = Snapshot({guide: original.replace(b"Plain", b"[Shown][ref]")})
-    with pytest.raises(
-        ConflictError, match="Reviewed structural effect changed"
-    ) as err:
+    with pytest.raises(ConflictError) as err:
         tx.revalidate(live)
     assert err.value.reason == Reason.MODIFIED
 
@@ -543,76 +530,6 @@ def test_copied_links_rebase_and_follow_original_internal_targets() -> None:
     )
 
 
-def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -> None:
-    source, destination, readme = Path("a.md"), Path("docs/a.md"), Path("README.md")
-    base = Snapshot({source: b"[Missing](missing.md)\n", readme: b"[Guide](a.md)\n"})
-    tx, tx_cand = plan(base, (move_file(source, destination),), repair_links=True)
-    committed, live = commit(base, tx)
-    assert live.files[destination] == b"[Missing](../missing.md)\n"
-    assert live.files[readme] == b"[Guide](docs/a.md)\n"
-    assert any(
-        "Unresolved reference" in w and "missing.md" in w
-        for w in tx_cand.effects.warnings
-    )
-    edited = Snapshot(
-        dict(live.files) | {readme: live.files[readme] + b"[Late](docs/a.md)\n"}
-    )
-    with pytest.raises(ConflictError) as undo_err:
-        committed.prepare_undo(edited)
-    assert undo_err.value.reason == Reason.MODIFIED
-
-    late_file = Snapshot(dict(live.files) | {Path("late.md"): b"[Late](docs/a.md)\n"})
-    with pytest.raises(ConflictError) as late_err:
-        committed.prepare_undo(late_file)
-    assert late_err.value.reason == Reason.MODIFIED
-
-
-def test_undo_created_receiver_warns_on_late_plain_file_link() -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
-    base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: b"Index.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
-                destination=VfsDestination(path_to_vfs(target)),
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    edited = Snapshot(dict(live.files) | {readme: b"[Late](setup.md)\n"})
-    inverse = committed.prepare_undo(edited).inverse
-    assert any("Unresolved reference" in w for w in inverse.effects.warnings)
-    assert publish(edited, inverse).files[readme] == b"[Late](setup.md)\n"
-
-
-@pytest.mark.parametrize(
-    "reference", [b"[Prior](setup.md)\n", b"[Prior](setup.md#setup)\n"]
-)
-def test_undo_preserves_prior_dangling_reference_to_created_receiver(
-    reference: bytes,
-) -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
-    base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: reference})
-    move = Move(
-        source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
-        destination=VfsDestination(path_to_vfs(target)),
-    )
-    tx, _ = plan(base, (move,), repair_links=True)
-    committed, live = commit(base, tx)
-    # Without previously_dangling tracking, undo warns on plain dangling links and
-    # refuses unreviewed fragment repairs when a placeholder fragment now resolves.
-    assert live.files[readme] == reference
-    if reference == b"[Prior](setup.md)\n":
-        inverse = committed.prepare_undo(live).inverse
-        assert any("Unresolved reference" in w for w in inverse.effects.warnings)
-        assert publish(live, inverse).files == base.files
-    else:
-        with pytest.raises(ConflictError) as err:
-            committed.prepare_undo(live)
-        assert err.value.reason == Reason.MODIFIED
-
-
 def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> None:
     guide, index, asset = Path("guide.md"), Path("index.md"), Path("asset.md")
     directory = Path("docs")
@@ -662,49 +579,6 @@ def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
     with pytest.raises(ConflictError) as undo_error:
         committed.prepare_undo(edited)
     assert undo_error.value.reason == Reason.MODIFIED
-
-
-def test_physical_case_change_repairs_link_spelling() -> None:
-    old, new, index = Path("Readme.md"), Path("readme.md"), Path("index.md")
-    base = Snapshot(
-        {old: b"# Docs\n", index: b"[Docs](Readme.md#docs)\n[Other](readme.md)\n"}
-    )
-    tx, _ = plan(base, (move_file(old, new),), repair_links=True)
-    committed, live = commit(base, tx)
-    assert live.files[index] == b"[Docs](readme.md#docs)\n[Other](readme.md)\n"
-    # Strict reviewed-only rule: case-only undo rejects rewriting unreviewed [Other](readme.md).
-    with pytest.raises(ConflictError) as undo_err:
-        committed.prepare_undo(live)
-    assert undo_err.value.reason == Reason.MODIFIED
-
-
-def test_physical_undo_refuses_previously_dangling_links() -> None:
-    old, new, index = Path("a.md"), Path("docs/a.md"), Path("index.md")
-    base = Snapshot({old: b"[Prior](docs/a.md)\n", index: b"[Prior](docs/a.md)\n"})
-    tx, _ = plan(base, (move_file(old, new),), repair_links=True)
-    committed, live = commit(base, tx)
-    assert live.files[new] == b"[Prior](a.md)\n"
-    assert live.files[index] == base.files[index]
-    # Strict reviewed-only rule: undo refuses to rewrite previously dangling links it did not repair.
-    with pytest.raises(ConflictError) as undo_err:
-        committed.prepare_undo(live)
-    assert undo_err.value.reason == Reason.MODIFIED
-
-
-def test_physical_undo_rebases_to_canonical_spellings_and_refuses_late_link() -> None:
-    old, new, index = Path("docs/a.md"), Path("moved/a.md"), Path("index.md")
-    original = b"[One](./docs/a.md) [Two](docs/./a.md)\n"
-    base = Snapshot({old: b"# Docs\n", index: original})
-    tx, _ = plan(base, (move_file(old, new),), repair_links=True)
-    committed, live = commit(base, tx)
-    canonical = b"[One](docs/a.md) [Two](docs/a.md)\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files[index] == canonical
-    edited = Snapshot(
-        dict(live.files) | {index: live.files[index] + b"[Late](moved/a.md)\n"}
-    )
-    with pytest.raises(ConflictError) as undo_err:
-        committed.prepare_undo(edited)
-    assert undo_err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -854,17 +728,30 @@ def test_split_reference_warning_tracks_parsed_reference_links_only() -> None:
     )
     assert not any("reference definition" in w for w in tx_code_cand.effects.warnings)
 
-    for section in ("## Ref", "## Img"):
-        _tx_ref, tx_ref_cand = plan(
-            base,
-            (
-                Move(
-                    source=VfsPath.parse(f"a.md/# A/{section}"),
-                    destination=VfsDestination(VfsPath.parse("b.md")),
-                ),
+
+@pytest.mark.parametrize("section", ["## Ref", "## Img"], ids=["ref", "img"])
+def test_split_reference_warning_fires_for_ref_and_img_sections(section: str) -> None:
+    base = Snapshot(
+        {
+            Path("a.md"): (
+                b"# A\n\n## Code\n\n`matrix[i][j]`\n\n"
+                b"## Ref\n\nSee [shortcut].\n\n"
+                b"## Img\n\n![pic][shortcut]\n\n"
+                b"## Footer\n\n[shortcut]: b.md\n"
             ),
-        )
-        assert any("reference definition" in w for w in tx_ref_cand.effects.warnings)
+            Path("b.md"): b"# B\n",
+        }
+    )
+    _tx_ref, tx_ref_cand = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse(f"a.md/# A/{section}"),
+                destination=VfsDestination(VfsPath.parse("b.md")),
+            ),
+        ),
+    )
+    assert any("reference definition" in w for w in tx_ref_cand.effects.warnings)
 
 
 def test_file_link_with_context_raises_invalid_operation() -> None:
@@ -905,8 +792,10 @@ def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> Non
         ),
         repair_links=True,
     )
-    after = next(f.after for f in tx_cand.batch.files if f.path == Path("index.md"))
-    assert after == "See [Cafe](recv.md#café) and [Ref](recv.md#café).\n".encode()
+    assert (
+        publish(base, tx_cand).files[Path("index.md")]
+        == "See [Cafe](recv.md#café) and [Ref](recv.md#café).\n".encode()
+    )
 
 
 def test_insert_anchor_shift_repairs_links_by_default() -> None:

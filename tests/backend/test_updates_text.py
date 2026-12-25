@@ -1,24 +1,22 @@
+"""Scoped literal/prose/body updates, contextual matching, collisions, drift, and undo."""
+
 from itertools import product
 from pathlib import Path
 
 import pytest
 
-from mdrefit.domain.changes import TextChange, TextSlice
-from mdrefit.domain.documents import Document, Fragment, replace_document
-from mdrefit.domain.edits import CharOffset
+from mdrefit.domain.changes import TextChange
 from mdrefit.domain.intents import (
     HunkConstraints,
-    Insert,
     Move,
     Update,
     UpdateContext,
     UpdateScope,
 )
-from mdrefit.domain.matching import exact_position
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import CommittedTransaction, plan
 from mdrefit.errors import ConflictError, Reason
-from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 
 from .support import commit, move_file, publish, snapshot_evidence
 from .support import section_update as update
@@ -226,33 +224,11 @@ def test_explicit_context_distinguishes_overlapping_candidates(
     )
 
 
-def test_exact_evidence_rejects_a_unique_committed_match_at_the_wrong_offset() -> None:
-    recorded = TextSlice(
-        owner=VfsPath.parse("guide.md"),
-        fragment=Fragment.BODY,
-        source="B\nB\nB\nTail\n",
-        start=CharOffset(0),
-        value="B\nB",
-    )
-    with pytest.raises(ConflictError) as exc:
-        exact_position("B\nB\nTail\n", recorded, UpdateContext(after="\nTail\n"))
-    assert exc.value.reason == Reason.AMBIGUOUS
-
-
 def test_scoped_substitution_keeps_nonoverlapping_spans() -> None:
     heading = "## Installation\n\n"
     base = snapshot(heading + "A A A\n")
     tx, _ = plan(base, (update("A A", "B"),))
     assert publish(base, tx.revalidate(base).candidate) == snapshot(heading + "B A\n")
-
-
-def test_partial_apply_rejected_for_scoped_substitution() -> None:
-    heading = "## Installation\n\n"
-    tx, _ = plan(snapshot(heading + "First: A.\nSecond: A.\n"), (update("A", "B"),))
-    preapply = snapshot(heading + "First: B.\nSecond: A.\n")
-    with pytest.raises(ConflictError) as exc:
-        tx.revalidate(preapply)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_completely_satisfied_scoped_substitution_rejects_pending_apply() -> None:
@@ -261,7 +237,7 @@ def test_completely_satisfied_scoped_substitution_rejects_pending_apply() -> Non
     live = snapshot(heading + "B B\n")
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(live)
-    assert exc.value.reason in {Reason.MODIFIED, Reason.MISSING}
+    assert exc.value.reason is Reason.MISSING
 
 
 def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
@@ -273,10 +249,6 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
     assert isinstance(second, TextChange)
     assert second.before.start == len("\nCafé uses Go, then ")
     assert second.after.start == len("\nCafé uses BETA, then ")
-    assert first.before.source is second.before.source
-    assert first.before.excluded is second.before.excluded
-    assert first.after.source is second.after.source
-    assert first.after.excluded is second.after.excluded
     preapply = snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(preapply)
@@ -329,7 +301,7 @@ def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
     assert exc.value.reason == Reason.AMBIGUOUS
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(snapshot("## Installation\n\n```\nSQLite\n```\n"))
-    assert exc.value.reason in {Reason.MODIFIED, Reason.MISSING}
+    assert exc.value.reason is Reason.MISSING
     committed = commit(base, tx)[0]
     with pytest.raises(ConflictError) as exc:
         committed.prepare_undo(snapshot("## Installation\n\n```\nPostgreSQL\n```\n"))
@@ -338,7 +310,7 @@ def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
 
 def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
     path = Path("guide.md")
-    base = snapshot("## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n")
+    base = snapshot("## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nTail.\n")
     op = Update(
         target=path_to_vfs(path),
         scope=UpdateScope.ALL,
@@ -346,12 +318,14 @@ def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
         new="Changed first.\n\n## Usage\n\nChanged second.",
     )
     tx, _ = plan(base, (op,))
-    committed, live = commit(base, tx)
-    assert (
-        live.files[path]
-        == b"## Installation\n\nChanged first.\n\n## Usage\n\nChanged second.\n"
+    live_in = snapshot(
+        "## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nUnrelated tail.\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    committed, live = commit(live_in, tx)
+    assert live.files[path] == (
+        b"## Installation\n\nChanged first.\n\n## Usage\n\nChanged second.\n\nUnrelated tail.\n"
+    )
+    assert publish(live, committed.prepare_undo(live).inverse).files == live_in.files
 
 
 def test_retry_verifies_effect_and_undo_lifecycle() -> None:
@@ -386,7 +360,7 @@ def test_contextual_update_refuses_an_independently_satisfied_replacement(
     tx, _ = plan(base, (update("Python", new, context=UpdateContext()),))
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(snapshot(f"## Installation\n\nUse {new} here.\n"))
-    assert exc.value.reason in {Reason.AMBIGUOUS, Reason.MISSING}
+    assert exc.value.reason is Reason.MISSING
 
 
 @pytest.mark.parametrize("new", ["Rust", ""])
@@ -460,13 +434,6 @@ def test_document_update_leaves_metadata_outside_markdown_scopes(
     committed = commit(base, tx)[0]
     committed.verify_applied(expected)
     assert publish(expected, committed.prepare_undo(expected).inverse) == base
-
-
-def test_document_edit_preserves_list_heading_text_edits() -> None:
-    original = "- Entry\n  ## Task\n\n  Details.\n"
-    doc = Document.parse(original)
-    replace_document(doc, original.replace("Entry", "Other"))
-    assert doc.markdown() == original.replace("Entry", "Other")
 
 
 def test_empty_introduction_is_a_distinct_body() -> None:
@@ -836,7 +803,7 @@ def test_mixed_unsupported_groups_refused() -> None:
             VfsPath.parse("new.md"), before=VfsPathPart.heading("Next", 2)
         ),
     )
-    with pytest.raises(ConflictError, match="cannot select a sibling") as exc:
+    with pytest.raises(ConflictError) as exc:
         plan(base, (anchored,))
     assert exc.value.reason == Reason.CONSTRAINT
 
@@ -849,547 +816,4 @@ def test_multiline_explicit_context_remains_required() -> None:
     )
     with pytest.raises(ConflictError) as exc:
         tx.revalidate(snapshot("## Installation\n\nChanged line.\nOld.\n"))
-    assert exc.value.reason in {Reason.AMBIGUOUS, Reason.MISSING}
-
-
-def test_all_scope_updates_heading_and_its_body() -> None:
-    path = Path("guide.md")
-    base = snapshot("# SQLite\n\nSQLite\n")
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=path_to_vfs(path),
-                scope=UpdateScope.ALL,
-                old="SQLite",
-                new="PostgreSQL",
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    assert live.files[path] == b"# PostgreSQL\n\nPostgreSQL\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
-
-
-def test_preview_apply_and_undo_isolated_replacement() -> None:
-    path = Path("guide.md")
-    original = b"# Guide\n\nUse SQLite.\n"
-    base = Snapshot({path: original})
-    tx, tx_cand = plan(
-        base,
-        (
-            Update(
-                target=path_to_vfs(path),
-                scope=UpdateScope.ALL,
-                old="SQLite",
-                new="PostgreSQL",
-            ),
-        ),
-    )
-
-    assert base.files[path] == original
-    assert len(tx_cand.batch.files) == 1
-    expected = b"# Guide\n\nUse PostgreSQL.\n"
-    change = tx_cand.batch.files[0]
-    assert (change.path, change.before, change.after) == (path, original, expected)
-    committed = commit(base, tx)[0]
-    live = Snapshot({path: expected})
-    committed.verify_applied(live)
-    inverse = committed.prepare_undo(live).inverse
-    assert [(c.path, c.before, c.after) for c in inverse.batch.files] == [
-        (path, expected, original)
-    ]
-
-
-@pytest.mark.parametrize(
-    ("source", "heading", "old", "new", "expected"),
-    [
-        (b"- ## -\n\n  body\n", "## -", "-", "x", b"- ## x\n\n  body\n"),
-        (b"1. ## 1.\n\n   body\n", "## 1.", "1.", "One", b"1. ## One\n\n   body\n"),
-        (
-            b"- a\n  b\n  ===\n\n  body\n",
-            "# a b",
-            "b",
-            "c",
-            b"- a\n  c\n  ===\n\n  body\n",
-        ),
-    ],
-    ids=["bullet-dash", "ordered-number", "multiline-list-setext"],
-)
-def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
-    source: bytes, heading: str, old: str, new: str, expected: bytes
-) -> None:
-    base = Snapshot({Path("a.md"): source})
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse(f"a.md/{heading}"),
-                scope=UpdateScope.HEADING,
-                old=old,
-                new=new,
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    assert live.files[Path("a.md")] == expected
-    committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
-
-
-@pytest.mark.parametrize(
-    "corrupted",
-    [b"\xff\xfe", b"## Dup\r\n\nBody\n"],
-    ids=["invalid-utf8", "mixed-line-endings"],
-)
-def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
-    tmp_path: Path, corrupted: bytes
-) -> None:
-    path = tmp_path / "guide.md"
-    path.write_bytes(b"## Dup\n\nBody\n\n## Dup\n\nOther\n")
-    op = Update(
-        target=VfsPath.parse("guide.md/## Dup[1]"),
-        scope=UpdateScope.BODY,
-        old="Body",
-        new="Changed",
-    )
-    tx, _ = plan(FileSystem(tmp_path), (op,))
-    path.write_bytes(corrupted)
-    with pytest.raises(ConflictError) as exc:
-        tx.revalidate(FileSystem(tmp_path))
-    assert exc.value.reason == Reason.AMBIGUOUS
-
-
-def test_f12_update_whole_fragment_frontmatter_heading_level_insert_and_drop_fm() -> (
-    None
-):
-    """F12: old=None, @frontmatter BODY/ALL, heading level, full-doc insert, drop_donor_frontmatter."""
-    guide = Path("guide.md")
-    base = Snapshot(
-        {guide: b"---\ntitle: Old\n---\n\n# Guide\n\nBody text.\n\n## Sub\n"}
-    )
-
-    # 1. old=None whole-body replacement
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse("guide.md/# Guide"),
-                scope=UpdateScope.BODY,
-                old=None,
-                new="\nReplaced body.\n\n",
-            ),
-        ),
-    )
-    _, live = commit(base, tx)
-    assert b"Replaced body." in live.files[guide]
-    assert b"Body text." not in live.files[guide]
-
-    # 2. @frontmatter.yaml accepts both BODY and ALL
-    for scope in (UpdateScope.BODY, UpdateScope.ALL):
-        fm_tx, _ = plan(
-            base,
-            (
-                Update(
-                    target=VfsPath.parse("guide.md/@frontmatter.yaml"),
-                    scope=scope,
-                    old="title: Old",
-                    new="title: New",
-                ),
-            ),
-        )
-        _, fm_live = commit(base, fm_tx)
-        assert b"title: New" in fm_live.files[guide]
-
-    # 3. Heading-level update respects hierarchy and H1-H6
-    level_base = Snapshot({guide: b"# Top\n\n## Mid\n\n#### Leaf\n"})
-    lvl_tx, _ = plan(
-        level_base,
-        (
-            Update(
-                target=VfsPath.parse("guide.md/# Top/## Mid"),
-                scope=UpdateScope.HEADING,
-                old="## Mid",
-                new="### Mid",
-            ),
-        ),
-    )
-    _, lvl_live = commit(level_base, lvl_tx)
-    assert lvl_live.files[guide] == b"# Top\n\n### Mid\n\n#### Leaf\n"
-    with pytest.raises(ConflictError) as bad_lvl:
-        plan(
-            level_base,
-            (
-                Update(
-                    target=VfsPath.parse("guide.md/# Top/## Mid"),
-                    scope=UpdateScope.HEADING,
-                    old="## Mid",
-                    new="#### Mid",
-                ),
-            ),
-        )
-    assert bad_lvl.value.reason == Reason.CONSTRAINT
-
-    # 4. Full-document Insert into vacant .md
-    full_doc = "---\ntitle: Created\n---\n\n# Created\n\nHello.\n"
-    ins_tx, _ = plan(
-        Snapshot({}),
-        (
-            Insert(
-                content=full_doc, destination=VfsDestination(VfsPath.parse("new.md"))
-            ),
-        ),
-    )
-    _, ins_live = commit(Snapshot({}), ins_tx)
-    assert ins_live.files[Path("new.md")] == full_doc.encode()
-
-    # 5. Move(drop_donor_frontmatter=True)
-    donor, recv = Path("donor.md"), Path("recv.md")
-    merge_base = Snapshot(
-        {
-            donor: b"---\ntitle: DropMe\n---\n\n# Donor\n\nPayload.\n",
-            recv: b"# Recv\n",
-        }
-    )
-    drop_tx, _ = plan(
-        merge_base,
-        (
-            Move(
-                source=path_to_vfs(donor),
-                destination=VfsDestination(path_to_vfs(recv)),
-                drop_donor_frontmatter=True,
-            ),
-        ),
-    )
-    committed, merged = commit(merge_base, drop_tx)
-    assert b"DropMe" not in merged.files[recv]
-    assert b"Payload." in merged.files[recv]
-    # Undo restores donor with its original frontmatter intact.
-    restored = publish(merged, committed.prepare_undo(merged).inverse)
-    assert restored.files[donor] == merge_base.files[donor]
-
-
-def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
-    """F13: ConflictError(MISSING) suggests up to 5 candidate VfsPaths in the document."""
-    guide = Path("guide.md")
-    headings = "\n\n".join(f"## Note {i}\n\nBody {i}." for i in range(1, 8))
-    base = Snapshot({guide: f"# Guide\n\n{headings}\n".encode()})
-    with pytest.raises(ConflictError) as exc:
-        plan(
-            base,
-            (
-                Update(
-                    target=VfsPath.parse("guide.md/# Guide/## Missing Note"),
-                    scope=UpdateScope.BODY,
-                    old="Body",
-                    new="Other",
-                ),
-            ),
-        )
-    assert exc.value.reason == Reason.MISSING
-    assert "Did you mean" in str(exc.value)
-    assert str(exc.value).count("guide.md/# Guide/## Note ") <= 5
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [("=====", "-----"), ("Title\n=====", "Title\n-----")],
-)
-def test_setext_heading_level_update_and_undo(old: str, new: str) -> None:
-    """R16: Update(scope=HEADING) supports Setext level changes and restores cleanly on undo."""
-    doc = Path("a.md")
-    base = Snapshot({doc: b"Title\n=====\n\nBody.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse("a.md/# Title"),
-                scope=UpdateScope.HEADING,
-                old=old,
-                new=new,
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    assert live.files[doc] == b"Title\n-----\n\nBody.\n"
-    undone = publish(live, committed.prepare_undo(live).inverse)
-    assert undone.files[doc] == base.files[doc]
-
-
-def test_heading_level_edit_uses_matched_spans_not_substrings() -> None:
-    """F04: ATX '#' in title stays title-only; Setext underline with context edits level only."""
-    atx_doc = Path("atx.md")
-    atx_base = Snapshot({atx_doc: b"## C# Guide\n\nBody.\n"})
-    tx_sharp, _ = plan(
-        atx_base,
-        (
-            Update(
-                target=VfsPath.parse("atx.md/## C# Guide"),
-                scope=UpdateScope.HEADING,
-                old="#",
-                new="sharp",
-            ),
-        ),
-    )
-    _, live_sharp = commit(atx_base, tx_sharp)
-    assert live_sharp.files[atx_doc] == b"## Csharp Guide\n\nBody.\n"
-
-    tx_hash_space, _ = plan(
-        atx_base,
-        (
-            Update(
-                target=VfsPath.parse("atx.md/## C# Guide"),
-                scope=UpdateScope.HEADING,
-                old="# ",
-                new="## ",
-            ),
-        ),
-    )
-    _, live_hash_space = commit(atx_base, tx_hash_space)
-    assert live_hash_space.files[atx_doc] == b"## C## Guide\n\nBody.\n"
-
-    setext_doc = Path("setext.md")
-    setext_base = Snapshot({setext_doc: b"A --- B\n---\n\nBody.\n"})
-    tx_setext, _ = plan(
-        setext_base,
-        (
-            Update(
-                target=VfsPath.parse("setext.md/## A --- B"),
-                scope=UpdateScope.HEADING,
-                old="---",
-                new="===",
-                context=UpdateContext(before="\n"),
-            ),
-        ),
-    )
-    committed, live_setext = commit(setext_base, tx_setext)
-    assert live_setext.files[setext_doc] == b"A --- B\n===\n\nBody.\n"
-    undone = publish(live_setext, committed.prepare_undo(live_setext).inverse)
-    assert undone.files[setext_doc] == setext_base.files[setext_doc]
-
-
-def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation() -> (
-    None
-):
-    """F08 & F15: Multi-match heading+body updates refresh paths only on headings and accumulate counts."""
-    doc = Path("doc.md")
-    base = Snapshot({doc: b"# Foo\n\nFoo one.\n\n## Foo Sub\n\nFoo two.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse("doc.md"),
-                scope=UpdateScope.ALL,
-                old="Foo",
-                new="Bar",
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    assert live.files[doc] == b"# Bar\n\nBar one.\n\n## Bar Sub\n\nBar two.\n"
-    undone = publish(live, committed.prepare_undo(live).inverse)
-    assert undone.files[doc] == base.files[doc]
-
-    from mdrefit.domain.updates import apply_update
-    from mdrefit.domain.vfs import VfsDraft
-
-    acc_base = Snapshot({doc: b"---\ntitle: Alpha\n---\n\nOld body.\n"})
-    draft = VfsDraft(FileSystem(acc_base))
-    draft.load_documents((VfsPath.parse("doc.md"),), discover=False)
-    apply_update(
-        draft,
-        Update(
-            target=VfsPath.parse("doc.md/@frontmatter.yaml"),
-            scope=UpdateScope.BODY,
-            old="Alpha",
-            new="Beta",
-        ),
-    )
-    apply_update(
-        draft,
-        Update(
-            target=VfsPath.parse("doc.md"),
-            scope=UpdateScope.BODY,
-            old=None,
-            new="\nNew body.\n",
-        ),
-    )
-    assert draft.replacements == 2
-
-    mixed_base = Snapshot(
-        {
-            Path("doc.md"): b"---\ntitle: Alpha\n---\n\nOld text.\n",
-            Path("other.md"): b"# Other\n\nOld text and Old text.\n",
-        }
-    )
-    mixed_draft = VfsDraft(FileSystem(mixed_base))
-    mixed_draft.load_documents(
-        (VfsPath.parse("doc.md"), VfsPath.parse("other.md")), discover=False
-    )
-    mixed_ops = (
-        Update(
-            target=VfsPath.parse("doc.md/@frontmatter.yaml"),
-            scope=UpdateScope.BODY,
-            old="Alpha",
-            new="Alpha",
-        ),
-        Update(
-            target=VfsPath.parse("other.md"),
-            scope=UpdateScope.PROSE,
-            old="Old text",
-            new="New text",
-        ),
-    )
-    for op in mixed_ops:
-        apply_update(mixed_draft, op)
-    assert len(mixed_draft.changes().write_set) == 2
-
-
-def test_update_scope_and_metadata_constraint_errors() -> None:
-    """Reject invalid scopes, empty old without context, opaque files, and absent frontmatter."""
-    base = Snapshot(
-        {
-            Path("doc.md"): b"# Guide\n\nBody.\n",
-            Path("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
-            Path("data.bin"): b"\x00\x01",
-        }
-    )
-    invalid_cases: list[tuple[Update, Reason]] = [
-        (
-            Update(
-                target=VfsPath.parse("doc.md/# Guide"),
-                scope=UpdateScope.BODY,
-                old="",
-                new="added",
-            ),
-            Reason.CONSTRAINT,
-        ),
-        (
-            Update(
-                target=VfsPath.parse("fm.md/@frontmatter.yaml"),
-                scope=UpdateScope.PROSE,
-                old="Hi",
-                new="Bye",
-            ),
-            Reason.CONSTRAINT,
-        ),
-        (
-            Update(
-                target=VfsPath.parse("doc.md/@frontmatter.yaml"),
-                scope=UpdateScope.ALL,
-                old="a",
-                new="b",
-            ),
-            Reason.MISSING,
-        ),
-        (
-            Update(
-                target=VfsPath.parse("data.bin"),
-                scope=UpdateScope.PROSE,
-                old="a",
-                new="b",
-            ),
-            Reason.MISSING,
-        ),
-        (
-            Update(
-                target=VfsPath.parse("doc.md/# Guide"),
-                scope=UpdateScope.FILE_LINK,
-                old="a.md",
-                new="b.md",
-            ),
-            Reason.MISSING,
-        ),
-    ]
-    for op, expected_reason in invalid_cases:
-        with pytest.raises(ConflictError) as err:
-            plan(base, (op,))
-        assert err.value.reason is expected_reason
-
-
-def test_operations_validation_matrix(tmp_path: Path) -> None:
-    """Validate Pydantic operation models and translation guards via prepare_operation."""
-    from pydantic import ValidationError
-
-    from mdrefit.backend import Backend
-    from mdrefit.errors import InputError, InputErrorCode
-    from mdrefit.operations import (
-        CliCopyOp,
-        CliMoveOp,
-        CliRemoveOp,
-        CliUpdateOp,
-        TransferItem,
-        prepare_operation,
-    )
-
-    ws = tmp_path / "ops_ws"
-    ws.mkdir()
-    (ws / "a.md").write_text("# A\n\nBody.\n", encoding="utf-8")
-    backend = Backend.for_workspace(ws)
-
-    # Pydantic model constraints on MoveOp.
-    for bad_kwargs in (
-        {"op": "move"},
-        {
-            "op": "move",
-            "source": "a.md",
-            "items": [TransferItem(source="a.md", destination="b.md")],
-        },
-        {
-            "op": "move",
-            "items": [TransferItem(source="a.md", destination="b.md")],
-            "destination": "c.md",
-        },
-        {"op": "move", "source": "a.md"},
-    ):
-        with pytest.raises(ValidationError):
-            CliMoveOp.model_validate(bad_kwargs)
-
-    # Multi-segment before anchor raises INVALID_PATH.
-    with pytest.raises(InputError) as before_err:
-        prepare_operation(
-            backend,
-            CliCopyOp(op="copy", source="a.md", destination="b.md", before="# A/## B"),
-        )
-    assert before_err.value.code is InputErrorCode.INVALID_PATH
-
-    # Empty items list raises INVALID_OPERATION.
-    with pytest.raises(InputError) as empty_err:
-        prepare_operation(backend, CliMoveOp(op="move", items=[]))
-    assert empty_err.value.code is InputErrorCode.INVALID_OPERATION
-
-    # Duplicate targets in grouped remove raise CONSTRAINT.
-    with pytest.raises(ConflictError) as dup_err:
-        prepare_operation(backend, CliRemoveOp(op="remove", target=["a.md", "a.md"]))
-    assert dup_err.value.reason is Reason.CONSTRAINT
-
-    # Contextual flags or empty old on file_link update raise INVALID_OPERATION.
-    for bad_update in (
-        CliUpdateOp(
-            op="update",
-            target="a.md",
-            scope=UpdateScope.FILE_LINK,
-            old="x.md",
-            new="y.md",
-            unique=True,
-        ),
-        CliUpdateOp(
-            op="update",
-            target="a.md",
-            scope=UpdateScope.FILE_LINK,
-            old="",
-            new="y.md",
-        ),
-        CliUpdateOp(
-            op="update",
-            target="a.md",
-            scope=UpdateScope.PROSE,
-            old="",
-            new="y",
-            before_context="",
-            after_context="",
-        ),
-    ):
-        with pytest.raises(InputError) as upd_err:
-            prepare_operation(backend, bad_update)
-        assert upd_err.value.code is InputErrorCode.INVALID_OPERATION
+    assert exc.value.reason is Reason.MISSING

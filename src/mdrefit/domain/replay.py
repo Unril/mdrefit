@@ -431,6 +431,10 @@ def stage_inverse(
     discover = bool(effects.anchor_changes) or any(
         isinstance(change, SubtreeChange)
         or (
+            isinstance(change, PhysicalChange)
+            and change.action is PhysicalAction.RESTORE
+        )
+        or (
             isinstance(change, TextChange)
             and (
                 change.before.fragment == Fragment.HEADING

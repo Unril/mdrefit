@@ -1,4 +1,4 @@
-"""Tests for section extraction (T4) and whole-document merge (T5)."""
+"""Folder merge lifecycle, donor ordering, ignore rules, wrappers, and EOL tests."""
 
 from pathlib import Path
 from typing import NamedTuple
@@ -6,8 +6,6 @@ from typing import NamedTuple
 import pytest
 
 from mdrefit.domain.changes import (
-    ConsumedDocument,
-    SubtreeChange,
     WrapperAction,
     WrapperChange,
 )
@@ -24,7 +22,6 @@ from mdrefit.errors import (
     StorageErrorCode,
 )
 from mdrefit.storage.filesystem import (
-    FileBatch,
     FileSystem,
     Snapshot,
     WriteDependency,
@@ -32,457 +29,6 @@ from mdrefit.storage.filesystem import (
 )
 
 from .support import commit, move_file, publish, snapshot_evidence
-
-
-@pytest.mark.parametrize(
-    ("destination", "receiver_text", "owned"),
-    [
-        (
-            "handbook.md",
-            b"# Handbook\n\nKept.\n",
-            b"\nNotes\n-----\n\n### Detail\n\nKeep  \nLast",
-        ),
-        (
-            "handbook.md/# Handbook/## Parent",
-            b"# Handbook\n\n## Parent\n\nKept.\n",
-            b"### Notes\n\n#### Detail\n\nKeep  \nLast",
-        ),
-        ("handbook.md", b"", b"Notes\n=====\n\n## Detail\n\nKeep  \nLast"),
-    ],
-    ids=["enclosing-title", "explicit-parent", "empty-receiver"],
-)
-def test_document_merge_preserves_format_and_reverses_ownership(
-    destination: str, receiver_text: bytes, owned: bytes
-) -> None:
-    donor, receiver = Path("notes.md"), Path("handbook.md")
-    original = b"\xef\xbb\xbfNotes\r\n=====\r\n\r\n##### Detail\r\n\r\nKeep  \r\nLast"
-    metadata = b"---\ntitle: Keep\n---\n\n" if receiver_text else b""
-    base = Snapshot({donor: original, receiver: metadata + receiver_text})
-    move = Move(
-        source=path_to_vfs(donor),
-        destination=VfsDestination(VfsPath.parse(destination)),
-    )
-    tx, tx_cand = plan(base, (move,))
-    assert any(
-        "notes.md" in message and "consum" in message.lower()
-        for message in tx_cand.effects.warnings
-    )
-    repaired = Snapshot(
-        dict(base.files) | {donor: original.replace(b"Last", b"Changed")}
-    )
-    with pytest.raises(ConflictError) as exc:
-        tx.revalidate(repaired)
-    assert exc.value.reason == Reason.MODIFIED
-    mixed = Snapshot(dict(base.files) | {donor: original.replace(b"\r\n", b"\n", 1)})
-    with pytest.raises(ConflictError) as exc:
-        tx.revalidate(mixed)
-    assert exc.value.reason == Reason.MODIFIED
-    with pytest.raises(StorageError) as failure:
-        plan(mixed, (move,))
-    assert failure.value.code is StorageErrorCode.UNSUPPORTED_LINE_ENDINGS
-    format_changed = Snapshot(
-        dict(base.files) | {donor: original.replace(b"\r\n", b"\n")}
-    )
-    with pytest.raises(ConflictError) as exc:
-        tx.revalidate(format_changed)
-    assert exc.value.reason == Reason.MODIFIED
-    validated = tx.revalidate(base)
-    transfer = next(
-        change
-        for change in validated.candidate.effects.write_set
-        if isinstance(change, SubtreeChange)
-    )
-    assert transfer.before == ConsumedDocument(
-        path=path_to_vfs(donor),
-        text="Notes\n=====\n\n##### Detail\n\nKeep  \nLast",
-    )
-    assert validated.candidate.batch.dependencies == (
-        WriteDependency(donor=donor, receiver=receiver),
-    )
-    deletion = next(
-        change for change in validated.candidate.batch.files if change.path == donor
-    )
-    assert (
-        deletion.before,
-        deletion.after,
-        deletion.format.bom,
-        deletion.format.newline,
-    ) == (original, None, True, "\r\n")
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
-    assert applied.files == {receiver: metadata + receiver_text + owned}
-    committed.verify_applied(applied)
-    inverse = committed.prepare_undo(applied).inverse
-    assert inverse.batch.dependencies == (
-        WriteDependency(donor=receiver, receiver=donor),
-    )
-    assert publish(applied, inverse) == base
-    for recreated in (original, b"\xff"):
-        occupied = Snapshot(dict(applied.files) | {donor: recreated})
-        for check in (committed.verify_applied, committed.prepare_undo):
-            with pytest.raises(ConflictError) as error:
-                check(occupied)
-            assert error.value.reason == Reason.OCCUPIED
-
-
-def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed_root() -> (
-    None
-):
-    donor, receiver, index = Path("notes.md"), Path("handbook.md"), Path("index.md")
-    original = b"\xef\xbb\xbf# Handbook\r\n\r\n## Existing\r\n\r\nKeep.\r\n\r\n"
-    base = Snapshot(
-        {
-            donor: b"Plain donor text.",
-            receiver: original,
-            index: b"See [Notes](notes.md).\n",
-        }
-    )
-    tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
-    live = Snapshot(
-        dict(base.files) | {receiver: original.replace(b"Keep.", b"Before.")}
-    )
-    committed, applied = commit(live, tx)
-    assert (
-        applied.files[receiver]
-        == live.files[receiver] + b"## notes\r\n\r\nPlain donor text."
-    )
-    assert applied.files[index] == b"See [Notes](handbook.md#notes).\n"
-    independent = Snapshot(
-        dict(applied.files)
-        | {receiver: applied.files[receiver].replace(b"Before.", b"After.")}
-    )
-    committed.verify_applied(independent)
-    assert publish(independent, committed.prepare_undo(independent).inverse).files == {
-        donor: base.files[donor],
-        receiver: original.replace(b"Keep.", b"After."),
-        index: base.files[index],
-    }
-    changed = Snapshot(
-        dict(independent.files)
-        | {
-            receiver: independent.files[receiver].replace(
-                b"Plain donor", b"Changed donor"
-            )
-        }
-    )
-    slug_drift = Snapshot(
-        dict(independent.files)
-        | {receiver: independent.files[receiver].replace(b"## Existing", b"## notes!")}
-    )
-    for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as exc:
-            check(changed)
-        assert exc.value.reason == Reason.MODIFIED
-        with pytest.raises(ConflictError, match="heading anchors changed") as exc:
-            check(slug_drift)
-        assert exc.value.reason == Reason.MODIFIED
-
-
-def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
-    donor, receiver, index = Path("levels.md"), Path("handbook.md"), Path("index.md")
-    headings = "".join(f"{'#' * level} Level {level}\n\n" for level in range(1, 7))
-    base = Snapshot(
-        {
-            donor: headings.encode(),
-            receiver: b"# Handbook\n\n## Parent\n",
-            index: b"[Deep](levels.md#level-6)\n",
-        }
-    )
-    move = Move(
-        source=path_to_vfs(donor),
-        destination=VfsDestination(VfsPath.parse("handbook.md/# Handbook/## Parent")),
-    )
-    with pytest.raises(ConflictError, match=r"Level 5.*H7") as exc:
-        plan(base, (move,), repair_links=True)
-    assert exc.value.reason == Reason.CONSTRAINT
-
-
-@pytest.mark.parametrize(
-    ("source", "destination", "receiver_text"),
-    [
-        (b"---\na: b\n---\n\n# Notes\n", "handbook.md", b"# Handbook\n"),
-        (b"+++\na = 1\n+++\n\n# Notes\n", "handbook.md", b"# Handbook\n"),
-        (b"- # Notes\n\n  Body.\n", "handbook.md", b"# Handbook\n"),
-        (b"# Notes\n", "notes.md/# Notes", b"# Handbook\n"),
-        (b"# Notes\n", "handbook.md", b"# One\n\n# Two\n"),
-        (b"# Notes\n", "handbook.md", b"Preamble outside.\n\n# Handbook\n"),
-    ],
-)
-def test_document_merge_refuses_unsafe_endpoints(
-    source: bytes, destination: str, receiver_text: bytes
-) -> None:
-    base = Snapshot({Path("notes.md"): source, Path("handbook.md"): receiver_text})
-    move = Move(
-        source=VfsPath.parse("notes.md"),
-        destination=VfsDestination(VfsPath.parse(destination)),
-    )
-    with pytest.raises(ConflictError) as error:
-        plan(base, (move,))
-    assert error.value.reason == Reason.CONSTRAINT
-
-
-def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
-    guide, directory = Path("guide.md"), Path("docs")
-    base = Snapshot(
-        {guide: b"# Guide\n\n### Intro\n\nA.\n\n### Notes\n\nB.\n"},
-        frozenset({directory}),
-    )
-    move = Move(
-        source=VfsPath.parse("guide.md/# Guide/### Notes"),
-        destination=VfsDestination(VfsPath.parse("docs")),
-    )
-    tx, _ = plan(base, (move,))
-    # Adding an earlier root heading with the same slug ("notes") keeps
-    # guide.md/# Guide/### Notes at the same address while shifting its
-    # derived extraction filename from notes.md to notes-1.md at apply time.
-    drifted = Snapshot(
-        {
-            guide: (
-                b"# Notes\n\nEarlier.\n\n# Guide\n\n### Intro\n\nA.\n\n"
-                b"### Notes\n\nB.\n"
-            )
-        },
-        frozenset({directory}),
-    )
-    with pytest.raises(ConflictError) as error:
-        tx.revalidate(drifted)
-    assert error.value.reason == Reason.MODIFIED
-
-
-def test_extraction_uses_original_slug_and_normalizes_both_destination_forms() -> None:
-    guide, directory = Path("guide.md"), Path("docs")
-    original = b"\xef\xbb\xbf# Guide\r\n\r\n### Notes\r\n\r\nFirst.\r\n\r\n### Notes ###\r\n\r\nLast.\r\n\r\n##### Detail\r\n\r\n```\r\n### Not a heading\r\n```"
-    base = Snapshot({guide: original}, frozenset({directory}))
-    source = VfsPath.parse("guide.md/# Guide/### Notes[2]")
-    batches: list[FileBatch] = []
-    for destination, final in (
-        ("docs", "docs/notes-1.md"),
-        ("docs/notes-1.md", "docs/notes-1.md"),
-        ("absent/nested/notes.md", "absent/nested/notes.md"),
-    ):
-        move = Move(
-            source=source, destination=VfsDestination(VfsPath.parse(destination))
-        )
-        tx, tx_cand = plan(base, (move,))
-        assert tx_cand.effects.resolved_moves == (
-            ResolvedMove(
-                kind=MoveKind.EXTRACT_SECTION,
-                source=source,
-                destination=VfsDestination(VfsPath.parse(final)),
-            ),
-        )
-        occupied = Snapshot(
-            dict(base.files) | {Path(final): b"# Occupied\n"}, base.directories
-        )
-        with pytest.raises(ConflictError) as exc:
-            tx.revalidate(occupied)
-        assert exc.value.reason == Reason.OCCUPIED
-        validated = tx.revalidate(base)
-        batches.append(validated.candidate.batch)
-        committed = validated.commit(snapshot_evidence(base, validated.candidate))
-        applied = publish(base, validated.candidate)
-        assert (
-            applied.files[Path(final)]
-            == b"\xef\xbb\xbf# Notes ###\r\n\r\nLast.\r\n\r\n## Detail\r\n\r\n```\r\n### Not a heading\r\n```"
-        )
-        assert (
-            applied.files[guide]
-            == b"\xef\xbb\xbf# Guide\r\n\r\n### Notes\r\n\r\nFirst.\r\n"
-        )
-        committed.verify_applied(applied)
-        assert (
-            publish(applied, committed.prepare_undo(applied).inverse).files
-            == base.files
-        )
-    assert batches[0] == batches[1]
-
-
-@pytest.mark.parametrize(
-    ("title", "destination", "donor_name", "occupied", "reason"),
-    [
-        ("!!!", "docs", "guide.md", False, Reason.CONSTRAINT),
-        ("CON", "docs", "guide.md", False, Reason.CONSTRAINT),
-        ("Notes", "missing", "guide.md", False, Reason.CONSTRAINT),
-        ("Notes", "docs", "guide.md", True, Reason.OCCUPIED),
-        ("Notes", "docs", "docs/notes.md", False, Reason.OCCUPIED),
-    ],
-)
-def test_extraction_refuses_unsafe_or_occupied_filename(
-    title: str, destination: str, donor_name: str, occupied: bool, reason: Reason
-) -> None:
-    donor = Path(donor_name)
-    files = {donor: f"## {title}\n\nContent.\n".encode()}
-    if occupied:
-        files[Path("docs/notes.md")] = b"# Existing\n"
-    base = Snapshot(files, frozenset({Path("docs")}))
-    move = Move(
-        source=VfsPath.parse(f"{donor_name}/## {title}"),
-        destination=VfsDestination(VfsPath.parse(destination)),
-    )
-    with pytest.raises(ConflictError) as error:
-        plan(base, (move,))
-    assert error.value.reason == reason
-
-
-def test_grouped_extraction_preserves_original_slugs_after_detach() -> None:
-    guide, docs = Path("guide.md"), Path("docs")
-    base = Snapshot(
-        {guide: b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"},
-        frozenset({docs}),
-    )
-    moves = tuple(
-        Move(
-            source=VfsPath.parse(f"guide.md/# Guide/## Notes[{ordinal}]"),
-            destination=VfsDestination(path_to_vfs(docs)),
-        )
-        for ordinal in (1, 2)
-    )
-    tx, _ = plan(base, moves)
-    committed, applied = commit(base, tx)
-    assert applied.files[docs / "notes.md"] == b"# Notes\n\nFirst.\n\n"
-    assert applied.files[docs / "notes-1.md"] == b"# Notes\n\nSecond.\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-def test_extraction_keeps_setext_syntax_and_hard_breaks() -> None:
-    guide, receiver = Path("guide.md"), Path("notes.md")
-    base = Snapshot({guide: b"# Guide\n\nNotes\n-----\n\nKeep this  \nLast"})
-    move = Move(
-        source=VfsPath.parse("guide.md/# Guide/## Notes"),
-        destination=VfsDestination(path_to_vfs(receiver)),
-    )
-    tx, _ = plan(base, (move,))
-    committed, applied = commit(base, tx)
-    assert applied.files[receiver] == b"Notes\n=====\n\nKeep this  \nLast"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-@pytest.mark.parametrize("destination", ["notes.md", "docs"])
-@pytest.mark.parametrize("heading", ["# Notes", "### Notes"])
-def test_extraction_rejects_a_list_owned_root(heading: str, destination: str) -> None:
-    guide = Path("guide.md")
-    base = Snapshot(
-        {guide: f"# Guide\n\n- {heading}\n\n  Content.\n".encode()},
-        frozenset({Path("docs")}),
-    )
-    parent = "# Guide/" if heading.startswith("##") else ""
-    move = Move(
-        source=VfsPath.parse(f"guide.md/{parent}{heading}"),
-        destination=VfsDestination(VfsPath.parse(destination)),
-    )
-    with pytest.raises(ConflictError) as error:
-        plan(base, (move,))
-    assert error.value.reason == Reason.CONSTRAINT
-
-
-def test_extraction_preserves_nested_lists_in_a_standalone_h1_body() -> None:
-    guide, receiver = Path("guide.md"), Path("notes.md")
-    section = b"# Notes\n\n- Keep this\n  - And its child\n"
-    base = Snapshot({guide: b"# Guide\n\n" + section})
-    move = Move(
-        source=VfsPath.parse("guide.md/# Notes"),
-        destination=VfsDestination(path_to_vfs(receiver)),
-    )
-    tx, _ = plan(base, (move,))
-    committed, applied = commit(base, tx)
-    assert applied.files[receiver] == section
-    committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-def test_grouped_extraction_refuses_colliding_slugs() -> None:
-    files = {Path(filename): b"## Notes\n" for filename in ("first.md", "second.md")}
-    base = Snapshot(files, frozenset({Path("docs")}))
-    moves = tuple(
-        Move(
-            source=VfsPath.parse(f"{path}/## Notes"),
-            destination=VfsDestination(VfsPath.parse("docs")),
-        )
-        for path in files
-    )
-    with pytest.raises(ConflictError) as error:
-        plan(base, moves)
-    assert error.value.reason == Reason.OCCUPIED
-
-
-def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
-    guide = Path("guide.md")
-    original = b"# Guide\n\n## Intro\n\nIntro body.\n\n## Install\n\nInstall body.\n\n## Configure\n\nConfigure body.\n\n## Verify\n\nVerify body.\n\n## Reference\n\nReference body.\n"
-    base = Snapshot({guide: original})
-    order = ("Verify", "Install", "Configure")
-    moves = tuple(
-        Move(
-            source=VfsPath.parse(f"guide.md/# Guide/## {title}"),
-            destination=VfsDestination(VfsPath.parse(f"{title.lower()}.md")),
-        )
-        for title in order
-    )
-    tx, tx_cand = plan(base, moves)
-    effects = [
-        change
-        for change in tx_cand.effects.write_set
-        if isinstance(change, SubtreeChange)
-    ]
-    assert len(effects) == 3
-    assert len({change.restore_gap for change in effects}) == 1
-    validated = tx.revalidate(base)
-    assert (
-        len([file for file in validated.candidate.batch.files if file.path == guide])
-        == 1
-    )
-    assert [
-        dependency.receiver.name
-        for dependency in validated.candidate.batch.dependencies
-    ] == [f"{title.lower()}.md" for title in order]
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
-    committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-    occupied = Snapshot(
-        dict(applied.files)
-        | {
-            guide: applied.files[guide].replace(
-                b"## Reference", b"## Occupant\n\nOther.\n\n## Reference"
-            )
-        }
-    )
-    with pytest.raises(ConflictError) as error:
-        committed.prepare_undo(occupied)
-    assert error.value.reason == Reason.OCCUPIED
-    edited = Snapshot(
-        dict(applied.files)
-        | {guide: applied.files[guide].replace(b"Intro body.", b"Independent edit.")}
-    )
-    inverse = committed.prepare_undo(edited).inverse
-    assert [dependency.donor.name for dependency in inverse.batch.dependencies] == [
-        f"{title.lower()}.md" for title in reversed(order)
-    ]
-    assert publish(edited, inverse).files == {
-        guide: original.replace(b"Intro body.", b"Independent edit.")
-    }
-
-
-def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:
-    base = Snapshot(
-        {
-            Path("donor.md"): b"# Donor\n\nBody.\n",
-            Path("recv.md"): b"# Guide\n\nIntro.\n",
-            Path("other.md"): b"See [Donor](donor.md).\n",
-        }
-    )
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(Path("donor.md")),
-                destination=VfsDestination(path_to_vfs(Path("recv.md"))),
-            ),
-        ),
-        repair_links=False,
-    )
-    committed, live = commit(base, tx)
-    committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
 class _FolderMergeFixture(NamedTuple):
@@ -1021,12 +567,17 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
 
 
 @pytest.mark.parametrize(
-    "initial_handbook",
-    [b"", b"   ", b"---\ntitle: Book\n---\n\n", b"---\ntitle: Book\n---"],
+    ("initial_handbook", "expected_prefix"),
+    [
+        (b"", b""),
+        (b"   ", b"   \n"),
+        (b"---\ntitle: Book\n---\n\n", b"---\ntitle: Book\n---\n\n"),
+        (b"---\ntitle: Book\n---", b"---\ntitle: Book\n---\n"),
+    ],
     ids=["empty-file", "whitespace-only", "frontmatter-only", "unterminated-fm"],
 )
 def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
-    initial_handbook: bytes,
+    initial_handbook: bytes, expected_prefix: bytes
 ) -> None:
     first = Path("notes/01-install.md")
     second = Path("notes/02-configure.md")
@@ -1062,11 +613,6 @@ def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
     assert wrappers[0].heading_text == "# handbook\n\n"
 
     committed, applied = commit(base, tx)
-    expected_prefix = (
-        initial_handbook + b"\n"
-        if initial_handbook and not initial_handbook.endswith(b"\n")
-        else initial_handbook
-    )
     assert applied.files[handbook] == (
         expected_prefix
         + b"# handbook\n\n## Install\n\nInstall steps.\n## Configure\n\nConfig steps.\n"
@@ -1321,26 +867,27 @@ def test_drop_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
     assert restored.files[donor] == donor_raw
 
 
-def test_build_batch_spec_rejects_mismatched_merge_donor_text() -> None:
-    """TR-F12: _build_batch_spec verifies base donor text matches ConsumedDocument.text."""
-    from mdrefit.domain.changes import ChangeSet, PlacedSection
-    from mdrefit.engine import _build_batch_spec  # pyright: ignore[reportPrivateUsage]
-
+def test_plan_rejects_mismatched_merge_donor_text() -> None:
+    """plan() rejects a merge when the donor file changes between staging and batch verification."""
     donor, receiver = Path("donor.md"), Path("recv.md")
-    base = FileSystem(Snapshot({donor: b"# Stale\n", receiver: b"# Recv\n"}))
-    draft = VfsDraft(base)
-    fake_effects = ChangeSet(
-        write_set=(
-            SubtreeChange(
-                before=ConsumedDocument(path=path_to_vfs(donor), text="# Expected\n"),
-                after=PlacedSection(
-                    source="## Expected\n",
-                    gap=draft.gap(draft.resolve_owner(path_to_vfs(receiver)), 0),
-                    part=VfsPathPart.heading("Expected", 2),
-                ),
-            ),
-        )
-    )
+    donor_vfs = path_to_vfs(donor)
+    reads = 0
+
+    class _ShiftingDonorSession(FileSystem):
+        def read_text(self, path: VfsPath) -> str:
+            nonlocal reads
+            if path == donor_vfs:
+                reads += 1
+                if reads > 1:
+                    return "# Stale\n"
+            return super().read_text(path)
+
     with pytest.raises(ConflictError) as err:
-        _build_batch_spec(draft, fake_effects, base)
+        plan(
+            _ShiftingDonorSession(
+                Snapshot({donor: b"# Expected\n", receiver: b"# Recv\n"})
+            ),
+            (move_file(donor, receiver),),
+        )
     assert err.value.reason == Reason.MODIFIED
+    assert reads >= 2

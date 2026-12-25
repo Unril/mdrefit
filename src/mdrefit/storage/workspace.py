@@ -104,18 +104,40 @@ def _normalize_client_root(raw: str) -> Path:
     return Path(raw)
 
 
+def _safe_resolve(path: Path) -> Path:
+    """Resolve a candidate workspace path, translating NUL/OS/ValueError to INVALID_WORKSPACE."""
+    if "\0" in str(path):
+        raise StorageError(
+            StorageErrorCode.INVALID_WORKSPACE,
+            "Workspace path must not contain NUL characters.",
+        )
+    try:
+        return path.resolve()
+    except (OSError, ValueError) as error:
+        raise StorageError(
+            StorageErrorCode.INVALID_WORKSPACE,
+            f"Invalid workspace path: {path}",
+        ) from error
+
+
 def _resolve_explicit_dir(
     directory: Path | str, *, explicit: bool, require_absolute: bool = False
 ) -> Path:
     """Expand and validate an explicit path or environment workspace override."""
-    if not str(directory).strip():
+    raw = str(directory)
+    if not raw.strip():
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
             "Workspace path must not be empty.",
         )
+    if "\0" in raw:
+        raise StorageError(
+            StorageErrorCode.INVALID_WORKSPACE,
+            "Workspace path must not contain NUL characters.",
+        )
     try:
         expanded = Path(directory).expanduser()
-    except RuntimeError as error:
+    except (RuntimeError, ValueError) as error:
         option = "--workspace" if explicit else WORKSPACE_ROOT_ENV
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
@@ -126,7 +148,7 @@ def _resolve_explicit_dir(
             StorageErrorCode.INVALID_WORKSPACE,
             "MCP workspace path must be an absolute directory (or start with '~').",
         )
-    return _checked_workspace_dir(expanded.resolve(), explicit=explicit)
+    return _checked_workspace_dir(_safe_resolve(expanded), explicit=explicit)
 
 
 def _resolve_client_roots(
@@ -141,9 +163,9 @@ def _resolve_client_roots(
             "Client workspace paths must be absolute directories.",
         )
     if len(paths) == 1:
-        return _checked_workspace_dir(paths[0].resolve()), client_source
-    cwd = Path.cwd().resolve()
-    if any(path.resolve() == cwd for path in paths):
+        return _checked_workspace_dir(_safe_resolve(paths[0])), client_source
+    cwd = _safe_resolve(Path.cwd())
+    if any(_safe_resolve(path) == cwd for path in paths):
         return _checked_workspace_dir(cwd), "client_cwd"
     raise StorageError(
         StorageErrorCode.INVALID_WORKSPACE,
@@ -174,7 +196,9 @@ def resolve_workspace_detail(
     effective_client = client if client is not None else client_roots
     if effective_client:
         return _resolve_client_roots(effective_client, client_source=client_source)
-    fallback = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
+    fallback = (
+        _safe_resolve(Path(cwd)) if cwd is not None else _safe_resolve(Path.cwd())
+    )
     return _checked_workspace_dir(fallback), "cwd"
 
 

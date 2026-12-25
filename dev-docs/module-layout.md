@@ -137,8 +137,9 @@ Key dependency rules (enforced by `.pyscn.toml` with `fail_on_violations = true`
 | [`tests/fixtures/markdown/`](../tests/fixtures/markdown) | Curated single-file Markdown edge-case corpus (BOM, CRLF, Setext, frontmatter, quotes, code fences, duplicates, list-owned headings, H6/H7, complex links, escapes) protected by `.gitattributes` and `.nofixmd` |
 | [`tests/fixtures/workspace/`](../tests/fixtures/workspace) | Shared Atlas Markdown fixture workspace exercising splits, merges, moves, link repair, and undo (always copied before writing) |
 | [`tests/mcp/`](../tests/mcp) | FastMCP contract, query, workflow, cross-restart persistence, recovery, and serialized `tools/list` schema-size ceiling tests via `Client(mcp)` |
-| [`tests/cli/`](../tests/cli) | Isolated CLI unit tests via `main(argv, deps=CliDependencies(...))` with in-memory `FakeWorkspace`/`FakeBackend` doubles |
-| [`tests/integration/`](../tests/integration) | End-to-end real-disk CLI workflows, pipeline composition, CLI+MCP shared-store interop, and `python -m mdrefit` smoke test |
+| [`tests/cli/`](../tests/cli) | Isolated CLI unit tests (`test_cli_{query,edits,errors}.py`) via `main(argv, deps=CliDependencies(...))` with shared `FakeWorkspace`/`FakeBackend` doubles, plus real-disk workflows, pipeline composition, CLI+MCP shared-store interop, and `python -m mdrefit` smoke test (`test_integration_cli.py`) |
+| [`tests/assertions.py`](../tests/assertions.py) | Shared `raises_*` typed error context managers (`__tracebackhide__ = True`, `mdrefit.errors` only) and `snapshot_tree()` |
+| [`tests/fakes.py`](../tests/fakes.py) | Shared in-memory `FakeWorkspace` and `FakeBackend` doubles for CLI and MCP unit tests |
 | [`tests/benchmarks/`](../tests/benchmarks) | Opt-in workflow timing benchmarks (`workflows.py`) and cProfile hotspot summary helper (`hotspots.py`) |
 | [`tests/smoke/`](../tests/smoke) | Installed stdio MCP smoke harness exercising all 5 tools and 5 lean MCP edit operations (plus CLI `patch`) outside the checkout |
 | [`tests/test_distribution.py`](../tests/test_distribution.py) | Opt-in wheel and sdist installation checks covering the CLI and stdio MCP entry points (`--installed`) |

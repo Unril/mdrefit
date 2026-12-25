@@ -1,6 +1,5 @@
 """Shared fixtures for FastMCP integration tests."""
 
-import shutil
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from pathlib import Path
@@ -15,8 +14,6 @@ from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
 
 fastmcp.settings.mcp_camelcase_compat = False
 
-ATLAS_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "workspace"
-
 
 @pytest.fixture
 def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -28,12 +25,10 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @pytest.fixture
-def atlas_workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """Copy the shared Atlas fixture workspace into tmp_path and bind MDREFIT_WORKSPACE."""
-    root = tmp_path / "atlas"
-    shutil.copytree(ATLAS_FIXTURE, root)
-    monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(root))
-    return root
+def atlas_workspace(atlas_dir: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Bind the shared copied Atlas fixture directory via MDREFIT_WORKSPACE."""
+    monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(atlas_dir))
+    return atlas_dir
 
 
 @pytest.fixture

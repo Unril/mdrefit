@@ -1,0 +1,335 @@
+"""Setext, H6, metadata-only, nested selection, list-embedded headings, and open-fence rules."""
+
+from pathlib import Path
+
+import pytest
+
+from mdrefit.domain.intents import (
+    Insert,
+    Move,
+    Remove,
+    Update,
+    UpdateContext,
+    UpdateScope,
+)
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
+from mdrefit.engine import plan
+from mdrefit.errors import ConflictError, Reason
+from mdrefit.storage.filesystem import (
+    Snapshot,
+    path_to_vfs,
+)
+
+from .support import commit, publish, snapshot_evidence
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"# Doc\n\nIntro.\n", b"# Doc\n\nIntro.\n\nTwo\n---\n\nBody.\n"),
+        (b"# Doc\n", b"# Doc\n\nTwo\n---\n\nBody.\n"),
+        (b"# Doc", b"# Doc\n\nTwo\n---\n\nBody.\n"),
+        (b"One\n===\n", b"One\n===\n\nTwo\n---\n\nBody.\n"),
+        (b"# Doc\n\n## One\n", b"# Doc\n\n## One\n\nTwo\n---\n\nBody.\n"),
+    ],
+    ids=["with-intro", "atx-eol", "atx-no-eol", "setext", "nested-empty"],
+)
+def test_insert_setext_heading_after_empty_body_heading(
+    source: bytes, expected: bytes
+) -> None:
+    """Setext blank-line separation routes to BODY instead of crossing HEADING bounds."""
+    doc = Path("a.md")
+    base = Snapshot({doc: source})
+    tx, _ = plan(
+        base,
+        (
+            Insert(
+                content="Two\n---\n\nBody.\n",
+                destination=VfsDestination(path_to_vfs(doc)),
+            ),
+        ),
+    )
+    committed, live = commit(base, tx)
+    assert live.files[doc] == expected
+    undone = publish(live, committed.prepare_undo(live).inverse)
+    assert undone.files[doc] == base.files[doc]
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["move", "copy"])
+def test_h6_section_survives_preview_apply_retry_and_undo(copy: bool) -> None:
+    deep_heading_source = "".join(
+        f"{'#' * level} Level {level}\n" for level in range(1, 7)
+    ).encode()
+    source, receiver, index = map(Path, ("deep.md", "docs/deep.md", "index.md"))
+    link = b"[Deep](deep.md#level-6)\n"
+    base = Snapshot({source: deep_heading_source, index: link})
+    donor = path_to_vfs(source).child(VfsPathPart.heading("Level 1", 1))
+    slot = VfsDestination(path_to_vfs(receiver))
+    operation = (
+        Insert(content=donor, destination=slot)
+        if copy
+        else Move(source=donor, destination=slot)
+    )
+    tx, tx_cand = plan(base, (operation,), repair_links=True)
+    assert not any("reaches H" in warning for warning in tx_cand.effects.warnings)
+    committed, live = commit(base, tx)
+    assert live.files[receiver] == deep_heading_source
+    assert live.files[source] == (deep_heading_source if copy else b"")
+    assert live.files[index] == (link if copy else b"[Deep](docs/deep.md#level-6)\n")
+    committed.verify_applied(live)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+@pytest.mark.parametrize("delimiter", [b"---", b"+++"], ids=["yaml", "toml"])
+def test_append_to_metadata_only_document_reverses_separator(delimiter: bytes) -> None:
+    path = Path("guide.md")
+    raw = delimiter + b"\nlabel: Guide\n" + delimiter
+    base = Snapshot({path: raw})
+    tx, _ = plan(
+        base,
+        (Insert(content="# Intro\n", destination=VfsDestination(path_to_vfs(path))),),
+    )
+    committed, live = commit(base, tx)
+    assert live.files[path] == raw + b"\n# Intro\n"
+    committed.verify_applied(live)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_nested_selection_remove_and_insert() -> None:
+    path = Path("guide.md")
+    raw = (
+        b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n### Notes\n\nSecond.\n"
+    )
+    base = Snapshot({path: raw})
+    usage = VfsPathPart.heading("Usage", 2)
+    target = VfsPath((*path_to_vfs(path).parts, usage, VfsPathPart.heading("Notes", 3)))
+    tx, _ = plan(base, (Remove(target=target),))
+    committed, live = commit(base, tx)
+    assert live.files[path] == b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n"
+    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+
+    new = "### FAQ\n\nAnswers.\n"
+    tx_ins, ins_cand = plan(
+        live,
+        (
+            Insert(
+                content=new,
+                destination=VfsDestination(path_to_vfs(path).child(usage)),
+            ),
+        ),
+    )
+    committed_ins, after_ins = commit(live, tx_ins)
+    assert after_ins.files[path] == live.files[path] + new.encode()
+    assert publish(after_ins, committed_ins.prepare_undo(after_ins).inverse) == live
+    assert ins_cand.effects.write_set
+
+
+@pytest.mark.parametrize("scope_name", ["body", "heading"])
+@pytest.mark.parametrize(
+    "opener",
+    [b"- Different\n", b"- First\n\n- First\n"],
+    ids=["renamed-opener", "duplicated-opener"],
+)
+def test_list_text_edits_tolerate_enclosing_opener_drift(
+    scope_name: str, opener: bytes
+) -> None:
+    path = Path("list.md")
+    original = b"- First\n\n  ## Task\n\n  Details.\n\n# Tail\n"
+    old, new = ("Details", "Edited") if scope_name == "body" else ("Task", "Renamed")
+    operation = Update(
+        target=path_to_vfs(path).child(VfsPathPart.heading("Task", 2)),
+        scope=UpdateScope(scope_name),
+        old=old,
+        new=new,
+        context=UpdateContext(),
+    )
+    base = Snapshot({path: original})
+    tx, _ = plan(base, (operation,))
+    intro = b"Unrelated introduction.\n\n"
+    safe = Snapshot({path: intro + original})
+    validated = tx.revalidate(safe)
+    committed = validated.commit(snapshot_evidence(safe, validated.candidate))
+    expected = (intro + original).replace(old.encode(), new.encode())
+    applied = publish(safe, validated.candidate)
+    assert applied.files[path] == expected
+    committed.verify_applied(applied)
+    drifted_postimage = Snapshot({path: expected.replace(b"- First\n", opener)})
+    committed.verify_applied(drifted_postimage)
+    undone_drifted = publish(
+        drifted_postimage, committed.prepare_undo(drifted_postimage).inverse
+    )
+    assert undone_drifted.files[path] == (intro + original).replace(
+        b"- First\n", opener
+    )
+    assert publish(applied, committed.prepare_undo(applied).inverse) == safe
+
+
+@pytest.mark.parametrize(
+    ("replacement", "indent"),
+    [("Details. ", b""), ("Details.\n  ", b""), ("Details. ", b"  ")],
+    ids=["trailing-space-dedented", "indented-continuation", "trailing-space-nested"],
+)
+def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
+    replacement: str, indent: bytes
+) -> None:
+    path = Path("list.md")
+    original = b"- ## Task\n\n  Details.\n" + indent + b"- Neighbor\n"
+    base = Snapshot({path: original})
+    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
+    unsafe = Update(
+        target=section, scope=UpdateScope.BODY, old="Details.\n", new=replacement
+    )
+    with pytest.raises(ConflictError) as exc:
+        plan(base, (unsafe,))
+    assert exc.value.reason == Reason.CONSTRAINT
+    safe = Update(
+        target=section, scope=UpdateScope.BODY, old="Details.\n", new="Edited.\n"
+    )
+    tx, _ = plan(base, (safe,))
+    committed, live = commit(base, tx)
+    assert live.files[path] == original.replace(b"Details.", b"Edited.")
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_list_body_update_can_intentionally_replace_nested_item() -> None:
+    path = Path("list.md")
+    original = b"- ## Task\n\n  Details.\n  - Nested\n- Neighbor\n"
+    base = Snapshot({path: original})
+    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
+    operation = Update(
+        target=section,
+        scope=UpdateScope.BODY,
+        old="  - Nested",
+        new="  Continuation.",
+    )
+    tx, _ = plan(base, (operation,))
+    committed, live = commit(base, tx)
+    assert live.files[path] == original.replace(b"  - Nested", b"  Continuation.")
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
+    path = Path("list.md")
+    base = Snapshot({path: b"---\n# Comment\n...\n- ## Task\n\n  Details.\n\n# Tail\n"})
+    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
+    update = Update(
+        target=section, scope=UpdateScope.BODY, old="  Details.", new="Outside."
+    )
+    with pytest.raises(ConflictError, match="line 4") as exc:
+        plan(base, (update,))
+    assert exc.value.reason == Reason.CONSTRAINT
+
+
+@pytest.mark.parametrize("op_kind", ["remove", "copy", "move", "update-sibling"])
+def test_list_embedded_section_refuses_sibling_spanning_operations(
+    op_kind: str,
+) -> None:
+    path, target = Path("list.md"), Path("target.md")
+    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
+    slot = VfsDestination(path_to_vfs(target))
+    base = Snapshot({path: b"- ## Task\n- Sibling\n"})
+    ops = {
+        "remove": Remove(target=section),
+        "copy": Insert(content=section, destination=slot),
+        "move": Move(source=section, destination=slot),
+        "update-sibling": Update(
+            target=section, scope=UpdateScope.BODY, old="Sibling", new="Other"
+        ),
+    }
+    with pytest.raises(ConflictError) as exc:
+        plan(base, (ops[op_kind],))
+    assert exc.value.reason == Reason.CONSTRAINT
+
+
+def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section() -> (
+    None
+):
+    path = Path("list.md")
+    section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
+    base = Snapshot({path: b"- ## Task\n- Sibling\n"})
+    title = Update(target=section, scope=UpdateScope.HEADING, old="Task", new="Renamed")
+    tx, _ = plan(base, (title,))
+    committed, live = commit(base, tx)
+    assert live.files[path] == b"- ## Renamed\n- Sibling\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_delete_list_embedded_heading_is_rejected() -> None:
+    path = Path("list.md")
+    prefix = b"# Root\n\n- first\n\n  filler\n\n"
+    task = b"  ## Task\n\n  Details.\n\n  - Nested item\n\n"
+    tail = b"# Tail\n"
+    base = Snapshot({path: prefix + task + tail})
+    operation = Remove(
+        target=VfsPath(
+            (
+                *path_to_vfs(path).parts,
+                VfsPathPart.heading("Root", 1),
+                VfsPathPart.heading("Task", 2),
+            )
+        )
+    )
+    with pytest.raises(ConflictError) as exc:
+        plan(base, (operation,))
+    assert exc.value.reason is Reason.CONSTRAINT
+
+
+def test_carried_open_fence_refuses_before_heading() -> None:
+    source, dest = Path("source.md"), Path("dest.md")
+    base = Snapshot(
+        {source: b"## Move\n\n```py\nx\n\n", dest: b"# Target\n\n## Tail\n"}
+    )
+    move = Move(
+        source=path_to_vfs(source).child(VfsPathPart.heading("Move", 2)),
+        destination=VfsDestination(
+            path_to_vfs(dest).child(VfsPathPart.heading("Target", 1)),
+            before=VfsPathPart.heading("Tail", 2),
+        ),
+    )
+    with pytest.raises(ConflictError) as exc:
+        plan(base, (move,))
+    assert exc.value.reason is Reason.CONSTRAINT
+
+
+def test_carried_open_fence_allows_eof() -> None:
+    source, dest = Path("source.md"), Path("dest.md")
+    original = b"## Move\n\n```py\nx\n\n"
+    root = b"# Target\n\n"
+    base = Snapshot({source: original, dest: root})
+    move = Move(
+        source=path_to_vfs(source).child(VfsPathPart.heading("Move", 2)),
+        destination=VfsDestination(
+            path_to_vfs(dest).child(VfsPathPart.heading("Target", 1)),
+        ),
+    )
+    tx, tx_cand = plan(base, (move,))
+    assert tx_cand.effects.warnings == ()
+    committed, live = commit(base, tx)
+    assert live.files[dest] == root + original
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_nested_open_fence_is_rejected_without_writing() -> None:
+    path = Path("guide.md")
+    base = Snapshot({path: b"# Guide\n\n> ```py\n> code\n"})
+    insert = Insert(
+        destination=VfsDestination(path_to_vfs(path)),
+        content="## Next\n\nBody.\n",
+    )
+    with pytest.raises(ConflictError) as exc:
+        plan(base, (insert,))
+    assert exc.value.reason == Reason.CONSTRAINT
+
+
+def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> None:
+    source, dest = Path("guide.md"), Path("out.md")
+    original = b"- ## Keep\n\n  ```text\n  code\n\n## Move\n\nBody.\n"
+    base = Snapshot({source: original})
+    move = Move(
+        source=path_to_vfs(source).child(VfsPathPart.heading("Move", 2)),
+        destination=VfsDestination(path_to_vfs(dest)),
+    )
+    tx, _ = plan(base, (move,))
+    committed, live = commit(base, tx)
+    assert live.files[source] == b"- ## Keep\n\n  ```text\n  code\n\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base

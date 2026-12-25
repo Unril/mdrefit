@@ -80,17 +80,17 @@ def _placed(
     return PlacedSection(part=part, source=source, gap=gap)
 
 
-def test_noop_preview_across_all_modes() -> None:
+@pytest.mark.parametrize("mode", list(DiffMode), ids=[m.value for m in DiffMode])
+def test_noop_preview_across_all_modes(mode: DiffMode) -> None:
     """No-op candidates report empty diff bodies, zero line stats, and No changes. summary."""
     empty = CommitCandidate(effects=ChangeSet(write_set=()), batch=FileBatch(()))
-    for mode in DiffMode:
-        rendered = empty.render_preview(PreviewOptions(diff=mode))
-        assert rendered.diff == ""
-        assert rendered.diff_stats == "+0 -0 lines"
-        if mode is DiffMode.STATS:
-            assert rendered.summary == ""
-        else:
-            assert rendered.summary == "No changes."
+    rendered = empty.render_preview(PreviewOptions(diff=mode))
+    assert rendered.diff == ""
+    assert rendered.diff_stats == "+0 -0 lines"
+    if mode is DiffMode.STATS:
+        assert rendered.summary == ""
+    else:
+        assert rendered.summary == "No changes."
 
 
 def test_files_and_ops_modes_summarize_paths_tags_and_ops() -> None:
@@ -444,12 +444,21 @@ def test_batch_preview_preserves_cleanup_directories_when_created_dirs_exist() -
     assert preview.cleanup_directories == (VfsPath.parse("empty-dir"),)
 
 
-def test_apply_budget_truncates_oversized_summary_with_nonempty_diff() -> None:
-    """QR-F15 / TR-F19: summary > 40,000 chars truncates even when diff_text is non-empty."""
-    from mdrefit.domain.preview import _apply_budget  # pyright: ignore[reportPrivateUsage]
-
-    result = _apply_budget(
-        "s" * 45_000, "d" * 100, "+1 -1 lines", line_truncated=False, untruncated=False
+def test_render_preview_truncates_oversized_summary_with_nonempty_diff() -> None:
+    """Public render_preview truncates summary > 40,000 chars even when diff text is non-empty."""
+    changes = tuple(
+        FileChange(
+            path=Path(f"docs/section_{i:04d}/" + ("sub_" * 18) + "guide.md"),
+            before=b"old\n",
+            after=b"new\n",
+        )
+        for i in range(520)
+    )
+    preview = FileBatch(files=changes).to_preview()
+    result = render_preview(
+        ChangeSet(write_set=()),
+        preview,
+        PreviewOptions(diff=DiffMode.FULL),
     )
     assert len(result.summary) <= 40_000
     assert len(result.summary) + len(result.diff) <= 40_000

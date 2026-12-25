@@ -92,30 +92,39 @@ def test_independent_edits_survive_real_publication_without_guard_refresh(
     assert list(root.iterdir()) == [path]
 
 
-@pytest.mark.parametrize("phase", ["apply", "retry", "undo"])
+def test_verify_applied_accepts_external_atomic_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, path, _ = _seed(tmp_path)
+    tx, _ = plan(FileSystem(root), (_update("Python", "Rust"),))
+    validated = tx.revalidate(FileSystem(root))
+    result = FileSystem(root).publish(validated.candidate.batch)
+    committed = validated.commit(result)
+    assert path.read_bytes() == _FIRST
+
+    external = _atomic_external_replace(path, path.read_bytes())
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", _unexpected_replace)
+        committed.verify_applied(FileSystem(root))
+    assert read_revision(path) == external
+
+
+@pytest.mark.parametrize("phase", ["apply", "undo"])
 def test_surviving_text_accepts_external_atomic_save_while_publish_enforces_toctou(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
+    tmp_path: Path, phase: str
 ) -> None:
     root, path, _ = _seed(tmp_path)
     tx, _ = plan(FileSystem(root), (_update("Python", "Rust"),))
     committed = None
-    if phase != "apply":
+    if phase == "undo":
         validated = tx.revalidate(FileSystem(root))
         result = FileSystem(root).publish(validated.candidate.batch)
         committed = validated.commit(result)
         assert path.read_bytes() == _FIRST
 
-    # D2: external atomic same-byte save (new inode) does not invalidate logical validation.
+    # External atomic same-byte save (new inode) does not invalidate logical validation.
     current_raw = path.read_bytes()
-    external = _atomic_external_replace(path, current_raw)
-    if phase == "retry":
-        assert committed is not None
-        with monkeypatch.context() as patch:
-            patch.setattr(os, "replace", _unexpected_replace)
-            committed.verify_applied(FileSystem(root))
-        assert read_revision(path) == external
-        return
-
+    _atomic_external_replace(path, current_raw)
     if phase == "apply":
         batch = tx.revalidate(FileSystem(root)).candidate.batch
     else:
@@ -181,7 +190,7 @@ def test_compensated_undo_failure_retains_commit_and_retries_cleanly(
     assert list(root.iterdir()) == [path]
 
 
-def test_relocation_refreshes_rewritten_member_identity_and_rejects_foreign_replace(
+def test_relocation_refreshes_rewritten_member_identity_for_undo(
     tmp_path: Path,
 ) -> None:
     root = tmp_path.resolve()
@@ -206,26 +215,55 @@ def test_relocation_refreshes_rewritten_member_identity_and_rejects_foreign_repl
     assert ref.read_bytes() == b"[doc](nested/new.md)\n"
     assert set(result.created) == {Path("nested")}
 
-    # Undo succeeds because commit/publish refreshed FsMove.members for the rewritten file.
     inverse = committed.prepare_undo(FileSystem(root))
     FileSystem(root).publish(inverse.inverse.batch)
     assert src.read_bytes() == src_raw
     assert ref.read_bytes() == ref_raw
     assert not (root / "nested").exists()
 
-    # Now repeat and externally replace the relocated file (same bytes, new inode):
-    # D2 keeps strict FileIdentity on FsMove.members so undo MUST refuse.
-    tx2, _ = plan(FileSystem(root), (move,), repair_links=True)
-    c2 = tx2.revalidate(FileSystem(root))
-    r2 = FileSystem(root).publish(c2.candidate.batch)
-    committed2 = c2.commit(r2)
+
+def test_relocation_undo_rejects_externally_replaced_member(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    src = root / "old.md"
+    ref = root / "ref.md"
+    src.write_bytes(b"[img](asset.png)\n")
+    ref.write_bytes(b"[doc](old.md)\n")
+
+    move = Move(
+        source=VfsPath.parse("old.md"),
+        destination=VfsDestination(VfsPath.parse("nested/new.md")),
+    )
+    tx, _ = plan(FileSystem(root), (move,), repair_links=True)
+    validated = tx.revalidate(FileSystem(root))
+    result = FileSystem(root).publish(validated.candidate.batch)
+    committed = validated.commit(result)
+
+    dst = root / "nested/new.md"
     _atomic_external_replace(dst, dst.read_bytes())
     with pytest.raises(ConflictError) as conflict:
-        committed2.prepare_undo(FileSystem(root))
+        committed.prepare_undo(FileSystem(root))
     assert conflict.value.reason is Reason.MODIFIED
 
 
-def test_absent_destination_and_created_directory_identity_guards(
+def test_absent_destination_claimed_externally_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    guide = root / "guide.md"
+    guide.write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
+    move = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Setup"),
+        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
+    )
+    tx, _ = plan(FileSystem(root), (move,))
+
+    tutorials = root / "tutorials"
+    tutorials.mkdir()
+    (tutorials / "setup.md").write_bytes(b"foreign\n")
+    with pytest.raises(ConflictError) as conflict:
+        tx.revalidate(FileSystem(root))
+    assert conflict.value.reason is Reason.OCCUPIED
+
+
+def test_created_directory_identity_guard_blocks_undo_after_replace(
     tmp_path: Path,
 ) -> None:
     root = tmp_path.resolve()
@@ -236,25 +274,12 @@ def test_absent_destination_and_created_directory_identity_guards(
         destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
     )
     tx, _ = plan(FileSystem(root), (move,))
-
-    # Absent destination claimed externally before apply is rejected.
-    tutorials = root / "tutorials"
-    tutorials.mkdir()
-    (tutorials / "setup.md").write_bytes(b"foreign\n")
-    with pytest.raises(ConflictError) as conflict:
-        tx.revalidate(FileSystem(root))
-    assert conflict.value.reason is Reason.OCCUPIED
-    (tutorials / "setup.md").unlink()
-    tutorials.rmdir()
-
-    # Apply cleanly, creating tutorials/ with tracked FileIdentity.
     validated = tx.revalidate(FileSystem(root))
     result = FileSystem(root).publish(validated.candidate.batch)
     committed = validated.commit(result)
     assert set(result.created) == {Path("tutorials")}
 
-    # Replace tutorials/ with a new directory (different identity) keeping the file inside:
-    # undo restores guide.md and removes setup.md, but must NOT delete the replaced tutorials/.
+    tutorials = root / "tutorials"
     extracted_bytes = (tutorials / "setup.md").read_bytes()
     other = root / "other_dir"
     other.mkdir()

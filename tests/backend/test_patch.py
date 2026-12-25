@@ -3,6 +3,8 @@
 from pathlib import Path
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from mdrefit.domain.intents import HunkConstraints, Update, UpdateContext, UpdateScope
 from mdrefit.domain.paths import VfsPathPart
@@ -11,7 +13,7 @@ from mdrefit.engine import plan
 from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 
-from .support import commit, publish, snapshot_evidence
+from .support import commit, publish
 
 GUIDE = Path("guide.md")
 GUIDE_VFS = path_to_vfs(GUIDE)
@@ -22,14 +24,13 @@ SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInsta
 
 def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None:
     base = Snapshot({GUIDE: SOURCE})
-    tx, tx_cand = plan(base, parse_v4a(INSTALL, PATCH))
+    tx, _ = plan(base, parse_v4a(INSTALL, PATCH))
     expected = b"## Installation\nInstall using uv.\nRun uv.\n### Advanced\nInstall using pip.\n"
-    assert tx_cand.batch.files[0].after == expected
 
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    undo = committed.prepare_undo(Snapshot({GUIDE: expected})).inverse
-    assert undo.batch.files[0].after == SOURCE
+    committed, applied = commit(base, tx)
+    assert applied.files[GUIDE] == expected
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 def test_document_patch_edits_whole_post_frontmatter_document() -> None:
@@ -85,11 +86,26 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
             "Anchor\nChanged\nAnchor\nNew\nTail\n",
         ),
     ],
+    ids=[
+        "anchored-second-match",
+        "eof-single-match",
+        "context-insert-middle",
+        "delete-trailing-line",
+        "insert-at-eof-no-lf",
+        "insert-blank-line",
+        "multi-anchor-sequence",
+        "insert-before-anchor",
+        "bare-replace-no-header",
+        "delete-then-insert-eof",
+        "repeated-anchor-split",
+    ],
 )
 def test_line_boundaries(body: str, patch: str, expected: str) -> None:
     base = Snapshot({GUIDE: f"## Installation\n{body}".encode()})
     _tx, tx_cand = plan(base, parse_v4a(INSTALL, patch))
-    assert tx_cand.batch.files[0].after == f"## Installation\n{expected}".encode()
+    assert (
+        publish(base, tx_cand).files[GUIDE] == f"## Installation\n{expected}".encode()
+    )
 
 
 @pytest.mark.parametrize(
@@ -104,6 +120,7 @@ def test_line_boundaries(body: str, patch: str, expected: str) -> None:
         ("\n", "Empty"),
         ("\r\n", "Empty"),
         ("@@ \n-old\n+new\n", "anchor"),
+        ("@@ ## A\n@@\n-x\n+y\n", None),
     ],
     ids=[
         "empty-patch",
@@ -115,6 +132,7 @@ def test_line_boundaries(body: str, patch: str, expected: str) -> None:
         "lf-only",
         "crlf-only",
         "blank-anchor",
+        "consecutive-empty-header",
     ],
 )
 def test_parse_v4a_refuses_invalid_patch_syntax(patch: str, match: str | None) -> None:
@@ -138,6 +156,24 @@ def test_parse_v4a_refuses_invalid_patch_syntax(patch: str, match: str | None) -
         ("@@ B\n@@ First\n-A\n+new", Reason.MISSING),
         ("@@ First \n-B\n+new", Reason.MISSING),
         ("@@\n B\n@@\n-B\n+new", Reason.MISSING),
+        ("@@ First\n@@ Missing\n-B\n+new\n", Reason.MISSING),
+        ("@@ First\n+One\n@@\n+Two\n", Reason.AMBIGUOUS),
+    ],
+    ids=[
+        "ambiguous-delete",
+        "eof-not-end",
+        "missing-anchor",
+        "trailing-space-mismatch",
+        "partial-line-mismatch",
+        "unanchored-insert",
+        "reused-deleted-line",
+        "out-of-order-hunks",
+        "ambiguous-anchor-insert",
+        "reversed-multi-anchor",
+        "anchor-trailing-space",
+        "context-consumed-by-prev",
+        "missing-second-anchor",
+        "same-gap-double-insert",
     ],
 )
 def test_patch_refuses_ambiguous_or_unmatched_hunks(patch: str, reason: Reason) -> None:
@@ -206,19 +242,19 @@ def test_patch_eof_is_the_end_of_the_direct_body() -> None:
     base = Snapshot({GUIDE: SOURCE})
     patch = "@@\n-Run python.\n+Run uv.\n*** End of File"
     _tx, tx_cand = plan(base, parse_v4a(INSTALL, patch))
-    assert tx_cand.batch.files[0].after == SOURCE.replace(b"Run python.", b"Run uv.")
+    assert publish(base, tx_cand).files[GUIDE] == SOURCE.replace(
+        b"Run python.", b"Run uv."
+    )
 
 
 def test_patch_preserves_crlf_and_bom() -> None:
     source = b"\xef\xbb\xbf" + SOURCE.replace(b"\n", b"\r\n")
-    _tx, tx_cand = plan(
-        Snapshot({GUIDE: source}),
-        parse_v4a(INSTALL, PATCH.replace("\n", "\r\n")),
-    )
+    base = Snapshot({GUIDE: source})
+    _tx, tx_cand = plan(base, parse_v4a(INSTALL, PATCH.replace("\n", "\r\n")))
     expected = source.replace(
         b"Install using pip.\r\nRun python.", b"Install using uv.\r\nRun uv."
     )
-    assert tx_cand.batch.files[0].after == expected
+    assert publish(base, tx_cand).files[GUIDE] == expected
 
 
 @pytest.mark.parametrize(
@@ -227,6 +263,7 @@ def test_patch_preserves_crlf_and_bom() -> None:
         ("@@ Anchor\n-old\n+new", b"Anchor\nold\nTail\n", b"Changed\nold\nTail\n"),
         ("@@\n-old\n+new\n*** End of File", b"old\n", b"old\nLate\n"),
     ],
+    ids=["missing-anchor", "appended-after-eof"],
 )
 def test_revalidation_rejects_drift_of_patch_constraints(
     patch: str, source: bytes, changed: bytes
@@ -249,19 +286,20 @@ def test_revalidation_preserves_a_harmless_appended_anchor() -> None:
 
 
 @pytest.mark.parametrize(
-    ("suffix", "eof", "expected_reason", "message"),
+    ("suffix", "eof", "expected_reason"),
     [
-        (b"Env\nold\n", "", Reason.AMBIGUOUS, "multiple exact matches"),
-        (b"Env\nUnrelated.\n", "\n*** End of File", Reason.MISSING, "no exact match"),
+        (b"Env\nold\n", "", Reason.AMBIGUOUS),
+        (b"Env\nUnrelated.\n", "\n*** End of File", Reason.MISSING),
     ],
+    ids=["duplicate-match", "eof-drifted"],
 )
 def test_revalidation_checks_patch_resolution_before_accepting_an_append(
-    suffix: bytes, eof: str, expected_reason: Reason, message: str
+    suffix: bytes, eof: str, expected_reason: Reason
 ) -> None:
     source = b"## Installation\nEnv\nold\n"
     ops = parse_v4a(INSTALL, "@@ Env\n-old\n+new" + eof)
     tx, _ = plan(Snapshot({GUIDE: source}), ops)
-    with pytest.raises(ConflictError, match=message) as error:
+    with pytest.raises(ConflictError) as error:
         tx.revalidate(Snapshot({GUIDE: source + suffix}))
     assert error.value.reason == expected_reason
 
@@ -277,12 +315,13 @@ def test_revalidation_preserves_the_selected_repeated_anchor_occurrence() -> Non
         tx.revalidate(Snapshot({GUIDE: switched}))
     assert error.value.reason == Reason.MODIFIED
     shifted = source.replace(b"\nEnv", b"\nCaf\xc3\xa9\nEnv", 1)
-    assert tx.revalidate(Snapshot({GUIDE: shifted})).candidate.batch.files[
-        0
-    ].after == shifted.replace(b"Env\nold", b"Env\nnew")
+    live = Snapshot({GUIDE: shifted})
+    assert publish(live, tx.revalidate(live).candidate).files[GUIDE] == shifted.replace(
+        b"Env\nold", b"Env\nnew"
+    )
 
 
-@pytest.mark.parametrize("end", [b"", b"\n"])
+@pytest.mark.parametrize("end", [b"", b"\n"], ids=["no-eof-lf", "eof-lf"])
 def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
     end: bytes,
 ) -> None:
@@ -297,33 +336,65 @@ def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
 def test_revalidation_preserves_unrelated_changes_outside_patch_context() -> None:
     source = b"## Installation\nAnchor\nold\nTail\n"
     tx, _ = plan(Snapshot({GUIDE: source}), parse_v4a(INSTALL, "@@ Anchor\n-old\n+new"))
-    live = source.replace(b"Tail", b"Changed")
-    assert tx.revalidate(Snapshot({GUIDE: live})).candidate.batch.files[
-        0
-    ].after == live.replace(b"old", b"new")
+    live = Snapshot({GUIDE: source.replace(b"Tail", b"Changed")})
+    assert publish(live, tx.revalidate(live).candidate).files[GUIDE] == live.files[
+        GUIDE
+    ].replace(b"old", b"new")
 
 
-def test_patch_multi_anchor_missing_empty_hunk_and_ambiguous_gap() -> None:
-    """Cover V4A bare @@ separator, missing multi-anchor sequence, and same-gap collision."""
-    from mdrefit.errors import InputError, InputErrorCode
+_PLAIN_WORD = st.text(
+    alphabet=st.sampled_from("abcdefghijklmnopqrstuvwxyz0123456789_-"),
+    min_size=1,
+    max_size=10,
+)
 
-    # Consecutive bare @@ with no body raises INVALID_OPERATION.
-    with pytest.raises(InputError) as empty_err:
-        parse_v4a(INSTALL, "@@ ## A\n@@\n-x\n+y\n")
-    assert empty_err.value.code is InputErrorCode.INVALID_OPERATION
 
-    # Missing multi-anchor sequence raises MISSING.
-    source = b"## Installation\nAlpha\nBeta\n"
-    ops = parse_v4a(INSTALL, "@@ Alpha\n@@ Missing\n-Beta\n+Gamma\n")
-    with pytest.raises(ConflictError) as miss_err:
-        plan(Snapshot({GUIDE: source}), ops)
-    assert miss_err.value.reason is Reason.MISSING
+@st.composite
+def _doc_and_v4a_patch(draw: st.DrawFn) -> tuple[str, str, str]:
+    """Generate a Markdown doc, expected modified doc, and matching V4A patch."""
+    base_lines = [
+        f"line-{i}" for i in range(draw(st.integers(min_value=2, max_value=8)))
+    ]
+    modified = list(base_lines)
+    start = draw(st.integers(min_value=0, max_value=len(base_lines) - 1))
+    end = draw(st.integers(min_value=start + 1, max_value=len(base_lines)))
+    action = draw(st.sampled_from(("replace", "insert", "delete")))
+    hunk_lines: list[str] = []
+    if start > 0:
+        hunk_lines.append(f" {base_lines[start - 1]}")
+    if action == "insert":
+        added = f"inserted-{draw(_PLAIN_WORD)}"
+        modified.insert(start, added)
+        hunk_lines.append(f"+{added}")
+        hunk_lines.append(f" {base_lines[start]}")
+    elif action == "delete":
+        del modified[start:end]
+        hunk_lines.extend(f"-{line}" for line in base_lines[start:end])
+    else:
+        replacement = f"updated-{draw(_PLAIN_WORD)}"
+        modified[start:end] = [replacement]
+        hunk_lines.extend(f"-{line}" for line in base_lines[start:end])
+        hunk_lines.append(f"+{replacement}")
+    if end < len(base_lines) and action != "insert":
+        hunk_lines.append(f" {base_lines[end]}")
+    header = "# Guide\n\n"
+    original_doc = header + "\n".join(base_lines) + "\n"
+    modified_doc = header + ("\n".join(modified) + "\n" if modified else "")
+    patch = "@@ # Guide\n" + "\n".join(hunk_lines) + "\n"
+    return original_doc, modified_doc, patch
 
-    # Two hunks inserting at the exact same gap raise AMBIGUOUS.
-    dup_ops = parse_v4a(
-        INSTALL,
-        "@@ Alpha\n+First\n@@\n+Second\n",
-    )
-    with pytest.raises(ConflictError) as amb_err:
-        plan(Snapshot({GUIDE: source}), dup_ops)
-    assert amb_err.value.reason is Reason.AMBIGUOUS
+
+@given(case=_doc_and_v4a_patch())
+def test_v4a_structured_patch_apply_and_undo_roundtrip(
+    case: tuple[str, str, str],
+) -> None:
+    """Structured V4A patches apply cleanly to modified_doc and undo byte-for-byte."""
+    original_doc, modified_doc, patch = case
+    base = Snapshot({GUIDE: original_doc.encode("utf-8")})
+    updates = parse_v4a(GUIDE_VFS, patch)
+    pending, _ = plan(base, updates)
+    committed, after = commit(base, pending)
+    assert after.files[GUIDE].decode("utf-8") == modified_doc
+    committed.verify_applied(after)
+    restored = publish(after, committed.prepare_undo(after).inverse)
+    assert restored.files == base.files

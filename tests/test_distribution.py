@@ -106,16 +106,6 @@ def run_cli(
     return result
 
 
-def test_module_propagates_cli_error(
-    tmp_path: Path, subprocess_env: dict[str, str]
-) -> None:
-    result = run_cli(
-        Path(sys.executable), tmp_path, subprocess_env, "-m", "mdrefit", expected=2
-    )
-    assert not result.stdout
-    assert b"missing command" in result.stderr
-
-
 def test_installed_entry_points(
     installed_executable: Path, tmp_path: Path, subprocess_env: dict[str, str]
 ) -> None:
@@ -345,7 +335,24 @@ def test_installed_interactive_preview(
                 os.isatty(slave),
                 os.get_terminal_size(slave),
             )
-            result = subprocess.run(
+            import time
+
+            def _drain_once(
+                fds: list[int],
+                wait: float,
+            ) -> None:
+                readable, _, _ = select.select(fds, [], [], wait)
+                for fd in readable:
+                    chunk = os.read(fd, 8192)
+                    if not chunk:
+                        fds.remove(fd)
+                    elif fd == master:
+                        output.extend(chunk)
+                    else:
+                        stderr_buf.extend(chunk)
+
+            deadline = time.monotonic() + 30.0
+            proc = subprocess.Popen(
                 [
                     str(installed_executable),
                     "prepare",
@@ -362,28 +369,35 @@ def test_installed_interactive_preview(
                 env=subprocess_env | {"TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "80"},
                 stdout=slave,
                 stderr=subprocess.PIPE,
-                timeout=30,
-                check=False,
             )
-            log.info("exit=%d stderr=%r", result.returncode, result.stderr[:2048])
-            # Closing the last slave can discard queued output on macOS.
-            # The child has exited, so drain this small diff without waiting for EOF.
             output = bytearray()
-            readable, _, _ = select.select([master], [], [], 1)
-            log.info("PTY readable within 1s=%s", bool(readable))
-            while readable:
-                chunk = os.read(master, 8192)
-                if not chunk:
-                    log.info("PTY returned EOF")
+            stderr_buf = bytearray()
+            stderr_fd = proc.stderr.fileno() if proc.stderr is not None else None
+            open_fds = [master] + ([stderr_fd] if stderr_fd is not None else [])
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    raise TimeoutError("installed interactive preview timed out")
+                _drain_once(open_fds, min(0.1, remaining))
+            # Drain any output queued right before exit without blocking on macOS PTY EOF.
+            while open_fds:
+                prev_len = len(output) + len(stderr_buf)
+                _drain_once(open_fds, 0.05)
+                if len(output) + len(stderr_buf) == prev_len:
                     break
-                output.extend(chunk)
-                readable, _, _ = select.select([master], [], [], 0)
+            if proc.stderr is not None:
+                proc.stderr.close()
+            returncode = proc.returncode
+            stderr_bytes = bytes(stderr_buf)
+            log.info("exit=%d stderr=%r", returncode, stderr_bytes[:2048])
             log.info("PTY bytes=%d stdout=%r", len(output), bytes(output[:2048]))
         finally:
             os.close(slave)
     finally:
         os.close(master)
-    assert result.returncode == 0, result.stderr
+    assert returncode == 0, stderr_bytes
     assert b"Original [bold] :star:" in output
     assert b"Renamed [bold] :star:" in output
     assert guide.read_bytes() == original

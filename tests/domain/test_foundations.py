@@ -1,30 +1,42 @@
-from codecs import BOM_UTF8
-
 import pytest
 
+from mdrefit.domain.changes import TextSlice
+from mdrefit.domain.documents import Fragment
 from mdrefit.domain.edits import CharOffset, Edit, compose, inverse, shift_offset
+from mdrefit.domain.intents import UpdateContext
 from mdrefit.domain.markdown import LineIndex, ParsedSource
-from mdrefit.storage.batch import FileTextFormat
+from mdrefit.domain.matching import exact_position
+from mdrefit.domain.paths import VfsPath
+from mdrefit.errors import ConflictError, Reason
 
 
-def test_snapshot_coordinates_and_encoding() -> None:
-    raw = BOM_UTF8 + "# A\r\né🙂\r\n## B".encode()
-    text, fmt = FileTextFormat.decode(raw)
+def test_parsed_source_coordinates_preserve_unicode_offsets() -> None:
+    text = "# A\né🙂\n## B"
     snapshot = ParsedSource.fragment(text)
     assert [snapshot.offset(LineIndex(line)) for line in (1, 2, 3)] == [4, 7, 11]
     assert snapshot.slice(LineIndex(1), LineIndex(2)) == "é🙂\n"
-    assert fmt.encode(snapshot.text) == raw
+    assert snapshot.text == text
 
 
-@pytest.mark.parametrize(
-    ("raw", "count"), [(b"", 0), (b"\n", 1), (b"\r\n", 1), (b"\n\n", 2)]
-)
-def test_blank_lines_keep_their_source_coordinates(raw: bytes, count: int) -> None:
-    text, _ = FileTextFormat.decode(raw)
+@pytest.mark.parametrize(("text", "count"), [("", 0), ("\n", 1), ("\n\n", 2)])
+def test_blank_lines_keep_their_source_coordinates(text: str, count: int) -> None:
     snapshot = ParsedSource.fragment(text)
     assert snapshot.lines == ("",) * count
     assert snapshot.offset(LineIndex(0)) == 0
     assert snapshot.slice(LineIndex(0), LineIndex(count)) == "\n" * count
+
+
+def test_exact_evidence_rejects_a_unique_committed_match_at_the_wrong_offset() -> None:
+    recorded = TextSlice(
+        owner=VfsPath.parse("guide.md"),
+        fragment=Fragment.BODY,
+        source="B\nB\nB\nTail\n",
+        start=CharOffset(0),
+        value="B\nB",
+    )
+    with pytest.raises(ConflictError) as exc:
+        exact_position("B\nB\nTail\n", recorded, UpdateContext(after="\nTail\n"))
+    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 def test_compose_uses_original_coordinates() -> None:
