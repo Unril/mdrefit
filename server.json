@@ -3,6 +3,7 @@
   "name": "io.github.Unril/mdrefit",
   "description": "Inspect and refactor Markdown documents with a local MCP server.",
   "version": "0.1.0.dev0",
+  "websiteUrl": "https://unril.github.io/mdrefit/",
   "packages": [
     {
       "registryType": "pypi",

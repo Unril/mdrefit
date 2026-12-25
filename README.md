@@ -12,7 +12,7 @@ uv run --locked mdrefit check-links dev-docs
 uv run --locked mdrefit mcp
 ```
 
-See the [CLI reference](https://github.com/Unril/mdrefit/blob/main/dev-docs/cli-reference.md) for all commands, options, and defaults. Use `mdrefit --help` or `-h` for help and `mdrefit --version` for the installed version.
+Browse the [documentation](https://unril.github.io/mdrefit/) ([CLI reference](https://unril.github.io/mdrefit/reference/cli/), [MCP tool reference](https://unril.github.io/mdrefit/reference/mcp-tools/), and [`llms.txt`](https://unril.github.io/mdrefit/llms.txt)) for all commands, options, schemas, and defaults. Use `mdrefit --help` or `-h` for help and `mdrefit --version` for the installed version.
 
 ## Preview, apply, and undo
 
@@ -140,6 +140,7 @@ Omit `env` if the client starts inside the workspace or if you pass `workspace` 
 
 ## Documentation
 
+- [Documentation site](https://unril.github.io/mdrefit/) ([CLI reference](https://unril.github.io/mdrefit/reference/cli/), [MCP tool reference](https://unril.github.io/mdrefit/reference/mcp-tools/), [`llms.txt`](https://unril.github.io/mdrefit/llms.txt))
 - [Use cases](dev-docs/use-cases.md)
 - [Engine architecture](dev-docs/architecture.md) and [contracts](dev-docs/architecture-contracts.md)
 - [CLI and MCP design](dev-docs/cli-mcp-design.md) and [CLI reference](dev-docs/cli-reference.md)

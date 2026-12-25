@@ -539,6 +539,7 @@ def create_server(deps: McpDependencies | None = None) -> FastMCP:
         "mdrefit",
         instructions=_SERVER_INSTRUCTIONS,
         version=version("mdrefit"),
+        website_url="https://unril.github.io/mdrefit/",
         mask_error_details=True,
         dereference_schemas=False,
         lifespan=_server_lifespan,
