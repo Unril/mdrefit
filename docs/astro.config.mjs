@@ -1,6 +1,9 @@
 // @ts-check
 import starlight from "@astrojs/starlight";
 import { defineConfig } from "astro/config";
+import starlightGitHubAlerts from "starlight-github-alerts";
+import starlightLinksValidator from "starlight-links-validator";
+import starlightLlmsTxt from "starlight-llms-txt";
 
 const siteUrl = "https://unril.github.io";
 const basePath = "/mdrefit";
@@ -29,6 +32,41 @@ export default defineConfig({
     starlight({
       title: "mdrefit",
       description,
+      logo: {
+        src: "./src/assets/logo.svg",
+      },
+      customCss: ["./src/styles/custom.css"],
+      lastUpdated: true,
+      expressiveCode: {
+        styleOverrides: {
+          borderRadius: "0.5rem",
+        },
+      },
+      plugins: [
+        starlightGitHubAlerts(),
+        starlightLinksValidator(),
+        starlightLlmsTxt({
+          customSets: [
+            {
+              label: "CLI Reference",
+              description: "Auto-generated CLI command and flag reference for mdrefit",
+              paths: ["reference/cli"],
+            },
+            {
+              label: "MCP Tool Reference",
+              description: "Auto-generated schema reference for mdrefit MCP tools",
+              paths: ["reference/mcp-tools"],
+            },
+          ],
+          optionalLinks: [
+            {
+              label: "GitHub Repository",
+              url: "https://github.com/Unril/mdrefit",
+              description: "Source code, issue tracker, and release history for mdrefit",
+            },
+          ],
+        }),
+      ],
       social: [
         {
           icon: "github",

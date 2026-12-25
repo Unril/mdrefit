@@ -5,6 +5,7 @@ Thanks for helping improve `mdrefit`.
 ## Prerequisites
 
 - Python `3.15+`
+- Node.js `22.23.4+` (for Starlight docs checks and builds)
 - [`uv`](https://docs.astral.sh/uv/)
 - [`just`](https://github.com/casey/just) (optional but recommended; run `just` to list recipes)
 
@@ -21,11 +22,10 @@ Read [AGENTS.md](AGENTS.md) for repository boundaries, coding conventions, and a
 ```sh
 just format
 just check
-uv run --locked --group dev pyscn check src
 just md-check
 ```
 
-`just check` runs workflow validation, CLI and Starlight doc drift checks, Ruff lint/format, `complexipy`, Vulture, `deptry`, `basedpyright`, `uv check`, and `pytest`.
+`just check` runs workflow validation, CLI and Starlight doc drift checks, Ruff lint/format, `dprint check`, `complexipy`, Vulture, `deptry`, `pyscn` architecture check, `astro check`, `basedpyright`, `uv check`, `pytest`, and the Starlight docs build + link validation.
 
 If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 

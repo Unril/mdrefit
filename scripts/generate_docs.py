@@ -1,10 +1,9 @@
-"""Generate Starlight reference docs and llms.txt from the live CLI and MCP server."""
+"""Generate Starlight CLI and MCP reference docs from the live CLI and MCP server."""
 
 import argparse
 import asyncio
 import json
 import re
-from collections import defaultdict
 from pathlib import Path
 from typing import cast
 
@@ -14,26 +13,16 @@ from mdrefit.cli import app
 from mdrefit.mcp import mcp
 
 ROOT = Path(__file__).resolve().parents[1]
-DOCS_DIR = ROOT / "docs" / "src" / "content" / "docs"
-REF_DIR = DOCS_DIR / "reference"
+REF_DIR = ROOT / "docs" / "src" / "content" / "docs" / "reference"
 CLI_DOC_PATH = REF_DIR / "cli.md"
 MCP_DOC_PATH = REF_DIR / "mcp-tools.md"
-LLMS_TXT_PATH = ROOT / "docs" / "public" / "llms.txt"
 
-BASE_URL = "https://unril.github.io/mdrefit"
-PROJECT_NAME = "mdrefit"
-PROJECT_SUMMARY = (
-    "CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, "
-    "and repairing local links."
-)
-_FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---", re.DOTALL)
 _SCALAR_ARRAY_RE = re.compile(
     r"^(?P<prefix>[^\n]*?)\[\n"
     r"(?P<body>(?:[ \t]+(?:\"(?:\\.|[^\"\\])*\"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null),?\n)+)"
     r"[ \t]*\](?P<comma>,?)$",
     re.MULTILINE,
 )
-_SECTION_PRIORITY = {"Overview": 0, "Guides": 1, "Concepts": 2, "Reference": 99}
 
 
 def _as_dict(value: object) -> dict[str, object]:
@@ -195,124 +184,19 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _parse_frontmatter(content: str) -> dict[str, str]:
-    """Extract simple key: value fields from Starlight YAML frontmatter."""
-    match = _FRONTMATTER_RE.match(content)
-    if not match:
-        return {}
-    meta: dict[str, str] = {}
-    for line in match.group(1).splitlines():
-        if ":" not in line or line.startswith((" ", "\t", "#")):
-            continue
-        key, value = line.split(":", 1)
-        meta[key.strip()] = value.strip().strip("\"'")
-    return meta
-
-
-def _doc_path_to_url(path: Path) -> str:
-    """Convert a Starlight content file path into its live URL."""
-    parts = list(path.relative_to(DOCS_DIR).with_suffix("").parts)
-    if parts and parts[-1] == "index":
-        parts.pop()
-    return f"{BASE_URL}/{'/'.join(parts)}/" if parts else f"{BASE_URL}/"
-
-
-def _collect_starlight_pages(
-    virtual_pages: dict[Path, str],
-) -> dict[str, list[tuple[str, str, str]]]:
-    """Group non-draft Starlight pages, overlaying freshly generated content."""
-    sections: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
-    disk_paths = {
-        path
-        for path in DOCS_DIR.rglob("*")
-        if path.suffix in {".md", ".mdx"} and path.is_file()
-    }
-    for path in sorted(disk_paths | set(virtual_pages)):
-        content = virtual_pages.get(path)
-        if content is None:
-            content = path.read_text(encoding="utf-8")
-        meta = _parse_frontmatter(content)
-        if meta.get("draft", "").lower() == "true":
-            continue
-        rel = path.relative_to(DOCS_DIR)
-        section = (
-            rel.parts[0].replace("-", " ").title() if len(rel.parts) > 1 else "Overview"
-        )
-        title = meta.get("title") or path.stem.replace("-", " ").title()
-        desc = meta.get("description", "")
-        sections[section].append((title, _doc_path_to_url(path), desc))
-    return sections
-
-
-def _render_tool_signature_line(tool: dict[str, object]) -> str:
-    """Format one concise MCP tool signature line for llms.txt."""
-    name = str(tool["name"])
-    desc_raw = tool.get("description")
-    first_line = (
-        desc_raw.strip().splitlines()[0]
-        if isinstance(desc_raw, str) and desc_raw.strip()
-        else ""
-    )
-    schema = _as_dict(tool.get("inputSchema"))
-    props = _as_dict(schema.get("properties"))
-    required = _as_str_set(schema.get("required"))
-    params = ", ".join(f"{param}{'*' if param in required else ''}" for param in props)
-    sig = f"`{name}({params})`"
-    return f"- {sig}: {first_line}" if first_line else f"- {sig}"
-
-
-def render_llms_txt(
-    tools: list[dict[str, object]], virtual_pages: dict[Path, str]
-) -> str:
-    """Render llms.txt from the Starlight content tree and MCP tools."""
-    sections = _collect_starlight_pages(virtual_pages)
-    lines = [f"# {PROJECT_NAME}", "", f"> {PROJECT_SUMMARY}", ""]
-    ordered_sections = sorted(
-        sections.items(),
-        key=lambda item: (_SECTION_PRIORITY.get(item[0], 50), item[0]),
-    )
-    for section_name, pages in ordered_sections:
-        lines.append(f"## {section_name}")
-        for title, url, desc in pages:
-            suffix = f": {desc}" if desc else ""
-            lines.append(f"- [{title}]({url}){suffix}")
-        lines.append("")
-    if tools:
-        ref_url = f"{BASE_URL}/reference/mcp-tools/"
-        lines.extend(
-            [
-                "## MCP Tools",
-                f"Full JSON input schemas: [{ref_url}]({ref_url})",
-                "",
-                *[
-                    _render_tool_signature_line(tool)
-                    for tool in sorted(tools, key=lambda item: str(item["name"]))
-                ],
-                "",
-            ]
-        )
-    return "\n".join(lines).rstrip() + "\n"
-
-
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Fail if generated docs or llms.txt are missing or stale.",
+        help="Fail if generated docs are missing or stale.",
     )
     args = parser.parse_args()
 
     tools = asyncio.run(_get_mcp_tools())
-    cli_text = render_cli_markdown()
-    mcp_text = render_mcp_markdown(tools)
-    virtual_pages = {CLI_DOC_PATH: cli_text, MCP_DOC_PATH: mcp_text}
-    llms_text = render_llms_txt(tools, virtual_pages)
-
     outputs = {
-        CLI_DOC_PATH: cli_text,
-        MCP_DOC_PATH: mcp_text,
-        LLMS_TXT_PATH: llms_text,
+        CLI_DOC_PATH: render_cli_markdown(),
+        MCP_DOC_PATH: render_mcp_markdown(tools),
     }
     if args.check:
         stale = [

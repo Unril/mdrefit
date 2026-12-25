@@ -27,7 +27,8 @@ TestPyPI is optional for rehearsing upload and is configured separately. The off
 
 | Job | Checks |
 | - | - |
-| Build on Linux | Check workflow syntax with [actionlint](https://github.com/rhysd/actionlint), validate the Registry schema, run Ruff, complexipy, Vulture, deptry, basedpyright, `uv check` and `mdrefit check-links` on `dev-docs`, `README.md`, and `AGENTS.md`. [Build](https://docs.astral.sh/uv/guides/package/) one wheel and sdist and check both with Twine and the [metadata tests](../tests/test_workflows.py). Upload the distributions, `server.json` and `SHA256SUMS` as one internal artifact. |
+| Build on Linux | Check workflow syntax with [actionlint](https://github.com/rhysd/actionlint), validate the Registry schema, run Ruff, complexipy, Vulture, deptry, `pyscn check src`, basedpyright, `uv check` and `mdrefit check-links` on `dev-docs`, `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, and `SECURITY.md`. [Build](https://docs.astral.sh/uv/guides/package/) one wheel and sdist and check both with Twine and the [metadata tests](../tests/test_workflows.py). Upload the distributions, `server.json` and `SHA256SUMS` as one internal artifact. |
+| Docs on Linux | Install `docs/` dependencies from `docs/package-lock.json` (`npm --prefix docs ci`), type-check with `astro check` (`npm --prefix docs run check`), and build the Starlight site with `starlight-links-validator` (`npm --prefix docs run build`). |
 | Test on Linux, Windows and macOS | Download the same artifact, verify SHA-256 checksums, run native tests with branch coverage and report skips. Install each distribution in its own temporary environment outside the checkout. Exercise the CLI and the [five stdio tools](../tests/smoke/installed_mcp.py), including `workspace`, read-only queries, link audits, and preview/apply/undo round-trips across all five lean MCP edit operations (`update`, `insert`, `remove`, `move`, `copy`) plus CLI `patch`. |
 
 For local verification, run `just build` in a checkout with an empty `dist/`. Use `just test tests/test_workflows.py --dist-dir dist` to inspect the artifacts without installing them. Opt into `just smoke --dist-dir dist` to test those exact files. Without `--dist-dir`, `just smoke` builds both formats once. The [distribution tests](../tests/test_distribution.py) require exactly one mdrefit wheel and one source archive.
@@ -66,7 +67,7 @@ The [Registry manifest](../server.json) uses the [versioned server schema](https
 
 ## First release checklist (0.1.0)
 
-- Run `just check`, `uv run --locked --group dev pyscn check src`, and `just md-check` on changed docs.
+- Run `just check` and `just md-check` on changed docs.
 - Build artifacts with `just build`, inspect metadata with `just test tests/test_workflows.py --dist-dir dist`, and opt into `just smoke --dist-dir dist` across Linux, Windows, and macOS via the manual **Release rehearsal** workflow.
 - Confirm `pyproject.toml` and `server.json` share version `0.1.0` and `README.md` retains `<!-- mcp-name: io.github.Unril/mdrefit -->`.
 - Verify fresh-client MCP setup (Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, Antigravity CLI/App), public repository links, and demo fixtures before tagging `v0.1.0`.

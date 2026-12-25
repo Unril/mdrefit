@@ -42,11 +42,14 @@ jobs:
           uv run --locked complexipy src --failed
           uv run --locked vulture
           uv run --locked deptry src --github-output
+          uv run --locked --group dev pyscn check src
           uv run --locked --group test basedpyright
           uv check --preview-features check-command --locked --group test
           uv run --locked mdrefit check-links dev-docs
           uv run --locked mdrefit check-links README.md
           uv run --locked mdrefit check-links AGENTS.md
+          uv run --locked mdrefit check-links CONTRIBUTING.md
+          uv run --locked mdrefit check-links SECURITY.md
       - name: Build and verify distributions
         run: |
           uv build --no-sources
@@ -61,6 +64,24 @@ jobs:
           name: mdrefit-distributions
           path: dist/
           if-no-files-found: error
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - name: Install, type-check, and build Starlight docs
+        run: |
+          npm --prefix docs ci
+          npm --prefix docs run check
+          npm --prefix docs run build
 
   test:
     needs: build

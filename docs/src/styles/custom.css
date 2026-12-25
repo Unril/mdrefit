@@ -1,0 +1,29 @@
+/* Brand palette derived in OKLCH from #0C101B (navy) and #5B87F5 (brand blue-indigo). */
+:root {
+  --sl-color-accent-low: #14244b;
+  --sl-color-accent: #5b87f5;
+  --sl-color-accent-high: #b6cdff;
+  --sl-color-white: #ffffff;
+  --sl-color-gray-1: #edf1fa;
+  --sl-color-gray-2: #b5bccc;
+  --sl-color-gray-3: #767c8b;
+  --sl-color-gray-4: #3d4250;
+  --sl-color-gray-5: #232834;
+  --sl-color-gray-6: #171b27;
+  --sl-color-black: #0c101b;
+}
+
+:root[data-theme="light"] {
+  --sl-color-accent-low: #e7eeff;
+  --sl-color-accent: #294eb6;
+  --sl-color-accent-high: #133198;
+  --sl-color-white: #0c101b;
+  --sl-color-gray-1: #171b27;
+  --sl-color-gray-2: #232834;
+  --sl-color-gray-3: #3d4250;
+  --sl-color-gray-4: #767c8b;
+  --sl-color-gray-5: #b5bccc;
+  --sl-color-gray-6: #e7edf8;
+  --sl-color-gray-7: #f4f7fc;
+  --sl-color-black: #ffffff;
+}

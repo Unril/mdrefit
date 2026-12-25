@@ -1,6 +1,7 @@
 ---
 title: mdrefit
 description: CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, and repairing local links.
+template: splash
 hero:
   tagline: CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, and repairing local links.
   actions:

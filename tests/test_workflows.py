@@ -53,26 +53,35 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     )
     assert "uv run --locked vulture" in build_commands
     assert "uv run --locked deptry src --github-output" in build_commands
+    assert "uv run --locked --group dev pyscn check src" in build_commands
     assert (
         "uv check --preview-features check-command --locked --group test"
         in build_commands
     )
     assert "uv run --locked mdrefit check-links dev-docs" in build_commands
+    assert "uv run --locked mdrefit check-links CONTRIBUTING.md" in build_commands
+    assert "uv run --locked mdrefit check-links SECURITY.md" in build_commands
     assert build_commands.count("uv build --no-sources") == 1
     assert "sha256sum -- *.whl *.tar.gz server.json > SHA256SUMS" in build_commands
+    docs = ci["jobs"]["docs"]
+    assert docs["timeout-minutes"] == 15
+    docs_commands = "\n".join(step.get("run", "") for step in docs["steps"])
+    assert "npm --prefix docs ci" in docs_commands
+    assert "npm --prefix docs run check" in docs_commands
+    assert "npm --prefix docs run build" in docs_commands
     commands = "\n".join(step.get("run", "") for step in test["steps"])
     assert "uv build" not in commands
     assert commands.index("-c SHA256SUMS") < commands.index(
         "--installed --dist-dir dist"
     )
-    assert set(ci["jobs"]) == {"build", "test"}
+    assert set(ci["jobs"]) == {"build", "docs", "test"}
     for publish in (
         "uv publish",
         "twine upload",
         "gh release create",
         "mcp-publisher publish",
     ):
-        assert publish not in build_commands + commands
+        assert publish not in build_commands + docs_commands + commands
     for job in ci["jobs"].values():
         assert "permissions" not in job
         for step in job["steps"]:
@@ -124,11 +133,14 @@ def test_rehearsal_only_calls_read_only_ci() -> None:
 def test_deploy_docs_uses_manual_dispatch_and_pinned_actions() -> None:
     deploy = _workflow("deploy-docs")
     assert set(deploy["on"]) == {"workflow_dispatch"}
-    assert deploy["permissions"] == {
-        "contents": "read",
+    assert deploy["permissions"] == {}
+    assert deploy["jobs"]["build"]["permissions"] == {"contents": "read"}
+    assert deploy["jobs"]["build"]["timeout-minutes"] == 15
+    assert deploy["jobs"]["deploy"]["permissions"] == {
         "pages": "write",
         "id-token": "write",
     }
+    assert deploy["jobs"]["deploy"]["timeout-minutes"] == 10
     for job in deploy["jobs"].values():
         for step in job["steps"]:
             if "uses" in step:

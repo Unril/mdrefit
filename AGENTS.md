@@ -9,6 +9,9 @@
   - **Physical storage, publication & persistence (`storage/`, `persistence/`):** `StorageSession` (`EditWorkspace`) / `FileSystem`, storage-neutral `BatchSpec` IR (`FileWriteSpec`, `FileRemoveSpec`, `WriteOrderSpec`), physical overlay, `.gitignore` discovery (`Remove(directory)` refuses `.gitignore`d entries unless `include_ignored_glob` matches; symlinks refused unconditionally in storage with `SYMLINK_UNSUPPORTED` [CLI exit `1`] except read-only `query_vfs`, which always passes `on_skipped`), BOM/CRLF encoding (LF default for new files; single-donor EOL inheritance on extract/copy), `FileBatch` compilation, `WorkspaceLock` (`~/.mdrefit/locks/<hash>.lock`, `5.0`s blocking timeout), topologically ordered publication (`WriteDependency`), reverse-order compensation, opaque `PhysicalEvidence`, and lock-free `SqliteTransactionStore` + `persistence/codec.py` (global `~/.mdrefit/state.db`, `JSONB` `payload`, binary-only `payload_blobs` with `ON DELETE CASCADE`, unified `20 MiB` cap, single `PRAGMA user_version` reset, `gc`-only `VACUUM`, 1-day default TTL, immediate row/blob deletion on undo and discard, single-workspace `gc --include-busy`; see [architecture contracts](dev-docs/architecture-contracts.md#orchestration-stores-and-preview) for SQLite PRAGMAs and DDL).
   - **Orchestration & preview:** `Backend` (`for_roots` / `open_workspace_for_roots` for CLI/MCP, `for_workspace` for direct callers/tests), immutable `Transaction` type-states (`PendingTransaction` with compact `ReviewFingerprint` -> `ValidatedCommit` -> `CommittedTransaction` -> `ValidatedUndo`), `prepare` / `preview_transaction(edit_id, preview=PreviewOptions)` (pending re-preview & undo preview via `prepare_edit(edit_id=...)` / `mdrefit prepare EDIT_ID`; never resets `updated_at`), compact `ApplyResult` (`status`: `applied`/`verified`/`undone`/`discarded`/`noop`, files-only single-bucket `FileChangeStats` zeroed on `verified`/`discarded`/`noop`, `replacements`, `warnings`), pure virtual `verification`, and 5-level `DiffMode` (`stats`/`files`/`ops`/`trimmed`/`full`) with separate `summary`/`diff` fields and warnings in all modes (see [preview and diff formats](dev-docs/architecture.md#preview-and-diff-formats)).
 - `tests/` holds domain (`tests/domain/`), backend (`tests/backend/`), MCP (`tests/mcp/`), CLI (`tests/cli/`), integration (`tests/integration/`), benchmark (`tests/benchmarks/`), and installed smoke (`tests/smoke/`, `tests/test_distribution.py`) suites alongside `tests/fixtures/`, `tests/conftest.py`, and `tests/test_workflows.py`.
+- `dev-docs/` holds internal architecture, contracts, scenarios, and design documentation.
+- `docs/` holds the public Astro Starlight site (generated `docs/src/content/docs/reference/{cli,mcp-tools}.md`, `starlight-links-validator`, `starlight-llms-txt`, and `starlight-github-alerts`; check/build via `just docs-check` / `just docs-build`).
+- `scripts/` holds reference doc generators (`cli_docs.py`, `generate_docs.py`).
 - Global runtime state lives under `~/.mdrefit/` (overridable via `MDREFIT_STATE_DIR`): `state.db` (SQLite + `JSONB` for `SqliteTransactionStore`) and `locks/<sha256(canonical_workspace)>.lock` (OS kernel locks for `WorkspaceLock`). No `.mdrefit/` folder or lock file is created inside user workspaces.
 - Keep temporary plans and reports under ignored `work/`.
 
@@ -25,7 +28,7 @@
 
 ## Build, Test, and Development
 
-Use Python 3.15+, `uv` and [just](justfile) from the repository root. Run `just` to list recipes. Keep normal sync behavior. Set `UV_NO_SYNC=1` only on request or to diagnose an environment issue.
+Use Python 3.15+, `uv` and [just](justfile) from the repository root. Node.js `22.23.4+` is required for Starlight `docs/` checks, builds, and updates (`just check`, `just types`, `just docs-build`). Run `just` to list recipes. Keep normal sync behavior. Set `UV_NO_SYNC=1` only on request or to diagnose an environment issue.
 
 Do not relocate `UV_CACHE_DIR` (external clients such as Codex may rely on its configured location). If `.venv` shows missing wheel files or `py.typed` stubs after a resync (such as `ModuleNotFoundError` inside an installed package or sudden `reportMissingTypeStubs`), ask the user to clean and rebuild the uv cache.
 
@@ -33,7 +36,7 @@ Do not relocate `UV_CACHE_DIR` (external clients such as Codex may rely on its c
 
 The coordinator batches shared checks at stage end, after review fixes. Run focused tests serially and earlier only for baselines, reproduction or implementation decisions.
 
-- Run `just check` (covers `workflows`, `cli-docs --check`, `lint`, `complexity`, `deadcode`, `deps`, `types`, and `test`) plus `uv run --locked --group dev pyscn check src`. Use `just test -n 6` for parallel pytest runs.
+- Run `just check` (covers `workflows`, `cli-docs --check`, `docs --check`, `lint` [Ruff + `dprint check`], `complexity`, `deadcode`, `deps`, `arch` [`pyscn check src`], `types` [`astro check`, `basedpyright`, `uv check`], `test`, and `docs-build` [`astro build` + `starlight-links-validator`]). `just test` runs pytest in parallel (`-n 6`) by default; pass `just test -n 0 <path>` for focused serial runs.
 - For [Dependabot](.github/dependabot.yml) or [CodeQL](.github/workflows/codeql.yml) changes, run `just test tests/test_workflows.py` and `just workflows` unless `just check` already covered them. See [activation requirements](dev-docs/ci-and-publishing.md#dependency-updates-and-code-scanning).
 - Run `just md-check` (or pass specific paths) to lint Markdown with `markdownlint-cli2`, `just format` (Ruff + `dprint`) for formatting, and `uv run --locked mdrefit check-links <path>` for local links.
 - Check unstaged whitespace with `git diff --check` and staged whitespace with `git diff --cached --check` as applicable.
@@ -44,15 +47,15 @@ For long documents use `just outline README.md --context 0` followed by `bat -n 
 
 ### Recipe reference
 
-- `just setup` installs locked dependencies. `just mdrefit` lists CLI commands.
-- After editing help in `src/mdrefit/cli/commands.py`, run `just cli-docs` and include the [generated reference](dev-docs/cli-reference.md) in the change. Verify with `just cli-docs --check`.
-- `just format` runs Ruff across the checkout and [dprint](https://dprint.dev/install/) on configuration files. `just workflows` requires actionlint and uses ShellCheck when available.
-- `just lint`, `just types` and `just complexity` run individual checks. `just types` (included in `just check`) runs both `basedpyright` and `uv check --preview-features check-command --locked --group test`. Ruff limits cyclomatic complexity to 10 and complexipy limits cognitive complexity to 14. Try `just complexity --suggest-refactors` before `--fix`. Review edits.
-- `just audit` combines `just deadcode` (Vulture, 80%), `just deps` (deptry) and `just pyscn`. After `just check`, only pyscn remains. Inspect skipped files in `.pyscn/reports/` and verify dynamic callers before removing code.
+- `just setup` installs locked dependencies. `just update` upgrades locked Python (`uv`), `docs/` (`npm` + interactive `@astrojs/upgrade`), and `dprint` plugins. `just mdrefit` lists CLI commands.
+- After editing help in `src/mdrefit/cli/commands.py` or MCP tool schemas in `src/mdrefit/mcp.py`, run `just cli-docs` ([dev-docs/cli-reference.md](dev-docs/cli-reference.md)) and `just docs` (`docs/src/content/docs/reference/{cli,mcp-tools}.md`) and commit the updates. Verify with `just cli-docs --check` and `just docs --check`. Use `just docs-check`, `just docs-build`, and `just docs-dev` for the Starlight site.
+- `just format` runs Ruff across Python and [dprint](https://dprint.dev/install/) across Markdown, JS/TS, JSON, YAML, and TOML files. `just lint` runs Ruff checks/format verification and `dprint check`. `just workflows` requires actionlint and uses ShellCheck when available.
+- `just types` runs `just docs-check` (`astro check`), `basedpyright`, and `uv check --preview-features check-command --locked --group test`. `just complexity` checks cognitive complexity. Ruff limits cyclomatic complexity to 10 and complexipy limits cognitive complexity to 14. Try `just complexity --suggest-refactors` before `--fix`. Review edits.
+- `just arch` runs `pyscn check src` (included in `just check`). `just audit` combines `just deadcode` (Vulture, 80%), `just deps` (deptry) and `just pyscn` (saves JSON reports to `.pyscn/reports/`). Inspect skipped files in `.pyscn/reports/` and verify dynamic callers before removing code.
 - `just test tests/mcp` selects MCP tests. `just coverage` reports line and branch coverage. `just mutate run` runs mutation testing.
 - Use `just benchmark` for [timings](dev-docs/performance.md) in `tests/benchmarks/`. Compare reports with `just benchmark-compare old.json new.json`. Run `just profile` then `just hotspots` to locate slow functions.
 - `just build` creates distributions. Opt into `just smoke` to install both outside the checkout and run `tests/test_distribution.py`. Add `--dist-dir dist` to reuse a build.
-- `just clean` removes builds, caches and mutation results. `just mutate-clean` and `just venv-clean` target mutation artifacts and `.venv` respectively.
+- `just clean` removes Python and docs build outputs, caches, `docs/node_modules`, and mutation results while keeping `.venv` and `work/` (`_docs-ensure` reinstalls `docs/node_modules` automatically when `docs-check`, `docs-build`, `docs-dev`, `types`, or `check` run). `just mutate-clean` and `just venv-clean` target mutation artifacts and `.venv` respectively.
 
 ## Coding Style and Naming
 

@@ -11,11 +11,15 @@ args := if os() == "windows" { "@($args | Select-Object -Skip 1); exit ($LASTEXI
 setup:
     uv sync --locked --all-groups
 
-# Upgrade locked Python (uv), Starlight docs (npm), and dprint plugins.
-update:
+_update-deps:
     uv sync --upgrade --all-groups
     npm --prefix docs update
     dprint config update
+
+# Upgrade locked Python (uv), Starlight docs (npm + interactive Astro upgrader), and dprint plugins.
+[working-directory('docs')]
+update: _update-deps
+    npx --yes @astrojs/upgrade
 
 # Remove only the local .venv. Run just setup to rebuild it.
 [script("uv", "run", "--no-project", "--isolated", "python", "-I")]
@@ -74,13 +78,14 @@ format:
     uv run --locked ruff format .
     dprint fmt
 
-# Check Python lint and formatting.
+# Check Python (Ruff) and Markdown/JS/TS/config (dprint) lint and formatting.
 lint:
     uv run --locked ruff check src tests scripts
     uv run --locked ruff format --check src tests scripts
+    dprint check
 
-# Check source and test types with basedpyright and uv check.
-types:
+# Check Python (basedpyright, uv check) and Starlight docs (astro check) types.
+types: docs-check
     uv run --locked --group test basedpyright
     uv check --preview-features check-command --locked --group test
 
@@ -95,6 +100,10 @@ deadcode *options:
 # Check production imports against declared dependencies.
 deps *options:
     @uv run --locked deptry src {{ args }}
+
+# Enforce layered architecture and quality checks with pyscn.
+arch *options:
+    @uv run --locked --group dev pyscn check src {{ args }}
 
 # Audit production code and save a JSON report, e.g. just pyscn --select clones,deps
 pyscn *options:
@@ -111,23 +120,48 @@ workflows:
 cli-docs *options:
     @uv run --locked python -I scripts/cli_docs.py {{ args }}
 
-# Generate Starlight CLI/MCP reference docs and llms.txt, or pass --check to verify.
+# Generate Starlight CLI/MCP reference docs, or pass --check to verify.
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}
 
-# Check workflows, CLI/Starlight docs, lint, complexity, dead code, dependencies, types and tests.
-check: workflows (cli-docs "--check") (docs "--check") lint complexity deadcode deps types test
+# Ensure docs/node_modules exists (installs from lockfile when missing).
+[script("uv", "run", "--no-project", "--isolated", "python", "-I")]
+_docs-ensure:
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    if not (Path.cwd() / "docs" / "node_modules").is_dir():
+        npm = shutil.which("npm")
+        if npm is None:
+            raise SystemExit("npm not found on PATH.")
+        subprocess.run([npm, "--prefix", "docs", "ci"], check=True)
+
+# Type-check Starlight docs config and content schemas with astro check.
+docs-check: _docs-ensure
+    npm --prefix docs run check
+
+# Build the Starlight docs site and validate internal site links.
+docs-build: _docs-ensure
+    npm --prefix docs run build
+
+# Run the local Starlight dev server.
+docs-dev: _docs-ensure
+    npm --prefix docs run dev
+
+# Check workflows, CLI/Starlight docs, lint, complexity, dead code, dependencies, architecture, types, tests, and docs build.
+check: workflows (cli-docs "--check") (docs "--check") lint complexity deadcode deps arch types test docs-build
 
 # Lint Markdown files with markdownlint-cli2 (defaults to all non-ignored Markdown files).
 md-check *paths:
-    @markdownlint-cli2 {{ if paths == "" { '"**/*.md"' } else { paths } }}
+    @{{ if os() == "windows" { '$a = @($args | Select-Object -Skip 1); if ($a.Count -eq 0) { $a = @("**/*.md") }; markdownlint-cli2 @a; exit ($LASTEXITCODE ?? 1)' } else { 'if [ "$#" -eq 0 ]; then set -- "**/*.md"; fi; markdownlint-cli2 "$@"' } }}
 
 # Build the source distribution and wheel.
 build:
     uv build --no-sources
 
 # Clear only mutmut's generated files and cached results.
-[script("uv", "run", "--no-sync", "python", "-I")]
+[script("uv", "run", "--no-project", "--isolated", "python", "-I")]
 mutate-clean:
     import shutil
     from pathlib import Path
@@ -138,8 +172,8 @@ mutate-clean:
     if cache.exists():
         shutil.rmtree(cache)
 
-# Remove build outputs and project caches. Keep .venv and other work files.
-[script("uv", "run", "--no-sync", "python", "-I")]
+# Remove build outputs, caches, and docs/node_modules. Keep .venv and work files.
+[script("uv", "run", "--no-project", "--isolated", "python", "-I")]
 clean: mutate-clean
     import shutil
     from pathlib import Path
@@ -149,8 +183,9 @@ clean: mutate-clean
         "build", "dist", "wheels", "*.egg-info", "src/*.egg-info",
         ".pytest_cache", ".ruff_cache", ".mypy_cache", ".hypothesis", ".cache",
         ".coverage", ".coverage.*", "coverage.xml", "htmlcov",
-        "__pycache__", "src/**/__pycache__", "tests/**/__pycache__",
-        "*.py[co]", "src/**/*.py[co]", "tests/**/*.py[co]",
+        "__pycache__", "src/**/__pycache__", "tests/**/__pycache__", "scripts/**/__pycache__",
+        "*.py[co]", "src/**/*.py[co]", "tests/**/*.py[co]", "scripts/**/*.py[co]",
+        "docs/dist", "docs/.astro", "docs/node_modules",
     )
     for pattern in patterns:
         for path in root.glob(pattern):
