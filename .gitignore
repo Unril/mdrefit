@@ -224,7 +224,7 @@ __marimo__/
 
 # Local work files
 /work/
-/.pyscn/reports/
+/.pyscn/
 
 # Markdown workspace lock
 .markdown-edit-mcp.lock
