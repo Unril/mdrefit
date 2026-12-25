@@ -130,9 +130,13 @@ def test_rehearsal_only_calls_read_only_ci() -> None:
     }
 
 
-def test_deploy_docs_uses_manual_dispatch_and_pinned_actions() -> None:
+def test_deploy_docs_triggers_on_docs_push_with_pinned_actions() -> None:
     deploy = _workflow("deploy-docs")
-    assert set(deploy["on"]) == {"workflow_dispatch"}
+    assert set(deploy["on"]) == {"push", "workflow_dispatch"}
+    assert deploy["on"]["push"] == {
+        "branches": ["main"],
+        "paths": ["docs/**", ".github/workflows/deploy-docs.yml"],
+    }
     assert deploy["permissions"] == {}
     assert deploy["jobs"]["build"]["permissions"] == {"contents": "read"}
     assert deploy["jobs"]["build"]["timeout-minutes"] == 15

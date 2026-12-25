@@ -1,13 +1,11 @@
 name: Deploy Docs to GitHub Pages
 
-# Manual-only until GitHub Pages is enabled and public guides are authored.
-# To deploy automatically later, add:
-#   push:
-#     branches: [main]
-#     paths:
-#       - "docs/**"
-#       - ".github/workflows/deploy-docs.yml"
 "on":
+  push:
+    branches: [main]
+    paths:
+      - "docs/**"
+      - ".github/workflows/deploy-docs.yml"
   workflow_dispatch:
 
 permissions: {}
