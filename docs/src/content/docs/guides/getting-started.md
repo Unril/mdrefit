@@ -56,7 +56,15 @@ Audit local file links and `#fragment` anchors across a directory, document, or 
 mdrefit check-links docs
 ```
 
-`check-links` prints broken targets to stdout and scan metadata (`scanned`, `excluded`, `skipped`, `total`) to stderr. It exits `0` when all scanned links are valid, `4` when broken links are found, and `5` when zero broken links are found but one or more files were skipped (for example, symlinks or files over `5 MiB`).
+`check-links` prints broken targets to stdout and scan metadata (`scanned`, `excluded`, `skipped`, `total`) to stderr. Sample output:
+
+```text
+docs/guide.md:3: missing.md (broken_file)
+docs/guide.md:3: #nope (broken_fragment in docs/guide.md)
+meta: scanned=1 excluded=0 skipped=0 total=2
+```
+
+It exits `0` when all scanned links are valid, `4` when broken links are found, and `5` when zero broken links are found but one or more files were skipped (for example, symlinks or files over `5 MiB`).
 
 ## Address files, headings, and frontmatter
 
@@ -76,9 +84,11 @@ Escape literal `/`, `\`, `[`, and `]` characters inside a heading title with a b
 
 ## Preview, apply, and undo an edit
 
-Every mutating command runs under `mdrefit prepare`, leaving files untouched on disk and returning an 8-hex `edit_id`.
+Every mutating command runs under `mdrefit prepare`, leaving files untouched on disk and returning an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`).
 
-1. Preview renaming a heading and updating cross-file `#fragment` links:
+In a scratch directory containing a `guide.md` with a `# Setup` heading:
+
+1. Preview renaming the heading and updating cross-file `#fragment` links:
 
    ```sh
    mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
@@ -87,19 +97,19 @@ Every mutating command runs under `mdrefit prepare`, leaving files untouched on 
 2. Inspect the full unified diff for that pending transaction without creating a new edit:
 
    ```sh
-   mdrefit prepare <edit_id> --diff full
+   mdrefit prepare 2e50d8e9 --diff full
    ```
 
 3. Apply the reviewed edit to disk:
 
    ```sh
-   mdrefit apply <edit_id>
+   mdrefit apply 2e50d8e9
    ```
 
 4. Reverse the committed edit (or discard a pending `edit_id` that has not been applied yet):
 
    ```sh
-   mdrefit undo <edit_id>
+   mdrefit undo 2e50d8e9
    ```
 
 Transaction state lives under `~/.mdrefit/state.db` (overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect active records or `mdrefit gc` to sweep expired entries and compact the database.

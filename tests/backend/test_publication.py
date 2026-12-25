@@ -1655,3 +1655,74 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
         FileSystem(root).publish(batch)
     assert exc.value.code is TransactionCode.MANUAL_RECOVERY
     assert (root / a_rel).read_bytes() == b"before-a\n"
+
+
+def test_publication_guards_reject_drift_and_compensate_created_dirs(
+    tmp_path: Path,
+) -> None:
+    """Reject drifted revision/guard before write, foreign create collision, and roll back created dirs."""
+    root = tmp_path.resolve()
+    doc = Path("doc.md")
+    (root / doc).write_bytes(b"original\n")
+    stale_rev = _rev(root, doc)
+    (root / doc).write_bytes(b"changed\n")
+
+    # Replacing a file whose FileRevision drifted raises FILE_CHANGED without overwriting.
+    drift_batch = FileBatch(
+        files=(FileChange(path=doc, before=b"original\n", after=b"new\n"),),
+        guards={doc: stale_rev},
+    )
+    with pytest.raises(TransactionError) as drift_err:
+        FileSystem(root).publish(drift_batch)
+    assert drift_err.value.code is TransactionCode.FILE_CHANGED
+    assert (root / doc).read_bytes() == b"changed\n"
+
+    # Creating a file when a foreign file occupies the vacant destination raises FILE_CHANGED.
+    vacant = Path("new.md")
+    (root / vacant).write_bytes(b"foreign\n")
+    create_batch = FileBatch(
+        files=(FileChange(path=vacant, before=None, after=b"ours\n"),),
+        guards={vacant: None},
+    )
+    with pytest.raises(TransactionError) as occ_err:
+        FileSystem(root).publish(create_batch)
+    assert occ_err.value.code is TransactionCode.FILE_CHANGED
+    assert (root / vacant).read_bytes() == b"foreign\n"
+
+    # Explicit directory creation rolls back cleanly when a subsequent file write fails.
+    new_dir = Path("created_dir")
+    blocker = root / "blocker"
+    blocker.write_bytes(b"not-a-dir")
+    bad_rel = Path("blocker/file.md")
+    rollback_batch = FileBatch(
+        files=(FileChange(path=bad_rel, before=None, after=b"x\n"),),
+        directories=(DirectoryChange(path=new_dir, action=DirectoryAction.CREATE),),
+        guards={new_dir: None, bad_rel: None},
+    )
+    with pytest.raises((TransactionError, CommitError, StorageError)):
+        FileSystem(root).publish(rollback_batch)
+    assert not (root / new_dir).exists()
+
+
+def test_undo_detects_kind_change_and_recreated_removed_entries(
+    tmp_path: Path,
+) -> None:
+    """Undo refuses when a file becomes a directory or a removed entry was recreated."""
+    from mdrefit.backend import Backend
+    from mdrefit.domain.intents import Remove
+
+    ws = tmp_path / "undo_ws"
+    ws.mkdir()
+    doc = ws / "note.md"
+    doc.write_text("# Note\n\nBody.\n", encoding="utf-8")
+    backend = Backend.for_workspace(ws)
+    rm = backend.prepare(Remove(target=VfsPath.parse("note.md")))
+    backend.apply(rm.edit_id)
+    assert not doc.exists()
+
+    # Recreating removed file as a directory blocks undo with UNDO_FILE_CHANGED.
+    doc.mkdir()
+    with pytest.raises(TransactionError) as kind_err:
+        backend.undo(rm.edit_id)
+    assert kind_err.value.code is TransactionCode.UNDO_FILE_CHANGED
+    assert doc.is_dir()

@@ -25,7 +25,11 @@ just check
 just md-check
 ```
 
-`just check` runs workflow validation, CLI and Starlight doc drift checks, Ruff lint/format, `dprint check`, `complexipy`, Vulture, `deptry`, `pyscn` architecture check, `astro check`, `basedpyright`, `uv check`, `pytest`, and the Starlight docs build + link validation.
+`just check` runs all required gates:
+
+- **Docs and workflows:** workflow validation, CLI and Starlight doc drift checks, and the Starlight docs build with link validation.
+- **Code quality:** Ruff lint/format, `dprint check`, `complexipy`, Vulture, `deptry`, and `pyscn` architecture checks.
+- **Types and tests:** `astro check`, `basedpyright`, `uv check`, and `pytest`.
 
 If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 

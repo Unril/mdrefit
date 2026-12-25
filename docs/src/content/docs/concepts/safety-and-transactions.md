@@ -13,15 +13,19 @@ Every mutating operation moves through explicit transaction states stored by `(e
 
 | Action | Starting state | Result | Disk writes |
 | - | - | - | - |
-| `prepare` / `prepare_edit` | None | `pending` (returns 8-hex `edit_id`) | None |
+| `prepare` / `prepare_edit` | None | `pending` (returns 8-character hexadecimal `edit_id`, e.g. `2e50d8e9`) | None |
 | `prepare <edit_id>` / `prepare_edit(edit_id=...)` | `pending` or `committed` | Re-preview (forward or reversed undo diff) | None |
 | `apply` / `apply_edit` | `pending` | `applied` (row becomes `committed`) | Yes |
 | `apply` / `apply_edit` | `committed` | `verified` (idempotent retry) | None |
 | `undo` / `undo_edit` | `committed` | `undone` (row and blobs deleted) | Yes |
 | `undo` / `undo_edit` | `pending` | `discarded` (row and blobs deleted) | None |
-| `undo` / `undo_edit` | Absent valid 8-hex ID | `noop` (idempotent) | None |
+| `undo` / `undo_edit` | Absent valid `edit_id` | `noop` (do nothing and succeed) | None |
 
-Malformed (non-8-hex) IDs raise `INVALID_OPERATION` on every command. Absent, expired, or wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED` on `apply` and re-preview; wrong-workspace IDs also fail fast with `EDIT_EXPIRED` on `undo`.
+Invalid `edit_id` handling:
+
+- **Malformed ID** (not 8 hex characters): raises `INVALID_OPERATION` on every command.
+- **Absent or expired ID**: raises `EDIT_EXPIRED` on `apply` and re-preview; `undo` returns `noop`.
+- **Wrong-workspace ID** (valid ID belonging to another workspace): raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo`.
 
 ## Global state directory
 
@@ -32,10 +36,10 @@ Runtime state lives outside your repositories so workspaces stay clean:
 
 Key properties:
 
-- **Shared between CLI and MCP:** Both adapters read and write the same `state.db`, strictly scoped by `(edit_id, workspace_root)`. You can inspect or undo an agent's MCP edit from the CLI at any time.
-- **1-day default TTL and immediate deletion:** Non-busy pending and committed rows expire after 1 day of inactivity and are opportunistically swept on new registrations for the active locked workspace. Successful `undo` and pending discard delete the row and its blobs immediately.
+- **Shared between CLI and MCP:** Both the CLI and the MCP server read and write the same `state.db`, strictly scoped by `(edit_id, workspace_root)`. You can inspect or undo an agent's MCP edit from the CLI at any time.
+- **1-day default TTL and immediate deletion:** Non-busy pending and committed rows expire after 1 day of inactivity and are automatically cleaned up the next time you run `prepare` in that workspace. Successful `undo` and pending discard delete the row and its blobs immediately.
 - **Compaction on demand:** SQLite `VACUUM` runs only when you invoke `mdrefit gc` (accepting `--older-than`, `--all`, and `-F json`).
-- **Undo size cap:** Opaque (non-Markdown) files larger than `5 MiB` (`5242880` bytes) are excluded from the reversible payload cap; filter them out in bulk queries when needed.
+- **File and undo size caps:** `mdrefit` enforces a `5 MiB` (`5,242,880`-byte) per-file limit on reads, text edits, and deletions, plus a `20 MiB` per-transaction cap on stored undo data (`FILE_TOO_LARGE`). Unchanged files larger than `5 MiB` can still be moved/renamed and listed with `--heading-depth 0`, but cannot be edited or removed with reversible undo (filter them out in bulk remove queries when needed).
 
 ## Conflict checks and independent undo
 
@@ -54,7 +58,7 @@ Re-run `prepare` against the current files rather than forcing speculative recov
 
 - **Enabled by default:** Structural moves, copies, inserts, file relocations, and heading renames default to `repair_links=True` (opt out with `--no-repair-links` in the CLI or `"repair_links": false` in MCP).
 - **Strict reviewed-only rule:** Both forward apply and undo refuse if an unreviewed inbound link appears after preview, so files you did not inspect are never silently edited.
-- **Extraction undo consistency:** Undoing an extraction deletes the created receiver file only when it contains no independent added content, emitting a dangling-link warning if file-level inbound links remain. Late `#fragment` links targeting the moved section still reject with `UNDO_FILE_CHANGED` under `repair_links=True`.
+- **Moving sections into new files:** When undoing a move that created a new file, `mdrefit` deletes that file only if you have not added independent content to it. If file-level links still point to the removed file, `mdrefit` emits a dangling-link warning; if new `#fragment` links targeting the moved section were added after preview, undo rejects with `UNDO_FILE_CHANGED` under `repair_links=True`.
 - **CommonMark depth bounds:** Heading levels are constrained to H1--H6. Moves, merges, or updates that would push a heading past H6 fail before writing.
 
 ## Recovering from partial writes (`MANUAL_RECOVERY`)
@@ -66,10 +70,26 @@ If publication fails partway through, `mdrefit` rolls back only verified writes 
 
 To resolve a `MANUAL_RECOVERY` record:
 
-1. Inspect affected paths for the workspace:
+1. Inspect affected paths for the workspace (pass `-F json` for structured output):
 
    ```sh
-   mdrefit -W /path/to/workspace status
+   mdrefit -W /path/to/workspace status -F json
+   ```
+
+   Sample output showing a `busy` record requiring manual recovery:
+
+   ```json
+   [
+     {
+       "edit_id": "2e50d8e9",
+       "workspace_root": "/path/to/workspace",
+       "status": "committed",
+       "busy": true,
+       "created_at": "2026-12-25T19:00:00+00:00",
+       "updated_at": "2026-12-25T19:00:05+00:00",
+       "uncertain_paths": ["docs/guide.md", "docs/index.md"]
+     }
+   ]
    ```
 
 2. Inspect the reported `uncertain_paths` on disk and restore or finish the intended Markdown content manually (for example, using Git).

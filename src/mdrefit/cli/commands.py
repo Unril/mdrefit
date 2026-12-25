@@ -92,11 +92,14 @@ _NoRepairLinksOpt = Annotated[
 ]
 _ToOpt = Annotated[
     str | None,
-    Parameter(allow_leading_hyphen=True, help="Destination VfsPath."),
+    Parameter(allow_leading_hyphen=True, help="Destination virtual path."),
 ]
 _BeforeOpt = Annotated[
     str | None,
-    Parameter(allow_leading_hyphen=True, help="Sibling anchor VfsPathPart."),
+    Parameter(
+        allow_leading_hyphen=True,
+        help="Sibling heading segment to insert before (e.g. '## Setup').",
+    ),
 ]
 _FromJsonOpt = Annotated[
     str | None,
@@ -104,7 +107,45 @@ _FromJsonOpt = Annotated[
 ]
 _FromLinesOpt = Annotated[
     str | None,
-    Parameter(help="Read one VfsPath per non-empty line from file or '-'."),
+    Parameter(help="Read one virtual path per non-empty line from file or '-'."),
+]
+_RootArg = Annotated[
+    str,
+    Parameter(help="Workspace-relative path to inspect (default: whole workspace)."),
+]
+_OptionalEditIdArg = Annotated[
+    str | None,
+    Parameter(help="Existing 8-hex edit ID to re-preview."),
+]
+_EditIdArg = Annotated[
+    str,
+    Parameter(help="8-hex transaction ID returned by prepare."),
+]
+_MoveSourcesArg = Annotated[
+    str,
+    Parameter(
+        help="Source virtual path(s); omit --to to pass a single source and destination pair."
+    ),
+]
+_CopySourcesArg = Annotated[
+    str,
+    Parameter(
+        help="Section source virtual path(s); omit --to to pass a single source and destination pair."
+    ),
+]
+_InsertDestArg = Annotated[
+    str,
+    Parameter(help="Target section path, new file path, or frontmatter node."),
+]
+_TargetsArg = Annotated[
+    str,
+    Parameter(
+        help="Directory, file, frontmatter, or section virtual path(s) to target."
+    ),
+]
+_PatchTargetArg = Annotated[
+    str,
+    Parameter(help="Document or section body virtual path to patch."),
 ]
 
 app = App(
@@ -122,7 +163,7 @@ app.meta.suppress_keyboard_interrupt = False
 
 prepare_app = App(
     name="prepare",
-    help="Prepare an edit preview or re-preview an existing EditId.",
+    help="Prepare an edit preview or re-preview an existing 8-hex edit ID.",
     group=_EDIT_GROUP,
     result_action="return_value",
     exit_on_error=False,
@@ -151,7 +192,7 @@ class PreviewFlagOptions:
 
     diff: Annotated[
         DiffMode | None,
-        Parameter(help="Preview detail level (default: files)."),
+        Parameter(help="Preview detail level (default: files; full for -F patch)."),
     ] = None
     file: Annotated[
         tuple[str, ...],
@@ -380,7 +421,7 @@ class QueryFlagOptions:
     ] = ()
     template: Annotated[
         QueryTemplate | None,
-        Parameter(help="Built-in query preset."),
+        Parameter(help="Built-in query preset (accepts broken-links or broken_links)."),
     ] = None
     meta: Annotated[
         bool,
@@ -422,7 +463,7 @@ class QueryFlagOptions:
         _QueryFormat | None,
         Parameter(
             name=["--output-format", "-F"],
-            help="Format: tree, ndjson, json, table, or raw.",
+            help="Format: tree, ndjson, json, table, or raw (default: tree/json on TTY, ndjson when piped).",
         ),
     ] = None
     context: Annotated[
@@ -451,18 +492,18 @@ class QueryFlagOptions:
 
 @app.command(name="query", group=_INSPECT_GROUP)
 def cmd_query(
-    root: str = "",
+    root: _RootArg = "",
     *,
     options: QueryFlagOptions | None = None,
 ) -> ExitCode:
     """Query VFS entries, frontmatter, links, backlinks, and headings.
 
-    Fields: `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth`, `stem`, `suffix`, `size`, `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `frontmatter`, `content`, `body`, `links`.
+    Fields depend on entry `kind` (for example, `level`/`slug`/`title` on sections, `frontmatter` on documents, `size` on files): `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth`, `stem`, `suffix`, `size`, `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `frontmatter`, `content`, `body`, `links`.
 
     Examples:
       mdrefit query docs -F tree -C 2
       mdrefit query docs --template frontmatter
-      mdrefit query docs --template broken_links --meta
+      mdrefit query docs --template broken-links --meta
       mdrefit query docs -s 'select(.kind == "document") | .path' -F raw
     """
     opts = options or QueryFlagOptions()
@@ -529,7 +570,7 @@ def _format_broken_links_text(items: Sequence[object]) -> str:
 
 @app.command(name="check-links", group=_INSPECT_GROUP)
 def cmd_check_links(
-    root: str = "",
+    root: _RootArg = "",
     *,
     no_ignore: Annotated[
         bool,
@@ -602,15 +643,15 @@ def _run_prepare_op(
 
 @prepare_app.default
 def cmd_prepare_default(
-    edit_id: str | None = None,
+    edit_id: _OptionalEditIdArg = None,
     *,
     from_json: Annotated[
         str | None,
-        Parameter(help="Read a single CliEditOperation JSON object from file or '-'."),
+        Parameter(help="Read one edit operation JSON object from file or '-'."),
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Re-preview an EditId or prepare a full CliEditOperation JSON payload."""
+    """Re-preview an 8-hex edit ID or prepare a JSON edit operation (mutually exclusive with subcommands)."""
     ctx = active_context()
     opts = preview_opts or PreviewFlagOptions()
     if (edit_id is None) == (from_json is None):
@@ -742,7 +783,7 @@ def _check_stream_stdin(from_json: str | None, from_lines: str | None) -> None:
 
 @prepare_app.command(name="move")
 def cmd_prepare_move(
-    *sources: str,
+    *sources: _MoveSourcesArg,
     to: _ToOpt = None,
     before: _BeforeOpt = None,
     drop_donor_frontmatter: Annotated[
@@ -781,7 +822,7 @@ def cmd_prepare_move(
 
 @prepare_app.command(name="copy")
 def cmd_prepare_copy(
-    *sources: str,
+    *sources: _CopySourcesArg,
     to: _ToOpt = None,
     before: _BeforeOpt = None,
     no_repair_links: _NoRepairLinksOpt = False,
@@ -815,7 +856,7 @@ def cmd_prepare_copy(
 
 @prepare_app.command(name="insert")
 def cmd_prepare_insert(
-    destination: str,
+    destination: _InsertDestArg,
     *,
     before: _BeforeOpt = None,
     content: Annotated[
@@ -829,7 +870,7 @@ def cmd_prepare_insert(
     include_ignored: _IgnoreGlobOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare inserting a section, vacant document, or frontmatter interior."""
+    """Prepare inserting a section, new file, or frontmatter interior."""
     ctx = active_context()
     body = ctx.resolve_text_arg(
         content,
@@ -871,7 +912,7 @@ def _resolve_simple_targets(
 
 @prepare_app.command(name="remove")
 def cmd_prepare_remove(
-    *targets: str,
+    *targets: _TargetsArg,
     include_ignored: _IgnoreGlobOpt = None,
     from_json: _FromJsonOpt = None,
     from_lines: _FromLinesOpt = None,
@@ -891,7 +932,7 @@ def cmd_prepare_remove(
 
 @prepare_app.command(name="update")
 def cmd_prepare_update(
-    *targets: str,
+    *targets: _TargetsArg,
     scope: Annotated[
         UpdateScope,
         Parameter(name_transform=str.lower, help="Replacement content scope."),
@@ -973,7 +1014,7 @@ def cmd_prepare_update(
 
 @prepare_app.command(name="patch")
 def cmd_prepare_patch(
-    target: str,
+    target: _PatchTargetArg,
     *,
     patch: Annotated[
         str | None,
@@ -1016,14 +1057,18 @@ def _run_tx_command(
 
 
 @app.command(name="apply", group=_TX_GROUP)
-def cmd_apply(edit_id: str, *, output_format: _ApplyFormatOpt = "text") -> ExitCode:
-    """Apply a pending transaction by EditId, or verify if already committed."""
+def cmd_apply(
+    edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
+) -> ExitCode:
+    """Apply a pending 8-hex edit ID, or verify if already committed."""
     return _run_tx_command(edit_id, "apply", output_format)
 
 
 @app.command(name="undo", group=_TX_GROUP)
-def cmd_undo(edit_id: str, *, output_format: _ApplyFormatOpt = "text") -> ExitCode:
-    """Undo a committed transaction, discard pending, or noop if absent."""
+def cmd_undo(
+    edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
+) -> ExitCode:
+    """Undo a committed 8-hex edit ID, discard pending, or no-op if absent."""
     return _run_tx_command(edit_id, "undo", output_format)
 
 
@@ -1044,7 +1089,7 @@ def cmd_status(
         ),
     ] = None,
 ) -> ExitCode:
-    """List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db."""
+    """List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
     ctx = active_context()
     fmt = output_format or ("table" if ctx.stdout_is_tty() else "json")
     summaries = ctx.deps.open_backend(ctx.workspace).list_records(
@@ -1099,7 +1144,7 @@ def cmd_gc(
         Parameter(name=["--output-format", "-F"], help="Output format (text or json)."),
     ] = "text",
 ) -> ExitCode:
-    """Sweep expired transaction records from ~/.mdrefit/state.db and compact with VACUUM."""
+    """Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db) and compact with VACUUM."""
     ctx = active_context()
     threshold = parse_duration(older_than) if older_than is not None else None
     removed = ctx.deps.open_backend(ctx.workspace).sweep_expired(

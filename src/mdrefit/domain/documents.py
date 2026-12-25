@@ -381,7 +381,7 @@ class Section:
 
 
 def markdown_input(source: str) -> str:
-    """Pad true Markdown so the installed parser does not detect YAML a second time."""
+    """Prepend a newline after frontmatter extraction so markdown-it-py does not re-parse body text as YAML."""
     return "\n" + source
 
 

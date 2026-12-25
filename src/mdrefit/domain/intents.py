@@ -185,7 +185,7 @@ class Update:
 
     @property
     def is_trackable(self) -> bool:
-        """Report whether this update is eligible for non-metadata, non-hunk, non-HEADING/FILE_LINK count tracking."""
+        """Report whether replacement counts should be tracked directly (excludes metadata, hunks, headings, and file-link rewrites)."""
         return (
             self.old is not None
             and not self.target.is_metadata

@@ -4,13 +4,48 @@ These are independent hypothetical workspaces and expected outcomes for the [eng
 
 ## Conventions
 
-- All scenarios `S01`--`S30` use the lean **5-tool / 5-op MCP surface** (**1 workspace tool** `workspace`, **1 unified read tool** `query` with 8 params, and **3 lifecycle tools** `prepare_edit` with 5 params [no `max_lines`] accepting either `operation` or `edit_id` plus `diff`/`files`, `apply_edit`, `undo_edit`) across **5 edit operations** (`move`, `copy`, `insert`, `remove`, `update`). Scenarios exercising CLI-only features (`S12`, `S13`, `S20` audit/aggregation items, `S21`, `S26` `e26a`, `S27` `e27a`, `S30` `e30c`) are written in CLI `sh` terms. Python snippets write `.edit_id` as shorthand for `PreviewResponse["edit_id"]` (`Backend` returns `EditResult`/`ApplyResult`; MCP serializes `PreviewResponse`/`ApplyResponse`).
-- **Addressing:** Concrete `VfsPath` (`target` or `source`, accepting a single path or list of paths, or paired `items` on `move` and CLI `copy`) is the sole selector (no nested edit query; in MCP call `query(...)` first and pass explicit lists, and in CLI pipe `mdrefit query`, `fd`, or `rg -l` via `--from-json -` / `--from-lines -`). Internally, `copy` maps to `Insert(content=source_path, ...)`. Unique headings omit `[1]`; duplicate siblings use `[1]`/`[2]`.
-- **Locking & store:** `Backend` acquires `WorkspaceLock` for each `prepare`, `preview_transaction`, `apply`, or `undo` pass and releases it before returning (never holding a lock across review). `prepare` registers an immutable `PendingTransaction` (1-day default TTL) in the shared global `SqliteTransactionStore` (`~/.mdrefit/state.db`, `MDREFIT_STATE_DIR` override) and returns `PreviewResponse` carrying an 8-hex `EditId` and files-only single-bucket `stats`. See [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for SQLite PRAGMAs, DDL, and binary-only `payload_blobs`.
-- **Preview & re-preview:** `prepare_edit(edit_id=..., diff=..., files=...)` (CLI adds `--max-lines` and `-F patch`) is idempotent, never resets `updated_at`, revalidates pending IDs (`mode="preview"`) or committed undo diffs (`mode="undo_preview"`), raises `InputError(INVALID_OPERATION)` on malformed (non-8-hex) IDs, and raises `EDIT_EXPIRED` when a valid 8-hex ID is absent, expired, or wrong-workspace. Supplying neither or both of `operation`/`edit_id` raises `InputError(INVALID_OPERATION)`.
-- **Apply, undo & recovery:** Both `apply` and committed `undo` run inside `TransactionStore.publication(edit_id)` with `guard.mark_published()` immediately after `StorageSession.publish()` succeeds, followed by `guard.complete_commit(committed)` or `guard.complete_undo()`. `apply` returns compact `ApplyResponse` (`edit_id`, `status="applied"` with `stats`, `replacements`, `warnings`; or `status="verified"` with zeroed `stats`, `replacements=None`, `warnings=()`). `undo` discards pending IDs immediately (`status="discarded"`, zeroed `stats`, zero disk writes), reverses committed IDs (`status="undone"`, deletes row and cascading blobs), returns `status="noop"` (zeroed `stats`) idempotently on genuinely absent valid 8-hex IDs, raises `InputError(INVALID_OPERATION)` on malformed (non-8-hex) IDs, raises `EDIT_EXPIRED` on wrong-workspace valid 8-hex IDs, and raises `MANUAL_RECOVERY` on `busy=1` rows. `busy=1` rows stay TTL-exempt until single-workspace `mdrefit gc --include-busy`.
+- All scenarios `S01`--`S30` use the lean **5-tool / 5-op MCP surface** (**1 workspace tool** `workspace`, **1 unified read tool** `query` with 8 params, and **3 lifecycle tools** `prepare_edit` with 5 params [no `max_lines`] accepting either `operation` or `edit_id` plus `diff`/`files`, `apply_edit`, `undo_edit`) across **5 edit operations** (`move`, `copy`, `insert`, `remove`, `update`). Scenarios exercising CLI-only features (`S12`, `S13`, `S20` audit/aggregation items, `S21`, and the CLI items in `S26`, `S27`, and `S30`) are written in CLI `sh` terms. Python snippets write `.edit_id` as shorthand for `PreviewResponse["edit_id"]` (`Backend` returns `EditResult`/`ApplyResult`; MCP serializes `PreviewResponse`/`ApplyResponse`).
+- **Addressing:** Concrete `VfsPath` (`target` or `source`, accepting a single path or list of paths, or paired `items` on `move` and CLI `copy`) is the sole selector. There is no nested edit query: in MCP call `query(...)` first and pass explicit lists, and in CLI pipe `mdrefit query`, `fd`, or `rg -l` via `--from-json -` / `--from-lines -`. Internally, `copy` maps to `Insert(content=source_path, ...)`. Unique headings omit `[1]`; duplicate siblings use `[1]`/`[2]`.
+- **Locking & store:** `Backend` acquires `WorkspaceLock` per `prepare`, `preview_transaction`, `apply`, or `undo` pass and releases it before returning. `prepare` registers an immutable `PendingTransaction` in the shared global `SqliteTransactionStore` (`~/.mdrefit/state.db`, `MDREFIT_STATE_DIR` override) and returns an 8-hex `EditId` with files-only single-bucket `stats`. See [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for SQLite PRAGMAs, DDL, TTL, compaction, and binary-only `payload_blobs`.
+- **Preview & re-preview:** `prepare_edit(edit_id=..., diff=..., files=...)` (CLI adds `--max-lines` and `-F patch`) is idempotent, never resets `updated_at`, and revalidates pending IDs (`mode="preview"`) or committed undo diffs (`mode="undo_preview"`). See [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for malformed-ID and `EDIT_EXPIRED` semantics; supplying neither or both of `operation`/`edit_id` raises `InputError(INVALID_OPERATION)`.
+- **Apply, undo & recovery:** Both `apply` and committed `undo` run inside `TransactionStore.publication(edit_id)` with `guard.mark_published()` after `StorageSession.publish()`, followed by `guard.complete_commit(committed)` or `guard.complete_undo()`. `apply` returns `status="applied"` or idempotent `status="verified"` (zeroed `stats`); `undo` discards pending IDs (`status="discarded"`), reverses committed IDs (`status="undone"`), or returns `status="noop"` on absent valid 8-hex IDs. See [Unified error taxonomy](./architecture-contracts.md#unified-error-taxonomy) and [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for `busy=1` TTL-exemption, wrong-workspace `EDIT_EXPIRED`, and `gc --include-busy` rules.
 - **Error boundary:** `InputError` passes through unchanged on every phase. `prepare` propagates `ConflictError(Reason)` directly; `preview_transaction` and `apply` translate pending-ID logical conflicts to `TransactionError(FILE_CHANGED, reason=...)`; `preview_transaction` and `undo` translate committed-ID logical conflicts to `TransactionError(UNDO_FILE_CHANGED, reason=...)`.
 - **Link policy:** `repair_links=True` is the default across structural, heading, insert, copy, and relocation edits; pass `"repair_links": False` explicitly to opt out. Non-modifying safety checks stay active when `repair_links=False`; explicit `update(scope="file_link")` has no `repair_links` flag and always rewrites matched destinations.
+
+### Scenario index
+
+| ID | Workflow | Surface | Primary rule |
+| - | - | - | - |
+| [S01](#s01-move-one-section-to-another-document) | Move one section to another document | `[MCP]` | Canonical lifecycle envelope; receiver-first publish & `CreatedDirectories` undo |
+| [S02](#s02-split-mutually-linked-sections) | Split mutually linked sections | `[MCP]` | Bind all donors before moving; one final `ReferenceIndex` repair pass |
+| [S03](#s03-merge-sections-with-duplicate-titles) | Merge sections with duplicate titles (plus folder variant) | `[MCP]` | Deterministic suffix slugs, `drop_donor_frontmatter`, H1--H6 depth bound |
+| [S04](#s04-reorder-siblings-within-a-file) | Reorder siblings within a file | `[MCP]` | Resolve `before` anchor before detach; single-file batch |
+| [S05](#s05-copy-a-reusable-section) | Copy a reusable section | `[MCP]` | Owned clone with link rebasing; committed retry (`verify_applied`); 2+ vacant wrapper |
+| [S06](#s06-remove-an-obsolete-section-and-restore-it) | Remove an obsolete section and restore it | `[MCP]` | Dangling-link warning (no `repair_links`); restore in proven sibling gap |
+| [S07](#s07-rename-a-heading-and-repair-inbound-links) | Rename a heading and repair inbound links | `[MCP]` | Owns title + reviewed links only; independent body edits survive |
+| [S08](#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links) | Relocate a directory with assets | `[MCP]` | Relocation inventory; strict reviewed-only late-link refusal (`FILE_CHANGED` / `UNDO_FILE_CHANGED`) |
+| [S09](#s09-move-several-linked-files-together) | Move several linked files together | `[MCP]` | Grouped endpoint validation; reject chains, cycles, aliases, and mixed moves |
+| [S10](#s10-replace-matching-text-inside-a-direct-body) | Replace matching text inside a direct body | `[MCP]` | `Fragment.BODY` scoped multi-match; exact slice + context undo check |
+| [S11](#s11-independently-preview-and-undo-changes-in-one-paragraph) | Independently preview and undo in one paragraph | `[MCP]` | Logical `ChangeSet` revalidation; arbitrary apply and undo orders |
+| [S12](#s12-apply-a-two-hunk-v4a-patch-cli-only) | Apply a two-hunk V4A patch | `[CLI]` | `parse_v4a` ordered contextual updates; atomic multi-hunk apply/undo |
+| [S13](#s13-apply-fails-before-publication-cli-s12) | Apply fails before publication | `[CLI]` | Stale hunk rejects with `FILE_CHANGED`; no writes; ID stays pending |
+| [S14](#s14-undo-fails-before-publication) | Undo fails before publication | `[MCP]` | Edited extracted subtree rejects undo with `UNDO_FILE_CHANGED` |
+| [S15](#s15-publication-fails-after-a-receiver-write) | Publication fails after a receiver write | `[MCP]` | `WriteDependency`, verified `CommitError` rollback, `busy=1` `MANUAL_RECOVERY` |
+| [S16](#s16-restore-adjacent-sections-in-source-order) | Restore adjacent sections in source order | `[MCP]` | Shared outer donor gap verified before restoring run in original order |
+| [S17](#s17-undo-a-folder-merge-into-an-empty-file) | Undo a folder merge into an empty file | `[MCP]` | Donor-first restore removes synthesized `# <stem>` H1 wrapper |
+| [S18](#s18-reject-folder-merge-undo-after-edits-under-the-wrapper) | Reject folder-merge undo after wrapper edits | `[MCP]` | Reject `UNDO_FILE_CHANGED` when independent content sits under wrapper |
+| [S19](#s19-reject-a-newly-ambiguous-unindexed-vfspath) | Reject a newly ambiguous unindexed `VfsPath` | `[MCP]` | Unindexed path becoming duplicate rejects apply with `Reason.AMBIGUOUS` |
+| [S20](#s20-query-workspace-structure-aggregate-read-slices-and-check-links) | Query structure, aggregate, read slices, check links | `[CLI + MCP]` | Lazy VFS queries, templates, `.gitignore`/`on_skipped`, `meta`, `--slurp` |
+| [S21](#s21-move-queried-sections-into-a-new-file--receiver-stem-wrapper-cli-pipeline) | Move queried sections into a new file | `[CLI]` | Piped `--from-json -` materialization; 2+ extractions create `# <stem>` wrapper |
+| [S22](#s22-discard-a-preview-and-retry-a-committed-apply) | Discard a preview and retry a committed apply | `[MCP]` | `discarded` / `noop` / `verified` / `EDIT_EXPIRED` / `prepare_edit(edit_id=...)` |
+| [S23](#s23-insert-sections-and-update-a-document-preamble) | Insert sections and update a document preamble | `[MCP]` | `before` sibling insert, whole-fragment re-level, `Fragment.PREAMBLE` update |
+| [S24](#s24-fast-metadata-only-rename-and-case-only-file-rename) | Metadata-only rename and case-only file rename | `[MCP]` | `repair_links=False` skips backlink scan; case-only rename allowed |
+| [S25](#s25-create-update-and-remove-yaml-frontmatter) | Create, update, and remove YAML frontmatter | `[MCP]` | `@frontmatter.yaml` interior edits; LF delimiter guard; excluded from links |
+| [S26](#s26-workspace-wide-replacement-cli-pipeline-and-explicit-link-rewrite-mcp) | Workspace-wide replacement and explicit link rewrite | `[CLI + MCP]` | Multi-target `PROSE`/`ALL` prunes 0-match docs; `file_link` always rewrites |
+| [S27](#s27-contextually-disambiguate-a-match-cli-and-edit-across-a-section-boundary-mcp) | Contextual match and cross-section edit | `[CLI + MCP]` | CLI `--after-context`; MCP cross-section `scope="all"` preserves keys |
+| [S28](#s28-undo-extraction-consistently-with-forward-removal) | Undo extraction consistently with removal | `[MCP]` | Empty receiver deletes with dangling warning; late `#fragment` rejects |
+| [S29](#s29-refuse-silent-target-switch-and-unclosed-code-fences) | Refuse silent target switch and unclosed fences | `[MCP]` | Duplicate-sibling slug shift (`AMBIGUOUS`); unclosed fence (`CONSTRAINT`) |
+| [S30](#s30-uniform-and-grouped-removal-across-any-vfs-node-kind) | Uniform and grouped removal across VFS kinds | `[CLI + MCP]` | All `VfsEntryKind`s, payload caps, `.gitignore`/symlink refusal, mixed-kind |
 
 ## Successful workflows
 
@@ -29,7 +64,7 @@ e1 = prepare_edit(
         "repair_links": True,
     },
     diff="full",
-).edit_id
+).edit_id  # shorthand for PreviewResponse["edit_id"]
 apply_edit(e1)
 undo_edit(e1)
 ```
@@ -187,7 +222,12 @@ apply_edit(e3)
 
 Assuming `handbook.md` has no prior `Examples` heading, final anchors become `handbook.md#examples` and `handbook.md#examples-1` in destination order. Reference repair resolves each link to its exact original section object and renders `handbook.md` once.
 
-For a standalone **document merge** (`{"op": "move", "source": "tutorials/installation.md", "destination": "handbook.md", "repair_links": True}`), the engine consumes the source document (rejecting donor frontmatter by default with `ConflictError(Reason.CONSTRAINT)` unless `drop_donor_frontmatter=True` is passed, which discards it with a preview warning and restores it verbatim on undo; `drop_donor_frontmatter=True` on a non-merge `move` is rejected with `ConflictError(Reason.CONSTRAINT)`) and appends it under `handbook.md`'s enclosing H1 (or, when merging one donor into an existing empty `.md` file, promotes a lone non-list root without preamble to H1, or synthesizes `# <receiver-stem>` if preamble or multiple/zero roots exist), preserving the receiver's BOM/EOL encoding on write and restoring the donor's recorded encoding on undo.
+For a standalone **document merge** (`{"op": "move", "source": "tutorials/installation.md", "destination": "handbook.md", "repair_links": True}`):
+
+- The engine consumes the source document and appends it under `handbook.md`'s enclosing H1.
+- When merging one donor into an existing empty `.md` file, it promotes a lone non-list root without preamble to H1, or synthesizes `# <receiver-stem>` if preamble or multiple/zero roots exist.
+- Donor frontmatter is rejected by default with `ConflictError(Reason.CONSTRAINT)` unless `drop_donor_frontmatter=True` is passed (which discards it with a preview warning and restores it verbatim on undo). Passing `drop_donor_frontmatter=True` on a non-merge `move` is rejected with `ConflictError(Reason.CONSTRAINT)`.
+- Writes preserve the receiver's BOM/EOL encoding; undo restores the donor's recorded encoding.
 
 ```mermaid
 ---
@@ -444,7 +484,13 @@ sequenceDiagram
 
 ### S08. Relocate a directory with assets and reject unreviewed late links
 
-Move `docs/tutorials` to `learning`. The subtree contains Markdown files, an opaque image, and an empty directory. Moving a directory to a vacant path handles both in-place directory renames (`"docs/tutorials"` -> `"docs/guides"`) and cross-path relocations (`"docs/tutorials"` -> `"learning"`), updating workspace backlinks targeting the directory itself, nested documents/`#fragment` anchors, and opaque assets while rebasing outbound relative links inside moved Markdown files (targeting an existing directory such as `"archive"` relocates under `"archive/tutorials"`). Another file introduces a new inbound link after preview, and after a fresh preview/apply a third note links to the relocated files before undo.
+Move `docs/tutorials` to `learning`. The subtree contains Markdown files, an opaque image, and an empty directory. Moving a directory to a vacant path covers both in-place directory renames (`"docs/tutorials"` -> `"docs/guides"`) and cross-path relocations (`"docs/tutorials"` -> `"learning"`):
+
+- Updates workspace backlinks targeting the directory itself, nested documents/`#fragment` anchors, and opaque assets.
+- Rebases outbound relative links inside moved Markdown files.
+- Targeting an existing directory (such as `"archive"`) relocates under `"archive/tutorials"`.
+
+In this sequence, another file introduces a new inbound link after preview; after a fresh preview and apply, a third note links to the relocated files before undo.
 
 ```py
 e8 = prepare_edit(
@@ -474,7 +520,14 @@ prepare_edit(edit_id=e8b, diff="full")
 undo_edit(e8b)
 ```
 
-`StorageSession` validates endpoints and captures the complete subtree membership inventory (including ignored entries, opaque assets, and empty directories) without opening opaque bytes. Matching structural transfers uniformly, physical relocations enforce strict reviewed-only repairs when `repair_links=True`: a late unreviewed inbound link added between preview and apply rejects apply with `FILE_CHANGED`, and a newly authored post-commit link rejects both `prepare_edit(edit_id=e8b)` and `undo_edit(e8b)` with `UNDO_FILE_CHANGED` instead of silently modifying an unreviewed file (remove the new link or run a separate inverse `move` to include it; by contrast, `S28` extraction undo deletes an empty created receiver with a dangling-link warning because no unreviewed referrer file is modified). During `StorageSession.publish`, moved-member identities inside opaque `PhysicalEvidence` are refreshed for moved files rewritten during publication, keeping undo valid while still rejecting external post-commit replacements.
+Key relocation rules:
+
+- **Inventory without reading opaque bytes:** `StorageSession` validates endpoints and captures the complete subtree membership inventory (including ignored entries, opaque assets, and empty directories) without opening opaque bytes.
+- **Strict reviewed-only link repair (`repair_links=True`):** Matching structural transfers uniformly, physical relocations reject unreviewed late links instead of silently modifying an unreviewed file:
+  - A late inbound link added between preview and apply rejects apply with `FILE_CHANGED`.
+  - A newly authored post-commit link rejects both `prepare_edit(edit_id=e8b)` and `undo_edit(e8b)` with `UNDO_FILE_CHANGED` (remove the new link or run a separate inverse `move` to include it).
+  - By contrast, `S28` extraction undo deletes an empty created receiver with a dangling-link warning because no unreviewed referrer file is modified.
+- **Identity refresh on publish:** During `StorageSession.publish`, moved-member identities inside opaque `PhysicalEvidence` are refreshed for moved files rewritten during publication, keeping undo valid while still rejecting external post-commit replacements.
 
 ```mermaid
 ---
@@ -811,8 +864,8 @@ apply_edit(e1)  # CommitError (compensated) or TransactionError(MANUAL_RECOVERY)
 Publication verifies each written file immediately after replacement, orders unmoved receivers before modifying donors (`WriteDependency` topological ordering), and reverses completed steps on failure so a failed write or cancellation never loses both copies:
 
 - **Verified compensation:** Storage restores completed steps and removes verified empty owned `CreatedDirectories`, raising `CommitError`. While `not published`, the `publication(e1)` guard clears `busy=0` automatically and leaves `e1` pending.
-- **Uncertain ownership or post-publish failure:** Storage raises `TransactionError(MANUAL_RECOVERY, uncertain_paths=...)`, or after `publish()` succeeds `Backend` calls `guard.mark_published()` inside deferred signal handling and a subsequent `guard.complete_commit(committed)` failure (`SQLITE_FULL`, read-only DB) or cancellation fires. The `publication(e1)` guard leaves `busy=1` persisted (exempt from automatic 1-day TTL cleanup) so subsequent `store.require(e1)` calls block blind replay with `MANUAL_RECOVERY`.
-- **CLI recovery resolution:** Run `mdrefit status` to inspect `busy=1` rows (`uncertain_paths`). After repairing files manually, run `mdrefit gc --include-busy` for the affected workspace (`--include-busy --all` is rejected with `InputError(INVALID_OPERATION)`; pass `-W PATH`) to clear `busy=1` rows immediately under that workspace's lock while keeping the 1-day TTL for non-busy rows when `--older-than` is omitted (explicit `--older-than` gates both busy and non-busy rows); negative `--older-than` fails with `InputError(INVALID_OPERATION)`.
+- **Uncertain ownership or post-publish failure:** Storage raises `TransactionError(MANUAL_RECOVERY, uncertain_paths=...)`, or after `publish()` succeeds `Backend` calls `guard.mark_published()` inside deferred signal handling and a subsequent `guard.complete_commit(committed)` failure (`SQLITE_FULL`, read-only DB) or cancellation fires. The guard leaves `busy=1` persisted so subsequent `store.require(e1)` calls block blind replay with `MANUAL_RECOVERY`.
+- **CLI recovery resolution:** Run `mdrefit status` to inspect `busy=1` rows (`uncertain_paths`), repair files manually, and clear with `mdrefit gc --include-busy` for the affected workspace (`-W PATH`). See [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for TTL-exemption, `--include-busy --all` refusal, and `--older-than` rules.
 
 ```mermaid
 ---
@@ -1111,7 +1164,26 @@ mdrefit check-links docs -E 'tests/fixtures/**'
 mdrefit query docs --template broken_links -I --meta
 ```
 
-`max_depth` and `heading_depth` prune traversal upfront (referencing `.frontmatter` in `select` or using `template="frontmatter"` still extracts leading frontmatter when `heading_depth=0`, with zero heading parsing; referencing `.line`/`.end_line`/`.body_start`/`.body_end` sets `line_spans=True` and opens documents consistently at `heading_depth=0`), explicitly naming a `.gitignore`d `root` automatically traverses it (while honoring deeper `.gitignore` inside `root` and always excluding `.git/`), passing an explicit non-empty `root` that does not exist raises `ConflictError(Reason.MISSING)` (with up to 5 close candidate `VfsPath` suggestions when the owning document exists), `.gitignore` rules apply via `VirtualWorkspace.list_children(..., include_ignored=False, exclude_globs=...)` (unless CLI `--no-ignore`), opaque non-Markdown files stay unopened (omitting `content`, `body`, and `links` from serialized `VfsNode` records, evaluating to `null` in `jq`), and parsed frontmatter exposes deeply immutable `Frontmatter.data()` (`ruamel.yaml` YAML 1.2 safe / stdlib `tomllib`). Read-only `query` always passes an `on_skipped` callback to both `resolve` and `list_children` so symlinks (including explicit symlink `root`s and symlink link targets) are skipped safely regardless of `include_meta`; when `include_meta` is `False` (the default for `links`, `backlinks`, and `frontmatter`), unreadable (`IO_ERROR`), invalid UTF-8 (`DECODE_ERROR`), or files `> 5 MiB` (`FILE_TOO_LARGE`) still fail closed with `StorageError`. When `include_meta=True` (enabled automatically on `broken_links` or CLI `--meta`), `query` scans the full `root` subtree (or workspace `""` for `backlinks`), classifies skipped referenced link targets as `LinkStatus.SKIPPED` (never false `broken_*` or `ok`), and populates `meta` (`scanned`, `excluded` covering `.gitignore` and `exclude` globs, `skipped`, and `total`). `backlinks` requires non-empty `root`, rejects explicit `max_depth` and `heading_depth`, and includes self-links (filterable via `select(.document != .resolved)`). Workspace-escaping relative links such as `../outside.md` classify as `LinkStatus.EXTERNAL` (`resolved=None`). Combining `slurp=True` with `include_meta=True` sets `meta.total` to the count of emitted post-aggregation values (`1` for a single array result); explicit `heading_depth` overrides alongside any template fail with `InputError(INVALID_QUERY)`.
+Key traversal, skipping, and metadata rules:
+
+- **Depth pruning and lazy reads:** `max_depth` and `heading_depth` prune traversal upfront.
+  - Referencing `.frontmatter` in `select` or using `template="frontmatter"` still extracts leading frontmatter when `heading_depth=0`, with zero heading parsing.
+  - Referencing `.line`, `.end_line`, `.body_start`, or `.body_end` sets `line_spans=True` and opens documents consistently at `heading_depth=0`.
+  - Opaque non-Markdown files stay unopened (omitting `content`, `body`, and `links` from serialized `VfsNode` records, which evaluate to `null` in `jq`).
+  - Parsed frontmatter exposes deeply immutable `Frontmatter.data()` (`ruamel.yaml` YAML 1.2 safe / stdlib `tomllib`).
+- **Root and `.gitignore` handling:**
+  - Explicitly naming a `.gitignore`d `root` automatically traverses it, while still honoring deeper `.gitignore` rules inside `root` and always excluding `.git/`.
+  - Passing an explicit non-empty `root` that does not exist raises `ConflictError(Reason.MISSING)` (with up to 5 close candidate `VfsPath` suggestions when the owning document exists).
+  - `.gitignore` rules apply via `VirtualWorkspace.list_children(..., include_ignored=False, exclude_globs=...)` unless CLI `--no-ignore` is passed.
+- **Symlinks, I/O errors, and `include_meta`:**
+  - Read-only `query` always passes an `on_skipped` callback to both `resolve` and `list_children`, so symlinks (including explicit symlink `root`s and symlink link targets) are skipped safely regardless of `include_meta`.
+  - When `include_meta=False` (the default for `links`, `backlinks`, and `frontmatter`), unreadable files (`IO_ERROR`), invalid UTF-8 (`DECODE_ERROR`), and files `> 5 MiB` (`FILE_TOO_LARGE`) still fail closed with `StorageError`.
+  - When `include_meta=True` (automatic on `broken_links` or CLI `--meta`), `query` scans the full `root` subtree (or workspace `""` for `backlinks`), classifies skipped referenced link targets as `LinkStatus.SKIPPED` (never false `broken_*` or `ok`), and populates `meta` (`scanned`, `excluded` covering `.gitignore` and `exclude` globs, `skipped`, and `total`).
+- **Templates, external links, and `slurp`:**
+  - `backlinks` requires non-empty `root`, rejects explicit `max_depth` and `heading_depth`, and includes self-links (filterable via `select(.document != .resolved)`).
+  - Workspace-escaping relative links such as `../outside.md` classify as `LinkStatus.EXTERNAL` (`resolved=None`).
+  - Combining `slurp=True` with `include_meta=True` sets `meta.total` to the count of emitted post-aggregation values (`1` for a single array result).
+  - Explicit `heading_depth` overrides alongside any template fail with `InputError(INVALID_QUERY)`.
 
 ### S21. Move queried sections into a new file (`# <receiver-stem>` wrapper; CLI pipeline)
 
@@ -1181,7 +1253,7 @@ workspace(reset=True)
 undo_edit(e22)  # status="undone"
 ```
 
-Retrying a committed `apply_edit` returns `status="verified"` with zeroed counts without rewriting files. `prepare_edit(edit_id=..., diff=..., files=...)` (CLI adds `--max-lines`) never resets `updated_at` or touches disk, raises `InputError(INVALID_OPERATION)` on malformed (non-8-hex) IDs, and raises `EDIT_EXPIRED` when a valid 8-hex ID is absent, expired, or wrong-workspace. Calling `undo_edit` on a pending ID discards it immediately (`status="discarded"`, deletes row and cascading `payload_blobs`, zero disk writes); repeating `undo_edit` returns `status="noop"` only when genuinely absent (malformed IDs raise `InputError(INVALID_OPERATION)`, wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED`), and calling `apply_edit` raises `TransactionError(EDIT_EXPIRED)`.
+Retrying a committed `apply_edit` returns `status="verified"` with zeroed counts without rewriting files. `prepare_edit(edit_id=..., diff=..., files=...)` (CLI adds `--max-lines`) never resets `updated_at` or touches disk. Calling `undo_edit` on a pending ID discards it immediately (`status="discarded"`, zero disk writes); repeating it on an absent valid 8-hex ID returns `status="noop"`, while `apply_edit` raises `EDIT_EXPIRED`. See [Orchestration, stores, and preview](./architecture-contracts.md#orchestration-stores-and-preview) for malformed-ID, wrong-workspace `EDIT_EXPIRED`, and immediate row/blob deletion rules.
 
 ### S23. Insert sections and update a document preamble
 
@@ -1343,7 +1415,7 @@ Multi-target `update` is limited to `DOCUMENT` + `PROSE`/`ALL`, skips individual
 
 ### S27. Contextually disambiguate a match (CLI) and edit across a section boundary (MCP)
 
-Replace only the first occurrence in `foo bar` using CLI-only `--after-context " bar"` (in MCP, use `update` or built-in `edit_file`), and separately clean up text spanning one section body into the next in MCP while keeping `## Setup` unchanged (`scope="all"`).
+Replace only the first occurrence in `foo bar` using CLI-only `--after-context " bar"` (in MCP, use `update` or the agent's built-in file-edit tool), and separately clean up text spanning one section body into the next in MCP while keeping `## Setup` unchanged (`scope="all"`).
 
 ```sh
 e27a=$(mdrefit prepare update "guide.md/# Guide/## Setup" \
@@ -1464,4 +1536,11 @@ mdrefit apply "$e30c"
 mdrefit undo "$e30c"
 ```
 
-`Remove` applies uniformly to every `VfsEntryKind` (`SECTION`, `FRONTMATTER`, `DOCUMENT`, `FILE`, `DIRECTORY`). Deleting a Markdown file or directory warns on newly dangling inbound links (`remove` has no `repair_links` flag) and captures exact bytes and directory inventory for `PhysicalChange(action=PhysicalAction.RESTORE)` on undo within the `5 MiB` per-file / unified `20 MiB` per-transaction payload caps (covering deleted files, consumed donors, moved sections, deduplicated text slices, and operation strings; see [physical storage and guarded publication](./architecture-contracts.md#physical-storage-and-guarded-publication)). Oversized payloads fail with `StorageError(FILE_TOO_LARGE)` at preview (or at `apply` on live growth, leaving the pending transaction intact). `Remove(directory)` scans with `include_ignored=True, on_skipped=None` **before** `.gitignore` refusal, byte capture, and size caps: symlinks/junctions (even `.gitignore`d ones) are refused unconditionally with `StorageError(SYMLINK_UNSUPPORTED)` (CLI exit `1`; never bypassed by CLI `--include-ignored`), and `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless CLI `--include-ignored GLOB` matches the ignored directory or all entries inside it. Grouped `Remove` rejects duplicates and ancestor/descendant overlaps and applies or undoes all targets together; explicit `target=[...]` lists (and CLI `--from-json` / `--from-lines`, which materialize into explicit `target=[...]`) allow mixed-kind grouped `Remove`.
+Key removal rules:
+
+- **Uniform across VFS kinds:** `Remove` applies to every `VfsEntryKind` (`SECTION`, `FRONTMATTER`, `DOCUMENT`, `FILE`, `DIRECTORY`). Deleting a Markdown file or directory warns on newly dangling inbound links (`remove` has no `repair_links` flag) and captures exact bytes and directory inventory for `PhysicalChange(action=PhysicalAction.RESTORE)` on undo.
+- **Payload caps:** Deletions respect the `5 MiB` per-file and unified `20 MiB` per-transaction payload caps, failing with `StorageError(FILE_TOO_LARGE)` at preview (or at `apply` on live growth, leaving the pending transaction intact). See [Physical storage and guarded publication](./architecture-contracts.md#physical-storage-and-guarded-publication) for what the unified cap covers.
+- **Directory scan order:** `Remove(directory)` scans with `include_ignored=True, on_skipped=None` _before_ `.gitignore` refusal, byte capture, and size caps.
+  - Symlinks and junctions (even `.gitignore`d ones) are refused unconditionally with `StorageError(SYMLINK_UNSUPPORTED)` (CLI exit `1`; never bypassed by CLI `--include-ignored`).
+  - `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless CLI `--include-ignored GLOB` matches the ignored directory or all entries inside it.
+- **Grouped `Remove`:** Rejects duplicates and ancestor/descendant overlaps and applies or undoes all targets together. Explicit `target=[...]` lists (and CLI `--from-json` / `--from-lines`, which materialize into explicit `target=[...]`) allow mixed-kind grouped `Remove`.

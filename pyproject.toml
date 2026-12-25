@@ -7,14 +7,14 @@ requires-python = ">=3.15"
 license = "MIT"
 license-files = ["LICENSE"]
 keywords = [
-  "markdown",
-  "refactoring",
-  "links",
   "cli",
+  "documentation",
+  "links",
+  "markdown",
   "mcp",
   "mcp-server",
   "model-context-protocol",
-  "documentation",
+  "refactoring",
 ]
 classifiers = [
   "Development Status :: 3 - Alpha",
@@ -75,9 +75,6 @@ test = [
 requires = ["uv_build>=0.14.0,<0.15"]
 build-backend = "uv_build"
 
-[tool.uv.build-backend]
-source-exclude = ["docs/**", "dev-docs/**", ".github/**"]
-
 [tool.basedpyright]
 include = ["src", "tests", "scripts"]
 typeCheckingMode = "strict"
@@ -118,9 +115,9 @@ pytest_add_cli_args = [
 
 [tool.pytest]
 addopts = ["--import-mode=importlib", "-p", "no:benchmark"]
+norecursedirs = [".git", ".venv", "dev-docs", "docs"]
 strict = true
 testpaths = ["tests"]
-norecursedirs = ["docs", "dev-docs", ".git", ".venv"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
@@ -221,6 +218,9 @@ docstring-code-line-length = "dynamic"
 indent-style = "space"
 quote-style = "double"
 skip-magic-trailing-comma = false # Like Black, respect magic trailing commas.
+
+[tool.uv.build-backend]
+source-exclude = ["docs/**", "dev-docs/**", ".github/**"]
 
 [tool.vulture]
 paths = ["src"]

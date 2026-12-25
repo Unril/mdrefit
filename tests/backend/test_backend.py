@@ -986,3 +986,308 @@ def test_payload_blobs_cascade_deleted_on_discard_and_undo(tmp_path: Path) -> No
     assert blob_path.read_bytes() == b"\x00\x01\x02binary"
     with closing(sqlite3.connect(db)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM payload_blobs").fetchone() == (0,)
+
+
+def test_store_ttl_none_compact_corrupt_metadata_and_guard_errors(
+    tmp_path: Path,
+) -> None:
+    """Exercise ttl=None, VACUUM compaction, corrupt SQLite columns, and publication guard edges."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    db = tmp_path / "state" / "edges.db"
+    now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
+    store = SqliteTransactionStore(ws, db_path=db, clock=lambda: now, ttl=None)
+    backend = _make_backend(ws, store)
+    prepared = backend.prepare(_body_update())
+
+    # ttl=None keeps records alive indefinitely and compact=True still compacts cleanly.
+    now = now + timedelta(days=365)
+    assert store.sweep_expired(workspace_root=store.workspace_root, compact=True) == 0
+    assert store.get_if_present(prepared.edit_id) is not None
+
+    # publication() errors on absent ID and busy=1 ID.
+    with (
+        pytest.raises(TransactionError) as missing_pub,
+        store.publication(EditId("deadbeef")),
+    ):
+        pass
+    assert missing_pub.value.code is TransactionCode.EDIT_EXPIRED
+
+    # Exiting publication() after mark_published() without finishing raises MANUAL_RECOVERY.
+    with (
+        pytest.raises(TransactionError) as unfin_pub,
+        store.publication(prepared.edit_id) as guard,
+    ):
+        guard.mark_published()
+    assert unfin_pub.value.code is TransactionCode.MANUAL_RECOVERY
+
+    # Subsequent publication() on the busy=1 row raises MANUAL_RECOVERY.
+    with (
+        pytest.raises(TransactionError) as busy_pub,
+        store.publication(prepared.edit_id),
+    ):
+        pass
+    assert busy_pub.value.code is TransactionCode.MANUAL_RECOVERY
+
+    # Clear busy row and test expired publication(), double-finish guard, and lost row.
+    assert (
+        store.sweep_expired(
+            workspace_root=store.workspace_root, include_busy=True, compact=True
+        )
+        == 1
+    )
+
+    ttl_store = SqliteTransactionStore(
+        ws, db_path=db, clock=lambda: now, ttl=timedelta(hours=1)
+    )
+    ttl_backend = _make_backend(ws, ttl_store)
+    exp_tx = ttl_backend.prepare(_body_update())
+    now = now + timedelta(hours=2)
+    with (
+        pytest.raises(TransactionError) as exp_pub,
+        ttl_store.publication(exp_tx.edit_id),
+    ):
+        pass
+    assert exp_pub.value.code is TransactionCode.EDIT_EXPIRED
+
+    # Calling complete_undo / complete_commit twice on the same guard raises RuntimeError.
+    from mdrefit.storage.filesystem import PhysicalEvidence
+
+    fresh_tx = ttl_backend.prepare(_body_update())
+    fresh_rec = ttl_store.require(fresh_tx.edit_id)
+    with ttl_store.publication(fresh_tx.edit_id) as guard:
+        guard.complete_undo()
+        with pytest.raises(RuntimeError, match="already completed"):
+            guard.complete_undo()
+        with pytest.raises(RuntimeError, match="already completed"):
+            guard.complete_commit(
+                CommittedTransaction(
+                    operations=fresh_rec.operations,
+                    effects=fresh_rec.effects,
+                    evidence=PhysicalEvidence(),
+                )
+            )
+
+    # Corrupt timestamp and uncertain_paths JSON raise STORE_ERROR.
+    corrupt_tx = ttl_backend.prepare(_body_update())
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET updated_at = 'not-a-timestamp' WHERE edit_id = ?",
+            (str(corrupt_tx.edit_id),),
+        )
+        conn.commit()
+    with pytest.raises(StorageError) as ts_err:
+        ttl_store.list_records(workspace_root=ttl_store.workspace_root)
+    assert ts_err.value.code is StorageErrorCode.STORE_ERROR
+
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET updated_at = ?, uncertain_paths = '{bad' WHERE edit_id = ?",
+            (now.isoformat(), str(corrupt_tx.edit_id)),
+        )
+        conn.commit()
+    with pytest.raises(StorageError) as json_err:
+        ttl_store.list_records(workspace_root=ttl_store.workspace_root)
+    assert json_err.value.code is StorageErrorCode.STORE_ERROR
+
+    for bad_uncertain in ('{"not": "list"}', "[123]"):
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "UPDATE transactions SET uncertain_paths = ? WHERE edit_id = ?",
+                (bad_uncertain, str(corrupt_tx.edit_id)),
+            )
+            conn.commit()
+        with pytest.raises(StorageError) as list_err:
+            ttl_store.list_records(workspace_root=ttl_store.workspace_root)
+        assert list_err.value.code is StorageErrorCode.STORE_ERROR
+
+
+def test_store_lost_row_on_finish_commit_and_undo(tmp_path: Path) -> None:
+    """Deleting a transaction row mid-publication raises STORE_ERROR on commit or undo."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    db = tmp_path / "state" / "lost.db"
+    store = SqliteTransactionStore(ws, db_path=db)
+    backend = _make_backend(ws, store)
+    prepared = backend.prepare(_body_update())
+    record = store.require(prepared.edit_id)
+    assert isinstance(record, PendingTransaction)
+
+    from mdrefit.storage.filesystem import PhysicalEvidence
+
+    with store.publication(prepared.edit_id) as guard:
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("DELETE FROM transactions")
+            conn.commit()
+        with pytest.raises(StorageError) as undo_err:
+            guard.complete_undo()
+    assert undo_err.value.code is StorageErrorCode.STORE_ERROR
+
+    tx2 = backend.prepare(_body_update())
+    committed_payload = CommittedTransaction(
+        operations=record.operations,
+        effects=record.effects,
+        evidence=PhysicalEvidence(),
+    )
+    with store.publication(tx2.edit_id) as guard:
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute("DELETE FROM transactions")
+            conn.commit()
+        with pytest.raises(StorageError) as commit_err:
+            guard.complete_commit(committed_payload)
+    assert commit_err.value.code is StorageErrorCode.STORE_ERROR
+
+
+def test_codec_decode_rejects_corrupt_payloads(tmp_path: Path) -> None:
+    """decode_record strictly rejects malformed JSON, wrong types, unsafe paths, and bad indices."""
+    from mdrefit.persistence.codec import decode_record, encode_record
+
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    db = tmp_path / "state" / "codec.db"
+    store = SqliteTransactionStore(ws, db_path=db)
+    backend = _make_backend(ws, store)
+    prepared = backend.prepare(_body_update())
+    record = store.require(prepared.edit_id)
+    assert isinstance(record, PendingTransaction)
+    valid_json, valid_blobs = encode_record(record)
+    base_obj = json.loads(valid_json)
+
+    for raw in ("{bad", "[]"):
+        with pytest.raises(StorageError) as err:
+            decode_record(raw, valid_blobs)
+        assert err.value.code is StorageErrorCode.STORE_ERROR
+
+    mutations: list[dict[str, object]] = []
+    for key, val in (
+        ("k", "unknown"),
+        ("ig", "../bad"),
+        ("rl", "yes"),
+        ("src", "not-a-list"),
+    ):
+        copy = json.loads(valid_json)
+        copy[key] = val
+        mutations.append(copy)
+
+    # Bad operation tag / Insert content / VfsPathPart / unsafe physical segment.
+    bad_op = json.loads(valid_json)
+    bad_op["ops"] = [{"t": "bogus"}]
+    mutations.append(bad_op)
+
+    bad_ins_type = json.loads(valid_json)
+    bad_ins_type["ops"] = [{"t": "insert", "c": "raw", "d": {"p": [], "b": None}}]
+    mutations.append(bad_ins_type)
+
+    bad_ins_len = json.loads(valid_json)
+    bad_ins_len["ops"] = [
+        {"t": "insert", "c": {"s": "a", "p": []}, "d": {"p": [], "b": None}}
+    ]
+    mutations.append(bad_ins_len)
+
+    bad_part = json.loads(valid_json)
+    bad_part["ops"] = [{"t": "remove", "p": [["only-one"]]}]
+    mutations.append(bad_part)
+
+    bad_unsafe_seg = json.loads(valid_json)
+    bad_unsafe_seg["ops"] = [{"t": "remove", "p": [["..", None]]}]
+    mutations.append(bad_unsafe_seg)
+
+    bad_part_name = json.loads(valid_json)
+    bad_part_name["ops"] = [{"t": "remove", "p": [["", None]]}]
+    mutations.append(bad_part_name)
+
+    bad_scope = json.loads(valid_json)
+    bad_scope["ops"][0]["sc"] = "INVALID_SCOPE"
+    mutations.append(bad_scope)
+
+    bad_op_target_type = json.loads(valid_json)
+    bad_op_target_type["ops"][0]["n"] = 123
+    mutations.append(bad_op_target_type)
+
+    # Bad source_idx, bad Span length, and bad Change tag.
+    assert base_obj["src"]
+    bad_src_idx = json.loads(valid_json)
+    bad_src_idx["eff"]["w"][0]["t"] = "unknown_change"
+    mutations.append(bad_src_idx)
+
+    # Bad ReviewFingerprint pair length and bad source_idx.
+    bad_fp = json.loads(valid_json)
+    bad_fp["fp"]["ri"] = [["only-one"]]
+    mutations.append(bad_fp)
+
+    bad_src_type = json.loads(valid_json)
+    bad_src_type["fp"]["md"] = "not-a-list"
+    mutations.append(bad_src_type)
+
+    for mutated in mutations:
+        with pytest.raises(StorageError) as err:
+            decode_record(json.dumps(mutated), valid_blobs)
+        assert err.value.code is StorageErrorCode.STORE_ERROR
+
+    # Out-of-range blob index on binary Remove payload.
+    bin_file = ws / "asset.bin"
+    bin_file.write_bytes(b"\x01\x02")
+    rm_tx = backend.prepare(Remove(target=VfsPath.parse("asset.bin")))
+    rm_rec = store.require(rm_tx.edit_id)
+    assert isinstance(rm_rec, PendingTransaction)
+    rm_json, _rm_blobs = encode_record(rm_rec)
+    with pytest.raises(StorageError) as blob_err:
+        decode_record(rm_json, [])
+    assert blob_err.value.code is StorageErrorCode.STORE_ERROR
+
+
+def test_workspace_guards_gitignore_inheritance_and_file_limits(
+    tmp_path: Path,
+) -> None:
+    """Exercise root/NUL/client_roots guards, parent .gitignore inheritance, and size/dir errors."""
+    from mdrefit.errors import MAX_FILE_BYTES
+    from mdrefit.storage.workspace import (
+        IgnoreCache,
+        resolve_workspace_detail,
+        resolve_workspace_root,
+    )
+
+    # Filesystem root is rejected.
+    with pytest.raises(StorageError) as root_err:
+        resolve_workspace_root(explicit=tmp_path.anchor)
+    assert root_err.value.code is StorageErrorCode.INVALID_WORKSPACE
+
+    # NUL byte in workspace path is rejected.
+    with pytest.raises(StorageError) as nul_err:
+        resolve_workspace_root(explicit="bad\x00path")
+    assert nul_err.value.code is StorageErrorCode.INVALID_WORKSPACE
+
+    # Relative client root is rejected.
+    with pytest.raises(StorageError) as rel_err:
+        resolve_workspace_root(client_roots=("relative/path",))
+    assert rel_err.value.code is StorageErrorCode.INVALID_WORKSPACE
+
+    # client_cwd fallback when cwd matches one of client_roots.
+    ws = tmp_path / "client_ws"
+    ws.mkdir()
+    resolved, source = resolve_workspace_detail(
+        client_roots=(str(ws),), client_source="client_cwd", cwd=ws
+    )
+    assert resolved == ws.resolve()
+    assert source == "client_cwd"
+
+    # Nested workspace inherits parent .gitignore rules and detects parent-ignored root.
+    parent = tmp_path / "repo"
+    nested = parent / "ignored_sub" / "nested"
+    nested.mkdir(parents=True)
+    _write_text(parent / ".gitignore", "ignored_sub/\n*.log\n")
+    _write_text(nested / "app.log", "log")
+    cache = IgnoreCache(nested.resolve())
+    assert cache.is_ignored(Path("app.log"), is_dir=False) is True
+
+    # Oversized file (> 5 MiB) and directory read raise StorageError.
+    real_ws = tmp_path / "limits_ws"
+    (real_ws / "sub").mkdir(parents=True)
+    big_file = real_ws / "huge.bin"
+    big_file.write_bytes(b"a" * (MAX_FILE_BYTES + 1))
+    fs = FileSystem(real_ws)
+    with pytest.raises(StorageError) as big_err:
+        fs.read_bytes(VfsPath.parse("huge.bin"))
+    assert big_err.value.code is StorageErrorCode.FILE_TOO_LARGE
+    with pytest.raises(ValueError, match="Cannot read directory"):
+        fs.read_text(VfsPath.parse("sub"))

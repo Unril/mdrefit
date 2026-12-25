@@ -245,15 +245,18 @@ class _PublicationGuard:
         self.finished = False
 
     def mark_published(self) -> None:
+        """See PublicationGuard.mark_published."""
         self.published = True
 
     def complete_commit(self, committed: CommittedTransaction) -> None:
+        """See PublicationGuard.complete_commit."""
         if self.finished:
             raise RuntimeError("PublicationGuard already completed.")
         self._on_commit(committed)
         self.finished = True
 
     def complete_undo(self) -> None:
+        """See PublicationGuard.complete_undo."""
         if self.finished:
             raise RuntimeError("PublicationGuard already completed.")
         self._on_undo()
@@ -519,11 +522,13 @@ class SqliteTransactionStore:
         return decode_record(payload_json, blobs)
 
     def require(self, edit_id: EditId) -> TransactionRecord:
+        """See TransactionStore.require."""
         record = self._read_checked(edit_id, allow_absent=False)
         assert record is not None
         return record
 
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
+        """See TransactionStore.get_if_present."""
         return self._read_checked(edit_id, allow_absent=True)
 
     def discard(self, edit_id: EditId) -> None:
@@ -698,7 +703,7 @@ class SqliteTransactionStore:
         )
 
     _SWEEP_SQL: ClassVar[dict[tuple[bool, bool, bool, bool], str]] = {
-        # (has_ws, has_cutoff, include_busy, immediate_busy)
+        # (has_ws, has_cutoff, include_busy, immediate_busy=include_busy and older_than is None)
         (
             True,
             False,

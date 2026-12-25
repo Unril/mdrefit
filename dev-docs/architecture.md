@@ -10,22 +10,44 @@ Read the companion docs by task:
 - [CLI and MCP design](./cli-mcp-design.md) covers interleaved CLI commands, MCP tools, discriminated MCP 5-op / CLI 6-op edit schemas, flags, exit codes, output formatting, and shell pipelines.
 - [Module layout](./module-layout.md) maps architectural layers onto concrete package modules and test suites.
 
+| Section | Covers |
+| - | - |
+| [Objective](#objective) | Problem statement and preview-first goal |
+| [Approach](#approach) | Ordered-source mental model and fixture workspace |
+| [Guiding principles](#guiding-principles-least-surprise-uniformity-and-flexibility) | Least surprise, uniformity, and flexibility |
+| [Layered architecture](#layered-architecture) | Eight acyclic layers, single-pass caching, and virtual tree |
+| [Database and session concepts](#database-and-session-concepts) | MVCC/OCC analogies, SQLite lessons, and changeset rules |
+| [Locating text after edits](#locating-text-after-edits) | Exact local-context matching rules |
+| [Operation model](#operation-model) | Logical primitives, `UpdateScope`, and V4A parsing |
+| [Immutable transaction lifecycle](#immutable-transaction-lifecycle-apply-undo-and-rollback) | Type-states, `WriteDependency`, and rollback flow |
+| [Persistence, expiration, and independent undo](#persistence-expiration-and-independent-undo) | Global `state.db`, TTL, `busy=1`, and concurrent undo |
+| [Preview and diff formats](#preview-and-diff-formats) | 5-level `DiffMode`, `files`/`ops`/`trimmed`/`full`, and ceilings |
+| [Query return formats and examples](#query-return-formats-and-examples) | `VfsNode`/`ResolvedLink` schemas, templates, and CLI outputs |
+| [Formatting, parsing, and workspace invariants](#formatting-parsing-and-workspace-invariants) | CommonMark H1--H6, whitespace, fences, and `.gitignore` |
+| [Request boundaries](#request-boundaries) | Moves, removals, merges, lazy link resolution, and execution |
+| [Risks and limits](#risks-and-limits) | Trust boundary, caps, and performance guardrails |
+| [Design decisions and deliberate non-goals](#design-decisions-and-deliberate-non-goals) | `AD1`--`AD12` rationale and explicit non-goals |
+
 ## Objective
 
-Plain file edits break relative links, churn unrelated formatting, drift when line numbers shift, and leave partial changes behind when a multi-file edit fails halfway. `mdrefit` replaces ad hoc file rewrites with one virtual tree model supporting read-only `VfsQuery` inspection, frontmatter CRUD, literal and V4A text editing, uniform removal, and structural moves, splits, and merges behind a shared CLI and MCP surface.
+Plain file edits break relative links, churn unrelated formatting, drift when line numbers shift, and leave partial changes behind when a multi-file edit fails halfway. `mdrefit` replaces ad hoc rewrites with one virtual tree model behind a shared CLI and MCP surface supporting read-only `VfsQuery` inspection, frontmatter CRUD, literal and V4A (line-number-free diff patch format) text editing, uniform removal, and structural moves, splits, and merges.
 
 A caller describes the desired reorganization once and receives one concise preview. Exact reversal evidence stays inside the transaction. Previews target human reviewers and LLMs: show what changes and where, highlight removals, derived link repairs, wrappers, and warnings when relevant, and include focused excerpts when wording matters.
 
 ## Approach
 
-Treat Markdown as ordered, movable pieces of source. Documents and sections both own a direct body and ordered children. Only sections have headings. Only documents can own a `Frontmatter` value. A subtree move changes its parent and position once; its text moves with it, and its relative links rebase to the destination. A file move changes its path. Derive repaired links and physical edits from the final arrangement.
+Treat Markdown as ordered, movable pieces of source. Documents and sections both own a direct body and ordered children; only sections have headings, and only documents can own a `Frontmatter` value. A subtree move changes its parent and position once, moving its text and rebasing its relative links to the destination. A file move changes its path, and repaired links and physical edits derive from the final arrangement.
 
-The [Atlas workspace](../tests/fixtures/workspace) exercises splits, merges, moves, and link repair. See the [repository constraints](../AGENTS.md#rollback-and-undo) for rollback and undo rules.
+The [Atlas workspace](../tests/fixtures/workspace) (the repository's sample documentation fixture) exercises splits, merges, moves, and link repair. See the [repository constraints](../AGENTS.md#rollback-and-undo) for rollback and undo rules.
 
 ## Guiding principles: least surprise, uniformity, and flexibility
 
-- **Least surprise:** Preserve the author's meaning with the smallest local adjustment. An already satisfied request changes no bytes. Show every resolved target and derived effect in the preview and retain exact committed evidence for undo. Stop and explain the conflict before writing whenever interpretations are ambiguous or unrelated content would change.
-- **Uniformity:** Apply the same rules across every VFS node kind and similar operation -- one `Remove` works across sections, frontmatter, documents, opaque files, and directories; undoing an extraction that removes a created file warns on newly dangling links just like forward `Remove`; extracting or copying multiple sections into an absent file follows the same `# <receiver-stem>` wrapper rule as multi-donor empty-receiver merges; and every operation shares one addressing model.
+- **Least surprise:** Preserve the author's meaning with the smallest local adjustment. Already-satisfied requests change no bytes; previews show every resolved target and derived effect; exact committed evidence backs undo; conflicts and ambiguities stop before writing.
+- **Uniformity:** Apply one set of rules across every VFS node kind and related operation:
+  - One `Remove` operation works across sections, frontmatter, documents, opaque files, and directories.
+  - Extraction undo deleting a created receiver warns on newly dangling file-level links just like forward `Remove`.
+  - Extracting or copying multiple sections into an absent `.md` file uses the same `# <receiver-stem>` wrapper rule as multi-donor empty-receiver merges.
+  - Every operation shares one `VfsPath` addressing model.
 - **Flexibility:** Use concrete `VfsPath` addresses for targeted edits and destinations (avoiding workspace scans), paired with `VfsQuery` for read-only discovery and CLI pipes (`--from-json`, `--from-lines`) for bulk edits. Keep unique heading paths uncluttered while supporting duplicate sibling headings explicitly.
 
 ## Layered architecture
@@ -71,24 +93,36 @@ Read each arrow as "may use". Return values do not introduce reverse dependencie
 | **[Adapters](./cli-mcp-design.md)** (CLI / MCP) | Wire validation (`extra="forbid"`), translating CLI `patch` via pure V4A parsing, calling `Backend` and read queries, formatting `EditResult`/`ApplyResult` and errors. | Draft objects, internal changesets, filesystem discovery, workspace `pathlib.Path`, and publication |
 | **Orchestration: Backend** | `WorkspaceLock` scoping, `EditId` lifecycle, phase error translation (`FILE_CHANGED` / `UNDO_FILE_CHANGED`, passing `InputError` through), store guard entry/exit, and invoking `StorageSession.publish`. | Markdown parsing, link repair, direct `os` file writes, and physical guard inspection |
 | **Orchestration: Engine** | Immutable `Transaction` type-states, `CommitCandidate`, compact `ReviewFingerprint`, planning, revalidation, and inverse orchestration using `StorageSession` and storage-neutral `BatchSpec` IR. | `pathlib.Path`, raw `FileBatch` bytes on persisted transactions, OS locks, and store SQLite I/O |
-| **Persistence Adapter** (`SqliteTransactionStore`) | Global `~/.mdrefit/state.db` SQLite/`JSONB` DTO persistence (`MDREFIT_STATE_DIR` override), binary-only `payload_blobs` child table, `WAL` journaling, 1-day TTL, single `PRAGMA user_version` reset, and workspace path-containment checks on load. | `Backend` orchestration policy, Markdown parsing, and workspace file writes |
+| **Persistence Adapter** (`SqliteTransactionStore`) | Global `~/.mdrefit/state.db` SQLite/`JSONB` DTO persistence (`MDREFIT_STATE_DIR` override), `WAL`, `payload_blobs`, TTL, `PRAGMA user_version` reset, and path-containment checks ([store contracts](./architecture-contracts.md#orchestration-stores-and-preview)). | `Backend` orchestration policy, Markdown parsing, and workspace file writes |
 | **Read Query** | Lazy virtual traversal, `VfsNode` projection, `jq` filtering (`purejq`), built-in templates (`broken_links`, `links`, `backlinks`, `frontmatter`), and opt-in execution metadata over `VirtualWorkspace`. | `pathlib.Path`, transaction stores, and mutation state |
 | **Pure Virtual Domain** | `VfsPath` addressing, CommonMark H1--H6 parsing, YAML/TOML `Frontmatter` parsing and invariants, logical staging, link safety and repairs, logical `ChangeSet`, pure virtual `verification`, and `preview` rendering (`BatchPreview`/`FilePreview`). | `pathlib.Path`, `FsEntry`, `FileIdentity`, `FileRevision`, `FileTextFormat`, `FileBatch`, `CreatedDirectories`, OS casing, `Backend`, and transaction stores |
-| **Physical Storage & Publication** | `VfsPath` to workspace-relative `Path` translation, `.gitignore` rules, symlink/junction checks, BOM/CRLF encoding (LF default for new files; single-donor EOL inheritance on extract/copy), compiling storage-neutral `BatchSpec` into guarded `FileBatch`, exact-file digest checks, TOCTOU guards, topologically ordered publication (`WriteDependency`), reverse-order compensation, opaque `PhysicalEvidence`, and global `~/.mdrefit/locks/<hash>.lock` OS kernel locks. | `VfsPath` heading internals, Markdown semantics, link repair, `Change` domain types, and orchestration policy |
+| **Physical Storage & Publication** | `VfsPath` to workspace-relative `Path` translation, `.gitignore` rules, symlink/junction checks, BOM/CRLF encoding (LF default for new files; single-donor EOL inheritance on extract/copy), compiling `BatchSpec` into guarded `FileBatch`, exact-file digests, TOCTOU (time-of-check to time-of-use) guards, `WriteDependency` publication order, reverse-order compensation, opaque `PhysicalEvidence`, and global OS kernel locks. | `VfsPath` heading internals, Markdown semantics, link repair, `Change` domain types, and orchestration policy |
 | **Core Primitives & Errors** | `MdrefitError` hierarchy, typed codes, `EditId`, size constants, and immutability helpers. | Upper-layer imports and filesystem I/O |
 
-**Strict address boundary.** Pure Virtual Domain (including preview rendering and verification), Read Query, adapter schema/MCP/command logic, and Core Primitives operate exclusively on `VfsPath` and domain values with zero workspace `pathlib.Path` or physical-storage imports. `Engine` has zero `pathlib.Path` imports and passes a storage-neutral `BatchSpec` IR (plus opaque `FileBatch`/`PhysicalEvidence` handles) to `StorageSession`, so Physical Storage does not depend on domain `Change` types. `Backend` coordinates `WorkspaceLock`, `SqliteTransactionStore`, and `StorageSession`; `StorageSession` is the port interface and `FileSystem` is its concrete disk/snapshot implementation.
+**Strict address boundary.** Each layer respects a sharp boundary between virtual addresses and disk paths:
 
-For example, `VfsDraft.resolve` receives `docs/guide.md/# Guide/## Setup` as a `VfsPath`. The `VirtualWorkspace` port identifies `docs/guide.md` as a document and returns its normalized text while privately caching physical identity and encoding guards. All edits, link bindings, and `ChangeSet` entries stay in `VfsPath`; only when compiling `BatchSpec` into `FileBatch` does `StorageSession` map final document outputs to physical `Path("docs/guide.md")`. Never convert a full virtual address to a disk path or guess the document boundary from a suffix.
+- Pure Virtual Domain (including preview rendering and verification), Read Query, adapter schema/MCP/command logic, and Core Primitives use `VfsPath` exclusively, with zero workspace `pathlib.Path` or physical-storage imports.
+- `Engine` has zero `pathlib.Path` imports and passes storage-neutral `BatchSpec` IR (plus opaque `FileBatch`/`PhysicalEvidence` handles) to `StorageSession`, keeping domain `Change` types out of Physical Storage.
+- `Backend` coordinates `WorkspaceLock`, `SqliteTransactionStore`, and `StorageSession` (the port interface implemented by `FileSystem`).
 
-**Single-pass sessions and within-pass caching.** Each `prepare`, `preview_transaction`, `apply`, `undo`, or `query` call opens a fresh lazy `StorageSession` (and `VfsDraft` for edits). A snapshot means the facts observed during one pass; no simultaneous whole-filesystem snapshot is promised because files are read lazily on demand rather than copied upfront. Within one pass, however, `mdrefit` assumes no concurrent external mutations during planning, staging, or querying and caches observed facts and derived data in memory -- physical entries, directory listings, `.gitignore` rules, file reads, parsed `Document` trees, `ParsedSource` headings/slugs, syntactic `Link` tuples, VFS `ResolvedLinkTarget` results, and derived address/anchor/occurrence maps for unchanged documents -- so nothing is re-read, re-parsed, or recomputed repeatedly within one call. Keep immutable evidence in the transaction record and discard all pass caches when the pass returns; `StorageSession.publish` still runs live pre-replace TOCTOU guard checks before each visible write to catch rare external editors bypassing `WorkspaceLock`.
+For example, `VfsDraft.resolve` passes `docs/guide.md/# Guide/## Setup` as a `VfsPath`. The `VirtualWorkspace` port identifies `docs/guide.md` as a document and returns normalized text while privately caching physical identity and encoding guards. All edits, link bindings, and `ChangeSet` entries stay in `VfsPath`. Only when compiling `BatchSpec` into `FileBatch` does `StorageSession` map final outputs to `Path("docs/guide.md")`; never convert a full virtual address to a disk path or guess the document boundary from a suffix.
+
+**Single-pass sessions and within-pass caching.** Each `prepare`, `preview_transaction`, `apply`, `undo`, or `query` call opens a fresh lazy `StorageSession` (and `VfsDraft` for edits) with no simultaneous whole-filesystem snapshot:
+
+- Files load lazily on demand rather than being copied upfront.
+- Within one pass, `mdrefit` assumes no concurrent external mutations during planning, staging, or querying and caches observed facts in memory so nothing is re-read or re-parsed:
+  - Physical entries, directory listings, `.gitignore` rules, and file reads.
+  - Parsed `Document` trees, `ParsedSource` headings/slugs, syntactic `Link` tuples, VFS `ResolvedLinkTarget` results, and derived address/anchor/occurrence maps for unchanged documents.
+- Pass caches are discarded when the pass returns; immutable evidence lives in the transaction record.
+- `StorageSession.publish` still runs live pre-replace TOCTOU guard checks before each visible write to catch external editors bypassing `WorkspaceLock`.
 
 **Publishing through storage.** Preview never writes workspace files. On apply or undo, `Backend` revalidates the whole group, opens a scoped store publication guard (`publication(edit_id)`) persisting `busy=1` before any write, and submits the fresh candidate's guarded `FileBatch`:
 
 1. `StorageSession` checks physical guards and creates missing parents, recording only directories it created.
 2. `StorageSession` stages text beside each destination, flushes and closes streams, and rechecks ownership before each visible write.
-3. `StorageSession` publishes receivers before removing donors (`WriteDependency` topological ordering), runs verified owned-directory cleanup, and returns finalized opaque `PhysicalEvidence` with post-write revisions and compact digests. `Backend` then commits the immutable next transaction state (`guard.complete_commit(committed)`) or deletes the row and cascading `payload_blobs` on undo (`guard.complete_undo()`).
-4. On failure or cancellation, `StorageSession` compensates completed writes in reverse order, removes staged files, and removes verified, empty, owned directories deepest first. It preserves other writers' content and reports `MANUAL_RECOVERY` with uncertain paths if restoration cannot be proven.
+3. `StorageSession` publishes receivers before removing donors (`WriteDependency` topological ordering), runs verified owned-directory cleanup, and returns finalized opaque `PhysicalEvidence` with post-write revisions and compact digests.
+   - `Backend` then commits the next immutable state (`guard.complete_commit(committed)`) or deletes the row and cascading `payload_blobs` on undo (`guard.complete_undo()`).
+4. On failure or cancellation, `StorageSession` compensates completed writes in reverse order, removes staged files, and deletes verified, empty, owned directories deepest first. It preserves other writers' content and reports `MANUAL_RECOVERY` with uncertain paths if restoration cannot be proven.
 
 This is ordered publication, with no promise of atomic visibility across files or crash durability.
 
@@ -118,51 +152,65 @@ flowchart TD
 
 A document acts as a root without a heading. Its preamble (`Fragment.PREAMBLE`) is the introduction after frontmatter and before the first heading, or all remaining Markdown in a headingless file. There is no `@preamble` entry.
 
-**Immutable `Frontmatter` value object.** Leading YAML (`---`, closing `---` or `...`) or TOML (`+++`) blocks are parsed once into an optional `Frontmatter` value on `Document` (`Document.frontmatter: Frontmatter | None`). `Frontmatter` owns its delimiter lines, interior text, LF/premature-closure validation (`with_interior`), and lazy deeply frozen structured data (`data() -> frozendict[str, object] | None`) parsed via `ruamel.yaml` (strict YAML 1.2 safe mode) and stdlib `tomllib`. Frontmatter is excluded from link discovery and `FILE_LINK` repair, `insert` rejects missing target files (`new.md/@frontmatter.yaml`), and `Move` rejects `@frontmatter.*`.
+**Immutable `Frontmatter` value object.** Leading YAML (`---`, closing `---` or `...`) or TOML (`+++`) blocks parse once into `Document.frontmatter: Frontmatter | None`:
 
-**Heading addressing.** Use the heading level's hash marks, one space, and the parsed title as the virtual name. Preserve Setext or ATX source separately. Follow actual parentage even when levels skip. Count equal names from one under the same parent, omitting `[1]` for unique headings and reserving `[1]`/`[2]` strictly for duplicate siblings. After drift, an index alone never proves identity.
+- `Frontmatter` owns its delimiter lines, interior text, and LF/premature-closure validation (`with_interior`).
+- `data() -> frozendict[str, object] | None` lazily returns deeply frozen data parsed via `ruamel.yaml` (strict YAML 1.2 safe mode) and stdlib `tomllib`.
+- Frontmatter is excluded from link discovery and `FILE_LINK` repair. `insert` rejects missing target files (`new.md/@frontmatter.yaml`), and `Move` rejects `@frontmatter.*`.
 
-Structured `VfsPathPart` values are authoritative. String notation uses `/` between parts, `[2]` for the second duplicate sibling, and backslash escapes for literal `/`, `[`, `]`, and `\` (for example, `## Input\/Output`). Multi-line Setext headings cannot be moved or extracted. Canonical `VfsPath` strings are trailing-slash-free (`docs`, `docs/guide.md`). `VfsPath.parse` accepts and normalizes a single unescaped trailing `/` on physical paths (for example `docs/` -> `docs`) while rejecting lone `/`, `//`, trailing `/` on virtual heading or metadata segments, escaped-backslash trailing slashes, malformed escapes, zero occurrences, absolute paths, traversal, empty interior components, and occurrence selectors on physical entries. Never normalize a heading as a physical path.
+**Heading addressing.** Use the heading level's hash marks, one space, and the parsed title as the virtual name while preserving Setext or ATX source separately. Follow actual parentage even when levels skip. Count duplicate siblings from one under the same parent (`[1]`/`[2]`), omitting `[1]` for unique headings; after drift, an index alone never proves identity.
 
-For the flat `VfsNode` and `.links[]` fields exposed to `jq`, pagination envelopes, and CLI/MCP query output examples, see [query return formats and examples](#query-return-formats-and-examples).
+Structured `VfsPathPart` values are authoritative, while string notation uses `/` between parts, `[2]` for duplicate siblings, and backslash escapes for literal `/`, `[`, `]`, and `\` (for example, `## Input\/Output`). Multi-line Setext headings cannot be moved or extracted.
+
+Canonical `VfsPath` strings are trailing-slash-free (`docs`, `docs/guide.md`). `VfsPath.parse` accepts and normalizes a single unescaped trailing `/` on physical paths (such as `docs/` -> `docs`) while rejecting:
+
+- Lone `/`, `//`, and trailing `/` on virtual heading or metadata segments.
+- Escaped-backslash trailing slashes, malformed escapes, zero occurrences, absolute paths, traversal, empty interior components, and occurrence selectors on physical entries.
+
+Never normalize a heading as a physical path. For the flat `VfsNode` and `.links[]` fields exposed to `jq`, pagination envelopes, and CLI/MCP query output examples, see [query return formats and examples](#query-return-formats-and-examples).
 
 ## Database and session concepts
 
-The workspace plays the role of a database and each section is an ordered record. The immutable base is inspired by [MVCC snapshots](https://www.postgresql.org/docs/current/transaction-iso.html) without a version chain. [Optimistic concurrency control](https://learn.microsoft.com/en-us/ef/core/saving/concurrency) (OCC) checks assumptions at publication. As with [conflict ranges](https://apple.github.io/foundationdb/developer-guide.html), negative lookups matter: a newly added duplicate sibling invalidates an unindexed selection.
+The workspace plays the role of a database and each section is an ordered record. Because Markdown files lack stable primary keys, modeling each section as an ordered record lets the engine track position, ownership, and surrounding gaps instead of fragile line numbers.
 
-| ID | Concept | Application |
-| - | - | - |
-| `DB01` | Immutable base and private overlay | Each pass edits a private `VfsDraft`. Later steps in the same group see earlier writes. Discarding a draft leaves the workspace untouched. |
-| `DB02` | Logical read and write sets | Record only the facts that affected the decision and the net record changes. Reading a file does not make every unrelated line a dependency. |
-| `DB03` | Three-way validation | Compare base, proposed, and live values for each affected record. Rebuild physical output against live text. |
-| `DB04` | Predicate checks | Recheck uniqueness, absence, placement, and link targets even when selected text is unchanged. Materialize CLI piped selections to concrete `VfsPath`s once at preview. |
-| `DB05` | Invertible changesets | Derive the inverse from actual committed effects and exact local context. |
-| `DB06` | Deferred constraints | Check final structure and links after the group. Reject unsafe operations such as cycles immediately. |
-| `DB07` | Independent transactions | Look up one transaction by workspace and ID. For surviving text edits, a later edit elsewhere in the same file leaves earlier transactions eligible for apply and undo (relocations and consumed merge donors enforce stricter identity/membership checks). |
-| `DB08` | Ephemeral secondary index | Bind incoming links once per planning pass in `ReferenceIndex` and discard the index with the draft (relying on the OS page cache plus a lossless `](` / `]:` byte pre-filter to skip full Markdown parsing on link-free non-operand files, and caching parsed headings and syntactic `Link` tuples keyed by `Document`'s immutable markdown string (invalidated on mutation) within a pass; no persistent link cache). |
-| `DB09` | Operation-specific conflicts | Validate the facts each operation needs. Enforce strict reviewed-only repairs uniformly across both structural transfers and physical relocations (reject newly required unreviewed repairs with `FILE_CHANGED` / `UNDO_FILE_CHANGED`). |
-| `DB10` | Ordinary copies first | Copy affected documents privately inside the draft; avoid persistent structural sharing unless benchmarks demand it (per-record `TextSlice.source` deduplication is applied strictly at serialization to avoid duplicating one file's text across repeated edits in the same transaction). |
+The immutable base is inspired by [MVCC snapshots](https://www.postgresql.org/docs/current/transaction-iso.html) without a version chain. [Optimistic concurrency control](https://learn.microsoft.com/en-us/ef/core/saving/concurrency) (OCC) checks assumptions at publication, and as with [conflict ranges](https://apple.github.io/foundationdb/developer-guide.html), negative lookups matter: a newly added duplicate sibling invalidates an unindexed selection.
+
+| Concept | Application |
+| - | - |
+| Immutable base and private overlay | Each pass edits a private `VfsDraft`. Later steps in the same group see earlier writes. Discarding a draft leaves the workspace untouched. |
+| Logical read and write sets | Record only the facts that affected the decision and the net record changes. Reading a file does not make every unrelated line a dependency. |
+| Three-way validation | Compare base, proposed, and live values for each affected record. Rebuild physical output against live text. |
+| Predicate checks | Recheck uniqueness, absence, placement, and link targets even when selected text is unchanged. Materialize CLI piped selections to concrete `VfsPath`s once at preview. |
+| Invertible changesets | Derive the inverse from actual committed effects and exact local context. |
+| Deferred constraints | Check final structure and links after the group. Reject unsafe operations such as cycles immediately. |
+| Independent transactions | Look up one transaction by workspace and ID. For surviving text edits, a later edit elsewhere in the same file leaves earlier transactions eligible for apply and undo (relocations and consumed merge donors enforce stricter identity/membership checks). |
+| Ephemeral secondary index | Bind incoming links once per planning pass in `ReferenceIndex` and discard it with the draft. Uses the OS page cache plus a lossless `](` / `]:` pre-filter and per-`Document` caches keyed by immutable text (no persistent link cache). |
+| Operation-specific conflicts | Validate the facts each operation needs. Enforce strict reviewed-only repairs uniformly across both structural transfers and physical relocations (reject newly required unreviewed repairs with `FILE_CHANGED` / `UNDO_FILE_CHANGED`). |
+| Ordinary copies first | Copy affected documents privately inside the draft; avoid persistent structural sharing unless benchmarks demand it. Per-record `TextSlice.source` deduplication applies only at serialization. |
 
 ### SQLite session lessons
 
 - [Finish selection before mutation](https://sqlite.org/isolation.html): materialize all matches for a substitution or repair pass before splicing so replacing `a` with `aa` visits each original match once.
-- [Cooperative workspace lock](https://sqlite.org/lockingv3.html): acquire the OS kernel lock at `~/.mdrefit/locks/<sha256(canonical_workspace)>.lock` (via `filelock`, `MDREFIT_STATE_DIR` override) before reading live facts in each mutating or preview-by-ID pass (`prepare`, `preview_transaction`, `apply`, or `undo`), hold it through read, validation, publication, and compensation, and release it before returning. Read-only queries (`query` / `mdrefit query`) run lock-free. Kernel locks auto-release on process crash (no abandoned locks and no lock files inside user workspaces). Never hold a lock across the human or agent review pause between `prepare` and `apply`. Recheck physical ownership before each write because external editors can bypass the lock.
+- [Cooperative workspace lock](https://sqlite.org/lockingv3.html): mutating and preview-by-ID passes (`prepare`, `preview_transaction`, `apply`, `undo`) acquire `~/.mdrefit/locks/<sha256(canonical_workspace)>.lock` (`filelock`, `MDREFIT_STATE_DIR` override) for the duration of the pass.
+  - Read-only `query` runs lock-free.
+  - Kernel locks auto-release on process crash with no lock files inside user workspaces and are never held across the review pause between `prepare` and `apply`.
+  - Pre-replace ownership checks catch external editors that bypass the lock.
 - [Alias and saved-input hygiene](https://sqlite.org/howtocorrupt.html): reject two physical names resolving to one affected file when they would defeat ownership checks. Validate deserialized store paths against the current workspace root before use.
-- Separate the private in-memory draft, global SQLite state DB (`~/.mdrefit/state.db`), and transient temporary staging files beside targets (removed immediately after publication or verified compensation). Preserve recovery diagnostics in `~/.mdrefit/state.db` when restoration is uncertain.
-- Unlike SQLite's [atomic commit](https://sqlite.org/atomiccommit.html), multi-file Markdown publication can be partially visible to outside readers. Promise guarded reverse-order compensation only -- no `fsync`, crash recovery, or workspace-file WAL for Markdown publication (distinct from SQLite's own `WAL` journaling inside `~/.mdrefit/state.db`).
+- Separate the private in-memory draft, global SQLite state DB (`~/.mdrefit/state.db`), and transient staging files beside targets (removed immediately after publication or verified compensation). Preserve recovery diagnostics in `~/.mdrefit/state.db` when restoration is uncertain.
+- Unlike SQLite's [atomic commit](https://sqlite.org/atomiccommit.html), multi-file Markdown publication can be partially visible to outside readers. Promise guarded reverse-order compensation only -- no `fsync`, crash recovery, or workspace-file WAL (distinct from SQLite's own `WAL` journaling inside `state.db`).
 
 ### Changeset rules
 
 Borrow [SQLite session changeset semantics](https://sqlite.org/sessionintro.html) for the virtual domain. Because Markdown lacks stable primary keys, use object identity inside a draft and explicit structural/contextual evidence across passes.
 
-| ID | Rule |
+| Rule | Meaning |
 | - | - |
-| `SQ01` | On first modification, capture the record's original value or absence. Compare with final state after repairs, reuse snapshot slices, and omit cancelled net no-ops. |
-| `SQ02` | An `Operation` expresses intent; a `Change` describes net effect. Retain requested operations for revalidation without logging intermediate mutations. |
-| `SQ03` | Use symmetric before/after endpoints across text, subtree, wrapper, and physical changes. Relocations record source and destination. |
-| `SQ04` | Validate only fields read or changed and their predicates. A parent record does not own unrelated descendant edits by default. |
-| `SQ05` | Classify expected failures consistently through `MdrefitError` (`InputError(InputErrorCode)`, `ConflictError(Reason)`, `StorageError(StorageErrorCode)`, `TransactionError(TransactionCode)`, and `CommitError`). |
-| `SQ06` | Separate direct edits from derived effects (`wrapper`, `repair links`, `separator`) in previews -- marked as `derived` in `files` mode and listed per file in `ops` mode. Store each effect once; origin never weakens ownership checks. |
+| First touch and final state | On first modification, capture the record's original value or absence. Compare with final state after repairs, reuse snapshot slices, and omit cancelled net no-ops. |
+| Intent vs. net effect | An `Operation` expresses intent; a `Change` describes net effect. Retain requested operations for revalidation without logging intermediate mutations. |
+| Symmetric endpoints | Use symmetric before/after endpoints across text, subtree, wrapper, and physical changes. Relocations record source and destination. |
+| Scoped validation | Validate only fields read or changed and their predicates. A parent record does not own unrelated descendant edits by default. |
+| Unified error taxonomy | Classify expected failures consistently through `MdrefitError` (`InputError(InputErrorCode)`, `ConflictError(Reason)`, `StorageError(StorageErrorCode)`, `TransactionError(TransactionCode)`, and `CommitError`). |
+| Direct vs. derived effects | Separate direct edits from derived effects (`wrapper`, `repair links`, `separator`) in previews -- tagged `derived` in `files` mode and listed per file in `ops` mode. Store each effect once; origin never weakens ownership checks. |
 
 **First touch and final state.** Record each value before mutating it (including original placement when detaching a subtree). Never keep a mutable node as its own before-image. Coalesce transitions only within one transaction:
 
@@ -179,32 +227,32 @@ Retain read dependencies needed by surviving effects even if an intermediate wri
 
 For both contextual and scoped edits, verify the reviewed before-image on apply and the committed after-image with exact local context on undo. Use `difflib` for preview display only -- never decide ownership by fuzzy similarity or nearest offset.
 
-| ID | Decision | Rule |
+| Principle | Decision | Rule |
 | - | - | - |
-| `MP01` | Adopt | Resolve the document, ancestor chain, and owning fragment before searching its text. Never fall back to another owner. Whole-document `ALL` replacements retain their reviewed ranges. |
-| `MP02` | Adopt | Keep exact source and adjacent local context from the owning fragment on each side of the change, using explicit owner boundaries at edges. |
-| `MP03` | Adopt | Require exact committed match + local context on undo for both contextual and scoped edits. Never rewrite unrelated newly authored prose containing the same word. |
-| `MP04` | Adopt | Represent insert, delete, and update as replacements. An empty side denotes a gap identified by its neighbors, never a search for an empty string. |
-| `MP05` | Adopt | Locate candidates, verify ownership and preconditions, then splice validated disjoint ranges together. |
-| `MP06` | Defer | Consider approximate matches for error diagnostics only if exact conflict messages prove insufficient. |
-| `MP07` | Adopt | Reuse write-set evidence while keeping independent read predicates (selector uniqueness, vacancy, link bindings). |
-| `MP08` | Reject | Never authorize apply or undo by fuzzy similarity, nearest offset, or automatic indentation guessing. |
+| Resolve owner first | Adopt | Resolve the document, ancestor chain, and owning fragment before searching its text. Never fall back to another owner. Whole-document `ALL` replacements retain their reviewed ranges. |
+| Exact local context | Adopt | Keep exact source and adjacent local context from the owning fragment on each side of the change, using explicit owner boundaries at edges. |
+| Exact committed undo | Adopt | Require exact committed match + local context on undo for both contextual and scoped edits. Never rewrite unrelated newly authored prose containing the same word. |
+| Uniform gap representation | Adopt | Represent insert, delete, and update as replacements. An empty side denotes a gap identified by its neighbors, never a search for an empty string. |
+| Disjoint splice batching | Adopt | Locate candidates, verify ownership and preconditions, then splice validated disjoint ranges together. |
+| Fuzzy error hints | Defer | Consider approximate matches for error diagnostics only if exact conflict messages prove insufficient. |
+| Separate read predicates | Adopt | Reuse write-set evidence while keeping independent read predicates (selector uniqueness, vacancy, link bindings). |
+| No fuzzy authorization | Reject | Never authorize apply or undo by fuzzy similarity, nearest offset, or automatic indentation guessing. |
 
 For example, deleting `"blue "` (including its trailing space) from `a blue door` leaves `a door`. Undo restores `"blue "` immediately before `door` after verifying both neighbors. If live text reads `a red door`, the gap is occupied; reject undo (`UNDO_FILE_CHANGED`) and preserve the new wording.
 
 ## Operation model
 
-| ID | Decision |
+| Topic | Decision |
 | - | - |
-| `V01` | Express backend mutations through the four logical `Operation` primitives (`Move`, `Insert`, `Remove`, `Update`) and expose five lean MCP edit operations (`move`, `copy`, `insert`, `remove`, `update`) plus CLI `patch` (six CLI edit operations). |
-| `V02` | `copy` (section scope only) maps to `Insert(content=source_path, ...)` reading and cloning the source subtree while retaining source bindings for revalidation and relative link rebasing. |
-| `V03` | Rename a physical entry with `Move`; rename a heading with `Update(scope=HEADING)`. Repair references from final addresses when `repair_links=True`. |
-| `V04` | Use `Update` for scoped literal substitutions and contextual text edits (including insertions and deletions). |
-| `V05` | Omitted `context` selects all eligible matches; explicit empty `UpdateContext()` (zero before/after strings) requires exactly one unique match. |
-| `V06` | `VfsPath` selects the owner; `UpdateScope` selects eligible content (`ALL`, `PROSE`, `BODY`, `HEADING`, `FILE_LINK` -- see [Update scope](./architecture-contracts.md#update-scope)). |
-| `V07` | Adapt only the V4A update parser from OpenAI Agents SDK `apply_diff.py` (retaining its MIT notice, zero SDK dependency). |
-| `V08` | `patch` translates one V4A patch into ordered contextual `BODY` `Update` operations against one `Section` owner, or `UpdateScope.ALL` (`Fragment.DOCUMENT`, full post-frontmatter Markdown) against one `Document` owner, before planning; syntax errors raise `InputError(INVALID_OPERATION)` and stale hunks reject the whole request. |
-| `V09` | Use concrete `VfsPath` (`target` or `source`, accepting a single path or list of paths) for all edit selectors and destinations; bulk selection runs via MCP `query(...)` followed by explicit lists, or CLI `mdrefit query` / `fd` / `rg -l` pipes (`--from-json`, `--from-lines`) materialized once at preview (`DB04`). |
+| Primitives and surface | Express backend mutations through the four logical `Operation` primitives (`Move`, `Insert`, `Remove`, `Update`) and expose five lean MCP edit operations (`move`, `copy`, `insert`, `remove`, `update`) plus CLI `patch` (six CLI edit operations). |
+| Section copy mapping | `copy` (section scope only) maps to `Insert(content=source_path, ...)` reading and cloning the source subtree while retaining source bindings for revalidation and relative link rebasing. |
+| Physical vs. heading rename | Rename a physical entry with `Move`; rename a heading with `Update(scope=HEADING)`. Repair references from final addresses when `repair_links=True`. |
+| Scoped and contextual updates | Use `Update` for scoped literal substitutions and contextual text edits (including insertions and deletions). |
+| Match cardinality | Omitted `context` selects all eligible matches; explicit empty `UpdateContext()` (zero before/after strings) requires exactly one unique match. |
+| Owner and scope | `VfsPath` selects the owner; `UpdateScope` selects eligible content (`ALL`, `PROSE`, `BODY`, `HEADING`, `FILE_LINK` -- see [Update scope](./architecture-contracts.md#update-scope)). |
+| V4A parser origin | Adapt only the V4A update parser from OpenAI Agents SDK `apply_diff.py` (retaining its MIT notice, zero SDK dependency). |
+| V4A patch translation | `patch` translates one V4A patch into ordered contextual `BODY` `Update` operations against one `Section` owner, or `UpdateScope.ALL` (`Fragment.DOCUMENT`, full post-frontmatter Markdown) against one `Document` owner, before planning; syntax errors raise `InputError(INVALID_OPERATION)` and stale hunks reject the whole request. |
+| Concrete selectors & pipes | Use concrete `VfsPath` (`target` or `source`, accepting a single path or list of paths) for all edit selectors and destinations; bulk selection runs via MCP `query(...)` followed by explicit lists, or CLI `mdrefit query` / `fd` / `rg -l` pipes (`--from-json`, `--from-lines`) materialized once at preview (see Predicate checks in [Database and session concepts](#database-and-session-concepts)). |
 
 See [architecture contracts](./architecture-contracts.md#core-signatures) for class diagrams, signatures, [Move endpoints](./architecture-contracts.md#move-endpoints), [Update scope](./architecture-contracts.md#update-scope), [Update examples and V4A translation](./architecture-contracts.md#update-examples-and-v4a-translation), [Operations and compensation](./architecture-contracts.md#operations-and-compensation), and [Live input checks](./architecture-contracts.md#live-input-checks).
 
@@ -244,22 +292,22 @@ stateDiagram-v2
     end note
 ```
 
-Each `prepare`, `preview_transaction`, `apply`, or `undo` pass runs under `WorkspaceLock` (`~/.mdrefit/locks/<sha256(canonical_workspace)>.lock`). `prepare_edit(edit_id=...)` never resets `updated_at` or modifies active transaction state. `apply`, `undo`, and `prepare_edit(edit_id=...)` are idempotent:
+Each `prepare`, `preview_transaction`, `apply`, or `undo` pass runs under `WorkspaceLock` (`~/.mdrefit/locks/<sha256(canonical_workspace)>.lock`), and `prepare_edit(edit_id=...)` never resets `updated_at` or modifies active state. Key ID and retry rules (see the [store lifecycle matrix](./architecture-contracts.md#orchestration-stores-and-preview) for exact error precedence):
 
-- **Committed `apply` retry:** returns `status="verified"` with zeroed stats and zero disk writes.
-- **Genuinely absent valid 8-hex `undo`:** because undo and discard delete the row immediately (no metadata tombstones), calling `undo` on a valid 8-hex `edit_id` absent across `state.db` returns `ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP, stats=FileChangeStats(), warnings=())` idempotently (like deleting a non-existent file). If that ID belongs to another workspace, `undo` raises `TransactionError(EDIT_EXPIRED)`. Malformed (non-8-hex) IDs raise `InputError(INVALID_OPERATION)`; `busy=1` rows still raise `MANUAL_RECOVERY`.
-- **`apply` and `prepare_edit(edit_id=...)` on absent or malformed IDs:** malformed (non-8-hex) IDs raise `InputError(INVALID_OPERATION)`; missing, expired, or wrong-workspace valid 8-hex IDs raise `TransactionError(EDIT_EXPIRED)`.
+- Committed `apply` retry returns `status="verified"` with zeroed stats and zero disk writes.
+- Genuinely absent valid 8-hex `undo` returns `ApplyStatus.NOOP` with zeroed stats idempotently (no tombstones). Wrong-workspace IDs raise `EDIT_EXPIRED`, malformed IDs raise `InputError(INVALID_OPERATION)`, and `busy=1` rows raise `MANUAL_RECOVERY`.
+- `apply` and `prepare_edit(edit_id=...)` raise `InputError(INVALID_OPERATION)` on malformed IDs and `EDIT_EXPIRED` on absent, expired, or wrong-workspace valid 8-hex IDs.
 
-A rejected or fully compensated attempt leaves the prior transaction state intact and clears the busy marker. On `preview_transaction`, `apply`, and `undo`, `Backend` translates logical `ConflictError` into `TransactionError(FILE_CHANGED, reason=...)` (pending) or `TransactionError(UNDO_FILE_CHANGED, reason=...)` (committed) while preserving `ConflictError` directly on `prepare` and passing `InputError` through unchanged on every phase.
+A rejected or fully compensated attempt leaves the prior transaction state intact and clears `busy`. On `preview_transaction`, `apply`, and `undo`, `Backend` translates logical `ConflictError` into `TransactionError(FILE_CHANGED / UNDO_FILE_CHANGED, reason=...)`; `prepare` propagates `ConflictError` directly, and every phase passes `InputError` through unchanged.
 
-**Strict `FileIdentity` vs. logical validation.** Surviving text files revalidate logically from `ChangeSet` evidence across independent edits and external atomic saves (no cross-transaction guard refreshing). Strict physical `FileIdentity` (OS device/inode identity, distinct from content-hash `FileRevision`) checks remain at four exact boundaries inside the storage layer:
+**Strict `FileIdentity` vs. logical validation.** Surviving text files revalidate logically from `ChangeSet` evidence across independent edits and external atomic saves (no cross-transaction guard refreshing). Strict physical `FileIdentity` (OS device/inode identity, distinct from content-hash `FileRevision`) checks apply at four storage boundaries:
 
 1. `StorageSession.publish` live TOCTOU guards
 2. `FsMove.members` (recorded entry inventory of a relocated subtree, refreshed in `PhysicalEvidence` after publication rewrites)
 3. Absent destinations
 4. `CreatedDirectories` cleanup
 
-**Topological receiver-before-donor ordering (`WriteDependency`).** For cross-file text transfers, publication orders unmoved receivers before modifying donors in topological order and reverses completed steps on failure so a failed write or cancellation never loses both copies. Pre-replace TOCTOU checks verify expected identity and bytes before writing, and each published file is verified immediately after replacement; only redundant post-batch re-reads of unrelated non-deleted files are omitted.
+**Topological receiver-before-donor ordering (`WriteDependency`).** For cross-file text transfers, publication orders unmoved receivers before modifying donors and reverses completed steps on failure so a failed write or cancellation never loses both copies. Pre-replace TOCTOU checks verify identity and bytes before writing, and each published file is verified immediately after replacement; redundant post-batch re-reads of unrelated files are omitted.
 
 ```mermaid
 flowchart TD
@@ -280,13 +328,13 @@ flowchart TD
 
 ## Persistence, expiration, and independent undo
 
-Every successful preview registers an immutable `PendingTransaction` in the global `SqliteTransactionStore` (`~/.mdrefit/state.db`, `MDREFIT_STATE_DIR` override; requires SQLite `3.45+`) and returns an 8-hex `EditId`. No `.mdrefit/` folder or lock file is created inside user workspaces. See [architecture contracts](./architecture-contracts.md#orchestration-stores-and-preview) for table DDL, exact PRAGMAs, and DTO field schemas.
+Every successful preview registers an immutable `PendingTransaction` in the global `SqliteTransactionStore` (`~/.mdrefit/state.db`, `MDREFIT_STATE_DIR` override; SQLite `3.45+`) and returns an 8-hex `EditId`. No `.mdrefit/` folder or lock file is created inside user workspaces. See [store contracts](./architecture-contracts.md#orchestration-stores-and-preview) for exact PRAGMAs, DDL, DTO fields, and the full lifecycle edge-case matrix.
 
-- **Concurrency and non-blocking sweeps:** SQLite write transactions stay brief and are never held across workspace filesystem I/O. Opportunistic sweeps inside `register()` target only the active locked workspace and defer silently on `SQLITE_BUSY`; full compaction (`VACUUM`) runs strictly during `mdrefit gc`. See [architecture contracts](./architecture-contracts.md#orchestration-stores-and-preview) for exact PRAGMAs, DDL, and DTO schemas.
-- **1-day default TTL & immediate deletion on undo/discard:** `SqliteTransactionStore` tracks UTC `updated_at` and defaults to a 1-day TTL (`timedelta(days=1)`, injectable clock). Pending and committed rows expire after 1 day (reads treat expired non-busy rows as expired/absent without deleting; physical deletion runs in `register()`, `discard()`, `PublicationGuard.complete_undo()`, and `sweep_expired()` / `mdrefit gc`). Both committed `undo` and pending discard immediately delete the row (cascading `payload_blobs`), leaving zero tombstones; calling `undo` on any genuinely absent valid 8-hex ID returns `ApplyStatus.NOOP` idempotently (wrong-workspace IDs raise `EDIT_EXPIRED`). Malformed (non-8-hex) IDs raise `InputError(INVALID_OPERATION)`; lookups strictly match both `edit_id` and canonical `workspace_root` (`EDIT_EXPIRED` covers missing, expired, and wrong-workspace valid 8-hex IDs on `apply` and `prepare_edit(edit_id=...)`).
-- **`MANUAL_RECOVERY` & locked busy cleanup:** `publication(edit_id)` persists `busy=1` before any workspace write, clearing it on `PublicationGuard` completion (`complete_commit` / `complete_undo`) or verified pre-publication compensation (`guard.mark_published()` ensures cancellations after disk writes never clear `busy=0`). Rows with `busy=1` are exempt from automatic TTL cleanup and can only be inspected or cleared via CLI (`status` / `gc --include-busy`). `gc --include-busy` is strictly single-workspace under its `WorkspaceLock` (`--include-busy --all` is rejected with `InputError(INVALID_OPERATION)`; pass `-W PATH`) and does not undo partial disk changes.
-- **Compact `JSONB` & binary-only `payload_blobs`:** Transactions serialize compact Pydantic DTOs (`FileDigest` guards, deduplicated `TextSlice.source` string table per record, `ReviewFingerprint` on pending, no `FileBatch` on pending or committed) into non-null SQLite `JSONB`. Only binary `RemovedFile.raw` payloads live in `payload_blobs` (`ON DELETE CASCADE`) under one unified `20 MiB` per-transaction undo-capture cap enforced at staging (`StorageError(FILE_TOO_LARGE)`).
-- **Single `PRAGMA user_version` reset:** On version mismatch, if any `busy=1` row exists, `SqliteTransactionStore` fails closed with `StorageError(STORE_ERROR)` naming `state.db`; otherwise it drops and recreates the tables, stamps `PRAGMA user_version`, and logs a warning to `stderr` / Python logging (never MCP `stdout`).
+- **Concurrency and non-blocking sweeps:** SQLite write transactions stay brief and never span workspace filesystem I/O. Opportunistic sweeps inside `register()` target only the active locked workspace and defer silently on `SQLITE_BUSY`; full compaction (`VACUUM`) runs strictly in `mdrefit gc`.
+- **Expiration and immediate deletion:** Rows expire after the 1-day default TTL (`DEFAULT_TRANSACTION_TTL`), and both committed `undo` and pending discard delete the row and cascading `payload_blobs` immediately (no tombstones). See the [store lifecycle matrix](./architecture-contracts.md#orchestration-stores-and-preview) for malformed, wrong-workspace, absent-ID `NOOP`, and pure-read rules.
+- **Recovery and locked cleanup:** `publication(edit_id)` persists `busy=1` before any write and exempts active recovery rows from TTL sweeps; clear them via single-workspace CLI `mdrefit gc --include-busy` (`--include-busy --all` is rejected; clearing does not undo partial disk changes). See [store contracts](./architecture-contracts.md#orchestration-stores-and-preview).
+- **Compact `JSONB` & binary-only `payload_blobs`:** Transactions serialize compact Pydantic DTOs (no `FileBatch` across pauses; deduplicated `TextSlice.source`) into non-null `JSONB`, keeping only binary `RemovedFile.raw` bytes in `payload_blobs` under the unified `20 MiB` cap (`StorageError(FILE_TOO_LARGE)`).
+- **Single `PRAGMA user_version` reset:** On version mismatch, `SqliteTransactionStore` fails closed with `StorageError(STORE_ERROR)` if any `busy=1` row exists; otherwise it recreates tables, stamps `PRAGMA user_version`, and logs a warning to `stderr` / Python logging (never MCP `stdout`).
 
 ### Independent previews and undo by ID
 
@@ -305,7 +353,12 @@ Both apply orders and both undo orders succeed. If two edits modify the same sen
 
 ## Preview and diff formats
 
-`CommitCandidate.render_preview(preview=PreviewOptions())` returns `Diff(summary, diff, diff_stats)` controlled by `PreviewOptions(diff, files, max_lines, untruncated)`. `Backend.prepare` and `Backend.preview_transaction` return `EditResult` populated from that `Diff` (and MCP serializes `PreviewResponse`). On `PreviewMode.UNDO_PREVIEW` (re-previewing a committed ID), `ValidatedUndo.inverse` is already inverted and rendered directly without double inversion across all five modes (`summary`, `diff`, `+A -R` counts, `stats`, and `diff_stats`). Line stats use standard **`+A -R`** (added / removed lines, matching `git diff --numstat` and GitHub). `EditResult` and `PreviewResponse` carry `summary: str` and `diff: str` as separate fields, and **`warnings` are always included and displayed in all modes** (written to stderr in CLI `-F patch` so stdout stays a valid patch). `apply` and `undo` return compact `ApplyResult` values (`status`, single-bucket `FileChangeStats`, `replacements`, `warnings`, fixed at the `stats` level with no `summary` or `diff`).
+`CommitCandidate.render_preview(preview=PreviewOptions())` returns `Diff(summary, diff, diff_stats)` controlled by `PreviewOptions(diff, files, max_lines, untruncated)`. Line stats use standard **`+A -R`** (added / removed lines, matching `git diff --numstat` and GitHub):
+
+- `Backend.prepare` and `Backend.preview_transaction` return `EditResult` populated from that `Diff` (MCP serializes `PreviewResponse`), with `summary: str` and `diff: str` as separate fields.
+- On `PreviewMode.UNDO_PREVIEW`, `ValidatedUndo.inverse` is already inverted and rendered directly without double inversion across all five modes (`summary`, `diff`, `+A -R`, `stats`, `diff_stats`).
+- **`warnings` appear in all modes** (written to stderr in CLI `-F patch` so stdout stays a valid patch).
+- `apply` and `undo` return compact `ApplyResult` values (`status`, single-bucket `FileChangeStats`, `replacements`, `warnings`) fixed at the `stats` level with no `summary` or `diff`.
 
 ### `DiffMode` modes
 
@@ -387,8 +440,10 @@ If a changeset has no writes and the batch is empty, low-level `render_preview()
 
 ### Filtering, ceilings, and `diff_stats`
 
-- **`files` (`--file PATH`):** Filters displayed entries and diff hunks to matching exact file paths or directory prefixes across `BatchPreview.files`, `BatchPreview.relocations` (source or destination), and `removed_directories` in `files`, `ops`, `trimmed`, and `full` (keeping `stats`, `diff_stats`, and `warnings` full-transaction). Passing `files` with `diff="stats"`, an empty `files=[]` list, or a non-empty filter matching zero affected files raises `InputError(INVALID_OPERATION)` (validated in `Backend.prepare` before registering a pending transaction).
-- **`max_lines` (`--max-lines N`, CLI-only):** Overrides the default `40`-line whole-preview diff cap in `trimmed` and `full` (valid range `1..500`; rejected with `stats`, `files`, and `ops`, or with `untruncated=True`). Truncated diffs append `... [truncated at <N> lines]`.
+- **`files` (`--file PATH`):** Filters displayed entries and diff hunks to matching file paths or directory prefixes across `BatchPreview.files`, `BatchPreview.relocations` (source or destination), and `removed_directories` in `files`, `ops`, `trimmed`, and `full`.
+  - `stats`, `diff_stats`, and `warnings` remain full-transaction.
+  - Passing `files` with `diff="stats"`, an empty `files=[]`, or a filter matching zero affected files raises `InputError(INVALID_OPERATION)` in `Backend.prepare` before registering a pending transaction.
+- **`max_lines` (`--max-lines N`, CLI-only):** Overrides the default `40`-line whole-preview diff cap in `trimmed` and `full` (valid range `1..500`; rejected with `stats`, `files`, `ops`, or `untruncated=True`). Truncated diffs append `... [truncated at <N> lines]`.
 - **Character ceiling:** Total inline preview text caps at `40,000` characters, truncating with `... [truncated at 40000 characters]` (not applied to CLI `-F patch`).
 - **`diff_stats`:** Always reports complete transaction line counts as `"+<added> -<removed> lines"` (even in `stats`/`files`/`ops` or when truncated), appending `"\nPreview truncated."` whenever an inline line or character cap triggers.
 
@@ -398,7 +453,15 @@ MCP `query` (8-param daily subset) and CLI `mdrefit query` run over the read-onl
 
 ### `VfsNode` and `ResolvedLink` schemas
 
-When `select=None` and no template is active, `query_vfs` emits compact 2--4 key summaries via `VfsNode.to_summary()` (`directory`: `{"path": ..., "kind": "directory"}`; `file`: `{"path": ..., "kind": "file", "size": ...}`; unopened `document` at `heading_depth=0`: `{"path": ..., "kind": "document", "size": ...}`; opened `document`, `frontmatter`, or `section`: `{"path": ..., "kind": ..., "line": ..., "end_line": ...}`). Supplying `select` still passes the full non-null `VfsNode.to_record()` JSON object into `jq` (so `select="."` returns full non-null records, and accessing any omitted key evaluates to `null` in `jq`; `ResolvedLink` retains its fixed 8 keys). `slurp=True` collects objects into one JSON array on read-only queries, and CLI `--arg` / `--argjson` bind `$name` variables.
+When `select=None` and no template is active, `query_vfs` emits compact 2--4 key summaries via `VfsNode.to_summary()`:
+
+- `directory`: `{"path": ..., "kind": "directory"}`
+- `file` or unopened `document` (`heading_depth=0`): `{"path": ..., "kind": ..., "size": ...}`
+- Opened `document`, `frontmatter`, or `section`: `{"path": ..., "kind": ..., "line": ..., "end_line": ...}`
+
+Supplying `select` passes the full non-null `VfsNode.to_record()` object into `jq` (`select="."` returns full non-null records; omitted keys evaluate to `null`). `ResolvedLink` always keeps its fixed 8 keys. `slurp=True` collects objects into one JSON array on read-only queries, and CLI `--arg` / `--argjson` bind `$name` variables.
+
+> **Important (`heading_depth` filter vs. `.heading_depth` field):** On a returned `VfsNode`, `.heading_depth` is **absolute** inside the document (`0` physical entry, `1` frontmatter or root heading, `2+` nested headings). By contrast, the `heading_depth` **query filter** bounds descent **relative** to a `SECTION` root (`heading_depth=0` on a section returns that section alone with no subsections).
 
 | Field | Type | Populated on | Description |
 | - | - | - | - |
@@ -407,7 +470,7 @@ When `select=None` and no template is active, `query_vfs` emits compact 2--4 key
 | `.name` | `string` | All | Entry name (`"guide.md"`, `"## Setup"`, `"@frontmatter.yaml"`, `"image.png"`, or `""` for root). |
 | `.parent` | `string or null` | Non-root | Parent `VfsPath` (`null` on workspace root). |
 | `.fs_depth` | `int` | All | Physical directory depth from query `root` (`0` for `root`; bounded by query `max_depth`). |
-| `.heading_depth` | `int` | All | Virtual depth inside a document (`0` physical, `1` frontmatter or root heading, `2+` nested headings; the `heading_depth` query filter bounds descent relative to a `SECTION` root, so `heading_depth=0` on a section returns only that section). |
+| `.heading_depth` | `int` | All | Absolute virtual depth inside a document (`0` physical, `1` frontmatter or root heading, `2+` nested headings; see callout above). |
 | `.stem` | `string or null` | `document`, `file` | Filename without its final suffix. |
 | `.suffix` | `string or null` | `document`, `file` | File extension (for example `".md"`, `".png"`). |
 | `.size` | `int or null` | `document`, `file` | Physical byte size on disk. |
@@ -565,9 +628,13 @@ With `slurp=True` (CLI-only `mdrefit query --slurp`; for example `select: "group
 
 ### CLI `query` and `check-links` output formats
 
-CLI `mdrefit query` supports five `-F` / `--output-format` modes: when `-F` is omitted on a TTY, it defaults to `tree` **only** when `--template`, `--select`, and `--slurp` are all omitted, otherwise defaulting to `json` on a TTY (and `ndjson` on pipes, or `json` for `--slurp`). Explicit `-F tree` rejects `--template`, `--slurp`, or non-`VfsNode` `--select` (`ExitCode 2`), and `-C > 0` rejects non-`tree` effective formats. When `--meta` or `--template broken_links` is active, execution metadata (`scanned`, `excluded`, `skipped`, `total`) writes to **stderr** so stdout stays pure data for pipelines.
+CLI `mdrefit query` supports five `-F` / `--output-format` modes. When `-F` is omitted, it defaults to `tree` on a TTY only when `--template`, `--select`, and `--slurp` are all omitted; otherwise it defaults to `json` on a TTY (or `--slurp`), and `ndjson` on pipes. Explicit `-F tree` rejects `--template`, `--slurp`, or non-`VfsNode` `--select` (`ExitCode 2`), and `-C > 0` rejects non-`tree` effective formats.
 
-- **`-F tree`:** Renders compact `rich.tree.Tree` outlines covering directories, documents (with or without headings), frontmatter, sections, and opaque files using `body_start`/`body_end` line spans from `VfsNode` (`L31-52` on leaf sections, `L10-52 (body 11-30)` on parent sections with child sections and direct bodies; `-C`/`--context 0..3` adds excerpts and loads content when `> 0`). Non-`VfsNode` `--select` projections under `-F tree` fail with `ExitCode.INVALID_INPUT` (`2`); recommend `ndjson`, `json`, or `raw` instead.
+With `--meta` or `--template broken_links`, execution metadata (`scanned`, `excluded`, `skipped`, `total`) writes to **stderr** so stdout stays pure data for pipelines.
+
+- **`-F tree`:** Renders compact `rich.tree.Tree` outlines covering directories, documents, frontmatter, sections, and opaque files using `VfsNode` `body_start`/`body_end` spans (`L31-52` on leaves, `L10-52 (body 11-30)` on parents with direct bodies).
+  - `-C`/`--context 0..3` adds excerpts and loads content when `> 0`.
+  - Non-`VfsNode` `--select` projections fail with `ExitCode.INVALID_INPUT` (`2`); use `ndjson`, `json`, or `raw` instead.
 
   Directory outline (`mdrefit query docs -F tree`):
 
@@ -617,7 +684,9 @@ CLI `mdrefit query` supports five `-F` / `--output-format` modes: when `-F` is o
     excluded: docs/drafts
   ```
 
-- **`-F raw`:** Emits unquoted strings (one per line) when `--select` yields strings. When `--select` is omitted on `query`, auto-loads `.content` and emits it for top-level matched roots (`document`, `frontmatter`, `section`) without duplicating nested descendants already covered by an emitted ancestor. When color is enabled, implicit `-F raw` Markdown slices render via `Syntax(..., "markdown", theme=_syntax_theme(), word_wrap=True)` (polarity-neutral standard ANSI 1--6) rather than lossy `rich.markdown.Markdown`. Non-string JSON values under `-F raw` fail with `ExitCode.INVALID_INPUT` (`2`).
+- **`-F raw`:** Emits unquoted strings (one per line) when `--select` yields strings; non-string JSON values fail with `ExitCode.INVALID_INPUT` (`2`).
+  - Without `--select`, `query` auto-loads `.content` for top-level matched roots (`document`, `frontmatter`, `section`) without duplicating nested descendants already emitted under an ancestor.
+  - With color enabled, implicit `-F raw` Markdown renders via `Syntax(..., "markdown", theme=_syntax_theme(), word_wrap=True)` (polarity-neutral ANSI 1--6) rather than lossy `rich.markdown.Markdown`.
 
   Implicit Markdown slice (`mdrefit query "docs/guide.md/# Guide/## Installation" -F raw`):
 
@@ -674,30 +743,46 @@ CLI `mdrefit query` supports five `-F` / `--output-format` modes: when `-F` is o
 
 ## Formatting, parsing, and workspace invariants
 
-- **CommonMark H1--H6 Markdown parser:** One block parser (`parse_blocks` / `ParsedSource` / `ParsedHeading`) handles standard CommonMark H1--H6 ATX/Setext headings across all domain, reference, and query paths. Lines with 7+ `#` characters parse as ordinary paragraph text, and moves/merges/normalizations/updates exceeding H6 are rejected with `ConflictError(Reason.CONSTRAINT)` naming the offending heading.
-- **Whitespace and hard-break preservation:** Insignificant trailing prose spaces are ignored only for matching and duplicate detection. Preserve two-space hard breaks, tabs, indentation, code, literal data, and unrelated bytes. Never run a whole-document formatter.
+- **CommonMark H1--H6 Markdown parser:** One block parser (`parse_blocks` / `ParsedSource` / `ParsedHeading`) handles standard H1--H6 ATX/Setext headings across all domain, reference, and query paths. Lines with 7+ `#` characters parse as paragraph text; moves, merges, normalizations, and updates exceeding H6 fail with `ConflictError(Reason.CONSTRAINT)` naming the offending heading.
+- **Whitespace and hard-break preservation:** Insignificant trailing prose spaces are ignored only for matching and duplicate detection. Two-space hard breaks, tabs, indentation, code, literal data, and unrelated bytes stay untouched, with no whole-document formatter.
 - **Open-fence refusal:** Inserting or moving content after an unclosed top-level code fence fails with `ConflictError(Reason.CONSTRAINT)` naming the unclosed fence line rather than auto-closing it.
 - **Pre-formatting satisfaction and reparse verification:** Check satisfaction before separator adjustments. Reparse modified documents to verify tree structure, heading keys, frontmatter boundaries, and list-item ownership (`Section.in_list` / `check_body_edits`); structural ops on list-embedded headings fail with `ConflictError(Reason.CONSTRAINT)`.
 - **EOF insertion and heading-link invariants:** Contextual EOF text insertions prove shifted offsets when surrounding boundaries hold; structural sibling gaps enforce `left == right` strictly so an occupied former-EOF gap conflicts instead of shifting silently. Link rewrites inside heading titles must never alter the heading's slug (`verify_anchor_slugs` / `anchor_changes`).
-- **Ignore matcher and physical filename safety:** Create one `igittigitt` `IgnoreParser` per scan (folding case on Windows), load ancestor rules first and each directory's rules before descending (required for nested directory negation), always exclude `.git/`, fail closed on unreadable `.gitignore` files, and reject incomplete trailing escapes. Reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`--`COM9`, `LPT1`--`LPT9`) and enforce backslash escaping rules on physical path segments.
+- **Ignore matcher and physical filename safety:**
+  - Create one `igittigitt` `IgnoreParser` per scan (folding case on Windows), loading ancestor rules first and each directory's rules before descending (for nested directory negation).
+  - Always exclude `.git/`, fail closed on unreadable `.gitignore` files, and reject incomplete trailing escapes.
+  - Reject Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`--`COM9`, `LPT1`--`LPT9`) and enforce backslash escaping rules on physical path segments.
 
 ## Request boundaries
 
-- **Section moves and splits:** Group moves whose sources all resolve to sections, including extractions into new files. Extracting one section into a vacant filename promotes its root to H1 (no wrapper); extracting two or more sections into the same vacant filename synthesizes a filename-derived H1 wrapper (`# <receiver-stem>`) above them as sibling H2s, matching multi-donor empty-receiver merges uniformly. Extracting into an existing directory derives `<slug>.md` automatically; bare missing directories without `.md` are rejected. Resolve donors against original input and destinations against the evolving draft. Across files, donor and receiver sets must be disjoint (excluding chains `A -> B` with `B -> C`).
-- **Grouped physical relocations:** Validate all endpoints together against one inventory and final path map, rejecting overlapping paths, chains, cycles, and same-inode or case-folded aliases (while permitting case-only renames). Reject mixing relocations with merges or section moves. Directory `move` relocates ignored entries, opaque assets, and empty directories inside the source subtree (moving `.gitignore`d `.md` members opaquely without opening or rebasing them unless `include_ignored_glob` matches, emitting the ignored-files preview warning when skipped under `repair_links=True`).
-- **Uniform and grouped removal:** `Remove` operates on every `VfsEntryKind` (`SECTION`, `FRONTMATTER`, `DOCUMENT`, `FILE`, `DIRECTORY`), has no `repair_links` flag (safety checks always run), accepts multiple non-overlapping targets (rejecting duplicates and ancestor/descendant overlaps), warns on newly dangling links, and enforces per-file (`5 MiB`) and unified per-transaction (`20 MiB`) undo-capture payload caps. **`Remove(directory)` scans with `include_ignored=True, on_skipped=None` before `.gitignore` refusal, byte capture, or size caps: symlinks/junctions (even `.gitignore`d ones) fail closed unconditionally with `StorageError(SYMLINK_UNSUPPORTED)`, and `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless `include_ignored_glob` matches them.**
-- **Merges, patches, and bulk updates:** Document merge and folder merge each take one request (folder merge expands direct eligible Markdown files in ascending filename order inside one draft; an explicitly named `.gitignore`d source directory auto-opts in its direct Markdown files while honoring deeper `.gitignore` rules inside it and excluding `.git/`; donor frontmatter is refused unless `drop_donor_frontmatter=True`, and `drop_donor_frontmatter=True` is rejected on non-merge `move`). One `patch` (CLI-only) applies atomically to one owner. Single-target `Update(context=None)` raises `ConflictError(Reason.MISSING)` on zero matches; multi-document literal `Update(context=None)` (`PROSE` or `ALL`) expands into a homogeneous group under one `EditId`, skips individual 0-match documents and prunes untouched files from `PendingTransaction.operations` / `target_counts` at `prepare` (raising `ConflictError(Reason.MISSING)` only if total matches across all targets is `0`), and rejects the entire group on any single-file conflict. Pending scoped edits reject with `FILE_CHANGED` if the reviewed `old` match set changed externally (no mid-preview partial satisfaction). Reject arbitrary mixed operation batches.
+- **Section moves and splits:** Group moves whose sources all resolve to sections, including extractions into new files.
+  - One section extracted into a vacant filename promotes its root to H1 (no wrapper); two or more sections synthesize a `# <receiver-stem>` H1 wrapper above them as sibling H2s, matching multi-donor empty-receiver merges.
+  - Extracting into an existing directory derives `<slug>.md` automatically; bare missing directories without `.md` are rejected.
+  - Donors resolve against original input and destinations against the evolving draft. Across files, donor and receiver sets must be disjoint (excluding chains `A -> B` with `B -> C`).
+- **Grouped physical relocations:** Validate all endpoints together against one inventory and final path map, rejecting overlaps, chains, cycles, and same-inode or case-folded aliases (preserving case-only renames).
+  - Do not mix relocations with merges or section moves.
+  - Directory `move` relocates ignored entries, opaque assets, and empty directories. `.gitignore`d `.md` members move opaquely without opening or rebasing unless `include_ignored_glob` matches (emitting the ignored-files warning under `repair_links=True`).
+- **Uniform and grouped removal:** `Remove` operates on every `VfsEntryKind` (`SECTION`, `FRONTMATTER`, `DOCUMENT`, `FILE`, `DIRECTORY`), has no `repair_links` flag (safety checks always run), and accepts non-overlapping targets (rejecting duplicates and ancestor/descendant overlaps).
+  - Warns on newly dangling links and enforces the `5 MiB` per-file and unified `20 MiB` per-transaction undo-capture caps.
+  - `Remove(directory)` scans with `include_ignored=True, on_skipped=None` before `.gitignore` refusal, byte capture, or size caps: symlinks/junctions (even `.gitignore`d ones) fail closed with `StorageError(SYMLINK_UNSUPPORTED)`, and `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless `include_ignored_glob` matches them.
+- **Merges, patches, and bulk updates:** Document merge and folder merge each take one request; one CLI-only `patch` applies atomically to one owner; arbitrary mixed operation batches are rejected.
+  - Folder merge expands direct eligible Markdown files in ascending filename order inside one draft; an explicitly named `.gitignore`d directory opts in its direct Markdown files while honoring deeper `.gitignore` rules and excluding `.git/`.
+  - Donor frontmatter is refused unless `drop_donor_frontmatter=True` (rejected on non-merge `move`).
+  - Single-target `Update(context=None)` raises `ConflictError(Reason.MISSING)` on zero matches. Multi-document literal `Update(context=None)` (`PROSE`/`ALL`) runs under one `EditId`, prunes untouched 0-match files at `prepare` (raising `MISSING` only if total matches equal `0`), and rejects the whole group on any single-file conflict.
+  - Pending scoped edits reject with `FILE_CHANGED` if the reviewed `old` match set changed externally (no mid-preview partial satisfaction).
 - **Link handling:**
-  - `repair_links=True` is the default across structural, heading, insert, copy, and relocation edits (opt out with `repair_links=False`); on `Update`, `repair_links` applies only to `HEADING`. When an edit with `repair_links=True` modifies, moves, or renames an explicitly targeted `.gitignore`d operand without `include_ignored_glob`, preview emits a warning noting that links inside `.gitignore`-excluded files were not scanned for repairs.
-  - Non-modifying safety checks (dangling-link warnings and silent target-switch refusal blocking deletion of a duplicate sibling when an inbound link would silently jump to another sibling) stay active on structural edits (removals, section moves, merges, heading renames, anchor-shifting inserts, and extraction undo) even when `repair_links=False`; explicit `update(scope="file_link")` has no `repair_links` flag and always rewrites matched destinations.
-  - **Lazy link resolution (do not resolve until required):**
-    - Read queries (`query` / `mdrefit query`) never scan or resolve links unless a link template is active or the `purejq` AST references `.links`, opening target documents for heading slugs only when a non-empty `#fragment` targets a `DOCUMENT`.
-    - Non-structural edits (`Update` on `BODY`, `PROSE`, `ALL`, or `@frontmatter.*`, and `patch`) never bind `ReferenceIndex`, never `resolve()`/`stat` links on disk, and never emit warnings for untouched pre-existing broken links (`PROSE` runs pure syntactic link scanning only to exclude link URLs from text replacements; `Fragment.DOCUMENT` on `Update(ALL)` and document `patch` preserves `heading_key`s so existing anchors cannot shift).
-    - Pure physical relocations with `repair_links=False` stay metadata-only (zero link scan or resolution).
-    - `Insert` (including `copy`) checks heading-slug shifts (`anchor_changes`) in memory without resolving links, skipping workspace-wide backlink scans whenever `anchor_changes` is empty and binding `ReferenceIndex` only if existing destination anchors shift (for `check_safety()` even when `repair_links=False`, plus `propose_repairs()` when `repair_links=True`). Cross-file `copy` (`Insert(content=VfsPath)`) with `repair_links=True` resolves and rebases only links inside the copied subtree without scanning unrelated workspace backlinks unless destination anchors shift.
-    - Backlink discovery (and `heading_depth=0` read queries that do not need parsed document line spans or frontmatter -- i.e., `template="broken_links"`, `template="links"`, `template="backlinks"`, or `select` ASTs referencing `.links` alone) skips full Markdown parsing for non-operand documents containing neither `](` nor `]:` (while still reading bytes for UTF-8 / `5 MiB` checks and `meta.scanned`), and caches `ParsedSource` and syntactic `Link` tuples keyed by `Document`'s immutable markdown string (invalidated on mutation) within a pass so untouched documents are never reparsed multiple times (no persistent link cache).
-  - Pre-existing broken local links inside moved, copied, or relocated content still rebase and warn when `repair_links=True`. On undo of extraction, deleting an empty created receiver warns on any newly dangling links consistently with forward `Remove`.
-  - Across both structural transfers and physical relocations, preview shows the exact set of modified files and link repairs; any newly required unreviewed repair rejects apply or undo (`FILE_CHANGED` / `UNDO_FILE_CHANGED`), while undo of committed link edits rebases to canonical relative spelling without preserving redundant `./` prefixes.
+  - `repair_links=True` is the default across structural, heading, insert, copy, and relocation edits (`repair_links=False` opts out; on `Update`, applies only to `HEADING`). Editing, moving, or renaming an explicitly targeted `.gitignore`d operand with `repair_links=True` and no `include_ignored_glob` warns that links inside `.gitignore`-excluded files were not scanned.
+  - Non-modifying safety checks (dangling-link warnings and silent target-switch refusal blocking removal of a duplicate sibling when an inbound link would silently jump to another sibling) stay active on structural edits (removals, section moves, merges, heading renames, anchor-shifting inserts, and extraction undo) even when `repair_links=False`. Explicit `update(scope="file_link")` has no `repair_links` flag and always rewrites matched destinations.
+  - Pre-existing broken local links inside moved, copied, or relocated content still rebase and warn when `repair_links=True`. Extraction undo deleting an empty created receiver warns on newly dangling file-level links consistently with forward `Remove`.
+  - Across structural transfers and physical relocations, preview shows the exact modified files and link repairs; any newly required unreviewed repair rejects apply or undo (`FILE_CHANGED` / `UNDO_FILE_CHANGED`). Undo of committed link edits rebases to canonical relative spelling without redundant `./` prefixes.
+
+**Lazy link resolution (do not resolve until required):**
+
+- Read queries never scan or resolve links unless a link template is active or the `purejq` AST references `.links`, opening target documents for heading slugs only when a non-empty `#fragment` targets a `DOCUMENT`.
+- Non-structural edits (`Update` on `BODY`, `PROSE`, `ALL`, or `@frontmatter.*`, and `patch`) skip `ReferenceIndex`, never `resolve()`/`stat` links on disk, and emit no warnings for untouched pre-existing broken links (`PROSE` runs pure syntactic scanning only to exclude URLs; `Fragment.DOCUMENT` on `Update(ALL)` and document `patch` preserves `heading_key`s).
+- Pure physical relocations with `repair_links=False` stay metadata-only (zero link scan or resolution).
+- `Insert` (including `copy`) checks `anchor_changes` in memory and skips workspace-wide backlink scans when empty, binding `ReferenceIndex` only if existing anchors shift (`check_safety()` even when `repair_links=False`, plus `propose_repairs()` when `True`). Cross-file `copy` (`Insert(content=VfsPath)`) with `repair_links=True` rebases only links inside the copied subtree unless destination anchors shift.
+- Backlink discovery (and `heading_depth=0` link-only queries) skips full Markdown parsing on non-operand files lacking both `](` and `]:` (while still checking UTF-8 / `5 MiB` and `meta.scanned`). `ParsedSource` and syntactic `Link` tuples cache per `Document` immutable text within a pass (no persistent link cache).
 
 ### How one request executes
 
@@ -747,7 +832,7 @@ Use [performance benchmarks](./performance.md) (`just benchmark`, `just profile`
 
 **Deliberate non-goals:**
 
-- No index-addressed block selectors, arbitrary mixed operation batches, automatic link-label restyling, nested edit queries, or legacy line-pin/abbreviated heading selectors (superseded by `VfsPath`, CLI pipes, and CLI V4A `patch`).
+- No index-addressed block selectors, arbitrary mixed operation batches, automatic link-label restyling, or nested edit queries.
 - No `fsync`, crash recovery, workspace-file WAL, cross-file atomic visibility, or persistent external heading IDs for Markdown publication.
 - No cross-workspace transactions, no `.mdrefit/` directory or lock file inside user workspaces, and no raw HTML, `[[wiki-link]]`, or footnote rewriting.
 - No backward-compatibility migrations for older on-disk transaction schema versions.

@@ -402,7 +402,7 @@ def _register_query_tool(
     @server.tool(annotations=_READ_ANNOTATIONS)
     async def query(
         ctx: Context,
-        root: Annotated[str, Field(description="Root VfsPath")] = "",
+        root: Annotated[str, Field(description="Root path")] = "",
         max_depth: Annotated[
             int | None, Field(description="Max dir depth", ge=0)
         ] = None,
@@ -514,7 +514,7 @@ def _register_edit_tools(
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> ApplyResponse:
-        """Undo a committed `edit_id`, discard pending, or noop if absent."""
+        """Undo a committed `edit_id`, discard pending, or do nothing if absent."""
         return await _run_tool(
             ctx,
             deps,

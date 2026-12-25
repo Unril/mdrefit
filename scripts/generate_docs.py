@@ -136,7 +136,7 @@ def _collapse_scalar_array(match: re.Match[str]) -> str:
 
 
 def _format_json_schema(schema: dict[str, object]) -> str:
-    """Format JSON Schema with indent=2, matching Prettier's 80-column array wrapping."""
+    """Format JSON Schema with indent=2 and 80-column inline scalar arrays (matching dprint)."""
     return _SCALAR_ARRAY_RE.sub(_collapse_scalar_array, json.dumps(schema, indent=2))
 
 

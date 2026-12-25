@@ -311,7 +311,9 @@ class MoveOp(_StrictModel):
     destination: str | None = Field(default=None, description="Target path")
     before: str | None = Field(default=None, description="Sibling anchor")
     repair_links: bool = Field(default=True, description="Repair links")
-    drop_donor_frontmatter: bool = Field(default=False, description="Drop donor FM")
+    drop_donor_frontmatter: bool = Field(
+        default=False, description="Drop source frontmatter"
+    )
 
     @model_validator(mode="after")
     def _check(self) -> Self:
@@ -352,7 +354,7 @@ class CopyOp(_StrictModel):
 
 
 class InsertOp(_StrictModel):
-    """Insert section, vacant document, or frontmatter interior."""
+    """Insert section, new file, or frontmatter interior."""
 
     op: Literal["insert"]
     destination: str = Field(description="Target path")
@@ -390,9 +392,9 @@ class UpdateOp(_StrictModel):
     op: Literal["update"]
     target: str | list[str] = Field(description="Target path(s)")
     scope: UpdateScope = Field(description="Replacement scope")
-    old: str | None = Field(default=None, description="Match text (omit for whole)")
+    old: str | None = Field(default=None, description="Match text (omit: replace all)")
     new: str = Field(description="Replacement text")
-    repair_links: bool | None = Field(default=None, description="Heading link repair")
+    repair_links: bool | None = Field(default=None, description="Repair heading links")
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Validate update rules and translate into Update intents."""

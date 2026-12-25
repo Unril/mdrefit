@@ -240,7 +240,7 @@ def _move_section(
 
 
 class _PhysicalRemovals:
-    """Execute physical removals while enforcing the 20 MiB undo payload budget."""
+    """Execute physical removals while enforcing MAX_UNDO_PAYLOAD_BYTES."""
 
     def __init__(self, draft: VfsDraft) -> None:
         """Initialize the physical transfer executor and zero its removal byte counter."""
@@ -248,7 +248,7 @@ class _PhysicalRemovals:
         self._removed_bytes = 0
 
     def _charge_removed_bytes(self, count: int) -> None:
-        """Enforce the workspace 20 MiB undo payload ceiling across physical removals."""
+        """Enforce MAX_UNDO_PAYLOAD_BYTES across physical removals."""
         self._removed_bytes += count
         if self._removed_bytes > MAX_UNDO_PAYLOAD_BYTES:
             raise StorageError(

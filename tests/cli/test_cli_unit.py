@@ -3,6 +3,7 @@
 import json
 from datetime import UTC, datetime, timedelta
 from io import StringIO
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -725,3 +726,411 @@ def test_cli_multiline_json_error_crlf_lines_jq_vars_and_broken_link_text() -> N
         main(["check-links", "a.md", "-F", "text"], deps=deps) == ExitCode.BROKEN_LINKS
     )
     assert "a.md:3: nope.md (broken_file)" in out.getvalue()
+
+
+def test_colored_rendering_for_raw_json_links_and_edit_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise ANSI syntax/JSON/link/diff highlighters under --color always."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+
+    deps, out, _, _ = _harness(
+        {"guide.md": "# Guide\n\nSome **bold** text.\n"},
+    )
+    assert (
+        main(["--color", "always", "query", "guide.md", "-F", "raw"], deps=deps)
+        == ExitCode.SUCCESS
+    )
+    assert "Some **bold** text." in out.getvalue()
+
+    deps, out, _, _ = _harness(
+        {"guide.md": "# Guide\n\nIntro.\n"},
+    )
+    assert (
+        main(["--color", "always", "query", "guide.md", "-F", "json"], deps=deps)
+        == ExitCode.SUCCESS
+    )
+    assert "guide.md" in out.getvalue()
+
+    deps, out, _, _ = _harness(
+        {
+            "docs/a.md": "# A\n\n[Bad](b.md#nope)\n[Missing](gone.md)\n",
+            "docs/b.md": "# B\n\nOk.\n",
+        },
+    )
+    assert (
+        main(["--color", "always", "check-links", "docs", "-F", "text"], deps=deps)
+        == ExitCode.BROKEN_LINKS
+    )
+    assert "broken_fragment in docs/b.md" in out.getvalue()
+    assert "broken_file" in out.getvalue()
+
+    deps, out, err, _ = _harness()
+    assert (
+        main(
+            [
+                "--color",
+                "always",
+                "prepare",
+                "move",
+                "docs/guide.md",
+                "docs/other.md",
+                "--diff",
+                "trimmed",
+            ],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    assert "0123abcd" in out.getvalue()
+    assert "heads-up" in err.getvalue()
+
+    deps, out, _, _ = _harness()
+    assert (
+        main(["--color", "always", "apply", "0123abcd"], deps=deps) == ExitCode.SUCCESS
+    )
+    assert "Replacements: 1" in out.getvalue()
+
+
+def test_table_tree_raw_status_and_gc_formatting_paths() -> None:
+    """Cover Rich table/tree formatting, raw deduplication, TTY defaults, status table, and gc text."""
+    docs: dict[str, str | bytes] = {
+        "docs/guide.md": (
+            "---\ntitle: Guide\nmeta:\n  owner: team\ntags:\n  - a\n  - b\n---\n\n"
+            "# Guide\n\nIntro.\n\n## Setup\n\nInstall uv.\n"
+        ),
+        "docs/asset.bin": b"\x00\x01\x02\x03",
+    }
+
+    # Table with dict/list/None/scalar values.
+    deps, out, _, _ = _harness(docs)
+    assert (
+        main(
+            [
+                "query",
+                "docs",
+                "--template",
+                "frontmatter",
+                "-s",
+                "{path, owner: .frontmatter.meta, tags: .frontmatter.tags, empty: null}",
+                "-F",
+                "table",
+            ],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    table_text = out.getvalue()
+    assert "docs/guide.md" in table_text
+    assert '"team"' in table_text
+
+    # Empty table returns exit 0 with empty stdout.
+    deps, out, _, _ = _harness(docs)
+    assert (
+        main(
+            ["query", "docs", "-s", 'select(.name == "nope")', "-F", "table"],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    assert out.getvalue() == ""
+
+    # Table rejects non-object scalar projection.
+    deps, _, _, _ = _harness(docs)
+    assert (
+        main(["query", "docs", "-s", ".path", "-F", "table"], deps=deps)
+        == ExitCode.INVALID_INPUT
+    )
+
+    # Tree covers dir, binary file size, doc lines, frontmatter, headings, and --meta.
+    deps, out, err, _ = _harness(docs)
+    assert main(["query", "", "-F", "tree", "--meta"], deps=deps) == ExitCode.SUCCESS
+    tree_out = out.getvalue()
+    assert "docs/" in tree_out
+    assert "docs/asset.bin (4 B)" in tree_out
+    assert "@frontmatter.yaml" in tree_out
+    assert "## Setup" in tree_out
+    assert "meta:" in err.getvalue()
+
+    # Empty tree returns empty stdout.
+    deps, out, _, _ = _harness({})
+    assert (
+        main(["query", "", "-s", 'select(.name == "none")', "-F", "tree"], deps=deps)
+        == ExitCode.SUCCESS
+    )
+    assert out.getvalue() == ""
+
+    # TTY defaults to json when --template or --select is active.
+    deps, out, _, _ = _harness(docs, is_tty=True)
+    assert (
+        main(
+            ["--color", "never", "query", "docs", "--template", "frontmatter"],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    assert json.loads(out.getvalue())[0]["path"] == "docs/guide.md"
+
+    # Raw skips directories/opaque files and deduplicates nested sections.
+    deps, out, _, _ = _harness(docs)
+    assert main(["query", "docs", "-F", "raw"], deps=deps) == ExitCode.SUCCESS
+    assert out.getvalue().count("Install uv.") == 1
+
+    # Raw rejects non-string projection and handles empty output.
+    deps, _, _, _ = _harness(docs)
+    assert (
+        main(["query", "docs", "-s", "{p: .path}", "-F", "raw"], deps=deps)
+        == ExitCode.INVALID_INPUT
+    )
+    deps, out, _, _ = _harness(docs)
+    assert (
+        main(
+            ["query", "docs", "-s", 'select(.name == "none") | .path', "-F", "raw"],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    assert out.getvalue() == ""
+
+    # status on TTY renders table; gc default text prints removed count.
+    deps, out, _, _ = _harness(docs, is_tty=True)
+    assert main(["status"], deps=deps) == ExitCode.SUCCESS
+    assert "0123abcd" in out.getvalue()
+
+    deps, out, _, _ = _harness(docs)
+    assert main(["gc"], deps=deps) == ExitCode.SUCCESS
+    assert out.getvalue().strip() == "Removed 3 expired transaction(s)."
+
+
+@pytest.mark.parametrize(
+    ("argv", "stdin", "expected_exit"),
+    [
+        (["prepare"], "", ExitCode.INVALID_INPUT),
+        (
+            ["prepare", "0123abcd", "--from-json", "-"],
+            '{"op":"remove","target":"a.md"}',
+            ExitCode.INVALID_INPUT,
+        ),
+        (["prepare", "--from-json", "-"], "", ExitCode.INVALID_INPUT),
+        (["prepare", "--from-json", "-"], "{bad", ExitCode.INVALID_INPUT),
+        (["prepare", "--from-json", "-"], "[]", ExitCode.INVALID_INPUT),
+        (["prepare", "--from-json", "-"], '{"op":"bogus"}', ExitCode.INVALID_INPUT),
+        (
+            ["prepare", "move", "--from-json", "-", "--to", "dest"],
+            "[123]",
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            ["prepare", "move", "--from-json", "-", "--to", "dest"],
+            "[]",
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            ["prepare", "move", "--from-json", "-", "--to", "dest"],
+            "",
+            ExitCode.CONFLICT,
+        ),
+        (
+            ["prepare", "move", "--from-json", "-"],
+            '[{"bad":1}]',
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            ["prepare", "move", "--from-json", "-", "--before", "## A"],
+            '[{"source":"a.md","destination":"b.md"}]',
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            ["prepare", "move", "--from-lines", "-", "--to", "dest"],
+            "   \n",
+            ExitCode.CONFLICT,
+        ),
+        (["prepare", "move", "--from-lines", "-"], "a.md\n", ExitCode.INVALID_INPUT),
+        (["prepare", "move", "only-one.md"], "", ExitCode.INVALID_INPUT),
+        (["prepare", "move", "a.md", "b.md", "c.md"], "", ExitCode.INVALID_INPUT),
+        (
+            [
+                "prepare",
+                "update",
+                "a.md",
+                "--scope",
+                "prose",
+                "--old",
+                "a",
+                "--new",
+                "b",
+                "--new-file",
+                "-",
+            ],
+            "c",
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            [
+                "prepare",
+                "update",
+                "--from-lines",
+                "-",
+                "--new-file",
+                "-",
+                "--scope",
+                "prose",
+                "--old",
+                "a",
+            ],
+            "x",
+            ExitCode.INVALID_INPUT,
+        ),
+        (
+            ["prepare", "remove", "a.md", "--from-lines", "-"],
+            "b.md\n",
+            ExitCode.INVALID_INPUT,
+        ),
+        (["gc", "--older-than", "bad"], "", ExitCode.INVALID_INPUT),
+        (["gc", "--older-than", "-1h"], "", ExitCode.INVALID_INPUT),
+        (["query", "docs", "--argjson", "x", "{bad"], "", ExitCode.INVALID_INPUT),
+    ],
+)
+def test_cli_input_validation_errors(
+    argv: list[str], stdin: str, expected_exit: ExitCode
+) -> None:
+    """Reject malformed CLI combinations, JSON payloads, durations, and jq vars."""
+    deps, _, _, _ = _harness(stdin=stdin)
+    assert main(argv, deps=deps) is expected_exit
+
+
+def test_cli_file_inputs_multiple_sources_and_unexpected_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise local file reading, dict --from-json paths, multi-source move, default mcp, and RuntimeError."""
+    # prepare --from-json <file> succeeds; missing file returns INVALID_INPUT.
+    op_file = tmp_path / "op.json"
+    op_file.write_text(
+        json.dumps({"op": "remove", "target": "docs/guide.md"}), encoding="utf-8"
+    )
+    deps, _, _, calls = _harness()
+    assert main(["prepare", "--from-json", str(op_file)], deps=deps) == ExitCode.SUCCESS
+    assert calls[0][0] == "prepare"
+
+    deps, _, _, _ = _harness()
+    assert (
+        main(["prepare", "--from-json", str(tmp_path / "missing.json")], deps=deps)
+        == ExitCode.INVALID_INPUT
+    )
+
+    # prepare move accepts dict {"path": ...} records and multiple positional sources with --to.
+    deps, _, _, calls = _harness(stdin='[{"path":"docs/guide.md"}]')
+    assert (
+        main(["prepare", "move", "--from-json", "-", "--to", "archive"], deps=deps)
+        == ExitCode.SUCCESS
+    )
+    ops = cast(
+        tuple[tuple[Operation, ...], str | None, bool, PreviewOptions], calls[0][2]
+    )[0]
+    assert isinstance(ops[0], Move)
+
+    deps, _, _, calls = _harness()
+    assert (
+        main(
+            ["prepare", "move", "docs/guide.md", "docs/links.md", "--to", "archive"],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    ops = cast(
+        tuple[tuple[Operation, ...], str | None, bool, PreviewOptions], calls[0][2]
+    )[0]
+    assert len(ops) == 2
+
+    # --new-file reads from file and from stdin.
+    new_file = tmp_path / "new.txt"
+    new_file.write_text("replacement", encoding="utf-8")
+    deps, _, _, _ = _harness()
+    assert (
+        main(
+            [
+                "prepare",
+                "update",
+                "docs/guide.md",
+                "--scope",
+                "prose",
+                "--old",
+                "Intro",
+                "--new-file",
+                str(new_file),
+            ],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+    deps, _, _, _ = _harness(stdin="from-stdin")
+    assert (
+        main(
+            [
+                "prepare",
+                "update",
+                "docs/guide.md",
+                "--scope",
+                "prose",
+                "--old",
+                "Intro",
+                "--new-file",
+                "-",
+            ],
+            deps=deps,
+        )
+        == ExitCode.SUCCESS
+    )
+
+    # Default CliDependencies.serve_mcp delegates to mdrefit.mcp.run_server.
+    import mdrefit.mcp as mcp_mod
+
+    served: list[str | None] = []
+
+    def _fake_serve(*, workspace: str | None = None) -> None:
+        served.append(workspace)
+
+    monkeypatch.setattr(mcp_mod, "run_server", _fake_serve)
+    CliDependencies().serve_mcp("/proj")
+    assert served == ["/proj"]
+
+    # Missing --new on interactive TTY (non-piped stdin) returns INVALID_INPUT.
+    class _TtyStringIO(StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    base_tty, _, _, _ = _harness(is_tty=True)
+    tty_deps = CliDependencies(
+        open_workspace=base_tty.open_workspace,
+        open_backend=base_tty.open_backend,
+        serve_mcp=base_tty.serve_mcp,
+        stdin=_TtyStringIO(),
+        stdout=base_tty.stdout,
+        stderr=base_tty.stderr,
+        is_tty=True,
+    )
+    assert (
+        main(
+            ["prepare", "update", "a.md", "--scope", "prose", "--old", "a"],
+            deps=tty_deps,
+        )
+        == ExitCode.INVALID_INPUT
+    )
+
+    # Unexpected OSError maps to ExitCode.FAILURE.
+    def boom(_root: str | None) -> VirtualWorkspace:
+        raise OSError("unexpected boom")
+
+    base_deps, _, err, _ = _harness()
+    boom_deps = CliDependencies(
+        open_workspace=boom,
+        open_backend=base_deps.open_backend,
+        serve_mcp=base_deps.serve_mcp,
+        stdin=base_deps.stdin,
+        stdout=base_deps.stdout,
+        stderr=err,
+        is_tty=False,
+    )
+    assert main(["query"], deps=boom_deps) == ExitCode.FAILURE
+    assert "unexpected boom" in err.getvalue()

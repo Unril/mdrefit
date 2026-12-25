@@ -527,7 +527,7 @@ class FileRevision:
 
 
 def read_revision(path: Path) -> FileRevision:
-    """Capture a <=5 MiB regular non-link file, raising FILE_TOO_LARGE or INVALID_WORKSPACE."""
+    """Capture a regular non-link file within MAX_FILE_BYTES, raising FILE_TOO_LARGE or INVALID_WORKSPACE."""
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode):

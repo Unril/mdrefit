@@ -1204,3 +1204,108 @@ def test_phase9_regressions_update_all_multi_missing_ignored_warn_and_crlf_undo(
     empty_tx, _ = plan(empty_base, (Remove(target=VfsPath.parse("empty_dir")),))
     _, empty_live = commit(empty_base, empty_tx)
     assert Path("empty_dir") not in empty_live.directories
+
+
+def test_vfs_move_guards_metadata_owner_suggestions_and_undo_drift() -> None:
+    """Cover dir-into-self, occupied dest, metadata owner constraint, heading suggestions, and opaque undo drift."""
+    base = Snapshot(
+        {
+            Path("docs/a/file.md"): b"# A\n",
+            Path("docs/taken.md"): b"# Taken\n",
+            Path("doc.md"): (
+                b"---\ntitle: Hi\n---\n\n"
+                b"# Guide\n\n## Installation\n\nSteps.\n\n## Notes\n\nA.\n\n## Notes\n\nB.\n\n## Changelog\n\nC.\n"
+            ),
+            Path("asset.bin"): b"\x00\x01\x02",
+        }
+    )
+
+    # Moving a directory into itself is rejected.
+    with pytest.raises(ConflictError) as self_err:
+        plan(base, (move_file(Path("docs/a"), Path("docs/a/sub")),))
+    assert self_err.value.reason is Reason.CONSTRAINT
+
+    # Inserting metadata into a document that already has frontmatter raises OCCUPIED.
+    with pytest.raises(ConflictError) as fm_err:
+        plan(
+            base,
+            (
+                Insert(
+                    content="## Child\n",
+                    destination=VfsDestination(
+                        VfsPath.parse("doc.md/@frontmatter.yaml")
+                    ),
+                ),
+            ),
+        )
+    assert fm_err.value.reason is Reason.OCCUPIED
+
+    # Missing heading suggestions include "## Installation" ahead of "## Changelog".
+    with pytest.raises(ConflictError) as typo_err:
+        plan(
+            base,
+            (
+                Update(
+                    target=VfsPath.parse("doc.md/# Guide/## Instalation"),
+                    scope=UpdateScope.BODY,
+                    old="Steps.",
+                    new="Done.",
+                ),
+            ),
+        )
+    assert typo_err.value.reason is Reason.MISSING
+    assert "doc.md/# Guide/## Installation" in str(typo_err.value)
+    assert str(typo_err.value).index("## Installation") < str(typo_err.value).index(
+        "## Changelog"
+    )
+
+    # Heading suggestions preserve duplicate sibling heading addresses ([1] and [2]).
+    with pytest.raises(ConflictError) as dup_err:
+        plan(
+            base,
+            (
+                Update(
+                    target=VfsPath.parse("doc.md/# Guide/## Note"),
+                    scope=UpdateScope.BODY,
+                    old="A.",
+                    new="Z.",
+                ),
+            ),
+        )
+    assert "doc.md/# Guide/## Notes[1]" in str(dup_err.value)
+    assert "doc.md/# Guide/## Notes[2]" in str(dup_err.value)
+
+    # Undoing a deleted opaque file after external recreation with different bytes fails.
+    rm_tx, _ = plan(base, (Remove(target=VfsPath.parse("asset.bin")),))
+    committed, live = commit(base, rm_tx)
+    tampered = Snapshot(dict(live.files) | {Path("asset.bin"): b"\xff\xfe"})
+    with pytest.raises(ConflictError) as replay_err:
+        committed.prepare_undo(tampered)
+    assert replay_err.value.reason is Reason.OCCUPIED
+
+    # Undoing a section move when the original gap neighbor disappeared fails with MODIFIED.
+    gap_base = Snapshot(
+        {
+            Path(
+                "src.md"
+            ): b"# Src\n\n## One\n\n1.\n\n## Two\n\n2.\n\n## Three\n\n3.\n",
+            Path("dst.md"): b"# Dst\n",
+        }
+    )
+    mv_tx, _ = plan(
+        gap_base,
+        (
+            Move(
+                source=VfsPath.parse("src.md/# Src/## Two"),
+                destination=VfsDestination(VfsPath.parse("dst.md/# Dst")),
+            ),
+        ),
+    )
+    mv_committed, mv_live = commit(gap_base, mv_tx)
+    shifted = Snapshot(
+        dict(mv_live.files)
+        | {Path("src.md"): b"# Src\n\n## One\n\n1.\n\n## Renamed\n\n3.\n"}
+    )
+    with pytest.raises(ConflictError) as gap_err:
+        mv_committed.prepare_undo(shifted)
+    assert gap_err.value.reason is Reason.MISSING

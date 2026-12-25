@@ -169,3 +169,37 @@ def test_frontmatter_extract_ignores_non_lf_line_breaks(sep: str) -> None:
     assert closed is not None
     assert closed.interior == f"title: a{sep}b\n"
     assert body == "body\n"
+
+
+def test_frontmatter_empty_invalid_toml_and_delimiter_guards() -> None:
+    """Cover empty YAML data(), invalid TOML, malformed delimiters, and direct constructor guards."""
+    empty_fm, body = Frontmatter.extract("---\n---\nBody\n")
+    assert empty_fm is not None
+    assert empty_fm.data() == freeze({})
+    assert body == "Body\n"
+
+    bad_toml = Frontmatter.create(FrontmatterFormat.TOML, "key = [\n")
+    assert bad_toml.data() is None
+
+    # Malformed YAML/TOML opening lines and unclosed blocks return None cleanly.
+    for raw in ("--- extra\n---\nBody\n", "+++\nkey = 1\n"):
+        assert Frontmatter.extract(raw) == (None, raw)
+
+    # Empty delimiters or non-LF-terminated nonempty interior raise CONSTRAINT.
+    with pytest.raises(ConflictError) as delim_err:
+        Frontmatter(
+            format=FrontmatterFormat.YAML,
+            opening="",
+            interior="",
+            closing="---\n",
+        )
+    assert delim_err.value.reason is Reason.CONSTRAINT
+
+    with pytest.raises(ConflictError) as nl_err:
+        Frontmatter(
+            format=FrontmatterFormat.YAML,
+            opening="---\n",
+            interior="title: no-lf",
+            closing="---\n",
+        )
+    assert nl_err.value.reason is Reason.CONSTRAINT

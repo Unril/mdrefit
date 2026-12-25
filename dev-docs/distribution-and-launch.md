@@ -17,13 +17,36 @@ The exact-name lookups on the review date returned no public entry on PyPI or in
 
 ### Direct Homebrew install
 
-Start with a public `Unril/homebrew-tap` repository and `Formula/mdrefit.rb` if Mac users want installation and upgrades entirely through Brew. Point the formula at the released source distribution and its SHA-256. Use `python@3.15`, `Language::Python::Virtualenv`, and `virtualenv_install_with_resources`. Generate resources with `brew update-python-resources` and review dependency URLs and hashes. Run `brew audit`, install through the tap on macOS, and use `brew test` to run `mdrefit query README.md -F tree` on a fixture. The recurring work is keeping the dependency resources and Python version compatible, especially dependencies that build native code. Consider `homebrew/core` after stable releases and a reliable source build that meets its acceptance rules. [Maintaining a tap](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap) · [Python formulae](https://docs.brew.sh/Language-Specific-Formulae) · [Core acceptance](https://docs.brew.sh/Acceptable-Formulae)
+If Mac users want installation and upgrades entirely through Brew:
+
+1. Create a public `Unril/homebrew-tap` repository with `Formula/mdrefit.rb`.
+2. Point the formula at the released source distribution and its SHA-256, using `python@3.15`, `Language::Python::Virtualenv`, and `virtualenv_install_with_resources`.
+3. Generate dependency resources with `brew update-python-resources` and review dependency URLs and hashes.
+4. Run `brew audit`, install through the tap on macOS, and use `brew test` to run `mdrefit query README.md -F tree` on a fixture.
+5. Maintain dependency resources and Python version compatibility per release, especially for dependencies that build native code.
+6. Consider `homebrew/core` after stable releases and a reliable source build that meets its acceptance rules.
+
+References: [Maintaining a tap](https://docs.brew.sh/How-to-Create-and-Maintain-a-Tap) · [Python formulae](https://docs.brew.sh/Language-Specific-Formulae) · [Core acceptance](https://docs.brew.sh/Acceptable-Formulae)
 
 ### Direct Windows install and WinGet
 
-If users need a CLI and MCP server that work without setting up uv or Python, prototype a Windows x64 console build with a pinned PyInstaller version supporting Python 3.15. Freeze the same release entry point on Windows and ship a versioned ZIP with the executable and license information. Test a clean Windows machine with no Python or uv installed. Verify the CLI exit codes, workspace paths containing spaces, and the MCP handshake, shutdown, and stdout protocol. Check that the bundle includes runtime resources and dependency metadata before advertising it. [PyInstaller manual](https://www.pyinstaller.org/en/stable/) · [PyInstaller changelog](https://pyinstaller.org/en/latest/CHANGES.html)
+If users need a CLI and MCP server that work without setting up uv or Python:
 
-After the portable artifact is reliable, use WinGetCreate to generate a manifest with its version, x64 architecture, public HTTPS URL, and SHA-256. For a ZIP, use a nested portable installer and set `PortableCommandAlias` to `mdrefit`. Validate the manifest and test install, upgrade, and uninstall before submitting it to `microsoft/winget-pkgs`. Each new executable release needs a manifest update, so let the PyPI release proceed independently of WinGet review. Add ARM64 only once there's a tested artifact. [Create a manifest](https://learn.microsoft.com/en-us/windows/package-manager/package/manifest) · [Portable installer fields](https://github.com/microsoft/winget-pkgs/blob/master/doc/manifest/schema/1.28.0/installer.md) · [Submit to WinGet](https://learn.microsoft.com/en-us/windows/package-manager/package/repository)
+1. Prototype a Windows x64 console build with a pinned PyInstaller version supporting Python 3.15, freezing the same release entry point on Windows.
+2. Ship a versioned ZIP containing the executable and license information.
+3. Test on a clean Windows machine with no Python or uv installed: verify CLI exit codes, workspace paths containing spaces, and the MCP handshake, shutdown, and stdout protocol.
+4. Confirm the bundle includes runtime resources and dependency metadata before advertising it.
+5. Once the portable artifact is reliable, use WinGetCreate to generate a manifest with its version, x64 architecture, public HTTPS URL, and SHA-256. For a ZIP, use a nested portable installer and set `PortableCommandAlias` to `mdrefit`.
+6. Validate the manifest and test install, upgrade, and uninstall before submitting it to `microsoft/winget-pkgs`.
+7. Update the manifest on each new executable release (letting PyPI releases proceed independently of WinGet review). Add ARM64 only once there is a tested artifact.
+
+References:
+
+- [PyInstaller manual](https://www.pyinstaller.org/en/stable/)
+- [PyInstaller changelog](https://pyinstaller.org/en/latest/CHANGES.html)
+- [Create a WinGet manifest](https://learn.microsoft.com/en-us/windows/package-manager/package/manifest)
+- [Portable installer fields](https://github.com/microsoft/winget-pkgs/blob/master/doc/manifest/schema/1.28.0/installer.md)
+- [Submit to WinGet](https://learn.microsoft.com/en-us/windows/package-manager/package/repository)
 
 ## MCP discovery and installation
 
@@ -44,11 +67,13 @@ Publish `0.1.0` only after completing the [rehearsal checklist](./ci-and-publish
 
 ### Landing page and launch assets
 
-- **Use the GitHub README as the landing page.** Point PyPI, the MCP Registry, and launch posts there. Put the use case, demo, and CLI and MCP quickstarts near the top. Keep longer guides in `dev-docs/`.
+- **Use the GitHub README as the landing page.** Point PyPI, the MCP Registry, and launch posts there. Put the use case, demo, and CLI and MCP quickstarts near the top. Keep user guides and generated references in the live Astro Starlight documentation site under `docs/` (`https://unril.github.io/mdrefit/`), and keep internal engineering docs in `dev-docs/`.
 - **Make the runnable terminal demo first.** Show a folder move, the repaired links in the preview, and what happens on apply and undo. Include copyable commands, a public fixture, and a static diff alongside the short recording.
-- **Make one social preview image.** Use the `mdrefit` wordmark and a small before-and-after showing an updated link. Reuse it for GitHub link previews and the launch post. Revisit a dedicated site and standalone logo after launch.
+- **Make one social preview image.** Use the `mdrefit` wordmark and a small before-and-after showing an updated link. Reuse it for GitHub link previews and the launch post. Revisit a standalone logo after launch (the Starlight documentation site is already live under `docs/`).
 
-Use plain search terms in the GitHub description and PyPI metadata, such as "Markdown refactoring", "move sections", and "repair links". Add relevant repository topics such as `markdown`, `cli`, and `mcp-server`. Describe verified link repair for files, folders and sections, including its limitations. [GitHub topics](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics)
+Use plain search terms in the GitHub description and PyPI metadata, such as "Markdown refactoring", "move sections", and "repair links". Add relevant repository topics such as `markdown`, `cli`, and `mcp-server`. Describe verified link repair for files, folders and sections, including its limitations.
+
+Reference: [GitHub topics](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/classifying-your-repository-with-topics)
 
 ### Measure adoption
 

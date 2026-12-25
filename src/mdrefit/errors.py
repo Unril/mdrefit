@@ -122,7 +122,7 @@ class TransactionError(MdrefitError):
         reason: Reason | None = None,
         uncertain_paths: tuple[str, ...] = (),
     ) -> None:
-        """Attach a TransactionCode, optional conflict Reason, and uncertain POSIX paths."""
+        """Attach a TransactionCode, optional conflict Reason, and uncertain relative slash-separated paths."""
         super().__init__(f"{code}: {message}")
         self.code = code
         self.reason = reason

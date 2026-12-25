@@ -11,14 +11,23 @@ This page collects everyday `mdrefit` CLI recipes. All examples use `mdrefit` di
 
 `mdrefit query` embeds `purejq`, so you can filter and reshape Markdown records without installing `jq`. Output defaults to `tree` on a TTY (when `--template`, `--select`, and `--slurp` are omitted), `json` on a TTY for template/filter/slurp queries, and `ndjson` when piped (except `--slurp`, which defaults to `json`).
 
-Run built-in templates for common inspections:
+Run built-in templates for common inspections (the CLI accepts both `broken-links` as shown in `--help` and `broken_links` matching the MCP schema):
 
 ```sh
-mdrefit query docs --template broken_links
+mdrefit query docs --template broken-links
 mdrefit query docs --template links --select 'select(.kind == "image") | {source, target}'
 mdrefit query "docs/guide.md/# Guide/## Setup" --template backlinks
 mdrefit query docs --template frontmatter
 ```
+
+Common query fields vary by entry `kind`:
+
+| Entry kind | Fields |
+| - | - |
+| All entries | `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth` |
+| Files and documents | `stem`, `suffix`, `size` (non-Markdown files omit text/heading fields) |
+| Documents | `frontmatter`, `content`, `body`, `links` |
+| Sections | `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `content`, `body`, `links` |
 
 Filter nodes, bind variables, aggregate with `--slurp`, or emit metadata to stderr with `--meta`:
 
@@ -41,19 +50,19 @@ mdrefit query "docs/guide.md/# Guide/## API" -F raw | bat -l md
 
 Link repair runs automatically on moves, copies, inserts, and heading renames. Pass `--no-repair-links` when you explicitly want to skip link rewriting.
 
-Rename or move a directory with inbound backlink updates and outbound relative-link rebasing:
+Rename or move a folder with inbound backlink updates and outbound relative-link rebasing:
 
 ```sh
 mdrefit prepare move docs/tutorials docs/guides
 ```
 
-Merge all direct Markdown files from a folder into one document, allowing donor frontmatter to be dropped:
+Merge all direct Markdown files from a folder into one document, dropping frontmatter from the merged-in files:
 
 ```sh
 mdrefit prepare move docs/notes handbook.md --drop-donor-frontmatter
 ```
 
-Copy a reusable section subtree into another file (creating the destination file if vacant):
+Copy a reusable section subtree into another file (creating the file if it does not exist yet):
 
 ```sh
 mdrefit prepare copy "docs/guide.md/# Guide/## Setup" docs/tutorials/setup.md
@@ -99,7 +108,7 @@ Use contextual flags to disambiguate short replacements inside prose or a sectio
 mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --old foo --new bar --after-context " bar" --unique
 ```
 
-Apply an atomic V4A patch to a document or section body:
+Apply an atomic V4A-format patch (`@@ <heading>` hunk headers with `-`/`+` line changes) to a document or section body:
 
 ```sh
 printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md
@@ -146,8 +155,8 @@ mdrefit query docs/assets --heading-depth 0 -s 'select(.kind == "file" and .size
 Tune preview detail with `--diff stats|files|ops|trimmed|full` (default `files`), filter entries with repeatable `--file`, override the default 40-line cap with `--max-lines`, or export an uncolored unified diff suitable for `git apply`:
 
 ```sh
-mdrefit prepare a1b2c3d4 --diff full --file docs/guide.md --max-lines 80
-mdrefit prepare a1b2c3d4 -F patch > edit.patch
+mdrefit prepare 2e50d8e9 --diff full --file docs/guide.md --max-lines 80
+mdrefit prepare 2e50d8e9 -F patch > edit.patch
 ```
 
 ## Audit links in CI

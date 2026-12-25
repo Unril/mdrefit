@@ -68,3 +68,36 @@ def test_image_alt_nested_link_empty_dest_and_html_tag_in_label() -> None:
     assert scan_links("[outer [inner](<>)](outer.md)\n") == ()
     html_label = '[a <span title="](fake.md)"> b](real.md)\n'
     assert [t.spelling for t in scan_links(html_label)] == ["real.md"]
+
+
+def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting() -> (
+    None
+):
+    """Ignore escaped/broken links safely and preserve angle-brackets and trailing slashes."""
+    from mdrefit.domain.links import rebase_spelling
+
+    ignored = (
+        r"\![alt](a.md) \[text](b.md) [line1"
+        "\n\nline2](c.md) [multi](d\ne.md) [ok](f.md)\n"
+    )
+    # CommonMark treats `\![alt](a.md)` as an escaped `!` followed by a regular link `[alt](a.md)`.
+    assert [t.spelling for t in scan_links(ignored)] == ["a.md", "f.md"]
+
+    # Angle-bracket target with spaces and directory trailing slash are preserved.
+    angle, use_angle = rebase_spelling(
+        "old.md",
+        "docs/dir/my file.md",
+        "docs",
+        inline=True,
+        angle=True,
+    )
+    assert angle == "dir/my file.md"
+    assert use_angle is True
+
+    trailing, _ = rebase_spelling(
+        "old/",
+        "docs/tutorials",
+        "docs",
+        inline=True,
+    )
+    assert trailing == "tutorials/"

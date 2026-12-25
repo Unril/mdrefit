@@ -41,14 +41,14 @@ Inspect and refactor Markdown documents.
 
 **Edit**:
 
-- [`prepare`](#mdrefit-prepare): Prepare an edit preview or re-preview an existing EditId.
+- [`prepare`](#mdrefit-prepare): Prepare an edit preview or re-preview an existing 8-hex edit ID.
 
 **Transactions**:
 
-- [`apply`](#mdrefit-apply): Apply a pending transaction by EditId, or verify if already committed.
-- [`gc`](#mdrefit-gc): Sweep expired transaction records from ~/.mdrefit/state.db and compact with VACUUM.
-- [`status`](#mdrefit-status): List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db.
-- [`undo`](#mdrefit-undo): Undo a committed transaction, discard pending, or noop if absent.
+- [`apply`](#mdrefit-apply): Apply a pending 8-hex edit ID, or verify if already committed.
+- [`gc`](#mdrefit-gc): Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db) and compact with VACUUM.
+- [`status`](#mdrefit-status): List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
+- [`undo`](#mdrefit-undo): Undo a committed 8-hex edit ID, discard pending, or no-op if absent.
 
 **Server**:
 
@@ -60,12 +60,12 @@ Inspect and refactor Markdown documents.
 mdrefit prepare COMMAND [OPTIONS] [ARGS]
 ```
 
-Prepare an edit preview or re-preview an existing EditId.
+Prepare an edit preview or re-preview an existing 8-hex edit ID.
 
 **Commands**:
 
 - [`copy`](#mdrefit-prepare-copy): Prepare a copy of section subtree(s) to destination(s).
-- [`insert`](#mdrefit-prepare-insert): Prepare inserting a section, vacant document, or frontmatter interior.
+- [`insert`](#mdrefit-prepare-insert): Prepare inserting a section, new file, or frontmatter interior.
 - [`move`](#mdrefit-prepare-move): Prepare a move for files, directories, sections, or paired items.
 - [`patch`](#mdrefit-prepare-patch): Prepare an atomic V4A patch on a document or section body.
 - [`remove`](#mdrefit-prepare-remove): Prepare removing directories, files, frontmatter, or sections.
@@ -76,9 +76,9 @@ Prepare an edit preview or re-preview an existing EditId.
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`:
-- `--from-json STR`: Read a single CliEditOperation JSON object from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `EDIT-ID, --edit-id`: Existing 8-hex edit ID to re-preview.
+- `--from-json STR`: Read one edit operation JSON object from file or '-'.
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -93,18 +93,18 @@ Prepare a move for files, directories, sections, or paired items.
 
 **Arguments**:
 
-- `SOURCES`:
+- `SOURCES`: Source virtual path(s); omit --to to pass a single source and destination pair.
 
 **Parameters**:
 
-- `--to STR`: Destination VfsPath.
-- `--before STR`: Sibling anchor VfsPathPart.
+- `--to STR`: Destination virtual path.
+- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
 - `--drop-donor-frontmatter`: Allow dropping donor frontmatter on merge. _[default: False]_
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read JSON array or NDJSON records from file or '-'.
-- `--from-lines STR`: Read one VfsPath per non-empty line from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--from-lines STR`: Read one virtual path per non-empty line from file or '-'.
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -119,17 +119,17 @@ Prepare a copy of section subtree(s) to destination(s).
 
 **Arguments**:
 
-- `SOURCES`:
+- `SOURCES`: Section source virtual path(s); omit --to to pass a single source and destination pair.
 
 **Parameters**:
 
-- `--to STR`: Destination VfsPath.
-- `--before STR`: Sibling anchor VfsPathPart.
+- `--to STR`: Destination virtual path.
+- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read JSON array or NDJSON records from file or '-'.
-- `--from-lines STR`: Read one VfsPath per non-empty line from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--from-lines STR`: Read one virtual path per non-empty line from file or '-'.
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -140,17 +140,17 @@ Prepare a copy of section subtree(s) to destination(s).
 mdrefit prepare insert [OPTIONS] DESTINATION
 ```
 
-Prepare inserting a section, vacant document, or frontmatter interior.
+Prepare inserting a section, new file, or frontmatter interior.
 
 **Parameters**:
 
-- `DESTINATION, --destination`: **[required]**
-- `--before STR`: Sibling anchor VfsPathPart.
+- `DESTINATION, --destination`: Target section path, new file path, or frontmatter node. **[required]**
+- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
 - `--content STR`: Markdown or frontmatter text.
 - `--content-file STR`: Read content from file or '-'.
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -165,14 +165,14 @@ Prepare removing directories, files, frontmatter, or sections.
 
 **Arguments**:
 
-- `TARGETS`:
+- `TARGETS`: Directory, file, frontmatter, or section virtual path(s) to target.
 
 **Parameters**:
 
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read JSON array or NDJSON records from file or '-'.
-- `--from-lines STR`: Read one VfsPath per non-empty line from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--from-lines STR`: Read one virtual path per non-empty line from file or '-'.
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -187,7 +187,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 
 **Arguments**:
 
-- `TARGETS`:
+- `TARGETS`: Directory, file, frontmatter, or section virtual path(s) to target.
 
 **Parameters**:
 
@@ -202,8 +202,8 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read JSON array or NDJSON records from file or '-'.
-- `--from-lines STR`: Read one VfsPath per non-empty line from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--from-lines STR`: Read one virtual path per non-empty line from file or '-'.
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -218,10 +218,10 @@ Prepare an atomic V4A patch on a document or section body.
 
 **Parameters**:
 
-- `TARGET, --target`: **[required]**
+- `TARGET, --target`: Document or section body virtual path to patch. **[required]**
 - `--patch STR`: V4A patch text.
 - `--patch-file STR`: Read V4A patch from file or '-'.
-- `--diff CHOICE`: Preview detail level (default: files). _[choices: stats, files, ops, trimmed, full]_
+- `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
 - `--max-lines INT`: Override default 40-line cap in trimmed/full diff modes.
 - `--output-format, -F CHOICE`: Output format (text, json, or patch). _[choices: text, json, patch]_ _[default: text]_
@@ -234,25 +234,25 @@ mdrefit query [OPTIONS] [ARGS]
 
 Query VFS entries, frontmatter, links, backlinks, and headings.
 
-Fields: `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth`, `stem`, `suffix`, `size`, `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `frontmatter`, `content`, `body`, `links`.
+Fields depend on entry `kind` (for example, `level`/`slug`/`title` on sections, `frontmatter` on documents, `size` on files): `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth`, `stem`, `suffix`, `size`, `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `frontmatter`, `content`, `body`, `links`.
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `ROOT, --root`: _[default: ""]_
+- `ROOT, --root`: Workspace-relative path to inspect (default: whole workspace). _[default: ""]_
 - `--max-depth, -d INT`: Max filesystem recursion depth (0 for root only).
 - `--heading-depth INT`: Max heading depth (0 skips heading parsing).
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
-- `--template CHOICE`: Built-in query preset. _[choices: broken-links, links, backlinks, frontmatter]_
+- `--template CHOICE`: Built-in query preset (accepts broken-links or broken_links). _[choices: broken-links, links, backlinks, frontmatter]_
 - `--meta`: Scan fully and write execution metadata to stderr. _[default: False]_
 - `--select, -s STR`: jq filter expression.
 - `--slurp`: Collect flat records into one JSON array. _[default: False]_
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
-- `--output-format, -F CHOICE`: Format: tree, ndjson, json, table, or raw. _[choices: tree, ndjson, json, table, raw]_
+- `--output-format, -F CHOICE`: Format: tree, ndjson, json, table, or raw (default: tree/json on TTY, ndjson when piped). _[choices: tree, ndjson, json, table, raw]_
 - `--context, -C CHOICE`: Excerpt lines per heading in tree mode (0 to 3). _[choices: 0, 1, 2, 3]_ _[default: 0]_
 - `--limit INT`: Max records returned.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
@@ -270,7 +270,7 @@ Audit Markdown files for broken local links and heading fragments.
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `ROOT, --root`: _[default: ""]_
+- `ROOT, --root`: Workspace-relative path to inspect (default: whole workspace). _[default: ""]_
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
 - `--output-format, -F CHOICE`: Format: text or json. _[choices: text, json]_
@@ -281,14 +281,14 @@ Audit Markdown files for broken local links and heading fragments.
 mdrefit apply [OPTIONS] EDIT-ID
 ```
 
-Apply a pending transaction by EditId, or verify if already committed.
+Apply a pending 8-hex edit ID, or verify if already committed.
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: **[required]**
+- `EDIT-ID, --edit-id`: 8-hex transaction ID returned by prepare. **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit undo
@@ -297,14 +297,14 @@ Apply a pending transaction by EditId, or verify if already committed.
 mdrefit undo [OPTIONS] EDIT-ID
 ```
 
-Undo a committed transaction, discard pending, or noop if absent.
+Undo a committed 8-hex edit ID, discard pending, or no-op if absent.
 
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: **[required]**
+- `EDIT-ID, --edit-id`: 8-hex transaction ID returned by prepare. **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit status
@@ -313,7 +313,7 @@ Undo a committed transaction, discard pending, or noop if absent.
 mdrefit status [OPTIONS]
 ```
 
-List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db.
+List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db).
 
 **Parameters**:
 
@@ -329,7 +329,7 @@ List pending, committed, and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.
 mdrefit gc [OPTIONS]
 ```
 
-Sweep expired transaction records from ~/.mdrefit/state.db and compact with VACUUM.
+Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db) and compact with VACUUM.
 
 **Parameters**:
 

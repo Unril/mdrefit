@@ -17,7 +17,7 @@ MCP tool schemas are sent to the model on every turn, so `mdrefit` keeps its MCP
 | `query` | Traverse files, headings, frontmatter, links, and backlinks (`broken_links`, `links`, `backlinks`, `frontmatter`) |
 | `prepare_edit` | Plan `move`, `copy`, `insert`, `remove`, or `update` (returning `edit_id`), or re-preview an existing `edit_id` |
 | `apply_edit` | Apply a reviewed `edit_id`, or verify idempotently if already applied |
-| `undo_edit` | Reverse a committed `edit_id`, discard pending, or noop if absent |
+| `undo_edit` | Reverse a committed `edit_id`, discard pending, or do nothing and succeed if absent |
 
 Specialized operations such as V4A `patch`, `--from-json` / `--from-lines` bulk pipes, `--slurp`, `--no-ignore`, `--exclude`, `--include-ignored`, contextual `update` flags, `-F patch`, `status`, and `gc` stay on the CLI to keep MCP context overhead minimal.
 
@@ -107,7 +107,7 @@ Every read and edit tool accepts an optional per-call `workspace` override (abso
 2. Active scoped `workspace(path=...)` override (`"override"`).
 3. Explicit server startup `--workspace` / `-W` flag (`"server"`).
 4. `MCP_WORKSPACE_ROOT` environment variable (`"env"`).
-5. Client metadata supplied in MCP request `_meta` (`"client"` / `"client_cwd"`).
+5. Working directory metadata sent by the MCP client (`_meta`) (`"client"` / `"client_cwd"`).
 6. Server process `cwd` (`"cwd"`).
 
 Call `workspace()` with no arguments to inspect the resolved root and source, `workspace(path="/abs/path")` to set a session override, or `workspace(reset=True)` to clear it.

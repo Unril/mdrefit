@@ -301,3 +301,29 @@ def test_revalidation_preserves_unrelated_changes_outside_patch_context() -> Non
     assert tx.revalidate(Snapshot({GUIDE: live})).candidate.batch.files[
         0
     ].after == live.replace(b"old", b"new")
+
+
+def test_patch_multi_anchor_missing_empty_hunk_and_ambiguous_gap() -> None:
+    """Cover V4A bare @@ separator, missing multi-anchor sequence, and same-gap collision."""
+    from mdrefit.errors import InputError, InputErrorCode
+
+    # Consecutive bare @@ with no body raises INVALID_OPERATION.
+    with pytest.raises(InputError) as empty_err:
+        parse_v4a(INSTALL, "@@ ## A\n@@\n-x\n+y\n")
+    assert empty_err.value.code is InputErrorCode.INVALID_OPERATION
+
+    # Missing multi-anchor sequence raises MISSING.
+    source = b"## Installation\nAlpha\nBeta\n"
+    ops = parse_v4a(INSTALL, "@@ Alpha\n@@ Missing\n-Beta\n+Gamma\n")
+    with pytest.raises(ConflictError) as miss_err:
+        plan(Snapshot({GUIDE: source}), ops)
+    assert miss_err.value.reason is Reason.MISSING
+
+    # Two hunks inserting at the exact same gap raise AMBIGUOUS.
+    dup_ops = parse_v4a(
+        INSTALL,
+        "@@ Alpha\n+First\n@@\n+Second\n",
+    )
+    with pytest.raises(ConflictError) as amb_err:
+        plan(Snapshot({GUIDE: source}), dup_ops)
+    assert amb_err.value.reason is Reason.AMBIGUOUS

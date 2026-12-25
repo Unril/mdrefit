@@ -892,3 +892,71 @@ def test_section_root_broken_links_does_not_leak_sibling_skipped(
     assert res.items == ()
     assert res.meta is not None
     assert res.meta.skipped == ()
+
+
+def test_query_missing_root_suggestions_slurp_empty_invalid_jq_and_skipped(
+    tmp_path: Path,
+) -> None:
+    """Cover leaf-match missing suggestions, empty slurp, bad jq syntax, and skipped files."""
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "guide.md").write_text(
+        "# Guide\n\n## Install\n\nSteps.\n\n[Asset](asset.bin)\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "asset.bin").write_bytes(b"\x00\x01")
+    (tmp_path / "docs" / "bad.md").write_bytes(b"\xff\xfe")
+    fs = FileSystem(tmp_path)
+
+    # Missing nested heading whose leaf closely matches an existing heading suggests it.
+    with pytest.raises(ConflictError) as leaf_err:
+        query_vfs(fs, VfsQuery(root=VfsPath.parse("docs/guide.md/# Other/## Instal")))
+    assert leaf_err.value.reason is Reason.MISSING
+    assert "Install" in str(leaf_err.value)
+
+    # Completely unrelated missing root raises MISSING cleanly.
+    with pytest.raises(ConflictError) as none_err:
+        query_vfs(fs, VfsQuery(root=VfsPath.parse("zzzzzz_nothing_here")))
+    assert none_err.value.reason is Reason.MISSING
+
+    # Slurp over zero matching records returns a single empty list item.
+    empty_slurp = query_vfs(
+        fs,
+        VfsQuery(
+            root=VfsPath.parse("docs/guide.md"),
+            slurp=True,
+            select='[.[] | select(.name == "nope")]',
+        ),
+    )
+    assert empty_slurp.items == ([],)
+
+    # Invalid jq expression raises INVALID_QUERY.
+    with pytest.raises(InputError) as jq_err:
+        query_vfs(fs, VfsQuery(root=VfsPath.parse("docs"), select="select(("))
+    assert jq_err.value.code is InputErrorCode.INVALID_QUERY
+
+    # Links to non-document opaque files resolve cleanly, and unreadable bad.md is skipped.
+    res = query_vfs(
+        fs,
+        VfsQuery(
+            root=VfsPath.parse("docs"),
+            template=QueryTemplate.LINKS,
+            include_meta=True,
+        ),
+    )
+    from typing import cast
+
+    assert any(
+        isinstance(item, dict)
+        and cast(dict[str, object], item).get("target") == "asset.bin"
+        for item in res.items
+    )
+    assert res.meta is not None
+    assert any(entry.startswith("docs/bad.md:") for entry in res.meta.skipped)
+
+    # AST auto-loading covers object/comma/iterator select expressions.
+    for expr in ("{p: .path, c: .content}", ".path, .body", ".links[]"):
+        r = query_vfs(
+            fs,
+            VfsQuery(root=VfsPath.parse("docs/guide.md"), heading_depth=0, select=expr),
+        )
+        assert r.items

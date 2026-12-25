@@ -118,7 +118,7 @@ Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`.
     },
     "InsertOp": {
       "additionalProperties": false,
-      "description": "Insert section, vacant document, or frontmatter interior.",
+      "description": "Insert section, new file, or frontmatter interior.",
       "properties": {
         "op": {
           "const": "insert",
@@ -254,7 +254,7 @@ Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`.
         },
         "drop_donor_frontmatter": {
           "default": false,
-          "description": "Drop donor FM",
+          "description": "Drop source frontmatter",
           "type": "boolean"
         }
       },
@@ -348,7 +348,7 @@ Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`.
             }
           ],
           "default": null,
-          "description": "Match text (omit for whole)"
+          "description": "Match text (omit: replace all)"
         },
         "new": {
           "description": "Replacement text",
@@ -364,7 +364,7 @@ Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`.
             }
           ],
           "default": null,
-          "description": "Heading link repair"
+          "description": "Repair heading links"
         }
       },
       "required": ["op", "target", "scope", "new"],
@@ -446,7 +446,7 @@ Query workspace files, headings, frontmatter, links, or backlinks.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
-| `root` | `string` | No | `""` | Root VfsPath |
+| `root` | `string` | No | `""` | Root path |
 | `max_depth` | `integer, null` | No | `null` | Max dir depth |
 | `heading_depth` | `integer, null` | No | `null` | Max heading depth |
 | `template` | `QueryTemplate, null` | No | `null` | Preset query |
@@ -472,7 +472,7 @@ Query workspace files, headings, frontmatter, links, or backlinks.
   "properties": {
     "root": {
       "default": "",
-      "description": "Root VfsPath",
+      "description": "Root path",
       "type": "string"
     },
     "max_depth": {
@@ -558,7 +558,7 @@ Query workspace files, headings, frontmatter, links, or backlinks.
 
 ## `undo_edit`
 
-Undo a committed `edit_id`, discard pending, or noop if absent.
+Undo a committed `edit_id`, discard pending, or do nothing if absent.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |

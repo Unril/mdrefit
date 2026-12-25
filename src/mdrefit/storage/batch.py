@@ -60,7 +60,7 @@ UNTRACKED = FileIdentity(0, 0)
 
 
 def decode_utf8_text(raw: bytes) -> tuple[str, bool, Literal["\n", "\r\n"]]:
-    """Decode <=5 MiB UTF-8 with uniform LF/CRLF endings, returning LF text, BOM flag, and EOL."""
+    """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings, returning LF text, BOM flag, and EOL."""
     if len(raw) > MAX_FILE_BYTES:
         raise StorageError(StorageErrorCode.FILE_TOO_LARGE, MAX_FILE_SIZE_MESSAGE)
     crlf_count = raw.count(b"\r\n")
@@ -141,7 +141,7 @@ class FileTextFormat:
 
     @classmethod
     def decode(cls, raw: bytes) -> tuple[str, FileTextFormat]:
-        """Decode <=5 MiB UTF-8 with uniform LF/CRLF endings to LF text and its original format."""
+        """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings to LF text and its original format."""
         text, bom, newline = decode_utf8_text(raw)
         return text, cls(bom, newline)
 

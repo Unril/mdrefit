@@ -941,7 +941,6 @@ class VfsDraft:
     def _cached_prose_exclusions(
         self, doc: Document
     ) -> dict[tuple[Owner, Fragment], tuple[Span, ...]]:
-        """Return prose exclusion spans cached by the document's current Markdown source."""
         source = doc.markdown()
         cached = self._exclusions_cache.get(doc)
         if cached is None or cached[0] != source:

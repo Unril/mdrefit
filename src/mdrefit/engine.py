@@ -110,7 +110,7 @@ def _subtree_change_bytes(change: SubtreeChange) -> int:
 def _check_undo_payload_size(
     effects: ChangeSet, operations: tuple[Operation, ...]
 ) -> None:
-    """Enforce unified 20 MiB MAX_UNDO_PAYLOAD_BYTES across binary, text, and op strings."""
+    """Enforce unified MAX_UNDO_PAYLOAD_BYTES across binary, text, and op strings."""
     unique_sources: set[str] = set()
     total = _count_operation_bytes(operations)
     for change in effects.write_set:

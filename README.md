@@ -8,7 +8,14 @@
 
 CLI and MCP server for inspecting Markdown structure, auditing broken links, refactoring sections/files/folders, and repairing local links with reversible previews. Works from the terminal (`query`, `check-links`, `prepare`, `apply`, `undo`, `status`, `gc`, `mcp`) or as a lean 5-tool stdio MCP server for Claude, Codex, Grok, Pi, and Antigravity.
 
-The first release is in development. From a checkout with Python 3.15+ and `uv`, run:
+The first release is in development. With Python 3.15+ and [`uv`](https://docs.astral.sh/uv/), install from Git:
+
+```sh
+uv tool install git+https://github.com/Unril/mdrefit
+mdrefit --version
+```
+
+Or run from a local checkout:
 
 ```sh
 uv run --locked mdrefit query README.md -F tree
@@ -20,11 +27,11 @@ Browse the [documentation](https://unril.github.io/mdrefit/) ([CLI reference](ht
 
 ## Preview, apply, and undo
 
-Every mutating command runs under `mdrefit prepare` without modifying files on disk and returns an 8-hex `edit_id`. Transaction state lives in a single global SQLite store (`~/.mdrefit/state.db`, overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default (`gc` sweeps it sooner; `status` inspects it). No `.mdrefit/` folder or lock file is created inside user workspaces.
+Every mutating command runs under `mdrefit prepare` without modifying files on disk and returns an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`). Transaction state lives in a single global SQLite store (`~/.mdrefit/state.db`, overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect records or `mdrefit gc` to sweep expired entries sooner. No `.mdrefit/` folder or lock file is created inside user workspaces.
 
 ```sh
 mdrefit query guide.md -F tree
-mdrefit prepare update 'guide.md/# Setup' --scope heading --old Setup --new Installation
+mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
 mdrefit prepare <edit_id> --diff full
 mdrefit apply <edit_id>
 mdrefit undo <edit_id>
@@ -34,13 +41,13 @@ Link repair is enabled by default for moves, copies, inserts, and heading rename
 
 ### Example: move a folder and repair links
 
-On a copy of the fixture workspace (`tests/fixtures/workspace/`), moving `docs/tutorials` to `guides/tutorials` previews all moved files and derived inbound link updates before touching disk:
+On a copy of the sample workspace (`tests/fixtures/workspace/`), moving `docs/tutorials` to `guides/tutorials` previews all moved files and automatic inbound link updates before touching disk:
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-Preview output:
+Preview output (`derived` marks files updated automatically as a side effect of repairing links for the move):
 
 ```text
 docs/concepts/index.md (+1 -1, derived)
@@ -80,7 +87,9 @@ mdrefit undo 2e50d8e9
 
 ## CLI results
 
-`mdrefit query` embeds `purejq` (`--select` / `-s`, `--arg`, `--argjson`, `--slurp`) and built-in presets (`--template broken_links|links|backlinks|frontmatter`), composing cleanly with `prepare move|copy|remove|update --from-json -` and `--from-lines -`. Output goes to stdout (`-F tree`, `table`, `ndjson`, `json`, or `raw`); `--meta`, warnings, and errors go to stderr. Global flags: `--workspace` / `-W`, `--error-format` (`human` or `json`), and `--color` (`auto`, `always`, or `never`).
+`mdrefit query` embeds `purejq` (`--select` / `-s`, `--arg`, `--argjson`, `--slurp`) and built-in presets (`--template broken-links|links|backlinks|frontmatter`; both `broken-links` and `broken_links` are accepted). Query results compose cleanly with `prepare move|copy|remove|update --from-json -` and `--from-lines -`.
+
+Results go to stdout (`-F tree`, `table`, `ndjson`, `json`, or `raw`), while `--meta`, warnings, and errors go to stderr. Global flags: `--workspace` / `-W`, `--error-format` (`human` or `json`), and `--color` (`auto`, `always`, or `never`).
 
 | Exit | Meaning |
 | -: | - |
@@ -98,24 +107,31 @@ Launch `mdrefit mcp` from the target workspace, set `MCP_WORKSPACE_ROOT` to its 
 
 ### Client setup
 
-After publishing to PyPI, register `mdrefit mcp` via `uvx`.
+> **Pre-release notice:** `0.1.0` is not yet on PyPI. Until it is published, use `uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp` (or `uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp` from a local checkout).
 
-CLI registration (Claude Code, Codex CLI, Grok CLI):
+CLI registration (Claude Code, Codex CLI, Grok CLI — shown using the Git URL for pre-release):
 
 ```sh
-claude mcp add --scope user mdrefit -- uvx mdrefit mcp
-codex mcp add mdrefit -- uvx mdrefit mcp
-grok mcp add mdrefit -- uvx mdrefit mcp
+claude mcp add --scope user mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
+codex mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
+grok mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
-JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), and Pi CLI (`.mcp.json` or `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`):
+JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), and Pi CLI (`.mcp.json` or `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`) — shown for a local checkout:
 
 ```json
 {
   "mcpServers": {
     "mdrefit": {
-      "command": "uvx",
-      "args": ["mdrefit", "mcp"],
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "/abs/path/to/mdrefit",
+        "--locked",
+        "mdrefit",
+        "mcp"
+      ],
       "env": {
         "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
       }
@@ -124,7 +140,7 @@ JSON configuration for Antigravity (`~/.gemini/config/mcp_config.json`), Claude 
 }
 ```
 
-Omit `env` if the client starts inside the workspace or if you pass `workspace` per call. To run from a pre-release local checkout instead of PyPI, replace `uvx mdrefit mcp` with `uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp`.
+Omit `env` if the client starts inside the workspace or if you pass `workspace` per call. After `0.1.0` is published to PyPI, shorten the command to `uvx mdrefit mcp` (see [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/) for copy-paste post-release snippets).
 
 ### Tools
 
@@ -134,7 +150,7 @@ Omit `env` if the client starts inside the workspace or if you pass `workspace` 
 | `query` | Traverse files, headings, frontmatter, links, and backlinks (`broken_links`, `links`, `backlinks`, `frontmatter`) |
 | `prepare_edit` | Plan `move`, `copy`, `insert`, `remove`, or `update` (returning `edit_id`), or re-preview an existing `edit_id` |
 | `apply_edit` | Apply a reviewed `edit_id` (or verify idempotently if already applied) |
-| `undo_edit` | Reverse a committed `edit_id`, discard pending, or noop if absent |
+| `undo_edit` | Reverse a committed `edit_id`, discard pending, or do nothing and succeed if absent |
 
 ## Platform and safety notes
 

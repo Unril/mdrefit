@@ -1243,3 +1243,153 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     for op in mixed_ops:
         apply_update(mixed_draft, op)
     assert len(mixed_draft.changes().write_set) == 2
+
+
+def test_update_scope_and_metadata_constraint_errors() -> None:
+    """Reject invalid scopes, empty old without context, opaque files, and absent frontmatter."""
+    base = Snapshot(
+        {
+            Path("doc.md"): b"# Guide\n\nBody.\n",
+            Path("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
+            Path("data.bin"): b"\x00\x01",
+        }
+    )
+    invalid_cases: list[tuple[Update, Reason]] = [
+        (
+            Update(
+                target=VfsPath.parse("doc.md/# Guide"),
+                scope=UpdateScope.BODY,
+                old="",
+                new="added",
+            ),
+            Reason.CONSTRAINT,
+        ),
+        (
+            Update(
+                target=VfsPath.parse("fm.md/@frontmatter.yaml"),
+                scope=UpdateScope.PROSE,
+                old="Hi",
+                new="Bye",
+            ),
+            Reason.CONSTRAINT,
+        ),
+        (
+            Update(
+                target=VfsPath.parse("doc.md/@frontmatter.yaml"),
+                scope=UpdateScope.ALL,
+                old="a",
+                new="b",
+            ),
+            Reason.MISSING,
+        ),
+        (
+            Update(
+                target=VfsPath.parse("data.bin"),
+                scope=UpdateScope.PROSE,
+                old="a",
+                new="b",
+            ),
+            Reason.MISSING,
+        ),
+        (
+            Update(
+                target=VfsPath.parse("doc.md/# Guide"),
+                scope=UpdateScope.FILE_LINK,
+                old="a.md",
+                new="b.md",
+            ),
+            Reason.MISSING,
+        ),
+    ]
+    for op, expected_reason in invalid_cases:
+        with pytest.raises(ConflictError) as err:
+            plan(base, (op,))
+        assert err.value.reason is expected_reason
+
+
+def test_operations_validation_matrix(tmp_path: Path) -> None:
+    """Validate Pydantic operation models and translation guards via prepare_operation."""
+    from pydantic import ValidationError
+
+    from mdrefit.backend import Backend
+    from mdrefit.errors import InputError, InputErrorCode
+    from mdrefit.operations import (
+        CliCopyOp,
+        CliMoveOp,
+        CliRemoveOp,
+        CliUpdateOp,
+        TransferItem,
+        prepare_operation,
+    )
+
+    ws = tmp_path / "ops_ws"
+    ws.mkdir()
+    (ws / "a.md").write_text("# A\n\nBody.\n", encoding="utf-8")
+    backend = Backend.for_workspace(ws)
+
+    # Pydantic model constraints on MoveOp.
+    for bad_kwargs in (
+        {"op": "move"},
+        {
+            "op": "move",
+            "source": "a.md",
+            "items": [TransferItem(source="a.md", destination="b.md")],
+        },
+        {
+            "op": "move",
+            "items": [TransferItem(source="a.md", destination="b.md")],
+            "destination": "c.md",
+        },
+        {"op": "move", "source": "a.md"},
+    ):
+        with pytest.raises(ValidationError):
+            CliMoveOp.model_validate(bad_kwargs)
+
+    # Multi-segment before anchor raises INVALID_PATH.
+    with pytest.raises(InputError) as before_err:
+        prepare_operation(
+            backend,
+            CliCopyOp(op="copy", source="a.md", destination="b.md", before="# A/## B"),
+        )
+    assert before_err.value.code is InputErrorCode.INVALID_PATH
+
+    # Empty items list raises INVALID_OPERATION.
+    with pytest.raises(InputError) as empty_err:
+        prepare_operation(backend, CliMoveOp(op="move", items=[]))
+    assert empty_err.value.code is InputErrorCode.INVALID_OPERATION
+
+    # Duplicate targets in grouped remove raise CONSTRAINT.
+    with pytest.raises(ConflictError) as dup_err:
+        prepare_operation(backend, CliRemoveOp(op="remove", target=["a.md", "a.md"]))
+    assert dup_err.value.reason is Reason.CONSTRAINT
+
+    # Contextual flags or empty old on file_link update raise INVALID_OPERATION.
+    for bad_update in (
+        CliUpdateOp(
+            op="update",
+            target="a.md",
+            scope=UpdateScope.FILE_LINK,
+            old="x.md",
+            new="y.md",
+            unique=True,
+        ),
+        CliUpdateOp(
+            op="update",
+            target="a.md",
+            scope=UpdateScope.FILE_LINK,
+            old="",
+            new="y.md",
+        ),
+        CliUpdateOp(
+            op="update",
+            target="a.md",
+            scope=UpdateScope.PROSE,
+            old="",
+            new="y",
+            before_context="",
+            after_context="",
+        ),
+    ):
+        with pytest.raises(InputError) as upd_err:
+            prepare_operation(backend, bad_update)
+        assert upd_err.value.code is InputErrorCode.INVALID_OPERATION
