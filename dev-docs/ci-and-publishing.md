@@ -37,7 +37,7 @@ To rehearse on GitHub, select **Release rehearsal** on `main`. It runs the same 
 
 ## Dependency updates and code scanning
 
-[Dependabot](../.github/dependabot.yml) checks uv dependencies and pinned GitHub Actions weekly. Review changes to `pyproject.toml`, `uv.lock` and action revisions with CI. Enable [Dependabot alerts and security updates](https://docs.github.com/en/code-security/dependabot/dependabot-security-updates/configuring-dependabot-security-updates) separately in repository settings.
+[Dependabot](../.github/dependabot.yml) checks `uv` dependencies (`/`), Starlight docs `npm` dependencies (`/docs`, grouped minor/patch with `typescript` major updates ignored while `@astrojs/check` requires TypeScript 5/6), and pinned GitHub Actions (`/`) weekly. Review changes to `pyproject.toml`, `uv.lock`, `docs/package*.json`, and action revisions with CI. Enable [Dependabot alerts and security updates](https://docs.github.com/en/code-security/dependabot/dependabot-security-updates/configuring-dependabot-security-updates) separately in repository settings.
 
 The [CodeQL workflow](../.github/workflows/codeql.yml) scans Python and Actions workflows on pushes and pull requests to `main`, manual `workflow_dispatch` runs, and every Tuesday at 05:23 UTC on the public repository (it skips automatically on private forks). Use [advanced setup](https://docs.github.com/en/code-security/code-scanning/enabling-code-scanning/configuring-advanced-setup-for-code-scanning) and check the first results in the Security tab before requiring the checks.
 

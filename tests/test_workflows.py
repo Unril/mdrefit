@@ -89,12 +89,25 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
                 assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
 
 
-def test_dependabot_tracks_uv_and_workflow_pins() -> None:
+def test_dependabot_tracks_uv_docs_npm_and_workflow_pins() -> None:
     config = ROOT / ".github" / "dependabot.yml"
     updates = yaml.safe_load(config.read_text(encoding="utf-8"))["updates"]
-    assert {item["package-ecosystem"] for item in updates} == {"uv", "github-actions"}
+    by_ecosystem = {item["package-ecosystem"]: item for item in updates}
+    assert set(by_ecosystem) == {"uv", "npm", "github-actions"}
+    assert by_ecosystem["uv"]["directory"] == "/"
+    assert by_ecosystem["github-actions"]["directory"] == "/"
+    docs_npm = by_ecosystem["npm"]
+    assert docs_npm["directory"] == "/docs"
+    assert docs_npm["groups"] == {
+        "docs-minor-and-patch": {"patterns": ["*"], "update-types": ["minor", "patch"]}
+    }
+    assert docs_npm["ignore"] == [
+        {
+            "dependency-name": "typescript",
+            "update-types": ["version-update:semver-major"],
+        }
+    ]
     for item in updates:
-        assert item["directory"] == "/"
         assert item["schedule"]["interval"] == "weekly"
 
 
