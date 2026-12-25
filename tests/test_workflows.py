@@ -91,7 +91,12 @@ def test_dependabot_tracks_uv_and_workflow_pins() -> None:
 
 def test_codeql_scans_python_and_workflows_with_pinned_actions() -> None:
     workflow = _workflow("codeql")
-    assert set(workflow["on"]) == {"push", "pull_request", "schedule"}
+    assert set(workflow["on"]) == {
+        "push",
+        "pull_request",
+        "schedule",
+        "workflow_dispatch",
+    }
     job = workflow["jobs"]["analyze"]
     assert job["if"] == "github.event.repository.private == false"
     assert set(job["strategy"]["matrix"]["language"]) == {"python", "actions"}
