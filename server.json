@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Unril/mdrefit",
+  "description": "Inspect and refactor Markdown documents with a local MCP server.",
+  "version": "0.1.0.dev0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mdrefit",
+      "version": "0.1.0.dev0",
+      "runtimeHint": "uvx",
+      "transport": { "type": "stdio" },
+      "packageArguments": [{ "type": "positional", "value": "mcp" }]
+    }
+  ]
+}

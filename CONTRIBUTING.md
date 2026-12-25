@@ -1,0 +1,48 @@
+# Contributing
+
+Thanks for helping improve `mdrefit`.
+
+## Prerequisites
+
+- Python `3.15+`
+- [`uv`](https://docs.astral.sh/uv/)
+- [`just`](https://github.com/casey/just) (optional but recommended; run `just` to list recipes)
+
+## Local setup
+
+```sh
+just setup
+```
+
+Read [AGENTS.md](AGENTS.md) for repository boundaries, coding conventions, and architecture invariants, and [dev-docs/architecture.md](dev-docs/architecture.md) for the layered design.
+
+## Checks before opening a PR
+
+```sh
+just format
+just check
+uv run --locked --group dev pyscn check src
+just md-check
+```
+
+`just check` runs workflow validation, CLI and Starlight doc drift checks, Ruff lint/format, `complexipy`, Vulture, `deptry`, `basedpyright`, `uv check`, and `pytest`.
+
+If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
+
+```sh
+just cli-docs
+just docs
+```
+
+For local link verification on edited Markdown files:
+
+```sh
+uv run --locked mdrefit check-links dev-docs
+uv run --locked mdrefit check-links README.md
+```
+
+## Pull requests
+
+- Keep changes focused and add or update tests in the matching `tests/` subdirectory (`domain/`, `backend/`, `cli/`, `mcp/`, `integration/`).
+- Do not modify `tests/fixtures/` unless a test specifically requires new fixture data.
+- Use concise imperative commit subjects (for example, `Document local setup`), explain motivation and behavior, and include before-and-after examples for Markdown output changes.

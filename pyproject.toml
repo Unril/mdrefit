@@ -1,0 +1,228 @@
+[project]
+name = "mdrefit"
+version = "0.1.0.dev0"
+description = "CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, and repairing local links"
+readme = "README.md"
+requires-python = ">=3.15"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = [
+  "markdown",
+  "refactoring",
+  "links",
+  "cli",
+  "mcp",
+  "mcp-server",
+  "model-context-protocol",
+  "documentation",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Documentation",
+  "Topic :: Software Development :: Documentation",
+  "Topic :: Text Processing :: Markup :: Markdown",
+  "Typing :: Typed",
+]
+dependencies = [
+  "anyio>=4.16.0",
+  "cyclopts>=5.10.0",
+  "fastmcp>=4.2.11",
+  "filelock>=4.7.0",
+  "igittigitt>=2.8.2",
+  "markdown-it-py>=4.4.0",
+  "mcp>=2.4.1",
+  "mdit-py-plugins>=0.8.0",
+  "more-itertools>=11.2.1",
+  "purejq>=0.3.1",
+  "pydantic>=2.14.4",
+  "rich>=15.0.0",
+  "ruamel-yaml>=0.19.1",
+]
+
+[project.urls]
+Documentation = "https://unril.github.io/mdrefit/"
+Homepage = "https://github.com/Unril/mdrefit"
+Issues = "https://github.com/Unril/mdrefit/issues"
+Repository = "https://github.com/Unril/mdrefit"
+
+[project.scripts]
+mdrefit = "mdrefit.cli:main"
+
+[dependency-groups]
+dev = [
+  "basedpyright>=1.40.3",
+  "complexipy>=9.0.0",
+  "deptry>=0.25.1",
+  "pyscn>=1.34.0",
+  "ruff>=0.17.8",
+  "vulture>=2.16",
+]
+test = [
+  "mutmut>=3.10.0",
+  "pytest>=9.2.0",
+  "pytest-asyncio>=1.5.0",
+  "pytest-benchmark>=5.3.1",
+  "pytest-cov>=7.1.0",
+  "pytest-xdist>=3.9.0",
+  "pyyaml>=6.0.5",
+]
+
+[build-system]
+requires = ["uv_build>=0.14.0,<0.15"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+source-exclude = ["docs/**", "dev-docs/**", ".github/**"]
+
+[tool.basedpyright]
+include = ["src", "tests", "scripts"]
+typeCheckingMode = "strict"
+pythonVersion = "3.15"
+
+[tool.complexipy]
+max-complexity-allowed = 14
+cache-dir = ".cache/complexipy"
+
+[tool.deptry]
+known_first_party = ["mdrefit"]
+
+[tool.mutmut]
+source_paths = ["src/mdrefit"]
+mutants_dir = "work/tmp/mutants"
+# Refresh stale generated sources before mutmut measures covered lines.
+# Tests and pyproject.toml are already copied by default.
+also_copy = [
+  "src/mdrefit",
+  ".github/workflows",
+  ".github/dependabot.yml",
+  "README.md",
+  "server.json",
+]
+pytest_add_cli_args_test_selection = ["tests"]
+# Only mutate lines actually executed by tests (also honors `# pragma: no cover`)
+mutate_only_covered_lines = true
+# Ignore incidental calls from deep integration stacks
+max_stack_depth = 8
+pytest_add_cli_args = [
+  "-o",
+  "addopts=",
+  "-p",
+  "no:cov",
+  "-p",
+  "no:anyio",
+]
+
+[tool.pytest]
+addopts = ["--import-mode=importlib", "-p", "no:benchmark"]
+strict = true
+testpaths = ["tests"]
+norecursedirs = ["docs", "dev-docs", ".git", ".venv"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+target-version = "py315"
+extend-exclude = ["docs", "tests/fixtures/markdown"]
+
+[tool.ruff.lint]
+select = [
+  # pycodestyle / pyflakes / warnings / imports
+  "E",
+  "F",
+  "W",
+  "I",
+
+  # Modern Python
+  "UP",
+
+  # Bug prevention, simplification, performance, Ruff-specific rules
+  "B",
+  "SIM",
+  "RUF",
+  "C4",
+  "PIE",
+  "RET",
+  "PERF",
+
+  # Naming and builtin shadowing
+  "A",
+  "N",
+
+  # Async, datetime, logging, exceptions
+  "ASYNC",
+  "DTZ",
+  "LOG",
+  "G",
+  "TRY",
+  "RSE",
+
+  # Security, suppression hygiene, version checks, no accidental prints
+  "S",
+  "PGH",
+  "YTT",
+  "T20",
+
+  # High-signal Pylint subsets; intentionally not full PL/PLR
+  "PLC",
+  "PLE",
+  "PLW",
+
+  # Pytest style
+  "PT",
+]
+
+ignore = [
+  # Let the formatter wrap code without splitting messages and fixture literals.
+  "E501",
+
+  # Often reduces readability by inlining a named variable directly into return.
+  "RET504",
+
+  # Too opinionated/noisy for normal application and library code.
+  "TRY002",
+  "TRY003",
+  "TRY300",
+  "TRY301",
+
+  # Lazy imports, invariant checks, subprocess calls and explicit timeouts.
+  "PLC0415",
+  "S101",
+  "S603",
+  "ASYNC109",
+]
+
+extend-select = ["C901"]
+
+[tool.ruff.lint.per-file-ignores]
+# Async MCP tests use local temporary files for setup and byte assertions.
+"tests/**/*.py" = ["ASYNC240"]
+# These command-line entry points intentionally print diagnostics and reports.
+"tests/benchmarks/hotspots.py" = ["T201"]
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.flake8-builtins]
+ignorelist = [
+  # Common API/JSON/MCP field names; banning these is usually more annoying than helpful.
+  "id",
+  "type",
+  "input",
+  "format",
+]
+
+[tool.ruff.format]
+docstring-code-format = true
+docstring-code-line-length = "dynamic"
+indent-style = "space"
+quote-style = "double"
+skip-magic-trailing-comma = false # Like Black, respect magic trailing commas.
+
+[tool.vulture]
+paths = ["src"]
+min_confidence = 80
+sort_by_size = true

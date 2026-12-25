@@ -1,0 +1,5 @@
+Example environment
+
+Working directory: checkout root
+Interpreter: Python 3.15 or later
+Dependency manager: uv

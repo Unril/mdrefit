@@ -1,0 +1,6 @@
+Sample review handoff
+
+Page: docs/guide.md
+Result: links reviewed
+Question: confirm the next release date
+Next action: ask the release owner

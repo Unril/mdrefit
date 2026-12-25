@@ -1,0 +1,6 @@
+Atlas sample inventory
+
+Project: Atlas
+Owner: Documentation team
+Notes: setup, operations, releases
+Status: active

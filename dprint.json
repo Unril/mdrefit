@@ -1,0 +1,38 @@
+{
+  "lineWidth": 120,
+  "indentWidth": 2,
+  "newLineKind": "lf",
+  "json": {
+    "trailingCommas": "jsonc"
+  },
+  "toml": {
+    "lineWidth": 100
+  },
+  "markdown": {
+    "textWrap": "never",
+    "emphasisKind": "underscores",
+    "strongKind": "asterisks",
+    "hardBreakKind": "backslash",
+    "maxBlankLines": 1,
+    "heading.blankLinesAbove": 1,
+    "list.unorderedMarker": "dashes",
+    "list.indentKind": "commonMark",
+    "list.orderedNumbering": "ascending",
+    "table.cellPadding": "space"
+  },
+  "includes": ["**/*.{md,toml,yaml,yml,json,jsonc,js,mjs,cjs,jsx,ts,mts,cts,tsx}"],
+  "excludes": [
+    "**/*-lock.json",
+    "tests/fixtures/**",
+    "docs/node_modules/**",
+    "docs/dist/**",
+    "docs/.astro/**"
+  ],
+  "plugins": [
+    "npm:@dprint/json@0.28.3",
+    "npm:@dprint/toml@0.11.3",
+    "npm:@dprint/typescript@0.104.2",
+    "npm:@dprint/markdown@0.31.1",
+    "npm:dprint-plugin-yaml@0.6.0"
+  ]
+}

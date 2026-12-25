@@ -1,0 +1,203 @@
+# Keep full complexity and coupling distributions for before/after comparisons.
+# Ruff and complexipy enforce the project limits. Run this audit with just pyscn.
+[output]
+directory = ".pyscn/reports"
+
+[analysis]
+exclude_patterns = [
+  "**/tests/**",
+  "**/test_*.py",
+  "**/*_test.py",
+  "**/scripts/**",
+  "**/work/**",
+  "**/mutants/**",
+  "**/build/**",
+  "**/dist/**",
+  "**/.venv/**",
+  "**/venv/**",
+  "**/.tox/**",
+  "**/__pycache__",
+  "**/__pycache__/**",
+  "**/.pytest_cache/**",
+  "**/.ruff_cache/**",
+  "**/.mypy_cache/**",
+  "**/.pyscn/**",
+]
+
+[dead_code]
+min_severity = "warning"
+
+# Compare short helpers pairwise, including renamed and semantic matches.
+[clones]
+min_lines = 8
+min_nodes = 25
+max_edit_distance = 100
+ignore_identifiers = true
+ignore_literals = true
+similarity_threshold = 0.80
+min_similarity = 0.80
+enabled_clone_types = ["type1", "type2", "type3", "type4"]
+enable_dfa = true
+grouping_mode = "connected"
+grouping_threshold = 0.80
+lsh_enabled = "false"
+
+[dependencies]
+enabled = true
+
+# Opt in separately with pyscn check --select deps,di,mockdata src
+[mock_data]
+min_severity = "warning"
+ignore_tests = true
+
+# Enforce the strict acyclic Hexagonal layer architecture:
+# adapters -> backend -> (persistence, engine, storage, domain, primitives)
+# persistence -> (engine, storage, domain, primitives)  [physical persistence adapter]
+# engine -> (domain, storage, primitives)
+# storage -> (domain, primitives)
+# query -> (domain, primitives)
+# domain -> (primitives)
+[architecture]
+enabled = true
+validate_layers = true
+validate_cohesion = true
+validate_responsibility = true
+strict_mode = true
+fail_on_violations = true
+
+[[architecture.layers]]
+name = "adapters"
+description = "Thin CLI, MCP, and wire-schema adapters"
+packages = [
+  "mdrefit.__main__",
+  "mdrefit.cli",
+  "mdrefit.cli.context",
+  "mdrefit.cli.commands",
+  "mdrefit.mcp",
+  "mdrefit.operations",
+]
+
+[[architecture.layers]]
+name = "backend"
+description = "Public orchestration facade"
+packages = [
+  "mdrefit.backend",
+]
+
+[[architecture.layers]]
+name = "persistence"
+description = "Physical persistence adapter (SqliteTransactionStore and compact validated JSONB codec)"
+packages = [
+  "mdrefit.persistence",
+  "mdrefit.persistence.store",
+  "mdrefit.persistence.codec",
+]
+
+[[architecture.layers]]
+name = "engine"
+description = "Immutable transaction lifecycle and planning coordination"
+packages = [
+  "mdrefit.engine",
+]
+
+[[architecture.layers]]
+name = "query"
+description = "Read-only VFS and link query layer"
+packages = [
+  "mdrefit.query",
+]
+
+[[architecture.layers]]
+name = "storage"
+description = "Physical filesystem, overlay, locking, staging, compensation, batch compilation, and guarded publication"
+packages = [
+  "mdrefit.storage",
+  "mdrefit.storage.filesystem",
+  "mdrefit.storage.publication",
+  "mdrefit.storage.locks",
+  "mdrefit.storage.fs_staging",
+  "mdrefit.storage.compensation",
+  "mdrefit.storage.batch",
+  "mdrefit.storage.overlay",
+  "mdrefit.storage.workspace",
+]
+
+[[architecture.layers]]
+name = "domain"
+description = "Pure virtual domain: VfsPath, Document, Frontmatter, VirtualOverlay, VfsDraft, staging, replay, references, V4A, verification, preview"
+packages = [
+  "mdrefit.domain",
+  "mdrefit.domain.edits",
+  "mdrefit.domain.text",
+  "mdrefit.domain.frontmatter",
+  "mdrefit.domain.paths",
+  "mdrefit.domain.markdown",
+  "mdrefit.domain.links",
+  "mdrefit.domain.intents",
+  "mdrefit.domain.documents",
+  "mdrefit.domain.changes",
+  "mdrefit.domain.v4a",
+  "mdrefit.domain.link_checks",
+  "mdrefit.domain.references",
+  "mdrefit.domain.virtual_overlay",
+  "mdrefit.domain.vfs",
+  "mdrefit.domain.updates",
+  "mdrefit.domain.matching",
+  "mdrefit.domain.restore",
+  "mdrefit.domain.transfer_finalizer",
+  "mdrefit.domain.merges",
+  "mdrefit.domain.transfers",
+  "mdrefit.domain.staging",
+  "mdrefit.domain.replay",
+  "mdrefit.domain.verification",
+  "mdrefit.domain.preview",
+]
+
+[[architecture.layers]]
+name = "primitives"
+description = "Leaf error taxonomy, package marker, and stdlib compatibility helpers"
+packages = [
+  "mdrefit",
+  "mdrefit._compat",
+  "mdrefit.errors",
+]
+
+[[architecture.rules]]
+from = "adapters"
+allow = ["adapters", "backend", "query", "domain", "primitives"]
+deny = ["persistence", "engine", "storage"]
+
+[[architecture.rules]]
+from = "backend"
+allow = ["backend", "persistence", "engine", "storage", "domain", "primitives"]
+deny = ["adapters", "query"]
+
+[[architecture.rules]]
+from = "persistence"
+allow = ["persistence", "engine", "storage", "domain", "primitives"]
+deny = ["adapters", "backend", "query"]
+
+[[architecture.rules]]
+from = "engine"
+allow = ["engine", "domain", "storage", "primitives"]
+deny = ["adapters", "backend", "persistence", "query"]
+
+[[architecture.rules]]
+from = "query"
+allow = ["query", "domain", "primitives"]
+deny = ["adapters", "backend", "persistence", "engine", "storage"]
+
+[[architecture.rules]]
+from = "storage"
+allow = ["storage", "domain", "primitives"]
+deny = ["adapters", "backend", "persistence", "engine", "query"]
+
+[[architecture.rules]]
+from = "domain"
+allow = ["domain", "primitives"]
+deny = ["adapters", "backend", "persistence", "engine", "query", "storage"]
+
+[[architecture.rules]]
+from = "primitives"
+allow = ["primitives"]
+deny = ["adapters", "backend", "persistence", "engine", "query", "domain", "storage"]

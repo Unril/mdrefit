@@ -1,0 +1,3 @@
+[rules]
+# Recipes forward positional arguments through the shared args expression.
+unused-recipe-parameter = "off"

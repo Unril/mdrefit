@@ -1,0 +1,99 @@
+name: CI
+
+"on":
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Check workflows and registry schema
+        run: |
+          shellcheck --version
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          uvx check-jsonschema@0.40.0 --schemafile https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json server.json
+      - name: Check code and local links
+        run: |
+          uv sync --locked --all-groups
+          uv run --locked python -I scripts/cli_docs.py --check
+          uv run --locked python -I scripts/generate_docs.py --check
+          uv run --locked ruff check src tests scripts
+          uv run --locked ruff format --check src tests scripts
+          uv run --locked complexipy src --failed
+          uv run --locked vulture
+          uv run --locked deptry src --github-output
+          uv run --locked --group test basedpyright
+          uv check --preview-features check-command --locked --group test
+          uv run --locked mdrefit check-links dev-docs
+          uv run --locked mdrefit check-links README.md
+          uv run --locked mdrefit check-links AGENTS.md
+      - name: Build and verify distributions
+        run: |
+          uv build --no-sources
+          uvx twine@7.0.0 check --strict dist/*
+          uv run --locked --group test pytest -q tests/test_workflows.py --dist-dir dist
+          cp server.json dist/
+          cd dist
+          sha256sum -- *.whl *.tar.gz server.json > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mdrefit-distributions
+          path: dist/
+          if-no-files-found: error
+
+  test:
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.15"
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mdrefit-distributions
+          path: dist
+      - name: Verify the build checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          if [[ "$RUNNER_OS" == "macOS" ]]; then
+            shasum -a 256 -c SHA256SUMS
+          else
+            sha256sum -c SHA256SUMS
+          fi
+      - name: Run native tests with branch coverage
+        run: uv run --locked --group test pytest -q -rs --cov=mdrefit --cov-branch --cov-report=term-missing
+      - name: Exercise installed wheel and source distribution
+        run: uv run --locked --group test pytest -q -rs tests/test_distribution.py --installed --dist-dir dist

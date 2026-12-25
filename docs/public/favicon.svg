@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 32 32">
+  <title>mdrefit</title>
+  <defs>
+    <linearGradient id="g" x1="4" y1="4" x2="28" y2="28" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#36C5CD"/>
+      <stop offset="55%" stop-color="#5B87F5"/>
+      <stop offset="100%" stop-color="#7B50FF"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="7" fill="#0C101B"/>
+  <g fill="none" stroke="url(#g)" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M5.5 14.5V6.5L10 11.2L14.5 6.5V14.5"/>
+    <path d="M18 7.5H20.5A3 3 0 0 1 23.5 10.5V15.5"/>
+    <path d="M20.5 12.8L23.5 15.8L26.5 12.8"/>
+    <path d="M8.5 18V20.5A3 3 0 0 0 11.5 23.5H16.5"/>
+    <path d="M13.8 20.5L16.8 23.5L13.8 26.5"/>
+    <circle cx="23.5" cy="23.5" r="3.4"/>
+  </g>
+</svg>
