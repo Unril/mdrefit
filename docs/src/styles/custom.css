@@ -27,3 +27,18 @@
   --sl-color-gray-7: #f4f7fc;
   --sl-color-black: #ffffff;
 }
+
+.hero > img {
+  width: min(55%, 13rem);
+  filter: drop-shadow(0 12px 28px rgb(12 16 27 / 0.18));
+}
+
+@media (min-width: 50rem) {
+  .hero {
+    padding-block: clamp(2rem, 5vmin, 4rem);
+  }
+
+  .hero > img {
+    width: min(100%, 16rem);
+  }
+}

@@ -4,9 +4,13 @@ description: CLI and MCP server for inspecting Markdown, refactoring sections/fi
 template: splash
 hero:
   tagline: CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, and repairing local links.
+  image:
+    file: ../../assets/logo.svg
+    alt: mdrefit logo
   actions:
     - text: Get Started
       link: /mdrefit/guides/getting-started/
+      icon: right-arrow
     - text: MCP Setup
       link: /mdrefit/guides/mcp-setup/
       variant: secondary
@@ -14,8 +18,6 @@ hero:
       link: /mdrefit/reference/cli/
       variant: minimal
 ---
-
-![mdrefit: CLI and MCP server for Markdown refactoring](/mdrefit/og-image.png)
 
 > [!NOTE]
 > `mdrefit` is currently in pre-release testing ahead of `0.1.0` on PyPI. Install directly from Git with `uv` or run from a local checkout -- see [Getting Started](/mdrefit/guides/getting-started/).
