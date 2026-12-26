@@ -2,7 +2,7 @@
 import starlight from "@astrojs/starlight";
 import mermaid from "astro-mermaid";
 import { defineConfig } from "astro/config";
-import starlightCodeblocks from "starlight-codeblocks";
+import starlightCodeblocks, { linksValidatorExclude } from "starlight-codeblocks";
 import starlightGitHubAlerts from "starlight-github-alerts";
 import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
@@ -52,7 +52,7 @@ export default defineConfig({
       plugins: [
         starlightGitHubAlerts(),
         starlightCodeblocks(),
-        starlightLinksValidator(),
+        starlightLinksValidator({ exclude: linksValidatorExclude }),
         starlightLlmsTxt({
           promote: ["index*", "guides/**", "concepts/**"],
           customSets: [

@@ -38,29 +38,29 @@ Specialized operations such as V4A `patch`, `--from-json` / `--from-lines` bulk 
 
 ### CLI registration (Claude Code, Codex CLI, Grok CLI)
 
-Pre-release (from Git):
+:::code-tabs{sync="release"}
 
-```sh
+```sh label="Pre-release (Git)"
 claude mcp add --scope user mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 codex mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 grok mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
-After `0.1.0` is published to PyPI:
-
-```sh
+```sh label="PyPI (0.1.0+)"
 claude mcp add --scope user mdrefit -- uvx mdrefit mcp
 codex mcp add mdrefit -- uvx mdrefit mcp
 grok mcp add mdrefit -- uvx mdrefit mcp
 ```
 
+:::
+
 ### JSON configuration (Antigravity, Claude Desktop, Pi CLI)
 
 Use this config in Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), or Pi CLI (`.mcp.json`, `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`).
 
-Pre-release (local checkout):
+:::code-tabs{sync="release"}
 
-```json
+```jsonc label="Pre-release (Git)" placeholder="/abs/path/to/mdrefit,/abs/path/to/workspace"
 {
   "mcpServers": {
     "mdrefit": {
@@ -71,33 +71,31 @@ Pre-release (local checkout):
         "/abs/path/to/mdrefit",
         "--locked",
         "mdrefit",
-        "mcp"
+        "mcp",
       ],
-      "env": {
-        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
-      }
-    }
-  }
+      "env": { // [!annotate] Omit `env` if the client starts inside the target workspace or passes `workspace` per tool call.
+        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace",
+      },
+    },
+  },
 }
 ```
 
-After `0.1.0` is published to PyPI:
-
-```json
+```jsonc label="PyPI (0.1.0+)" placeholder="/abs/path/to/workspace"
 {
   "mcpServers": {
     "mdrefit": {
       "command": "uvx",
       "args": ["mdrefit", "mcp"],
-      "env": {
-        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
-      }
-    }
-  }
+      "env": { // [!annotate] Omit `env` if the client starts inside the target workspace or passes `workspace` per tool call.
+        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace",
+      },
+    },
+  },
 }
 ```
 
-Omit `env` if the client starts inside the target workspace or if you pass `workspace` per tool call.
+:::
 
 ## Workspace resolution order
 
@@ -125,30 +123,30 @@ Call `workspace()` with no arguments to inspect the resolved root and source, `w
 
 2. Plan an edit (nothing is written to disk yet; note the returned `edit_id`):
 
-   ```json
+   ```jsonc
    {
      "tool": "prepare_edit",
      "arguments": {
        "operation": {
          "op": "move",
          "source": "docs/tutorials",
-         "destination": "docs/guides"
+         "destination": "docs/guides",
        },
-       "diff": "files"
-     }
+       "diff": "files", // [!annotate] Compact default preview: lists affected files and line counts without dumping full diffs.
+     },
    }
    ```
 
 3. Optionally re-preview specific files in greater detail without changing transaction state:
 
-   ```json
+   ```jsonc
    {
      "tool": "prepare_edit",
      "arguments": {
-       "edit_id": "2e50d8e9",
+       "edit_id": "2e50d8e9", // [!annotate] MCP requires the explicit 8-hex `edit_id` (CLI-only `-1` stack refs are not accepted).
        "diff": "trimmed",
-       "files": ["docs/index.md"]
-     }
+       "files": ["docs/index.md"],
+     },
    }
    ```
 

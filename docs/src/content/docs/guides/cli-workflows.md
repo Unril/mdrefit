@@ -122,7 +122,7 @@ mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --old foo --new 
 Apply an atomic V4A-format patch (`@@ <heading>` hunk headers with `-`/`+` line changes) to a document or section body:
 
 ```sh
-printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md
+printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md # [!annotate] Each `@@ <heading>` hunk anchors inside that section; `-` removes a line and `+` inserts its replacement.
 ```
 
 ## Compose shell pipelines

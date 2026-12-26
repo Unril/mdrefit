@@ -44,17 +44,19 @@ Link repair is enabled by default for moves, copies, inserts, and heading rename
 
 ### Example: query resolved links by section, then move a folder
 
-On a copy of the sample workspace (`tests/fixtures/workspace/`), first find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested depths, ignoring code blocks and `.gitignore`d files, and pinning each match to its CommonMark `VfsPath` and line span -- hard to assemble with `rg` + `jq` alone):
+First, find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested depths, ignoring code blocks and `.gitignore`d files, and pinning each hit to its CommonMark `VfsPath` and line number):
 
 ```sh
-mdrefit query docs -s 'select(.kind == "section" and .level == 2 and ((.links // []) | any(.resolved == "notes/decisions.md"))) | {section: .path, lines: "\(.line)-\(.end_line)", links: ([.links[] | select(.status == "ok") | .resolved] | unique)}'
+mdrefit query docs --arg t notes/decisions.md -F table \
+  -s 'select(.level == 2 and .links[]?.resolved == $t) | {section: .path, line}'
 ```
 
-```json
-{"section":"docs/archive/old-guide.md/# Old guide/## Historical approach","lines":"5-10","links":["notes/decisions.md"]}
-{"section":"docs/concepts/index.md/# Concepts/## Example questions","lines":"32-38","links":["notes/decisions.md"]}
-{"section":"docs/concepts/notes.md/# Notes/## Ownership","lines":"33-37","links":["notes/decisions.md"]}
-{"section":"docs/index.md/# Index/## Other material","lines":"13-21","links":["docs/archive/old-guide.md","notes/decisions.md","notes/glossary.md","notes/inventory.txt"]}
+```text
+section                                                       line
+docs/archive/old-guide.md/# Old guide/## Historical approach  5
+docs/concepts/index.md/# Concepts/## Example questions        32
+docs/concepts/notes.md/# Notes/## Ownership                   33
+docs/index.md/# Index/## Other material                       13
 ```
 
 Now move `docs/tutorials` to `guides/tutorials` to preview all relocated files and automatic inbound link updates before touching disk:

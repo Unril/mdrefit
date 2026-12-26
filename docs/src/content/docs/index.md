@@ -27,17 +27,19 @@ hero:
 
 ## Quick example
 
-Find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested directories, ignoring code blocks and `.gitignore`d files, and pinning each hit to its CommonMark `VfsPath` and line span -- hard to assemble with `rg` + `jq` alone):
+Find every H2 section under `docs/` that links to `notes/decisions.md` (resolving relative links across nested directories, ignoring code blocks and `.gitignore`d files, and pinning each hit to its CommonMark `VfsPath` and line number):
 
 ```sh
-mdrefit query docs -s 'select(.kind == "section" and .level == 2 and ((.links // []) | any(.resolved == "notes/decisions.md"))) | {section: .path, lines: "\(.line)-\(.end_line)", links: ([.links[] | select(.status == "ok") | .resolved] | unique)}'
+mdrefit query docs --arg t notes/decisions.md -F table \
+  -s 'select(.level == 2 and .links[]?.resolved == $t) | {section: .path, line}'
 ```
 
-```json
-{"section":"docs/archive/old-guide.md/# Old guide/## Historical approach","lines":"5-10","links":["notes/decisions.md"]}
-{"section":"docs/concepts/index.md/# Concepts/## Example questions","lines":"32-38","links":["notes/decisions.md"]}
-{"section":"docs/concepts/notes.md/# Notes/## Ownership","lines":"33-37","links":["notes/decisions.md"]}
-{"section":"docs/index.md/# Index/## Other material","lines":"13-21","links":["docs/archive/old-guide.md","notes/decisions.md","notes/glossary.md","notes/inventory.txt"]}
+```text
+section                                                       line
+docs/archive/old-guide.md/# Old guide/## Historical approach  5
+docs/concepts/index.md/# Concepts/## Example questions        32
+docs/concepts/notes.md/# Notes/## Ownership                   33
+docs/index.md/# Index/## Other material                       13
 ```
 
 Now move a folder and preview all relocated files plus automatic inbound link updates before touching disk:
@@ -46,15 +48,15 @@ Now move a folder and preview all relocated files plus automatic inbound link up
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-Preview output (using a copy of `tests/fixtures/workspace/`; `derived` marks files updated automatically to repair links for the move):
+Preview output:
 
-```text
-docs/concepts/index.md (+1 -1, derived)
+```sh frame="none"
+docs/concepts/index.md (+1 -1, derived) # [!annotate] `derived` marks files updated automatically to repair links for the move.
 docs/concepts/notes.md (+1 -1, derived)
 docs/index.md (+2 -2, derived)
 docs/operations.md (+1 -1, derived)
 docs/reference/index.md (+1 -1, derived)
-docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved, derived)
+docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved, derived) # [!annotate] Relocated files also have their outbound relative links rebased.
 docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved, derived)
 docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved, derived)
 notes/glossary.md (+1 -1, derived)
@@ -66,17 +68,17 @@ Edit ID: 2e50d8e9
 Inspect recent edits with `mdrefit status`, then apply and undo using the CLI shorthand `-1` (or the explicit 8-hex `edit_id` `2e50d8e9`):
 
 ```sh
-mdrefit status
-# ref  edit_id   status   updated_at            changes
-# -1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
+$ mdrefit status
+ref  edit_id   status   updated_at            changes
+-1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
 
-mdrefit apply -1
-# Applied: 7 modified, 3 moved
-# Edit ID: 2e50d8e9
+$ mdrefit apply -1
+Applied: 7 modified, 3 moved
+Edit ID: 2e50d8e9
 
-mdrefit undo -1
-# Undone: 7 modified, 3 moved
-# Edit ID: 2e50d8e9
+$ mdrefit undo -1
+Undone: 7 modified, 3 moved
+Edit ID: 2e50d8e9
 ```
 
 ## Explore the documentation

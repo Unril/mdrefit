@@ -11,6 +11,19 @@ sidebar:
 
 Every mutating operation moves through explicit transaction states stored by `(edit_id, workspace_root)`:
 
+```mermaid
+stateDiagram-v2
+    [*] --> pending: prepare / prepare_edit
+    pending --> pending: prepare EDIT_ID (re-preview)
+    pending --> [*]: undo (discarded)
+    pending --> committed: apply / apply_edit
+    committed --> committed: apply (verified) / prepare EDIT_ID
+    committed --> [*]: undo (undone)
+    pending --> manual_recovery: partial write failure
+    committed --> manual_recovery: uncertain undo rollback
+    manual_recovery --> [*]: repair disk + gc --include-busy
+```
+
 | Action | Starting state | Result | Disk writes |
 | - | - | - | - |
 | `prepare` / `prepare_edit` | None | `pending` (returns 8-character hexadecimal `edit_id`, e.g. `2e50d8e9`) | None |
@@ -73,25 +86,25 @@ To resolve a `MANUAL_RECOVERY` record:
 
 1. Inspect affected paths for the workspace (pass `-F json` for structured output):
 
-   ```sh
+   ```sh placeholder="/path/to/workspace"
    mdrefit -W /path/to/workspace status -F json
    ```
 
    Sample output showing a `busy` record requiring manual recovery:
 
-   ```json
+   ```jsonc
    [
      {
        "ref": "-1",
        "edit_id": "2e50d8e9",
        "workspace_root": "/path/to/workspace",
        "status": "committed",
-       "busy": true,
+       "busy": true, // [!code warning] Exempt from automatic TTL cleanup until manually cleared.
        "diff_stats": "+16 -16",
        "created_at": "2026-12-25T19:00:00+00:00",
        "updated_at": "2026-12-25T19:00:05+00:00",
-       "uncertain_paths": ["docs/guide.md", "docs/index.md"]
-     }
+       "uncertain_paths": ["docs/guide.md", "docs/index.md"], // [!code warning] Inspect and reconcile these files on disk first.
+     },
    ]
    ```
 
@@ -99,7 +112,7 @@ To resolve a `MANUAL_RECOVERY` record:
 
 3. Clear the `busy=1` record for that specific workspace:
 
-   ```sh
+   ```sh placeholder="/path/to/workspace"
    mdrefit -W /path/to/workspace gc --include-busy
    ```
 

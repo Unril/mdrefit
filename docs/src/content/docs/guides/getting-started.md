@@ -17,24 +17,22 @@ This guide installs `mdrefit`, inspects a Markdown workspace, explains virtual p
 > [!NOTE]
 > `mdrefit` is in pre-release testing ahead of `0.1.0` on PyPI. Install from Git or run from a local checkout for now. Once `0.1.0` is published, replace the Git URL with `mdrefit` (for example, `uv tool install mdrefit` and `uvx mdrefit --version`).
 
-Install the CLI globally from Git:
+:::code-tabs{sync="install"}
 
-```sh
+```sh label="Install globally (uv tool)"
 uv tool install git+https://github.com/Unril/mdrefit
 mdrefit --version
 ```
 
-Or run a one-off command without installing globally:
-
-```sh
+```sh label="Run once (uvx)"
 uvx --from git+https://github.com/Unril/mdrefit mdrefit --version
 ```
 
-From a local checkout of the repository:
-
-```sh
+```sh label="Local checkout"
 uv run --locked mdrefit --version
 ```
+
+:::
 
 ## Inspect a workspace
 
@@ -50,15 +48,10 @@ Add `-C 2` to include up to two excerpt lines under each heading:
 mdrefit query docs -F tree -C 2
 ```
 
-Audit local file links and `#fragment` anchors across a directory, document, or section:
+Audit local file links and `#fragment` anchors across a directory, document, or section (`check-links` writes broken targets to stdout and scan metadata to stderr):
 
 ```sh
-mdrefit check-links docs
-```
-
-`check-links` prints broken targets to stdout and scan metadata (`scanned`, `excluded`, `skipped`, `total`) to stderr. Sample output:
-
-```text
+$ mdrefit check-links docs
 docs/guide.md:3: missing.md (broken_file)
 docs/guide.md:3: #nope (broken_fragment in docs/guide.md)
 meta: scanned=1 excluded=0 skipped=0 total=2
