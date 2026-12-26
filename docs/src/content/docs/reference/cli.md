@@ -14,6 +14,8 @@ Inspect and refactor Markdown documents.
 
 ## Global options and commands
 
+Global options (`-W`/`--workspace`, `--error-format`, `--color`) are accepted on every command.
+
 **Parameters**:
 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
@@ -59,9 +61,6 @@ Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `EDIT-ID, --edit-id`: Existing 8-hex edit ID (or 3+ hex prefix) or recent stack index (e.g. -1) to re-preview.
 - `--from-json STR`: Read one edit operation JSON object from file or '-'.
 - `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
@@ -225,9 +224,6 @@ Fields depend on entry `kind` (for example, `level`/`slug`/`title` on sections, 
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `ROOT, --root`: Workspace-relative path to inspect (default: whole workspace). _[default: ""]_
 - `--max-depth, -d INT`: Max filesystem recursion depth (0 for root only).
 - `--heading-depth INT`: Max heading depth (0 skips heading parsing).
@@ -254,9 +250,6 @@ Audit Markdown files for broken local links and heading fragments.
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `ROOT, --root`: Workspace-relative path to inspect (default: whole workspace). _[default: ""]_
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
@@ -272,9 +265,6 @@ Apply a pending edit ID or stack index (e.g. -1), or verify if already committed
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `EDIT-ID, --edit-id`: 8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
@@ -288,9 +278,6 @@ Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if 
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `EDIT-ID, --edit-id`: 8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
@@ -304,9 +291,6 @@ List recent live and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `--limit, -n INT`: Maximum entries to show (default: 5 in table, all in JSON; 0 for all).
 - `--all`: List records across all workspaces. _[default: False]_
 - `--output-format, -F CHOICE`: Output format (table or json). _[choices: table, json]_
@@ -321,9 +305,6 @@ Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DI
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
 - `--all`: Sweep records across all workspaces. _[default: False]_
 - `--older-than STR`: Expiration threshold (e.g. 1d, 12h, 30m, 0s).
 - `--include-busy`: Also clear busy `MANUAL_RECOVERY` records (single workspace only). _[default: False]_
@@ -339,10 +320,14 @@ Start the FastMCP stdio server.
 
 **Parameters**:
 
-- `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
-- `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
-- `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-
 ## Exit codes
 
-See [Audit links in CI](/mdrefit/guides/cli-workflows/#audit-links-in-ci) for the full CLI exit-code table.
+| Exit | Meaning |
+| -: | - |
+| `0` | Success (or committed `apply` retry verified) |
+| `1` | File, storage, store, symlink, or `MANUAL_RECOVERY` failure |
+| `2` | Invalid input, CLI flag, glob, or `VfsPath` |
+| `3` | Conflict (`FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED`, `WORKSPACE_BUSY`), or zero matches with `-e` |
+| `4` | Broken local links found (takes precedence over exit `5`) |
+| `5` | Incomplete link scan (skipped files), with zero broken links found |
+| `130` | Interrupted (`SIGINT`) |

@@ -3,7 +3,7 @@
   "indentWidth": 2,
   "newLineKind": "lf",
   "json": {
-    "trailingCommas": "jsonc"
+    "trailingCommas": "never"
   },
   "toml": {
     "lineWidth": 100

@@ -5,12 +5,11 @@ sidebar:
   order: 1
 ---
 
-This guide installs `mdrefit`, inspects a Markdown workspace, explains virtual path addressing, and walks through a reversible heading rename.
+This guide installs `mdrefit`, inspects a Markdown workspace, explains virtual path addressing, and walks through a reversible heading rename with automatic cross-file link repair.
 
 ## Prerequisites
 
-- Python `3.15+`
-- [`uv`](https://docs.astral.sh/uv/)
+- [`uv`](https://docs.astral.sh/uv/) -- automatically downloads and manages Python `3.15+` for `mdrefit`, so you do not need to install Python `3.15` manually.
 
 ## Install mdrefit
 
@@ -20,12 +19,12 @@ This guide installs `mdrefit`, inspects a Markdown workspace, explains virtual p
 :::code-tabs{sync="install"}
 
 ```sh label="Install globally (uv tool)"
-uv tool install git+https://github.com/Unril/mdrefit
+uv tool install --python 3.15 git+https://github.com/Unril/mdrefit
 mdrefit --version
 ```
 
 ```sh label="Run once (uvx)"
-uvx --from git+https://github.com/Unril/mdrefit mdrefit --version
+uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit --version
 ```
 
 ```sh label="Local checkout"
@@ -42,13 +41,14 @@ Run `query` from inside your Markdown repository (or pass `-W /path/to/workspace
 mdrefit query docs -F tree
 ```
 
-Add `-C 2` to include up to two excerpt lines under each heading:
+Add `-C 2` to include up to two excerpt lines under each heading, or list exact virtual paths (`VfsPath`) you can pass to `prepare`:
 
 ```sh
 mdrefit query docs -F tree -C 2
+mdrefit query docs/guide.md -s '.path'
 ```
 
-Audit local file links and `#fragment` anchors across a directory, document, or section (`check-links` writes broken targets to stdout and scan metadata to stderr):
+Audit local file links and `#fragment` anchors across a directory, document, or section (`check-links` writes broken targets to stdout and scan metadata to stderr; external `http(s)://` URLs are not fetched):
 
 ```sh
 $ mdrefit check-links docs
@@ -73,45 +73,78 @@ It exits `0` when all scanned links are valid, `4` when broken links are found, 
 | YAML frontmatter | `docs/guide.md/@frontmatter.yaml` | Virtual node for frontmatter interior |
 | TOML frontmatter | `docs/guide.md/@frontmatter.toml` | Virtual node for `+++` TOML frontmatter |
 
-Escape literal `/`, `\`, `[`, and `]` characters inside a heading title with a backslash (`\`).
+Escape literal `/`, `\`, `[`, and `]` characters inside a heading title with a backslash (`\`). You never need to guess a heading path: run `mdrefit query <file> -s '.path'` to print every valid `VfsPath` in that document.
 
 ## Preview, apply, and undo an edit
 
-Every mutating command runs under `mdrefit prepare`, leaving files untouched on disk and returning an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`).
+Every mutating command runs under `mdrefit prepare`, leaving files untouched on disk and returning an 8-character hexadecimal `edit_id`.
 
-In a scratch directory containing a `guide.md` with a `# Setup` heading:
+Create a tiny scratch workspace with a cross-file `#fragment` link to try it out:
 
-1. Preview renaming the heading and updating cross-file `#fragment` links:
+```sh
+mkdir mdrefit-demo && cd mdrefit-demo
+printf '# Setup\n\nInstall `uv` first.\n' > guide.md
+printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
+```
+
+1. Preview renaming `# Setup` to `# Installation` -- `mdrefit` automatically detects and repairs the link in `index.md`:
 
    ```sh
-   mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
+   $ mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
+   guide.md (+1 -1)
+   # [!callout /derived/] Link repair in `index.md` is planned automatically.
+   index.md (+1 -1, derived)
+   replacements: 1
+   Stats: +2 -2 lines
+   Edit ID: 145e5bb8
    ```
 
-2. Inspect the full unified diff for that pending transaction without creating a new edit (use `-1` for the most recent edit, or pass the explicit 8-hex ID `2e50d8e9`):
+2. Inspect the full unified diff for that pending edit without creating a new transaction (`-1` refers to the most recent edit from `mdrefit status`):
 
    ```sh
    mdrefit status
    mdrefit prepare -1 --diff full
    ```
 
-3. Apply the reviewed edit to disk:
+   ```diff frame="none"
+   --- a/guide.md
+   +++ b/guide.md
+   @@ -1,3 +1,3 @@
+   -# Setup
+   +# Installation
 
-   ```sh
-   mdrefit apply -1
+    Install `uv` first.
+
+   --- a/index.md
+   +++ b/index.md
+   @@ -1,3 +1,3 @@
+    # Docs
+
+   -Start with [Setup](guide.md#setup).
+   +Start with [Setup](guide.md#installation).
    ```
 
-4. Reverse the committed edit (or discard a pending edit that has not been applied yet):
+3. Apply the reviewed edit to disk, then reverse it with `undo`:
 
    ```sh
-   mdrefit undo -1
+   $ mdrefit apply -1
+   Applied: 2 modified
+   Replacements: 1
+   Edit ID: 145e5bb8
+
+   $ mdrefit undo -1
+   Undone: 2 modified
+   Replacements: 1
+   Edit ID: 145e5bb8
    ```
 
-Stack indices (`-1`, `-2`, ...) are CLI-only shorthand matching `mdrefit status` (defaults to 5 rows in a terminal, `-n 0` for all). Full 8-hex `edit_id`s work identically everywhere and remain required in scripts, concurrent MCP sessions, and MCP tool calls.
+Stack indices (`-1`, `-2`, ...) and unique 3--7 hex prefixes are CLI-only interactive shorthand matching `mdrefit status` (defaults to 5 rows on a TTY; `-n 0` for all). Full 8-hex `edit_id`s work identically everywhere and remain required in scripts, concurrent MCP sessions, and MCP tool calls.
 
 Transaction state lives under `~/.mdrefit/state.db` (overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect active records or `mdrefit gc` to sweep expired entries and compact the database.
 
 ## Next steps
 
-- Learn recipes for templates, folder moves, merges, patches, and shell pipelines in [CLI Workflows](/mdrefit/guides/cli-workflows/).
+- Master built-in `jq` filters, templates, frontmatter queries, and `--slurp` aggregations in [Querying with jq](/mdrefit/guides/querying-with-jq/).
+- Learn recipes for moves, merges, patches, shell pipelines, and GitHub Actions CI in [CLI Workflows](/mdrefit/guides/cli-workflows/).
 - Connect an AI coding client in [MCP Server Setup](/mdrefit/guides/mcp-setup/).
-- Read how conflict checks, link repair, and recovery work in [Safety, Transactions, and Recovery](/mdrefit/concepts/safety-and-transactions/).
+- Read how formatting fidelity, conflict checks, link repair, and recovery work in [Safety, Transactions, and Recovery](/mdrefit/concepts/safety-and-transactions/).

@@ -1,70 +1,52 @@
 ---
 title: CLI Workflows
-description: Recipes for querying Markdown with purejq, moving folders, merging documents, patching sections, composing shell pipelines, and checking links in CI.
+description: Recipes for querying Markdown with built-in jq filters, renaming files and folders, merging documents, patching sections, composing shell pipelines, and checking links in CI.
 sidebar:
-  order: 2
+  order: 3
 ---
 
-This page collects everyday `mdrefit` CLI recipes. All examples use `mdrefit` directly; from a local checkout, prefix commands with `uv run --locked`.
+This page collects everyday `mdrefit` CLI recipes. All examples invoke `mdrefit` directly; from a local checkout, prefix commands with `uv run --locked`.
 
-## Query with built-in templates and purejq
+## Query with built-in templates and `jq`
 
-`mdrefit query` embeds `purejq`, so you can filter and reshape Markdown records without installing `jq`. Output defaults to `tree` on a TTY (when `--template`, `--select`, and `--slurp` are omitted), `json` on a TTY for template/filter/slurp queries, and `ndjson` when piped (except `--slurp`, which defaults to `json`).
+`mdrefit query` includes a built-in `jq` engine (no external `jq` install needed) for inspecting files, headings, frontmatter, links, and backlinks. See [Querying with jq](/mdrefit/guides/querying-with-jq/) for the full node schema, templates, `--slurp` aggregations, and recipes.
 
-Run built-in templates for common inspections (the CLI accepts both `broken-links` as shown in `--help` and `broken_links` matching the MCP schema):
+Quick reminders before running edits:
 
 ```sh
+# Print exact virtual paths (VfsPath) in a document
+mdrefit query docs/guide.md -s '.path'
+
+# Audit broken links, images, backlinks, or frontmatter with built-in templates
 mdrefit query docs --template broken-links
-mdrefit query docs --template links --select 'select(.kind == "image") | {source, target}'
 mdrefit query "docs/guide.md/# Guide/## Setup" --template backlinks
-mdrefit query docs --template frontmatter
-```
+mdrefit query docs --template frontmatter --arg status draft -s 'select(.frontmatter.status == $status) | .path'
 
-Common query fields vary by entry `kind`:
-
-| Entry kind | Fields |
-| - | - |
-| All entries | `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth` |
-| Files and documents | `stem`, `suffix`, `size` (non-Markdown files omit text/heading fields) |
-| Documents | `frontmatter` (parsed YAML 1.2/TOML mapping or `null`), `content`, `body` (preamble), `links` |
-| Sections | `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line` (1-based inclusive), `body_start`, `body_end`, `content`, `body`, `links` |
-
-Each item in `.links[]` (and rows emitted by `--template links` / `--template broken-links`) exposes:
-
-| Field | Description |
-| - | - |
-| `source`, `document` | Owning section or document `VfsPath` and containing document path |
-| `target`, `fragment` | Raw link destination string and optional `#fragment` slug |
-| `resolved` | Resolved workspace `VfsPath`, or `null` for external/malformed targets |
-| `kind` | `"link"`, `"image"`, or `"definition"` |
-| `status` | `"ok"`, `"broken_file"`, `"broken_fragment"`, `"external"`, or `"skipped"` |
-| `line` | 1-based source line number |
-
-Filter nodes, bind variables, aggregate with `--slurp`, or emit metadata to stderr with `--meta`:
-
-```sh
-mdrefit query docs --heading-depth 0 --select 'select(.kind == "file" and .size <= 5242880) | {path, size}'
-mdrefit query docs --template frontmatter --arg status draft --select 'select(.frontmatter.status == $status) | .path'
-mdrefit query docs --heading-depth 0 --slurp --select 'map(select(.kind == "document")) | length'
-mdrefit query docs --template links --meta -F table
-```
-
-Add `-e` / `--exit-status` to exit `3` when zero records match in scripts.
-
-Extract a single section's raw Markdown (for example, to pipe into `bat` or another formatter):
-
-```sh
+# Extract one section's raw Markdown
 mdrefit query "docs/guide.md/# Guide/## API" -F raw | bat -l md
 ```
 
-## Move folders, merge documents, and copy sections
+## Move, rename, extract, merge, copy, and remove
 
 Link repair runs automatically on moves, copies, inserts, and heading renames. Pass `--no-repair-links` when you explicitly want to skip link rewriting.
 
-Rename or move a folder with inbound backlink updates and outbound relative-link rebasing:
+Rename a single file or move an entire folder with automatic inbound backlink updates and outbound relative-link rebasing:
 
 ```sh
+mdrefit prepare move docs/old-guide.md docs/new-guide.md
 mdrefit prepare move docs/tutorials docs/guides
+```
+
+Extract a section into a new file (passing an existing directory derives `<slug>.md` automatically, such as `docs/guides/setup.md`):
+
+```sh
+mdrefit prepare move "docs/guide.md/# Guide/## Setup" docs/guides
+```
+
+Reorder a section before a sibling heading inside the same or another document:
+
+```sh
+mdrefit prepare move "docs/guide.md/# Guide/## FAQ" "docs/guide.md/# Guide" --before "## Troubleshooting"
 ```
 
 Merge all direct Markdown files from a folder into one document, dropping frontmatter from the merged-in files:
@@ -80,10 +62,10 @@ mdrefit prepare copy "docs/guide.md/# Guide/## Setup" docs/tutorials/setup.md
 mdrefit prepare copy docs/guide.md guides/guide-copy.md
 ```
 
-Move a section before a sibling heading inside the same or another document:
+Remove a single section, file, directory, or frontmatter block:
 
 ```sh
-mdrefit prepare move "docs/guide.md/# Guide/## FAQ" "docs/guide.md/# Guide" --before "## Troubleshooting"
+mdrefit prepare remove "docs/guide.md/# Guide/## Deprecated"
 ```
 
 ## Insert sections and manage frontmatter
@@ -102,7 +84,7 @@ mdrefit prepare update guide.md/@frontmatter.yaml --scope all --old "status: dra
 mdrefit prepare remove guide.md/@frontmatter.yaml
 ```
 
-## Scoped updates, contextual edits, and V4A patches
+## Scoped updates, contextual edits, and section patches
 
 Choose `--scope` on `mdrefit prepare update` to control where literal replacements match:
 
@@ -114,16 +96,18 @@ Choose `--scope` on `mdrefit prepare update` to control where literal replacemen
 | `heading` | Heading text and/or H1--H6 level (repairs `#fragment` links by default) |
 | `file_link` | Explicit local link destinations targeting workspace files |
 
-Use contextual flags to disambiguate short replacements inside prose or a section body:
+Omit `--old` to replace an entire section body, or use contextual flags to disambiguate short replacements inside prose or a section body:
 
 ```sh
+printf 'Run `uv sync` to install dependencies.\n' | mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --new-file -
 mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --old foo --new bar --after-context " bar" --unique
 ```
 
-Apply an atomic V4A-format patch (`@@ <heading>` hunk headers with `-`/`+` line changes) to a document or section body:
+Apply an atomic section-anchored patch (`@@ <heading>` hunk headers with `-`/`+` line changes, V4A format) to a document or section body:
 
 ```sh
-printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md # [!annotate] Each `@@ <heading>` hunk anchors inside that section; `-` removes a line and `+` inserts its replacement.
+# [!callout /@@ ## Installation/] Each hunk anchors inside that heading; `-` removes a line and `+` inserts its replacement.
+printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md
 ```
 
 ## Compose shell pipelines
@@ -175,7 +159,7 @@ mdrefit apply -1
 mdrefit undo -1
 ```
 
-`mdrefit status` shows live and `busy=1` transactions ordered newest first (`-n 5` by default in table mode; all rows by default in `-F json`; `-n 0` shows all). Any `busy=1` (`MANUAL_RECOVERY`) row stays visible even beyond `-n`. Stack indices (`-1`, `-2`, ...) and unique 3--7 lowercase hex prefixes (for example `2e5` or `2e50`) are CLI-only interactive shorthand; use explicit 8-hex `edit_id`s in scripts, concurrent MCP sessions, and MCP tool calls (`apply -N` updates `updated_at`, promoting that row to `-1`).
+`mdrefit status` shows live and unfinished `MANUAL_RECOVERY` (`busy`) transactions ordered newest first (`-n 5` by default in table mode; all rows by default in `-F json`; `-n 0` shows all). Unfinished recovery rows stay visible even beyond `-n`. Stack indices (`-1`, `-2`, ...) and unique 3--7 lowercase hex prefixes (for example `2e5` or `2e50`) are CLI-only interactive shorthand; use explicit 8-hex `edit_id`s in scripts, concurrent MCP sessions, and MCP tool calls (`apply -N` updates `updated_at`, promoting that row to `-1`).
 
 ## Audit links in CI
 
@@ -187,14 +171,29 @@ mdrefit --error-format json check-links docs -E 'tests/fixtures/**'
 
 In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr.
 
-| Exit | Meaning |
-| -: | - |
-| `0` | Success (or committed `apply` retry verified) |
-| `1` | File, storage, store, symlink, or `MANUAL_RECOVERY` failure |
-| `2` | Invalid input, CLI flag, glob, or `VfsPath` |
-| `3` | Conflict (`FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED`, `WORKSPACE_BUSY`), or zero matches with `-e` |
-| `4` | Broken local links found (takes precedence over exit `5`) |
-| `5` | Incomplete link scan (skipped files), with zero broken links found |
-| `130` | Interrupted (`SIGINT`) |
+Drop-in GitHub Actions workflow for checking local links on pull requests and pushes:
 
-See the full auto-generated [CLI Reference](/mdrefit/reference/cli/) for every command, flag, and default.
+```yaml title=".github/workflows/links.yml"
+name: Check Markdown links
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  links:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.15"
+      - name: Check local Markdown links
+        run: uvx --from git+https://github.com/Unril/mdrefit mdrefit check-links docs -E 'tests/fixtures/**'
+```
+
+`check-links` exits `0` when all local links are valid, `4` when broken links are found, and `5` when files were skipped with zero broken links. See the full auto-generated [CLI Reference](/mdrefit/reference/cli/) (including the complete [exit-code table](/mdrefit/reference/cli/#exit-codes)) for every command, flag, and default.

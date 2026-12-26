@@ -1,8 +1,8 @@
 ---
 title: MCP Server Setup
-description: Configure the lean 5-tool mdrefit stdio MCP server for Claude, Codex, Grok, Pi, and Antigravity.
+description: Configure the lean 5-tool mdrefit stdio MCP server for Claude, Codex, Grok, Pi, Antigravity, or any stdio MCP client.
 sidebar:
-  order: 3
+  order: 4
 ---
 
 `mdrefit mcp` starts a lean stdio [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) server over the same backend and transaction store used by the CLI.
@@ -23,7 +23,7 @@ Specialized operations such as V4A `patch`, `--from-json` / `--from-lines` bulk 
 
 ## Supported clients
 
-`mdrefit` targets the latest versions of:
+`mdrefit mcp` works with **any standard stdio MCP client** (including Cursor, Zed, Windsurf, and VS Code). It is actively tested with the latest versions of:
 
 - Claude CLI / App (Claude Code and Claude Desktop)
 - Codex CLI / App
@@ -34,16 +34,16 @@ Specialized operations such as V4A `patch`, `--from-json` / `--from-lines` bulk 
 ## Client configuration
 
 > [!NOTE]
-> While `mdrefit` is in pre-release testing ahead of `0.1.0` on PyPI, launch it via Git (`uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp`) or from a local checkout (`uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp`). Once `0.1.0` is published to PyPI, shorten the command to `uvx mdrefit mcp`.
+> While `mdrefit` is in pre-release testing ahead of `0.1.0` on PyPI, launch it via Git (`uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp`) or from a local checkout (`uv run --directory /abs/path/to/mdrefit --locked mdrefit mcp`). Once `0.1.0` is published to PyPI, shorten the command to `uvx mdrefit mcp`.
 
 ### CLI registration (Claude Code, Codex CLI, Grok CLI)
 
 :::code-tabs{sync="release"}
 
 ```sh label="Pre-release (Git)"
-claude mcp add --scope user mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
-codex mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
-grok mcp add mdrefit -- uvx --from git+https://github.com/Unril/mdrefit mdrefit mcp
+claude mcp add --scope user mdrefit -- uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp
+codex mcp add mdrefit -- uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp
+grok mcp add mdrefit -- uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
 ```sh label="PyPI (0.1.0+)"
@@ -54,9 +54,9 @@ grok mcp add mdrefit -- uvx mdrefit mcp
 
 :::
 
-### JSON configuration (Antigravity, Claude Desktop, Pi CLI)
+### JSON configuration (Antigravity, Claude Desktop, Pi CLI, and other stdio clients)
 
-Use this config in Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), or Pi CLI (`.mcp.json`, `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`).
+Use this config in Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desktop (`claude_desktop_config.json`), or Pi CLI (`.mcp.json`, `~/.config/mcp/mcp.json`, or run `/mcp-adapter setup`). Annotations are stripped automatically when you copy.
 
 :::code-tabs{sync="release"}
 
@@ -71,13 +71,13 @@ Use this config in Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desk
         "/abs/path/to/mdrefit",
         "--locked",
         "mdrefit",
-        "mcp",
+        "mcp"
       ],
       "env": { // [!annotate] Omit `env` if the client starts inside the target workspace or passes `workspace` per tool call.
-        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace",
-      },
-    },
-  },
+        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
+      }
+    }
+  }
 }
 ```
 
@@ -88,10 +88,10 @@ Use this config in Antigravity (`~/.gemini/config/mcp_config.json`), Claude Desk
       "command": "uvx",
       "args": ["mdrefit", "mcp"],
       "env": { // [!annotate] Omit `env` if the client starts inside the target workspace or passes `workspace` per tool call.
-        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace",
-      },
-    },
-  },
+        "MCP_WORKSPACE_ROOT": "/abs/path/to/workspace"
+      }
+    }
+  }
 }
 ```
 
@@ -130,10 +130,10 @@ Call `workspace()` with no arguments to inspect the resolved root and source, `w
        "operation": {
          "op": "move",
          "source": "docs/tutorials",
-         "destination": "docs/guides",
+         "destination": "docs/guides"
        },
-       "diff": "files", // [!annotate] Compact default preview: lists affected files and line counts without dumping full diffs.
-     },
+       "diff": "files" // [!annotate] Compact default preview: lists affected files and line counts without dumping full diffs.
+     }
    }
    ```
 
@@ -145,8 +145,8 @@ Call `workspace()` with no arguments to inspect the resolved root and source, `w
      "arguments": {
        "edit_id": "2e50d8e9", // [!annotate] MCP requires the explicit 8-hex `edit_id` (CLI-only `-1` stack refs are not accepted).
        "diff": "trimmed",
-       "files": ["docs/index.md"],
-     },
+       "files": ["docs/index.md"]
+     }
    }
    ```
 
@@ -162,4 +162,4 @@ Call `workspace()` with no arguments to inspect the resolved root and source, `w
 > [!TIP]
 > CLI and MCP share `~/.mdrefit/state.db`. You can inspect, re-preview, apply, or undo any agent-created `edit_id` from your terminal with `mdrefit status`, `mdrefit prepare <edit_id>`, `mdrefit apply <edit_id>`, or `mdrefit undo <edit_id>`.
 
-See the auto-generated [MCP Tool Reference](/mdrefit/reference/mcp-tools/) for exact parameter tables and JSON input schemas.
+See the auto-generated [MCP Tool Reference](/mdrefit/reference/mcp-tools/) for exact parameter tables, JSON input schemas, and return shapes.

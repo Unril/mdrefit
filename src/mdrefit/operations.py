@@ -86,7 +86,7 @@ class _CliIgnoreOp(_StrictModel):
 
 
 class TransferItem(_StrictModel):
-    """Paired source and destination entry for grouped move or copy operations."""
+    """Paired source and destination entry for grouped transfers."""
 
     source: str
     destination: str
@@ -340,7 +340,7 @@ def _update_intents(
 
 
 class MoveOp(_PairedTransferOp):
-    """Move files, directories, sections, or grouped items."""
+    """Move directory, file, frontmatter, or section node(s), or paired items."""
 
     op: Literal["move"]
     drop_donor_frontmatter: bool = Field(

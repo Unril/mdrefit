@@ -1,6 +1,6 @@
 ---
 title: Safety, Transactions, and Recovery
-description: Understand mdrefit's preview-first lifecycle, global SQLite transaction store, conflict refusal, link repair rules, and MANUAL_RECOVERY procedure.
+description: Understand mdrefit's preview-first lifecycle, formatting fidelity, global SQLite transaction store, conflict refusal, link repair rules, and MANUAL_RECOVERY procedure.
 sidebar:
   order: 1
 ---
@@ -39,7 +39,7 @@ Invalid `edit_id` handling:
 - **Malformed ID** (not 8 hex characters, or invalid CLI stack ref such as `-0` / `-01`): raises `INVALID_OPERATION` on every command.
 - **Absent, expired, or out-of-range `-N` ref**: raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo -N`; `undo` on a genuinely absent valid 8-hex ID returns `noop`.
 - **Wrong-workspace ID** (valid ID belonging to another workspace): raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo`.
-- **CLI-only stack indices (`-1`, `-2`, ...) and hex prefixes (3--7 lowercase hex chars):** `mdrefit status` assigns `-1`, `-2`, ... to live and `busy=1` workspace transactions ordered by `updated_at DESC, rowid DESC` (excluding expired non-busy rows). On `prepare`, `apply`, and `undo`, a unique 3--7 hex prefix resolves against the same current-workspace list (0 matches raise `EDIT_EXPIRED`; 2+ matches raise `AMBIGUOUS` listing candidates). MCP tools accept strict 8-hex `edit_id` only.
+- **CLI-only stack indices (`-1`, `-2`, ...) and hex prefixes (3--7 lowercase hex chars):** `mdrefit status` assigns `-1`, `-2`, ... to live and unfinished `MANUAL_RECOVERY` (`busy`) workspace transactions ordered most recently updated first (excluding expired non-busy rows). On `prepare`, `apply`, and `undo`, a unique 3--7 hex prefix resolves against the same current-workspace list (0 matches raise `EDIT_EXPIRED`; 2+ matches raise `AMBIGUOUS` listing candidates). MCP tools accept strict 8-hex `edit_id` only.
 
 ## Global state directory
 
@@ -68,19 +68,21 @@ Apply or undo refuses **before writing anything** (`FILE_CHANGED` or `UNDO_FILE_
 
 Re-run `prepare` against the current files rather than forcing speculative recovery.
 
-## Link repair guarantees and bounds
+## Formatting fidelity and link repair guarantees
 
+- **Byte-preserving edits:** `mdrefit` stores Markdown bodies as immutable strings and rewrites only touched spans. Untouched prose, hard line breaks, fenced code blocks, indentation, list formatting, UTF-8 BOM, and `CRLF`/`LF` line endings stay intact -- files are never globally reformatted. New files default to `LF` (or inherit the donor file's line ending on single-source extraction/copy).
+- **Supported Markdown and links:** CommonMark/GFM headings (H1--H6), YAML (`---`) and TOML (`+++`) frontmatter, inline links, images (`![alt](path)`), and reference link definitions. Only local workspace paths and `#fragment` anchors are validated and rewritten; external `http(s)://` URLs are reported as `"external"` (never fetched), and `[[wikilinks]]` or site-root URLs (`/docs/...`) are left untouched.
 - **Enabled by default:** Structural moves, copies, inserts, file relocations, and heading renames default to `repair_links=True` (opt out with `--no-repair-links` in the CLI or `"repair_links": false` in MCP).
 - **Strict reviewed-only rule:** Both forward apply and undo refuse if an unreviewed inbound link appears after preview, so files you did not inspect are never silently edited.
-- **Moving sections into new files:** When undoing a move that created a new file, `mdrefit` deletes that file only if you have not added independent content to it. If file-level links still point to the removed file, `mdrefit` emits a dangling-link warning; if new `#fragment` links targeting the moved section were added after preview, undo rejects with `UNDO_FILE_CHANGED` under `repair_links=True`.
+- **Moving or copying sections into new files:** When undoing a move or copy that created a new file, `mdrefit` deletes that file only if you have not added independent content to it. If file-level links still point to the removed file, `mdrefit` emits a dangling-link warning; if new `#fragment` links targeting a moved section were added after preview, undo rejects with `UNDO_FILE_CHANGED` under `repair_links=True`.
 - **CommonMark depth bounds:** Heading levels are constrained to H1--H6. Moves, merges, or updates that would push a heading past H6 fail before writing.
 
 ## Recovering from partial writes (`MANUAL_RECOVERY`)
 
 > [!WARNING]
-> Clearing a `busy=1` record removes recovery metadata from `state.db`; it does **not** undo partial changes on disk. Always inspect and repair the reported files first.
+> Clearing a `busy` (`MANUAL_RECOVERY`) record removes recovery metadata from `state.db`; it does **not** undo partial changes on disk. Always inspect and repair the reported files first.
 
-If publication fails partway through, `mdrefit` rolls back only verified writes in reverse order. When restoration itself is uncertain, it blocks replay, persists the transaction with `busy=1` (exempt from automatic TTL cleanup), and reports `MANUAL_RECOVERY` with `uncertain_paths`.
+If publication fails partway through, `mdrefit` rolls back only verified writes in reverse order. When restoration itself is uncertain, it blocks replay, persists the transaction as `busy` (exempt from automatic TTL cleanup), and reports `MANUAL_RECOVERY` with `uncertain_paths`.
 
 To resolve a `MANUAL_RECOVERY` record:
 
@@ -103,14 +105,14 @@ To resolve a `MANUAL_RECOVERY` record:
        "diff_stats": "+16 -16",
        "created_at": "2026-12-25T19:00:00+00:00",
        "updated_at": "2026-12-25T19:00:05+00:00",
-       "uncertain_paths": ["docs/guide.md", "docs/index.md"], // [!code warning] Inspect and reconcile these files on disk first.
-     },
+       "uncertain_paths": ["docs/guide.md", "docs/index.md"] // [!code warning] Inspect and reconcile these files on disk first.
+     }
    ]
    ```
 
 2. Inspect the reported `uncertain_paths` on disk and restore or finish the intended Markdown content manually (for example, using Git).
 
-3. Clear the `busy=1` record for that specific workspace:
+3. Clear the `busy` record for that specific workspace:
 
    ```sh placeholder="/path/to/workspace"
    mdrefit -W /path/to/workspace gc --include-busy
