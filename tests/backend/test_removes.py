@@ -15,9 +15,7 @@ from mdrefit.engine import CommittedTransaction, PendingTransaction, plan
 from mdrefit.errors import (
     MAX_FILE_BYTES,
     MAX_UNDO_PAYLOAD_BYTES,
-    ConflictError,
     Reason,
-    StorageError,
     StorageErrorCode,
 )
 from mdrefit.storage.batch import finalize_batch_evidence
@@ -30,6 +28,7 @@ from mdrefit.storage.filesystem import (
     path_to_vfs,
 )
 from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevision
+from tests.assertions import raises_conflict, raises_storage
 
 from .support import commit, publish
 
@@ -94,9 +93,8 @@ def test_s30_remove_document_and_opaque_file_warn_and_restore_verbatim() -> None
     # Recreated file blocks retry and undo.
     recreated = Snapshot(dict(after_doc.files) | {doc: b"# New\n"})
     for check in (doc_committed.verify_applied, doc_committed.prepare_undo):
-        with pytest.raises(ConflictError) as err:
+        with raises_conflict(Reason.OCCUPIED):
             check(recreated)
-        assert err.value.reason == Reason.OCCUPIED
 
     # Remove opaque binary file.
     bin_tx, bin_tx_cand = plan(base, (Remove(target=path_to_vfs(asset)),))
@@ -123,9 +121,8 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
         },
         frozenset({Path("docs/legacy"), empty_sub}),
     )
-    with pytest.raises(ConflictError) as ignored_err:
+    with raises_conflict(Reason.CONSTRAINT) as ignored_err:
         plan(base, (Remove(target=VfsPath.parse("docs/legacy")),))
-    assert ignored_err.value.reason == Reason.CONSTRAINT
     assert "docs/legacy/secret.tmp" in str(ignored_err.value)
 
     tx, tx_cand = plan(
@@ -143,9 +140,8 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
         dict(base.files) | {Path("docs/legacy/extra.md"): b"# New\n"},
         base.directories,
     )
-    with pytest.raises(ConflictError) as drift_err:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(drifted)
-    assert drift_err.value.reason == Reason.MODIFIED
 
     committed, live = commit(base, tx)
     assert legacy_md not in live.files
@@ -164,9 +160,8 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
 
 def test_s30_remove_enforces_size_cap_and_rejects_workspace_root() -> None:
     oversized = Snapshot({Path("huge.bin"): b"x" * (MAX_FILE_BYTES + 1)})
-    with pytest.raises(StorageError) as single_err:
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(oversized, (Remove(target=VfsPath.parse("huge.bin")),))
-    assert single_err.value.code is StorageErrorCode.FILE_TOO_LARGE
 
     chunk = MAX_FILE_BYTES
     cumulative = Snapshot(
@@ -175,13 +170,11 @@ def test_s30_remove_enforces_size_cap_and_rejects_workspace_root() -> None:
             for i in range(MAX_UNDO_PAYLOAD_BYTES // chunk + 1)
         }
     )
-    with pytest.raises(StorageError) as dir_err:
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(cumulative, (Remove(target=VfsPath.parse("dir")),))
-    assert dir_err.value.code is StorageErrorCode.FILE_TOO_LARGE
 
-    with pytest.raises(ConflictError) as root_err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(Snapshot({Path("a.md"): b"# A\n"}), (Remove(target=VfsPath()),))
-    assert root_err.value.reason == Reason.CONSTRAINT
 
 
 def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
@@ -217,9 +210,8 @@ def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
             )
         }
     )
-    with pytest.raises(ConflictError) as gap_err:
+    with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(occupied)
-    assert gap_err.value.reason == Reason.OCCUPIED
 
 
 @pytest.mark.parametrize(
@@ -234,7 +226,7 @@ def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
 )
 def test_s30_grouped_remove_rejects_overlaps(first: str, second: str) -> None:
     overlap_base = Snapshot({Path("docs/a.md"): b"# Guide\n\n## Sub\n"})
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             overlap_base,
             (
@@ -242,7 +234,6 @@ def test_s30_grouped_remove_rejects_overlaps(first: str, second: str) -> None:
                 Remove(target=VfsPath.parse(second)),
             ),
         )
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_file_batch_is_empty_accounts_for_cleanup_and_directories() -> None:
@@ -305,9 +296,8 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
 
     # Failed revalidation leaves PendingTransaction untouched.
     drifted = Snapshot({path: b"## Notes\n\nChanged.\n\n## Notes\n\nSecond.\n"})
-    with pytest.raises(ConflictError) as amb_err:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(drifted)
-    assert amb_err.value.reason == Reason.AMBIGUOUS
 
     validated = tx.revalidate(base)
     applied = publish(base, validated.candidate)
@@ -352,12 +342,11 @@ def test_s30_grouped_remove_rejects_indexed_and_unindexed_same_or_nested_section
     base = Snapshot(
         {Path("guide.md"): b"# Guide\n\n## Notes\n\nBody.\n\n### Child\n\nSub.\n"}
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (Remove(target=VfsPath.parse(first)), Remove(target=VfsPath.parse(second))),
         )
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_s30_grouped_remove_allows_distinct_case_differing_sibling_headings() -> None:
@@ -393,9 +382,8 @@ def test_undo_logical_foreign_replaced_created_dir_does_not_falsely_trigger_f03(
         frozenset({Path("tutorials")}),
         identities={Path("tutorials"): foreign_dir_id},
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(replaced))
-    assert err.value.reason is Reason.MODIFIED
 
 
 def test_removing_empty_non_ignored_directory_succeeds() -> None:
@@ -410,9 +398,8 @@ def test_undo_deleted_opaque_file_rejects_external_recreation() -> None:
     rm_tx, _ = plan(base, (Remove(target=VfsPath.parse("asset.bin")),))
     committed, live = commit(base, rm_tx)
     tampered = Snapshot(dict(live.files) | {Path("asset.bin"): b"\xff\xfe"})
-    with pytest.raises(ConflictError) as replay_err:
+    with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(tampered)
-    assert replay_err.value.reason is Reason.OCCUPIED
 
 
 @pytest.mark.parametrize("occurrence", [1, 2])

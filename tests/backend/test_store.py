@@ -26,10 +26,8 @@ from mdrefit.engine import (
 )
 from mdrefit.errors import (
     CommitError,
-    InputError,
     InputErrorCode,
     Reason,
-    StorageError,
     StorageErrorCode,
     TransactionCode,
     TransactionError,
@@ -44,6 +42,7 @@ from mdrefit.storage.filesystem import (
     PhysicalEvidence,
 )
 from mdrefit.storage.workspace import state_db_path
+from tests.assertions import raises_input, raises_storage, raises_transaction
 
 from .store_helpers import DelegatingStore as _DelegatingStore
 from .store_helpers import body_update as _body_update
@@ -91,10 +90,9 @@ def test_id_collision_retry_exhaustion_and_immediate_delete(tmp_path: Path) -> N
     assert attempts == 3  # 1 colliding "00000001" + 1 fresh "00000002"
     assert second.edit_id == EditId("00000002")
 
-    with pytest.raises(StorageError) as exhaust_info:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         backend.prepare(op)
     assert attempts == 3 + 16
-    assert exhaust_info.value.code is StorageErrorCode.STORE_ERROR
 
     applied = backend.apply(first.edit_id)
     assert applied.status is ApplyStatus.APPLIED
@@ -107,9 +105,8 @@ def test_id_collision_retry_exhaustion_and_immediate_delete(tmp_path: Path) -> N
     assert undone.replacements == 1
     assert _row_count(store.db_path, first.edit_id) == 0
 
-    with pytest.raises(TransactionError) as excinfo:
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
         store.require(first.edit_id)
-    assert excinfo.value.code is TransactionCode.EDIT_EXPIRED
 
     # Undo on genuinely absent valid 8-hex ID returns NOOP idempotently.
     noop = backend.undo(first.edit_id)
@@ -145,9 +142,8 @@ def test_schema_version_reset_and_fail_closed_when_busy(
         )
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
         conn.commit()
-    with pytest.raises(StorageError, match=r"state\.db") as err:
+    with raises_storage(StorageErrorCode.STORE_ERROR, match=r"state\.db"):
         _make_store(ws, db_path=db)
-    assert err.value.code is StorageErrorCode.STORE_ERROR
     del first
 
 
@@ -170,9 +166,8 @@ def test_corrupt_jsonb_payload_raises_store_error(tmp_path: Path) -> None:
             (json.dumps(raw), str(res.edit_id)),
         )
         conn.commit()
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         store.require(res.edit_id)
-    assert err.value.code is StorageErrorCode.STORE_ERROR
 
 
 def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> None:
@@ -188,9 +183,8 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
 
     now[0] += timedelta(days=2)
     # Pure read treats expired row as expired/absent WITHOUT deleting it from SQLite.
-    with pytest.raises(TransactionError) as exp_err:
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
         store.require(old.edit_id)
-    assert exp_err.value.code is TransactionCode.EDIT_EXPIRED
     assert store.get_if_present(old.edit_id) is None
     assert _row_count(store.db_path, old.edit_id) == 1
 
@@ -203,12 +197,10 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
     assert len(backend.list_records(all_workspaces=True)) == 2
 
     # Validation guards on sweep_expired.
-    with pytest.raises(InputError) as neg_err:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         backend.sweep_expired(older_than=timedelta(seconds=-1))
-    assert neg_err.value.code is InputErrorCode.INVALID_OPERATION
-    with pytest.raises(InputError) as combo_err:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         backend.sweep_expired(include_busy=True, all_workspaces=True)
-    assert combo_err.value.code is InputErrorCode.INVALID_OPERATION
 
     # Mark fresh busy=1 -> exempt from normal sweep, cleared by single-workspace include_busy=True + compact=True.
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -246,9 +238,8 @@ def test_publication_guard_clears_busy_pre_publish_and_retains_post_publish(
         raise RuntimeError("sqlite down after publish")
 
     delegating = _DelegatingStore(raw_store, on_complete=fail_complete)
-    with pytest.raises(TransactionError) as rec_err:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY):
         _make_backend(ws, delegating).apply(second.edit_id)
-    assert rec_err.value.code is TransactionCode.MANUAL_RECOVERY
     summary = raw_store.list_records()[0]
     assert summary.edit_id == second.edit_id
     assert summary.busy is True
@@ -301,9 +292,8 @@ def test_store_reset_schema_fails_closed_on_non_empty_unrecognized_table(
         conn.execute("INSERT INTO transactions VALUES ('0123abcd', 1)")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
         conn.commit()
-    with pytest.raises(StorageError) as reset_err:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         _make_store(ws, db_path=legacy_db)
-    assert reset_err.value.code is StorageErrorCode.STORE_ERROR
 
 
 def test_store_publication_wraps_sqlite_error_on_undo(tmp_path: Path) -> None:
@@ -317,9 +307,8 @@ def test_store_publication_wraps_sqlite_error_on_undo(tmp_path: Path) -> None:
         with closing(sqlite3.connect(drop_db)) as conn:
             conn.execute("DROP TABLE transactions")
             conn.commit()
-        with pytest.raises(StorageError) as pub_err:
+        with raises_storage(StorageErrorCode.STORE_ERROR):
             guard.complete_undo()
-    assert pub_err.value.code is StorageErrorCode.STORE_ERROR
 
 
 def test_failed_pre_publish_apply_preserves_updated_at(tmp_path: Path) -> None:
@@ -336,9 +325,8 @@ def test_failed_pre_publish_apply_preserves_updated_at(tmp_path: Path) -> None:
     # Advance clock and cause pre-publish FILE_CHANGED conflict.
     now = now + timedelta(hours=6)
     _write_text(ws / "doc.md", "# Guide\n\nExternal change\n")
-    with pytest.raises(TransactionError) as err:
+    with raises_transaction(TransactionCode.FILE_CHANGED):
         backend.apply(prepared.edit_id)
-    assert err.value.code is TransactionCode.FILE_CHANGED
 
     after_row = store.list_records(workspace_root=store.workspace_root)[0]
     assert after_row.updated_at == before_row.updated_at
@@ -370,9 +358,8 @@ def test_store_register_fails_immediately_on_non_pk_integrity_error(
         )
         conn.commit()
     backend = _make_backend(ws, store)
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         backend.prepare(_body_update())
-    assert err.value.code is StorageErrorCode.STORE_ERROR
     assert calls == 1
 
 
@@ -410,25 +397,22 @@ def test_store_ttl_none_compact_and_absent_publication_errors(tmp_path: Path) ->
     assert store.get_if_present(prepared.edit_id) is not None
 
     with (
-        pytest.raises(TransactionError) as missing_pub,
+        raises_transaction(TransactionCode.EDIT_EXPIRED),
         store.publication(EditId("deadbeef")),
     ):
         pass
-    assert missing_pub.value.code is TransactionCode.EDIT_EXPIRED
 
     with (
-        pytest.raises(TransactionError) as unfin_pub,
+        raises_transaction(TransactionCode.MANUAL_RECOVERY),
         store.publication(prepared.edit_id) as guard,
     ):
         guard.mark_published()
-    assert unfin_pub.value.code is TransactionCode.MANUAL_RECOVERY
 
     with (
-        pytest.raises(TransactionError) as busy_pub,
+        raises_transaction(TransactionCode.MANUAL_RECOVERY),
         store.publication(prepared.edit_id),
     ):
         pass
-    assert busy_pub.value.code is TransactionCode.MANUAL_RECOVERY
 
     assert (
         store.sweep_expired(
@@ -444,11 +428,10 @@ def test_store_ttl_none_compact_and_absent_publication_errors(tmp_path: Path) ->
     exp_tx = ttl_backend.prepare(_body_update())
     now = now + timedelta(hours=2)
     with (
-        pytest.raises(TransactionError) as exp_pub,
+        raises_transaction(TransactionCode.EDIT_EXPIRED),
         ttl_store.publication(exp_tx.edit_id),
     ):
         pass
-    assert exp_pub.value.code is TransactionCode.EDIT_EXPIRED
 
 
 def test_store_guard_rejects_double_finish(tmp_path: Path) -> None:
@@ -502,9 +485,8 @@ def test_store_list_records_rejects_corrupt_metadata_columns(
             (ts_value, uncertain_raw, str(corrupt_tx.edit_id)),
         )
         conn.commit()
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         store.list_records(workspace_root=store.workspace_root)
-    assert err.value.code is StorageErrorCode.STORE_ERROR
 
 
 def test_store_lost_row_on_finish_commit_and_undo(tmp_path: Path) -> None:
@@ -524,9 +506,8 @@ def test_store_lost_row_on_finish_commit_and_undo(tmp_path: Path) -> None:
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("DELETE FROM transactions")
             conn.commit()
-        with pytest.raises(StorageError) as undo_err:
+        with raises_storage(StorageErrorCode.STORE_ERROR):
             guard.complete_undo()
-    assert undo_err.value.code is StorageErrorCode.STORE_ERROR
 
     tx2 = backend.prepare(_body_update())
     committed_payload = CommittedTransaction(
@@ -538,9 +519,8 @@ def test_store_lost_row_on_finish_commit_and_undo(tmp_path: Path) -> None:
         with closing(sqlite3.connect(db)) as conn:
             conn.execute("DELETE FROM transactions")
             conn.commit()
-        with pytest.raises(StorageError) as commit_err:
+        with raises_storage(StorageErrorCode.STORE_ERROR):
             guard.complete_commit(committed_payload)
-    assert commit_err.value.code is StorageErrorCode.STORE_ERROR
 
 
 def test_store_diff_stats_and_list_records_ttl_and_rowid_order(
@@ -610,7 +590,6 @@ def test_backend_undo_translates_toctou_file_changed_to_undo_file_changed(
 
     with monkeypatch.context() as mp:
         mp.setattr(FileSystem, "publish", fail_undo_publish)
-        with pytest.raises(TransactionError) as err:
+        with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
             backend.undo(prepared.edit_id)
-    assert err.value.code is TransactionCode.UNDO_FILE_CHANGED
     assert store.list_records()[0].status is TransactionStatus.COMMITTED

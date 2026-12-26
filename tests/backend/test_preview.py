@@ -25,7 +25,7 @@ from mdrefit.domain.intents import Insert, Move, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.domain.preview import DiffMode, PreviewOptions, render_preview
 from mdrefit.engine import CommitCandidate, plan
-from mdrefit.errors import InputError, InputErrorCode
+from mdrefit.errors import InputErrorCode
 from mdrefit.storage.filesystem import (
     UNTRACKED,
     DirectoryAction,
@@ -37,6 +37,7 @@ from mdrefit.storage.filesystem import (
     Snapshot,
 )
 from mdrefit.storage.workspace import FileIdentity
+from tests.assertions import raises_input
 
 
 def _text_change(
@@ -336,25 +337,21 @@ def test_file_batch_counts_and_preview_options_validation() -> None:
     )
     assert batch.file_change_counts() == (1, 1, 1, 1)
 
-    with pytest.raises(InputError) as exc_stats:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         PreviewOptions(diff=DiffMode.STATS, files=(VfsPath.parse("mod.md"),)).validate()
-    assert exc_stats.value.code is InputErrorCode.INVALID_OPERATION
 
-    with pytest.raises(InputError) as exc_max:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         PreviewOptions(diff=DiffMode.FILES, max_lines=10).validate()
-    assert exc_max.value.code is InputErrorCode.INVALID_OPERATION
 
-    with pytest.raises(InputError) as exc_untrunc:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         PreviewOptions(diff=DiffMode.FULL, max_lines=10, untruncated=True).validate()
-    assert exc_untrunc.value.code is InputErrorCode.INVALID_OPERATION
 
-    with pytest.raises(InputError) as exc_zero:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         render_preview(
             ChangeSet(write_set=()),
             batch.to_preview(),
             PreviewOptions(diff=DiffMode.FILES, files=(VfsPath.parse("missing.md"),)),
         )
-    assert exc_zero.value.code is InputErrorCode.INVALID_OPERATION
 
 
 def test_line_limits_and_40000_char_ceiling() -> None:
@@ -471,9 +468,8 @@ def test_preview_options_rejects_empty_root_filter_and_matches_spaced_filenames(
     None
 ):
     """R06: root VfsPath() filter is rejected and spaced filenames filter accurately."""
-    with pytest.raises(InputError) as err:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         PreviewOptions(files=(VfsPath(),)).validate()
-    assert err.value.code is InputErrorCode.INVALID_OPERATION
 
     spaced = Path("docs/my guide.md")
     other = Path("docs/other.md")

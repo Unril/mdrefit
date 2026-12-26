@@ -23,8 +23,9 @@ from mdrefit.domain.paths import (
 )
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
+from tests.assertions import raises_conflict
 
 from .support import commit, publish, snapshot_evidence
 
@@ -58,9 +59,8 @@ def test_metadata_leaf_insert_owns_only_its_block(
     assert children[0].kind is VfsEntryKind.FRONTMATTER
     assert children[0].path == metadata
     assert after_draft.read_text(metadata) == "key = 'Before'\n"
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.OCCUPIED):
         plan(live, (insert,))
-    assert exc.value.reason == Reason.OCCUPIED
 
     independent = Snapshot(
         {physical: live.files[physical].replace(b"Original", b"Changed")}
@@ -141,19 +141,16 @@ def test_metadata_destination_needs_an_existing_document(container: str) -> None
     metadata = VfsPath.parse(f"{path}/@frontmatter.yaml")
     draft = VfsDraft(FileSystem(base))
     if container == "opaque":
-        with pytest.raises(ConflictError) as resolve_error:
+        with raises_conflict(Reason.MISSING):
             draft.resolve(metadata)
-        assert resolve_error.value.reason == Reason.MISSING
     else:
         assert draft.resolve(metadata) is None
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         draft.resolve_destination(metadata)
-    assert error.value.reason == Reason.MISSING
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         plan(
             base, (Insert(content="key: value", destination=VfsDestination(metadata)),)
         )
-    assert error.value.reason == Reason.MISSING
 
 
 @pytest.mark.parametrize(
@@ -171,18 +168,16 @@ def test_metadata_destination_does_not_offer_a_second_format(
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{attempted}")
     draft = VfsDraft(FileSystem(base))
     assert draft.resolve(metadata) is None
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         draft.resolve_destination(metadata)
-    assert error.value.reason == Reason.OCCUPIED
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         plan(base, (Insert(content="key = 2", destination=VfsDestination(metadata)),))
-    assert error.value.reason == Reason.OCCUPIED
 
 
 def test_metadata_insert_cannot_select_a_sibling() -> None:
     base = Snapshot({Path("guide.md"): b"# Guide\n"})
     metadata = VfsPath.parse("guide.md/@frontmatter.yaml")
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (
@@ -194,7 +189,6 @@ def test_metadata_insert_cannot_select_a_sibling() -> None:
                 ),
             ),
         )
-    assert error.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("moving", [True, False], ids=["move", "insert"])
@@ -249,9 +243,8 @@ def test_insert_refuses_unproven_sibling(
         path_to_vfs(path).child(VfsPathPart.heading("Guide", 1)),
         VfsPathPart.heading("Notes", 2, occurrence=occurrence),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(reason):
         plan(base, (Insert(content="## Added\n", destination=destination),))
-    assert error.value.reason == reason
 
 
 def test_group_move_keeps_the_original_numbered_sibling_after_detach() -> None:
@@ -280,9 +273,8 @@ def test_group_move_keeps_the_original_numbered_sibling_after_detach() -> None:
     assert isinstance(move, ResolvedMove)
     assert move.destination.before == VfsPathPart.heading("Notes", 2, occurrence=1)
     assert move.original_anchor == VfsPath.parse("guide.md/# Guide/## Notes[2]")
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(Snapshot({path: heading + first + third + setup}))
-    assert error.value.reason == Reason.AMBIGUOUS
     validated = tx.revalidate(base)
     committed = validated.commit(snapshot_evidence(base, validated.candidate))
     live = publish(base, validated.candidate)
@@ -306,9 +298,8 @@ def _assert_group_move_parent(
     assert isinstance(resolved, ResolvedMove)
     assert resolved.destination.path == expected_dest
     assert resolved.original_anchor == original
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(drifted)
-    assert error.value.reason == Reason.AMBIGUOUS
     committed, live = commit(base, tx)
     original_second = VfsDraft(FileSystem(live)).read_text(resolved.destination.path)
     assert "Configure." in original_second
@@ -440,9 +431,8 @@ def test_group_move_refuses_explicit_parent_moved_out_of_file(before: bool) -> N
             ),
         ),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         plan(base, moves)
-    assert error.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -470,9 +460,8 @@ def test_group_move_does_not_reinterpret_a_lost_or_ambiguous_anchor(
             ),
         ),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(reason):
         plan(Snapshot({guide: notes}), operations)
-    assert error.value.reason == reason
 
 
 def test_group_move_can_anchor_before_an_earlier_insertion() -> None:
@@ -533,12 +522,10 @@ def test_metadata_update_reports_each_occurrence_but_owns_the_block(
     expected = 2
     tx, tx_cand = plan(base, (update,))
     assert tx_cand.effects.replacements == expected
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(Snapshot({path: block.replace(b'"A"', b'"B"', 1) + body}))
-    assert error.value.reason == Reason.MODIFIED
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (replace(update, new=f'"B"\n{delimiter.decode()}\n'),))
-    assert error.value.reason == Reason.CONSTRAINT
     validated = tx.revalidate(base)
     assert validated.candidate.effects.replacements == expected
     assert len(validated.candidate.effects.write_set) == 1
@@ -570,9 +557,8 @@ def test_virtual_move_pins_the_basename_inside_an_existing_directory() -> None:
         ),
     )
     occupied = Snapshot(dict(base.files) | {folder / source.name: b"# Already there\n"})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(occupied)
-    assert error.value.reason == Reason.OCCUPIED
     committed, live = commit(base, tx)
     assert live.files == {folder / source.name: raw}
     assert publish(live, committed.prepare_undo(live).inverse) == base

@@ -19,13 +19,7 @@ from mdrefit.domain.paths import (
 from mdrefit.domain.staging import stage_draft
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.engine import plan
-from mdrefit.errors import (
-    MAX_FILE_BYTES,
-    ConflictError,
-    Reason,
-    StorageError,
-    StorageErrorCode,
-)
+from mdrefit.errors import MAX_FILE_BYTES, Reason, StorageErrorCode
 from mdrefit.storage.batch import BatchSpec, finalize_batch_evidence
 from mdrefit.storage.filesystem import (
     FileBatch,
@@ -43,6 +37,7 @@ from mdrefit.storage.workspace import (
     IgnoreCache,
     resolve_path,
 )
+from tests.assertions import raises_conflict, raises_storage
 
 from .support import CountingReader, commit, move_file, publish, snapshot_evidence
 from .support import section_update as update
@@ -126,9 +121,8 @@ def test_mixed_eol_physical_move_reads_no_text_without_link_repair() -> None:
     raw = b"# Guide\r\n\n[Index](../index.md)\n"
     base = Snapshot({source: raw, index: b"[Guide](docs/guide.md)\n"})
     move = (move_file(source, receiver),)
-    with pytest.raises(StorageError) as failure:
+    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
         plan(CountingReader(base), move, repair_links=True)
-    assert failure.value.code is StorageErrorCode.UNSUPPORTED_LINE_ENDINGS
     fs = CountingReader(base)
     tx, _ = plan(fs, move, repair_links=False)
     apply = CountingReader(base)
@@ -193,9 +187,8 @@ def test_prefix_relocation_rewrites_destination_in_source_format_without_reading
     added = Snapshot(
         dict(live.files) | {destination / "late.bin": b"\xff"}, live.directories
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(added))
-    assert error.value.reason == Reason.MODIFIED
 
 
 def test_late_physical_replacement_leaves_preview_and_validated_result_replaces_it() -> (
@@ -215,11 +208,10 @@ def test_late_physical_replacement_leaves_preview_and_validated_result_replaces_
 
     validated = tx.revalidate(FileSystem(base))
     assert tx_cand is preview
-    with pytest.raises(ConflictError) as guard_error:
+    with raises_conflict(Reason.MODIFIED):
         verify_physical_guards(
             FileSystem(late), validated.candidate.batch.guards, all_strict=True
         )
-    assert guard_error.value.reason == Reason.MODIFIED
     assert tx_cand is preview
     published = Snapshot(
         publish(base, validated.candidate).files, identities={path: FileIdentity(1, 3)}
@@ -248,18 +240,16 @@ def test_late_physical_replacement_leaves_preview_and_validated_result_replaces_
 def test_self_move_is_rejected_with_constraint() -> None:
     path = Path("guide.md")
     base = Snapshot({path: b"# Guide\n"}, identities={path: FileIdentity(1, 1)})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(FileSystem(base), (move_file(path, path),))
-    assert error.value.reason is Reason.CONSTRAINT
 
 
 def test_document_self_move_without_link_repair_reads_no_documents() -> None:
     guide, other = Path("guide.md"), Path("other.md")
     base = Snapshot({guide: b"# Guide\n", other: b"See [Guide](guide.md).\n"})
     reader = CountingReader(base)
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(reader, (move_file(guide, guide),), repair_links=False)
-    assert error.value.reason is Reason.CONSTRAINT
     assert reader.read == []
 
 
@@ -301,9 +291,8 @@ def test_invalid_text_is_refused_only_when_read(
     path = Path("guide.md")
     draft = VfsDraft(FileSystem(Snapshot({path: raw})))
     assert draft.resolve(path_to_vfs(path)) is not None
-    with pytest.raises(StorageError) as failure:
+    with raises_storage(code):
         draft.read_text(path_to_vfs(path))
-    assert failure.value.code is code
 
 
 def test_changed_identity_cannot_upgrade_the_observed_entry(tmp_path: Path) -> None:
@@ -315,9 +304,8 @@ def test_changed_identity_cannot_upgrade_the_observed_entry(tmp_path: Path) -> N
     staged = tmp_path / ".guide.tmp"
     staged.write_bytes(b"# Guide\n")
     os.replace(staged, target)
-    with pytest.raises(StorageError) as failure:
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         fs.read_physical_text(path)
-    assert failure.value.code is StorageErrorCode.INVALID_WORKSPACE
     assert fs.guards()[path] == entry
 
 
@@ -337,9 +325,8 @@ def test_list_directory_skips_symlinks_while_resolve_rejects_them(
     assert [entry.path for entry in fs.list_physical_directory(Path())] == [
         Path("guide.md")
     ]
-    with pytest.raises(StorageError) as sym_err:
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
         fs.resolve_physical(Path("alias.md"))
-    assert sym_err.value.code is StorageErrorCode.SYMLINK_UNSUPPORTED
 
 
 def test_move_records_verified_physical_evidence_on_commit() -> None:
@@ -358,9 +345,8 @@ def test_move_records_verified_physical_evidence_on_commit() -> None:
     committed.verify_applied(live)
     assert not live.read
     replaced = Snapshot({new: b"\xff"}, identities={new: FileIdentity(1, 18)})
-    with pytest.raises(ConflictError) as undo_error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(CountingReader(replaced))
-    assert undo_error.value.reason == Reason.MODIFIED
 
 
 def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
@@ -369,15 +355,13 @@ def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
     occupied_snap = Snapshot({source: b"# Source\n", occupied: b"# Occupied\n"})
     moves = (move_file(source, occupied),)
     tx, _ = plan(FileSystem(vacancy), moves)
-    with pytest.raises(ConflictError) as revalidate_error:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(FileSystem(occupied_snap))
-    assert revalidate_error.value.reason == Reason.OCCUPIED
     validated = tx.revalidate(vacancy)
-    with pytest.raises(ConflictError) as guard_error:
+    with raises_conflict(Reason.OCCUPIED):
         verify_physical_guards(
             FileSystem(occupied_snap), validated.candidate.batch.guards
         )
-    assert guard_error.value.reason == Reason.OCCUPIED
 
 
 @pytest.mark.skipif(
@@ -388,14 +372,12 @@ def test_rename_checks_an_occupied_destination_with_different_spelling() -> None
     source, occupied, spelled = map(Path, ("source.md", "guide.md", "GUIDE.md"))
     base = Snapshot({source: b"# Source\n", occupied: b"# Occupied\n"})
     moves = (move_file(source, spelled),)
-    with pytest.raises(ConflictError) as preview_error:
+    with raises_conflict(Reason.OCCUPIED):
         plan(FileSystem(base), moves)
-    assert preview_error.value.reason == Reason.OCCUPIED
     vacancy = Snapshot({source: b"# Source\n"})
     validated = plan(FileSystem(vacancy), moves)[0].revalidate(vacancy)
-    with pytest.raises(ConflictError) as guard_error:
+    with raises_conflict(Reason.OCCUPIED):
         verify_physical_guards(FileSystem(base), validated.candidate.batch.guards)
-    assert guard_error.value.reason == Reason.OCCUPIED
 
 
 def test_moved_unloaded_descendant_keeps_its_physical_origin() -> None:
@@ -417,25 +399,21 @@ def test_is_ignored_rejects_paths_outside_workspace_before_reading_gitignore(
     ws = tmp_path / "ws"
     ws.mkdir()
     fs = FileSystem(ws)
-    with pytest.raises(StorageError) as outside_err:
+    with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
         fs.is_physical_ignored(Path("../foo/bar.md"))
-    assert outside_err.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
     (tmp_path / ".gitignore").write_bytes(b"\xff\xfe")
-    with pytest.raises(StorageError) as outside_err2:
+    with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
         fs.is_physical_ignored(Path("../outside.md"))
-    assert outside_err2.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
 
 
 def test_filesystem_caches_and_guards_distinguish_case_only_paths() -> None:
     fs = FileSystem(Snapshot({Path("docs/Guide.md"): b"# Guide\n"}))
     assert fs.read_physical_text(Path("docs/Guide.md")) == "# Guide\n"
-    with pytest.raises(StorageError) as text_err:
+    with raises_storage(StorageErrorCode.IO_ERROR):
         fs.read_physical_text(Path("docs/guide.md"))
-    assert text_err.value.code is StorageErrorCode.IO_ERROR
     assert fs.list_physical_directory(Path("docs"))
-    with pytest.raises(StorageError) as dir_err:
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         fs.list_physical_directory(Path("DOCS"))
-    assert dir_err.value.code is StorageErrorCode.INVALID_WORKSPACE
 
     guarded = FileSystem(Snapshot({Path("docs/guide.md"): b"# Guide\n"}))
     assert guarded.resolve_physical(Path("docs/Guide.md")) is None
@@ -450,9 +428,8 @@ def test_filesystem_caches_and_guards_distinguish_case_only_paths() -> None:
 @pytest.mark.parametrize("raw", [b"foo\\\n", b"\xff\xfe"], ids=["escape", "utf8"])
 def test_snapshot_is_ignored_validates_gitignore_rules(raw: bytes) -> None:
     fs = FileSystem(Snapshot({Path(".gitignore"): raw, Path("guide.md"): b"# Guide\n"}))
-    with pytest.raises(StorageError) as ign_err:
+    with raises_storage(StorageErrorCode.IO_ERROR):
         fs.is_physical_ignored(Path("guide.md"))
-    assert ign_err.value.code is StorageErrorCode.IO_ERROR
 
 
 def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refresh() -> (
@@ -562,9 +539,8 @@ def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> No
         identities={destination: FileIdentity(1, 100), index: FileIdentity(1, 20)},
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as error:
+        with raises_conflict(Reason.MODIFIED):
             check(FileSystem(replaced))
-        assert error.value.reason == Reason.MODIFIED
 
 
 def test_workspace_dot_mdrefit_is_treated_as_regular_directory(
@@ -825,9 +801,8 @@ def test_verify_evidence_rejects_symlink_added_in_relocated_dir(
         return path == sneaky or original_is_symlink(path)
 
     monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
         committed.verify_applied(FileSystem(tmp_path))
-    assert err.value.code is StorageErrorCode.SYMLINK_UNSUPPORTED
 
 
 def test_nested_git_dir_excluded_and_opted_in_root_honored_by_is_physical_ignored(
@@ -855,16 +830,14 @@ def test_resolve_path_gitignore_inheritance_and_file_limits(tmp_path: Path) -> N
     """resolve_path blocks .., malformed/parent .gitignore works, and size/dir reads fail cleanly."""
     ws = tmp_path / "ws"
     ws.mkdir()
-    with pytest.raises(StorageError) as out_err:
+    with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
         resolve_path(ws.resolve(), "../outside.md")
-    assert out_err.value.code is StorageErrorCode.PATH_OUTSIDE_WORKSPACE
 
     bad_ign_ws = tmp_path / "bad_ign"
     bad_ign_ws.mkdir()
     (bad_ign_ws / ".gitignore").write_text("trailing\\\n", encoding="utf-8")
-    with pytest.raises(StorageError) as ign_err:
+    with raises_storage(StorageErrorCode.IO_ERROR):
         IgnoreCache(bad_ign_ws.resolve()).is_ignored(Path("a.md"), is_dir=False)
-    assert ign_err.value.code is StorageErrorCode.IO_ERROR
 
     parent = tmp_path / "repo"
     nested = parent / "ignored_sub" / "nested"
@@ -877,8 +850,7 @@ def test_resolve_path_gitignore_inheritance_and_file_limits(tmp_path: Path) -> N
     (real_ws / "sub").mkdir(parents=True)
     (real_ws / "huge.bin").write_bytes(b"a" * (MAX_FILE_BYTES + 1))
     fs = FileSystem(real_ws)
-    with pytest.raises(StorageError) as big_err:
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         fs.read_bytes(VfsPath.parse("huge.bin"))
-    assert big_err.value.code is StorageErrorCode.FILE_TOO_LARGE
     with pytest.raises(ValueError, match="Cannot read directory"):
         fs.read_text(VfsPath.parse("sub"))

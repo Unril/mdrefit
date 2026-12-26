@@ -12,9 +12,7 @@ from mdrefit.domain.intents import Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
 from mdrefit.errors import (
-    ConflictError,
     Reason,
-    StorageError,
     StorageErrorCode,
 )
 from mdrefit.storage.filesystem import (
@@ -22,6 +20,7 @@ from mdrefit.storage.filesystem import (
     WriteDependency,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict, raises_storage
 
 from .support import commit, move_file, publish, snapshot_evidence
 
@@ -62,22 +61,18 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     repaired = Snapshot(
         dict(base.files) | {donor: original.replace(b"Last", b"Changed")}
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(repaired)
-    assert exc.value.reason == Reason.MODIFIED
     mixed = Snapshot(dict(base.files) | {donor: original.replace(b"\r\n", b"\n", 1)})
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(mixed)
-    assert exc.value.reason == Reason.MODIFIED
-    with pytest.raises(StorageError) as failure:
+    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
         plan(mixed, (move,))
-    assert failure.value.code is StorageErrorCode.UNSUPPORTED_LINE_ENDINGS
     format_changed = Snapshot(
         dict(base.files) | {donor: original.replace(b"\r\n", b"\n")}
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(format_changed)
-    assert exc.value.reason == Reason.MODIFIED
     validated = tx.revalidate(base)
     transfer = next(
         change
@@ -112,9 +107,8 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     for recreated in (original, b"\xff"):
         occupied = Snapshot(dict(applied.files) | {donor: recreated})
         for check in (committed.verify_applied, committed.prepare_undo):
-            with pytest.raises(ConflictError) as error:
+            with raises_conflict(Reason.OCCUPIED):
                 check(occupied)
-            assert error.value.reason == Reason.OCCUPIED
 
 
 def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed_root() -> (
@@ -162,12 +156,10 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
         | {receiver: independent.files[receiver].replace(b"## Existing", b"## notes!")}
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as exc:
+        with raises_conflict(Reason.MODIFIED):
             check(changed)
-        assert exc.value.reason == Reason.MODIFIED
-        with pytest.raises(ConflictError) as exc:
+        with raises_conflict(Reason.MODIFIED):
             check(slug_drift)
-        assert exc.value.reason == Reason.MODIFIED
 
 
 def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
@@ -184,9 +176,8 @@ def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
         source=path_to_vfs(donor),
         destination=VfsDestination(VfsPath.parse("handbook.md/# Handbook/## Parent")),
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move,), repair_links=True)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize(
@@ -216,9 +207,8 @@ def test_document_merge_refuses_unsafe_endpoints(
         source=VfsPath.parse("notes.md"),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move,))
-    assert error.value.reason == Reason.CONSTRAINT
 
 
 def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:

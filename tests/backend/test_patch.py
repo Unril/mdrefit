@@ -10,8 +10,9 @@ from mdrefit.domain.intents import HunkConstraints, Update, UpdateContext, Updat
 from mdrefit.domain.paths import VfsPathPart
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
+from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from tests.assertions import raises_conflict, raises_input
 
 from .support import commit, publish
 
@@ -58,9 +59,8 @@ def test_undo_restores_adjacent_deletions_in_source_order() -> None:
 def test_stale_second_hunk_rejects_the_entire_patch() -> None:
     tx, _ = plan(Snapshot({GUIDE: SOURCE}), parse_v4a(INSTALL, PATCH))
     live = SOURCE.replace(b"Run python.", b"Run demo.")
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(Snapshot({GUIDE: live}))
-    assert error.value.reason == Reason.MISSING
 
 
 @pytest.mark.parametrize(
@@ -136,9 +136,8 @@ def test_line_boundaries(body: str, patch: str, expected: str) -> None:
     ],
 )
 def test_parse_v4a_refuses_invalid_patch_syntax(patch: str, match: str | None) -> None:
-    with pytest.raises(InputError, match=match) as error:
+    with raises_input(InputErrorCode.INVALID_OPERATION, match=match):
         parse_v4a(INSTALL, patch)
-    assert error.value.code is InputErrorCode.INVALID_OPERATION
 
 
 @pytest.mark.parametrize(
@@ -179,17 +178,15 @@ def test_parse_v4a_refuses_invalid_patch_syntax(patch: str, match: str | None) -
 def test_patch_refuses_ambiguous_or_unmatched_hunks(patch: str, reason: Reason) -> None:
     base = Snapshot({GUIDE: b"## Installation\nFirst\nA\nB\nA\nPartial line\n"})
     ops = parse_v4a(INSTALL, patch)
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(reason):
         plan(base, ops)
-    assert error.value.reason == reason
 
 
 def test_patch_refuses_hunk_before_next_anchor() -> None:
     base = Snapshot({GUIDE: b"## Installation\nAnchor\nFirst\nSecond\nAnchor\nTail\n"})
     ops = parse_v4a(INSTALL, "@@ Anchor\n-First\n+One\n@@ Anchor\n-Second\n+Two")
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         plan(base, ops)
-    assert error.value.reason == Reason.MISSING
 
 
 def test_two_edits_separated_by_context_in_one_hunk_fail_together_on_drift() -> None:
@@ -198,9 +195,8 @@ def test_two_edits_separated_by_context_in_one_hunk_fail_together_on_drift() -> 
     ops = parse_v4a(INSTALL, "@@\n-First\n+One\n Context\n-Second\n+Two")
     tx, _ = plan(base, ops)
     drifted = Snapshot({GUIDE: source.replace(b"Second", b"Changed")})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(drifted)
-    assert error.value.reason == Reason.MISSING
 
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nOne\nContext\nTwo\nTail\n"
@@ -215,7 +211,7 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
         "@@\n-Marker\n+Marker!\n@@\n-Same\n+Different\n@@\n+☕\n*** End of File",
     )
     assert ops[1].context == UpdateContext(hunk=HunkConstraints())
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         plan(
             base,
             (
@@ -228,7 +224,6 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
                 ),
             ),
         )
-    assert error.value.reason == Reason.AMBIGUOUS
     tx, _ = plan(base, ops)
     committed, live = commit(base, tx)
     assert (
@@ -270,9 +265,8 @@ def test_revalidation_rejects_drift_of_patch_constraints(
 ) -> None:
     heading = b"## Installation\n"
     tx, _ = plan(Snapshot({GUIDE: heading + source}), parse_v4a(INSTALL, patch))
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(Snapshot({GUIDE: heading + changed}))
-    assert error.value.reason == Reason.MISSING
 
 
 def test_revalidation_preserves_a_harmless_appended_anchor() -> None:
@@ -299,9 +293,8 @@ def test_revalidation_checks_patch_resolution_before_accepting_an_append(
     source = b"## Installation\nEnv\nold\n"
     ops = parse_v4a(INSTALL, "@@ Env\n-old\n+new" + eof)
     tx, _ = plan(Snapshot({GUIDE: source}), ops)
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(expected_reason):
         tx.revalidate(Snapshot({GUIDE: source + suffix}))
-    assert error.value.reason == expected_reason
 
 
 def test_revalidation_preserves_the_selected_repeated_anchor_occurrence() -> None:
@@ -311,9 +304,8 @@ def test_revalidation_preserves_the_selected_repeated_anchor_occurrence() -> Non
     switched = source.replace(b"Env\nold", b"Env\nnew").replace(
         b"Env\nother", b"Env\nold"
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(Snapshot({GUIDE: switched}))
-    assert error.value.reason == Reason.MODIFIED
     shifted = source.replace(b"\nEnv", b"\nCaf\xc3\xa9\nEnv", 1)
     live = Snapshot({GUIDE: shifted})
     assert publish(live, tx.revalidate(live).candidate).files[GUIDE] == shifted.replace(

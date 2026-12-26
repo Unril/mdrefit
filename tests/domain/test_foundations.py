@@ -7,7 +7,8 @@ from mdrefit.domain.intents import UpdateContext
 from mdrefit.domain.markdown import LineIndex, ParsedSource
 from mdrefit.domain.matching import exact_position
 from mdrefit.domain.paths import VfsPath
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
+from tests.assertions import raises_conflict
 
 
 def test_parsed_source_coordinates_preserve_unicode_offsets() -> None:
@@ -34,9 +35,8 @@ def test_exact_evidence_rejects_a_unique_committed_match_at_the_wrong_offset() -
         start=CharOffset(0),
         value="B\nB",
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         exact_position("B\nB\nTail\n", recorded, UpdateContext(after="\nTail\n"))
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 def test_compose_uses_original_coordinates() -> None:

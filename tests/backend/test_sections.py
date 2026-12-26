@@ -16,7 +16,6 @@ from mdrefit.engine import (
     plan,
 )
 from mdrefit.errors import (
-    ConflictError,
     Reason,
 )
 from mdrefit.storage.filesystem import (
@@ -24,6 +23,7 @@ from mdrefit.storage.filesystem import (
     WriteDependency,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict
 
 from .support import commit, move_file, publish, snapshot_evidence
 
@@ -65,9 +65,8 @@ def test_reviewed_vacant_rename_never_becomes_another_move(directory: bool) -> N
         if directory
         else Snapshot(dict(base.files) | {target: b"# Manual\n"})
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(live)
-    assert exc.value.reason == Reason.OCCUPIED
 
 
 @pytest.mark.parametrize(
@@ -97,9 +96,8 @@ def test_copy_inserts_duplicate_section_without_cancelling(
     drifted_files = {donor: raw}
     if receiver_after is not None:
         drifted_files[receiver] = receiver_after
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(Snapshot(drifted_files))
-    assert exc.value.reason == Reason.AMBIGUOUS
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
@@ -160,9 +158,8 @@ def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
         {path: live.files[path].replace(b"## Three", b"## Extra\n\nOther.\n\n## Three")}
     )
     committed.verify_applied(occupied)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(occupied)
-    assert exc.value.reason == Reason.OCCUPIED
 
 
 def test_move_refuses_repeated_sibling_destination_reordered_after_preview() -> None:
@@ -177,9 +174,8 @@ def test_move_refuses_repeated_sibling_destination_reordered_after_preview() -> 
     base = Snapshot({donor: subtree, receiver: prefix + first + second})
     move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
     tx, _ = plan(base, (move,))
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(Snapshot({donor: subtree, receiver: prefix + second + first}))
-    assert error.value.reason == Reason.AMBIGUOUS
 
     committed, applied = commit(base, tx)
     text = applied.files[receiver]
@@ -196,9 +192,8 @@ def test_move_refuses_repeated_parent_destination_reordered_after_preview() -> N
     base = Snapshot({donor: subtree, receiver: first + second})
     move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
     tx, _ = plan(base, (move,))
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(Snapshot({donor: subtree, receiver: second + first}))
-    assert error.value.reason == Reason.AMBIGUOUS
 
     committed, applied = commit(base, tx)
     text = applied.files[receiver]
@@ -251,9 +246,8 @@ def test_transfer_preserves_independent_edits_and_rejects_modified_subtree() -> 
         dict(live.files)
         | {receiver: live.files[receiver].replace(b"Instructions.", b"Edited.")}
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(modified)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_preview_pins_existing_move_forms_in_request_order() -> None:
@@ -270,9 +264,8 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
             destination=VfsDestination(path_to_vfs(target)),
         ),
     )
-    with pytest.raises(ConflictError) as self_err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move_file(source, source),))
-    assert self_err.value.reason is Reason.CONSTRAINT
 
     guide = path_to_vfs(source).child(VfsPathPart.heading("Guide", 1))
     setup, use = (
@@ -299,9 +292,8 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
         tx.revalidate(base).candidate.effects.resolved_moves
         == tx_cand.effects.resolved_moves
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         plan(Snapshot({source: b"# Guide\n"}), moves)
-    assert error.value.reason == Reason.MISSING
 
 
 def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
@@ -439,12 +431,10 @@ def test_donor_tail_cleanup_uses_the_surviving_section_address(
     drifted = Snapshot(
         dict(applied.files) | {guide: remaining.replace(b"Second:", b"Changed:")}
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(drifted)
-    assert exc.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(drifted)
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 def test_donor_tail_cleanup_leaves_a_new_interior_separator_intact() -> None:
@@ -520,9 +510,8 @@ def test_receiver_separator_retry_uses_its_final_range(
         dict(applied.files)
         | {receiver: observed.replace(repaired + b"\n", repaired + b"\n\n")}
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(drifted)
-    assert error.value.reason == Reason.AMBIGUOUS
 
 
 def test_receiver_separator_retry_keeps_independent_prose_but_requires_its_line() -> (
@@ -550,12 +539,10 @@ def test_receiver_separator_retry_keeps_independent_prose_but_requires_its_line(
     drifted = Snapshot(
         dict(applied.files) | {receiver: observed.replace(b"Last.", b"Changed.")}
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(drifted)
-    assert error.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(drifted)
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 def test_grouped_split_and_merge_one_final_change_per_path() -> None:
@@ -590,9 +577,8 @@ def test_grouped_split_and_merge_one_final_change_per_path() -> None:
     committed.verify_applied(edited)
     rewritten = edited.files[first].replace(b"First.", b"Changed.")
     blocked = Snapshot(dict(edited.files) | {first: rewritten})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(blocked)
-    assert error.value.reason == Reason.MODIFIED
     assert publish(edited, committed.prepare_undo(edited).inverse).files == {
         donor: base.files[donor],
         first: b"# Independent\n\nOther.\n",
@@ -651,9 +637,8 @@ def test_group_can_undo_child_added_to_an_earlier_receiver() -> None:
         dict(live.files)
         | {receiver: live.files[receiver].replace(b"Child.", b"Edited.")}
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)
-    assert exc.value.reason == Reason.MODIFIED
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
@@ -674,9 +659,8 @@ def test_retry_ignores_ambiguity_in_inverse_only_donor_gap() -> None:
         dict(live.files) | {donor: live.files[donor].replace(b"Intro.", b"Edited.")}
     )
     committed.verify_applied(edited)
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(edited)
-    assert error.value.reason == Reason.AMBIGUOUS
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
@@ -709,9 +693,8 @@ def test_same_slot_section_move_in_group_is_rejected(
             destination=VfsDestination(path_to_vfs(receiver)),
         ),
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(Snapshot({donor: original}), operations)
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize(
@@ -739,9 +722,8 @@ def test_duplicate_sibling_after_drift_refuses_undo(
     committed, live = commit(base, tx)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
     edited = Snapshot({path: inserted.encode() + live.files[path]})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(edited)
-    assert error.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize(
@@ -758,7 +740,7 @@ def test_invalid_structural_destination_refused(
     destination: str, expected_reason: Reason
 ) -> None:
     base = Snapshot({Path("existing.md"): b"# Guide\n"}, frozenset({Path("folder.md")}))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(expected_reason):
         plan(
             base,
             (
@@ -768,7 +750,6 @@ def test_invalid_structural_destination_refused(
                 ),
             ),
         )
-    assert exc.value.reason == expected_reason
 
 
 @pytest.mark.parametrize("moving", [True, False], ids=["move", "insert"])
@@ -780,9 +761,8 @@ def test_missing_destination_heading_does_not_create_a_document(moving: bool) ->
         if moving
         else Insert(content="## Notes\n", destination=destination)
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MISSING):
         plan(base, (operation,))
-    assert error.value.reason == Reason.MISSING
 
 
 def test_rebased_copy_at_eof_inserts_rebased_copy() -> None:
@@ -828,6 +808,5 @@ def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing(
         dict(mv_live.files)
         | {Path("src.md"): b"# Src\n\n## One\n\n1.\n\n## Renamed\n\n3.\n"}
     )
-    with pytest.raises(ConflictError) as gap_err:
+    with raises_conflict(Reason.MISSING):
         mv_committed.prepare_undo(shifted)
-    assert gap_err.value.reason is Reason.MISSING

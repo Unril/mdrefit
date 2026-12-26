@@ -7,8 +7,9 @@ import pytest
 from mdrefit.domain.intents import Insert, Move, Update, UpdateContext, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
+from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, WriteDependency, path_to_vfs
+from tests.assertions import raises_conflict, raises_input
 
 from .support import commit, publish, snapshot_evidence
 
@@ -154,9 +155,8 @@ def test_grouped_transfer_rejects_a_file_serving_as_donor_and_receiver(
             under="Handbook",
         ),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(Snapshot(atlas), moves[::-1] if reverse else moves)
-    assert error.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("target", ["new/", "new/moving.md?view=print"])
@@ -184,9 +184,8 @@ def test_undo_refuses_unreviewed_fragment_repairs(atlas: dict[Path, bytes]) -> N
         dict(live.files)
         | {Path("docs/late.md"): b"[New tutorial](new/moving.md#move-a-guide)\n"}
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(with_late)
-    assert error.value.reason == Reason.MODIFIED
 
 
 def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() -> None:
@@ -231,9 +230,8 @@ def test_insert_after_unclosed_fence_refuses_with_line_number() -> None:
         content="## Notes\n\nKeep this.\n",
         destination=VfsDestination(path_to_vfs(OPS)),
     )
-    with pytest.raises(ConflictError, match=r"line 3") as error:
+    with raises_conflict(Reason.CONSTRAINT, match=r"line 3"):
         plan(base, (insert,))
-    assert error.value.reason is Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("order", [("a", "b"), ("b", "a")])
@@ -291,6 +289,5 @@ def test_file_link_rejects_context_argument() -> None:
         new="docs/tutorial.md",
         context=UpdateContext(),
     )
-    with pytest.raises(InputError) as error:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         plan(base, (op,))
-    assert error.value.code is InputErrorCode.INVALID_OPERATION

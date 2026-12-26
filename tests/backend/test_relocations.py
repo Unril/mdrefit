@@ -10,7 +10,6 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan, propose
 from mdrefit.errors import (
-    ConflictError,
     Reason,
 )
 from mdrefit.storage.filesystem import (
@@ -20,6 +19,7 @@ from mdrefit.storage.filesystem import (
     Snapshot,
 )
 from mdrefit.storage.workspace import FileIdentity
+from tests.assertions import raises_conflict
 
 from .support import CountingReader, commit, move_file, publish
 
@@ -157,9 +157,8 @@ def test_s09_grouped_relocation_rejects_overlaps_chains_and_cycles(
         },
         frozenset({Path("out")}),
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, moves)
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_s09_grouped_relocation_rejects_mixed_kinds_and_merges() -> None:
@@ -171,7 +170,7 @@ def test_s09_grouped_relocation_rejects_mixed_kinds_and_merges() -> None:
         }
     )
     # Mix relocation with merge (b.md into existing c.md).
-    with pytest.raises(ConflictError) as merge_err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (
@@ -179,9 +178,8 @@ def test_s09_grouped_relocation_rejects_mixed_kinds_and_merges() -> None:
                 move_file(Path("docs/b.md"), Path("docs/c.md")),
             ),
         )
-    assert merge_err.value.reason == Reason.CONSTRAINT
     # Mix relocation with section move.
-    with pytest.raises(ConflictError) as mix_err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (
@@ -192,7 +190,6 @@ def test_s09_grouped_relocation_rejects_mixed_kinds_and_merges() -> None:
                 ),
             ),
         )
-    assert mix_err.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["exact-first", "alias-first"])
@@ -204,9 +201,8 @@ def test_s09_grouped_relocation_rejects_case_folded_aliases_in_both_orders(
         move_file(Path("docs/Guide.md"), Path("out/a.md")),
         move_file(Path("docs/guide.md"), Path("out/b.md")),
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, moves[::-1] if reverse else moves)
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_s09_grouped_relocation_preserves_hard_links_and_case_only_renames() -> None:
@@ -339,18 +335,16 @@ def test_s09_ancestor_descendant_case_alias_detected_on_case_insensitive_posix(
     )
     monkeypatch.setattr(overlay_mod, "case_insensitive_fs", lambda: False)
     # Case-insensitive POSIX volume (same dir inode): rejected as ancestor/descendant alias.
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(_PosixVolumeReader(same_dir=True), moves)
-    assert err.value.reason == Reason.CONSTRAINT
     # Case-sensitive POSIX volume (distinct dir inodes): allowed.
     plan(_PosixVolumeReader(same_dir=False), moves)
 
 
 def test_move_directory_into_itself_is_rejected() -> None:
     base = Snapshot({Path("docs/a/file.md"): b"# A\n"})
-    with pytest.raises(ConflictError) as self_err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move_file(Path("docs/a"), Path("docs/a/sub")),))
-    assert self_err.value.reason is Reason.CONSTRAINT
 
 
 def test_relocate_directory_with_opaque_asset_and_empty_directory() -> None:
@@ -372,17 +366,15 @@ def test_relocate_directory_with_opaque_asset_and_empty_directory() -> None:
     }
     assert live.directories == frozenset({destination, destination / "empty"})
     committed.verify_applied(live)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(Snapshot(live.files, frozenset({destination})))
-    assert exc.value.reason == Reason.MODIFIED
     assert publish(live, committed.prepare_undo(live).inverse) == newer
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(
             Snapshot(
                 dict(live.files) | {source / "new.md": b"occupied"}, live.directories
             )
         )
-    assert exc.value.reason == Reason.OCCUPIED
 
 
 @pytest.mark.parametrize(
@@ -401,12 +393,10 @@ def test_exact_physical_self_move_is_rejected(
     base = Snapshot(files, directories)
     missing = Snapshot({})
     operation = move_file(path, path)
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (operation,))
-    assert error.value.reason is Reason.CONSTRAINT
-    with pytest.raises(ConflictError) as missing_err:
+    with raises_conflict(Reason.MISSING):
         plan(missing, (operation,))
-    assert missing_err.value.reason is Reason.MISSING
 
 
 def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
@@ -416,9 +406,8 @@ def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
     cancelled, _ = propose(base, moves, repair_links=True)
     assert not cancelled.effects.write_set
     assert publish(base, cancelled) == base
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, moves)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_physical_case_only_move_preserves_spelling() -> None:
@@ -480,6 +469,5 @@ def test_posix_case_colliding_external_creation_refuses_relocation() -> None:
 
     base = Snapshot({Path("readme.md"): b"# A\n"})
     tx, _ = plan(base, (move_file(Path("readme.md"), Path("README.md")),))
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(_CollidingFs(base))
-    assert err.value.reason is Reason.OCCUPIED

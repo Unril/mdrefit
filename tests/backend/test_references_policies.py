@@ -15,13 +15,13 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import plan
 from mdrefit.errors import (
-    ConflictError,
     Reason,
 )
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict
 
 from .support import commit, move_file, publish, snapshot_evidence
 
@@ -148,13 +148,12 @@ def test_c04_silent_target_switch_refused_with_repair_links_false() -> None:
             path: b"[Notes](#notes)\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n",
         }
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.AMBIGUOUS):
         plan(
             base,
             (Remove(target=VfsPath.parse("guide.md/## Notes[1]")),),
             repair_links=False,
         )
-    assert err.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize("repair_links", [False, True], ids=["no-repair", "repair"])
@@ -167,15 +166,14 @@ def test_c04_merge_definition_conflict_still_rejected_with_repair_links_false(
             Path("handbook.md"): b"# Handbook\n\n[Y][ref]\n\n[ref]: b.png\n",
         }
     )
-    with pytest.raises(
-        ConflictError, match="Conflicting merge reference definition"
-    ) as err:
+    with raises_conflict(
+        Reason.CONSTRAINT, match="Conflicting merge reference definition"
+    ):
         plan(
             base,
             (move_file(Path("notes/donor.md"), Path("handbook.md")),),
             repair_links=repair_links,
         )
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_c04_undo_of_unrebased_self_link_in_extracted_section_succeeds() -> None:
@@ -269,14 +267,12 @@ def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -
     edited = Snapshot(
         dict(live.files) | {readme: live.files[readme] + b"[Late](docs/a.md)\n"}
     )
-    with pytest.raises(ConflictError) as undo_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)
-    assert undo_err.value.reason == Reason.MODIFIED
 
     late_file = Snapshot(dict(live.files) | {Path("late.md"): b"[Late](docs/a.md)\n"})
-    with pytest.raises(ConflictError) as late_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(late_file)
-    assert late_err.value.reason == Reason.MODIFIED
 
 
 def test_undo_created_receiver_warns_on_late_plain_file_link() -> None:
@@ -325,9 +321,8 @@ def test_undo_refuses_prior_fragment_reference_that_now_resolves() -> None:
     tx, _ = plan(base, (move,), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[readme] == reference
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(live)
-    assert err.value.reason == Reason.MODIFIED
 
 
 def test_physical_case_change_repairs_link_spelling() -> None:
@@ -339,9 +334,8 @@ def test_physical_case_change_repairs_link_spelling() -> None:
     committed, live = commit(base, tx)
     assert live.files[index] == b"[Docs](readme.md#docs)\n[Other](readme.md)\n"
     # Strict reviewed-only rule: case-only undo rejects rewriting unreviewed [Other](readme.md).
-    with pytest.raises(ConflictError) as undo_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(live)
-    assert undo_err.value.reason == Reason.MODIFIED
 
 
 def test_physical_undo_refuses_previously_dangling_links() -> None:
@@ -352,9 +346,8 @@ def test_physical_undo_refuses_previously_dangling_links() -> None:
     assert live.files[new] == b"[Prior](a.md)\n"
     assert live.files[index] == base.files[index]
     # Strict reviewed-only rule: undo refuses to rewrite previously dangling links it did not repair.
-    with pytest.raises(ConflictError) as undo_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(live)
-    assert undo_err.value.reason == Reason.MODIFIED
 
 
 def test_physical_undo_rebases_to_canonical_spellings_and_refuses_late_link() -> None:
@@ -368,6 +361,5 @@ def test_physical_undo_rebases_to_canonical_spellings_and_refuses_late_link() ->
     edited = Snapshot(
         dict(live.files) | {index: live.files[index] + b"[Late](moved/a.md)\n"}
     )
-    with pytest.raises(ConflictError) as undo_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)
-    assert undo_err.value.reason == Reason.MODIFIED

@@ -9,8 +9,9 @@ from mdrefit.backend import Backend, WorkspaceRoots
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.link_checks import LinkStatus
 from mdrefit.domain.paths import VfsDestination, VfsEntryKind, VfsPath
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.query import QueryTemplate, VfsQuery, query_vfs, walk_vfs
+from tests.assertions import raises_conflict
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "markdown"
 
@@ -459,7 +460,7 @@ def test_whole_heading_update_rejects_invalid_replacements(
     """HEADING replacement rejects blank, blockquote, thematic-break, and multiline values."""
     _copy_fixture(tmp_path, "setext-h1.md")
     backend = Backend.for_workspace(tmp_path)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         backend.prepare(
             Update(
                 target=VfsPath.parse("setext-h1.md/# Title"),
@@ -468,7 +469,6 @@ def test_whole_heading_update_rejects_invalid_replacements(
                 new=invalid,
             )
         )
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("name", ["empty.md", "preamble-only.md"])
@@ -527,7 +527,7 @@ def test_duplicate_siblings_fixture_disambiguation_and_undo(tmp_path: Path) -> N
     """Duplicate sibling headings reject unindexed paths and update only [2] when addressed."""
     doc_path, original = _copy_fixture(tmp_path, "duplicate-siblings.md")
     backend = Backend.for_workspace(tmp_path)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         backend.prepare(
             Update(
                 target=VfsPath.parse("duplicate-siblings.md/# Guide/## Notes"),
@@ -536,7 +536,6 @@ def test_duplicate_siblings_fixture_disambiguation_and_undo(tmp_path: Path) -> N
                 new="changed.",
             )
         )
-    assert exc.value.reason is Reason.AMBIGUOUS
 
     preview = backend.prepare(
         Update(
@@ -585,7 +584,7 @@ def test_list_owned_headings_fixture_edits_and_guard(tmp_path: Path) -> None:
     backend.undo(body_preview.edit_id)
     assert doc_path.read_bytes() == original
 
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         backend.prepare(
             Update(
                 target=target,
@@ -594,7 +593,6 @@ def test_list_owned_headings_fixture_edits_and_guard(tmp_path: Path) -> None:
                 new="\nUnindented breakout.\n",
             )
         )
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 def test_h6_and_h7_fixture_depth_ceiling(tmp_path: Path) -> None:
@@ -620,28 +618,26 @@ def test_h6_and_h7_fixture_depth_ceiling(tmp_path: Path) -> None:
     backend.undo(preview.edit_id)
     assert doc_path.read_bytes() == original
 
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         backend.prepare(
             Insert(
                 content="### Too deep\n\nBody.\n",
                 destination=VfsDestination(h6),
             )
         )
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 def test_unclosed_fence_eof_fixture_insert_refused(tmp_path: Path) -> None:
     """Inserting after an unclosed EOF fence is refused with CONSTRAINT naming the fence line."""
     doc_path, original = _copy_fixture(tmp_path, "unclosed-fence-eof.md")
     backend = Backend.for_workspace(tmp_path)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT) as exc:
         backend.prepare(
             Insert(
                 content="## After\n\nNew section.\n",
                 destination=VfsDestination(VfsPath.parse("unclosed-fence-eof.md")),
             )
         )
-    assert exc.value.reason is Reason.CONSTRAINT
     assert "line 3" in str(exc.value)
     assert doc_path.read_bytes() == original
 

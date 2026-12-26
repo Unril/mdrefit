@@ -32,14 +32,11 @@ from mdrefit.engine import (
     PendingTransaction,
 )
 from mdrefit.errors import (
-    ConflictError,
-    InputError,
     InputErrorCode,
     Reason,
     StorageError,
     StorageErrorCode,
     TransactionCode,
-    TransactionError,
 )
 from mdrefit.storage.filesystem import (
     FileBatch,
@@ -50,7 +47,12 @@ from mdrefit.storage.filesystem import (
 )
 from mdrefit.storage.fs_staging import defer_sigint
 from mdrefit.storage.locks import WorkspaceLock
-from tests.assertions import raises_input, raises_transaction
+from tests.assertions import (
+    raises_conflict,
+    raises_input,
+    raises_storage,
+    raises_transaction,
+)
 
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
@@ -151,14 +153,13 @@ def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pe
     assert not (ws / ".mdrefit").exists()
 
     # Zero-hit files filter rejects BEFORE registering a pending transaction.
-    with pytest.raises(InputError) as filter_exc:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         backend.prepare(
             _body_update(),
             preview=PreviewOptions(
                 diff=DiffMode.FILES, files=(VfsPath.parse("missing.md"),)
             ),
         )
-    assert filter_exc.value.code is InputErrorCode.INVALID_OPERATION
     assert len(backend.list_records()) == 1
 
     # Undo on pending ID deletes row immediately with DISCARDED status and zero writes.
@@ -169,9 +170,8 @@ def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pe
     assert (ws / "doc.md").read_text(encoding="utf-8") == "# Guide\n\nalpha\n"
 
     # Failed prepare registers nothing.
-    with pytest.raises(ConflictError) as conflict_info:
+    with raises_conflict(Reason.MISSING):
         backend.prepare(_body_update("nonexistent", "gamma"))
-    assert conflict_info.value.reason is Reason.MISSING
     assert backend.list_records() == ()
 
 
@@ -477,9 +477,8 @@ def test_update_context_counts_toward_undo_payload_limit() -> None:
         )
         for i in range(3)
     )
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(base, ops_with_ctx)
-    assert err.value.code is StorageErrorCode.FILE_TOO_LARGE
 
 
 @pytest.mark.parametrize(
@@ -502,11 +501,10 @@ def test_workspace_root_rejects_invalid_inputs(
     from mdrefit.storage.workspace import resolve_workspace_root
 
     resolved_explicit = tmp_path.anchor if explicit == "ANCHOR" else explicit
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         resolve_workspace_root(
             explicit=resolved_explicit, cwd=cwd, client_roots=client_roots
         )
-    assert err.value.code is StorageErrorCode.INVALID_WORKSPACE
 
 
 def test_workspace_root_translates_resolve_value_error_and_client_cwd(
@@ -524,9 +522,8 @@ def test_workspace_root_translates_resolve_value_error_and_client_cwd(
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(Path, "resolve", _raise_nul)
-        with pytest.raises(StorageError) as resolve_err:
+        with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
             resolve_workspace_root(explicit=str(tmp_path))
-    assert resolve_err.value.code is StorageErrorCode.INVALID_WORKSPACE
 
     ws = tmp_path / "client_ws"
     ws.mkdir()
@@ -574,17 +571,15 @@ def test_undo_detects_kind_change_and_recreated_removed_entries(
 
     # Recreating removed file as a directory blocks undo with UNDO_FILE_CHANGED.
     doc.mkdir()
-    with pytest.raises(TransactionError) as kind_err:
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
         backend.undo(rm.edit_id)
-    assert kind_err.value.code is TransactionCode.UNDO_FILE_CHANGED
     assert doc.is_dir()
 
     # Recreating removed file as a regular file blocks undo and preserves foreign bytes.
     doc.rmdir()
     doc.write_text("# Foreign\n", encoding="utf-8")
-    with pytest.raises(TransactionError) as file_err:
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
         backend.undo(rm.edit_id)
-    assert file_err.value.code is TransactionCode.UNDO_FILE_CHANGED
     assert doc.read_text(encoding="utf-8") == "# Foreign\n"
 
 

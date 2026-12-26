@@ -10,15 +10,10 @@ import pytest
 from mdrefit.domain.intents import Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
-from mdrefit.errors import (
-    CommitError,
-    ConflictError,
-    Reason,
-    TransactionCode,
-    TransactionError,
-)
+from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.workspace import FileRevision, read_revision
+from tests.assertions import raises_conflict, raises_transaction
 
 from .support import section_update as _update
 
@@ -133,9 +128,8 @@ def test_surviving_text_accepts_external_atomic_save_while_publish_enforces_toct
 
     # Strict TOCTOU: another atomic save between validation and publish MUST be rejected.
     drifted = _atomic_external_replace(path, current_raw)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED):
         FileSystem(root).publish(batch)
-    assert exc_info.value.code is TransactionCode.FILE_CHANGED
     assert read_revision(path) == drifted
 
     # Fresh revalidation succeeds and publishes cleanly.
@@ -240,9 +234,8 @@ def test_relocation_undo_rejects_externally_replaced_member(tmp_path: Path) -> N
 
     dst = root / "nested/new.md"
     _atomic_external_replace(dst, dst.read_bytes())
-    with pytest.raises(ConflictError) as conflict:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(root))
-    assert conflict.value.reason is Reason.MODIFIED
 
 
 def test_absent_destination_claimed_externally_is_rejected(tmp_path: Path) -> None:
@@ -258,9 +251,8 @@ def test_absent_destination_claimed_externally_is_rejected(tmp_path: Path) -> No
     tutorials = root / "tutorials"
     tutorials.mkdir()
     (tutorials / "setup.md").write_bytes(b"foreign\n")
-    with pytest.raises(ConflictError) as conflict:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(FileSystem(root))
-    assert conflict.value.reason is Reason.OCCUPIED
 
 
 def test_created_directory_identity_guard_blocks_undo_after_replace(
@@ -288,7 +280,6 @@ def test_created_directory_identity_guard_blocks_undo_after_replace(
     os.rename(other, tutorials)
     (tutorials / "setup.md").write_bytes(extracted_bytes)
 
-    with pytest.raises(ConflictError) as replaced_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(root))
-    assert replaced_err.value.reason is Reason.MODIFIED
     assert tutorials.is_dir()

@@ -14,11 +14,12 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict
 
 from .support import commit, publish, snapshot_evidence
 
@@ -179,9 +180,8 @@ def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
     unsafe = Update(
         target=section, scope=UpdateScope.BODY, old="Details.\n", new=replacement
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (unsafe,))
-    assert exc.value.reason == Reason.CONSTRAINT
     safe = Update(
         target=section, scope=UpdateScope.BODY, old="Details.\n", new="Edited.\n"
     )
@@ -215,9 +215,8 @@ def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
     update = Update(
         target=section, scope=UpdateScope.BODY, old="  Details.", new="Outside."
     )
-    with pytest.raises(ConflictError, match="line 4") as exc:
+    with raises_conflict(Reason.CONSTRAINT, match="line 4"):
         plan(base, (update,))
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("op_kind", ["remove", "copy", "move", "update-sibling"])
@@ -236,9 +235,8 @@ def test_list_embedded_section_refuses_sibling_spanning_operations(
             target=section, scope=UpdateScope.BODY, old="Sibling", new="Other"
         ),
     }
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (ops[op_kind],))
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section() -> (
@@ -269,9 +267,8 @@ def test_delete_list_embedded_heading_is_rejected() -> None:
             )
         )
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (operation,))
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 def test_carried_open_fence_refuses_before_heading() -> None:
@@ -286,9 +283,8 @@ def test_carried_open_fence_refuses_before_heading() -> None:
             before=VfsPathPart.heading("Tail", 2),
         ),
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move,))
-    assert exc.value.reason is Reason.CONSTRAINT
 
 
 def test_carried_open_fence_allows_eof() -> None:
@@ -316,9 +312,8 @@ def test_nested_open_fence_is_rejected_without_writing() -> None:
         destination=VfsDestination(path_to_vfs(path)),
         content="## Next\n\nBody.\n",
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (insert,))
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> None:

@@ -10,12 +10,10 @@ import pytest
 
 from mdrefit.errors import (
     CommitError,
-    ConflictError,
     Reason,
     StorageError,
     StorageErrorCode,
     TransactionCode,
-    TransactionError,
 )
 from mdrefit.storage.batch import verify_batch_result
 from mdrefit.storage.filesystem import (
@@ -35,6 +33,7 @@ from mdrefit.storage.workspace import (
     FileIdentity,
     FileRevision,
 )
+from tests.assertions import raises_conflict, raises_storage, raises_transaction
 
 from .pub_helpers import dir_entry as _dir_entry
 from .pub_helpers import file_entry as _file_entry
@@ -71,23 +70,17 @@ def test_empty_batch_skips_signal_change_and_verifies_guards(
     assert result == PhysicalEvidence()
 
     doc.write_bytes(b"drifted\n")
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
         fs.publish(FileBatch(files=(), guards={Path("doc.md"): before}))
-    assert exc_info.value.code is TransactionCode.FILE_CHANGED
-    assert exc_info.value.reason is Reason.MODIFIED
 
     doc.unlink()
-    with pytest.raises(TransactionError) as missing_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MISSING):
         fs.publish(FileBatch(files=(), guards={Path("doc.md"): before}))
-    assert missing_info.value.code is TransactionCode.FILE_CHANGED
-    assert missing_info.value.reason is Reason.MISSING
 
     occupied = root / "new.md"
     occupied.write_bytes(b"taken\n")
-    with pytest.raises(TransactionError) as occupied_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
         fs.publish(FileBatch(files=(), guards={Path("new.md"): None}))
-    assert occupied_info.value.code is TransactionCode.FILE_CHANGED
-    assert occupied_info.value.reason is Reason.OCCUPIED
 
     if os.name == "nt":
         cased = root / "Readme.md"
@@ -96,10 +89,10 @@ def test_empty_batch_skips_signal_change_and_verifies_guards(
         entry_guard = FsEntry(Path("Readme.md"), rev_guard.identity, False)
         os.rename(cased, root / "readme.md")
         for guard in (rev_guard, entry_guard):
-            with pytest.raises(TransactionError) as casing_info:
+            with raises_transaction(
+                TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED
+            ):
                 fs.publish(FileBatch(files=(), guards={Path("Readme.md"): guard}))
-            assert casing_info.value.code is TransactionCode.FILE_CHANGED
-            assert casing_info.value.reason is Reason.MODIFIED
 
 
 def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) -> None:
@@ -511,10 +504,8 @@ def test_toctou_guards_reject_pre_write_drift(
         files=(FileChange(path=Path("doc.md"), before=b"old\n", after=b"new\n"),),
         guards=guards,
     )
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=expected_reason):
         FileSystem(root).publish(batch)
-    assert exc_info.value.code is TransactionCode.FILE_CHANGED
-    assert exc_info.value.reason is expected_reason
     if drift == "occupied":
         assert (root / "absent.md").read_bytes() == b"claimed\n"
 
@@ -534,9 +525,8 @@ def test_exclusive_fallback_collision_reports_file_changed_and_preserves_foreign
         files=(FileChange(path=Path("new.md"), before=None, after=b"ours\n"),),
         guards={Path("new.md"): None, Path(): _dir_entry(root, Path())},
     )
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.FILE_CHANGED):
         FileSystem(root).publish(batch)
-    assert exc_info.value.code is TransactionCode.FILE_CHANGED
     assert dest.read_bytes() == b"foreign\n"
     assert not list(root.glob(".mdrefit.tmp-*"))
 
@@ -598,9 +588,8 @@ def test_read_revision_rejects_identity_change_between_lstat_and_fstat(
         return os.stat_result(values)
 
     monkeypatch.setattr(os, "fstat", shifted_fstat)
-    with pytest.raises(StorageError) as exc:
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         read_revision(target)
-    assert exc.value.code is StorageErrorCode.INVALID_WORKSPACE
 
 
 @pytest.mark.parametrize(
@@ -624,9 +613,8 @@ def test_verify_revision_guard_propagates_non_drift_storage_errors(
         guards={Path("doc.md"): expected},
     )
     monkeypatch.setattr(fs_staging, "read_current", fail_read)
-    with pytest.raises(StorageError) as exc:
+    with raises_storage(code):
         FileSystem(tmp_path).publish(batch)
-    assert exc.value.code is code
 
 
 @pytest.mark.skipif(
@@ -643,9 +631,8 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
         ),
     )
     reoccupied = Snapshot({Path("guides/a.md"): b"# A\n", Path("DOCS/b.md"): b"# B\n"})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         verify_fs_relocation(FileSystem(reoccupied), move)
-    assert error.value.reason == Reason.OCCUPIED
 
     nested = FsMove(
         source=Path("Docs/a.md"),
@@ -655,6 +642,5 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
     ancestor_alias = Snapshot(
         {Path("other/a.md"): b"# A\n", Path("docs/a.md"): b"# A\n"}
     )
-    with pytest.raises(ConflictError) as nested_error:
+    with raises_conflict(Reason.OCCUPIED):
         verify_fs_relocation(FileSystem(ancestor_alias), nested)
-    assert nested_error.value.reason == Reason.OCCUPIED

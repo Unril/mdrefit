@@ -10,11 +10,7 @@ import pytest
 from mdrefit.domain.intents import Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
-from mdrefit.errors import (
-    CommitError,
-    TransactionCode,
-    TransactionError,
-)
+from mdrefit.errors import CommitError, TransactionCode
 from mdrefit.storage import compensation, publication
 from mdrefit.storage.batch import verify_batch_result
 from mdrefit.storage.filesystem import (
@@ -29,6 +25,7 @@ from mdrefit.storage.filesystem import (
 from mdrefit.storage.workspace import (
     FileRevision,
 )
+from tests.assertions import raises_transaction
 
 from .pub_helpers import dir_entry as _dir_entry
 from .pub_helpers import file_entry as _file_entry
@@ -119,10 +116,9 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
             (root / receiver_rel).write_bytes(b"foreign-edit\n")
 
     monkeypatch.setattr(os, "replace", tamper_receiver_after_write)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
         FileSystem(root).publish(batch)
 
-    assert exc_info.value.code is TransactionCode.MANUAL_RECOVERY
     assert receiver_rel.as_posix() in exc_info.value.uncertain_paths
     assert (root / donor_rel).read_bytes() == b"section\n"
     assert (root / receiver_rel).read_bytes() == b"foreign-edit\n"
@@ -314,10 +310,9 @@ def test_moved_file_foreign_bytes_block_reverse_rename_with_manual_recovery(
             (root / dst_rel).write_bytes(b"foreign\n")
 
     monkeypatch.setattr(os, "replace", corrupt_after_moved_replace)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
         FileSystem(root).publish(batch)
 
-    assert exc_info.value.code is TransactionCode.MANUAL_RECOVERY
     assert dst_rel.as_posix() in exc_info.value.uncertain_paths
     assert not (root / src_rel).exists()
     assert (root / dst_rel).read_bytes() == b"foreign\n"
@@ -592,9 +587,8 @@ def test_foreign_replacement_before_compensation_raises_manual_recovery(
         real_replace(source, dest)
 
     monkeypatch.setattr(os, "replace", tamper_first_and_fail_second)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
         FileSystem(root).publish(batch)
-    assert exc_info.value.code is TransactionCode.MANUAL_RECOVERY
     assert "first.md" in exc_info.value.uncertain_paths
     assert (root / "first.md").read_bytes() == b"foreign-writer\n"
     assert (root / "second.md").read_bytes() == b"two\n"
@@ -680,10 +674,9 @@ def test_s01_transfer_donor_manual_recovery_rolls_back_referrer_and_receiver(
         real_replace(source, dest)
 
     monkeypatch.setattr(os, "replace", tamper_donor)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
         FileSystem(root).publish(batch)
 
-    assert exc_info.value.code is TransactionCode.MANUAL_RECOVERY
     assert (root / index_rel).read_bytes() == index_raw
     assert not (root / receiver_rel).exists()
     assert guide_rel.as_posix() in exc_info.value.uncertain_paths
@@ -738,9 +731,8 @@ def test_post_rollback_verification_failure_records_uncertain_path(
 
     monkeypatch.setattr(os, "replace", fail_second)
     monkeypatch.setattr(compensation, "read_optional_current", disrupt_verify)
-    with pytest.raises(TransactionError) as exc_info:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
         FileSystem(root).publish(batch)
-    assert exc_info.value.code is TransactionCode.MANUAL_RECOVERY
     assert first_rel.as_posix() in exc_info.value.uncertain_paths
 
 
@@ -786,9 +778,8 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
 
     monkeypatch.setattr(os, "rename", fail_rename)
     monkeypatch.setattr(Path, "lstat", fail_lstat)
-    with pytest.raises(TransactionError) as exc:
+    with raises_transaction(TransactionCode.MANUAL_RECOVERY):
         FileSystem(root).publish(batch)
-    assert exc.value.code is TransactionCode.MANUAL_RECOVERY
     assert (root / a_rel).read_bytes() == b"before-a\n"
 
 

@@ -14,11 +14,8 @@ from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.engine import plan
 from mdrefit.errors import (
-    ConflictError,
-    InputError,
     InputErrorCode,
     Reason,
-    StorageError,
     StorageErrorCode,
 )
 from mdrefit.storage.filesystem import (
@@ -27,6 +24,7 @@ from mdrefit.storage.filesystem import (
     WriteDependency,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict, raises_input, raises_storage
 
 from .support import commit, move_file, publish, snapshot_evidence
 
@@ -206,9 +204,8 @@ def test_folder_merge_rejects_recreated_donor_on_retry_and_undo() -> None:
             dict(applied.files) | {donor_path: recreated}, applied.directories
         )
         for check in (committed.verify_applied, committed.prepare_undo):
-            with pytest.raises(ConflictError) as error:
+            with raises_conflict(Reason.OCCUPIED):
                 check(occupied)
-            assert error.value.reason == Reason.OCCUPIED
 
 
 def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
@@ -361,9 +358,8 @@ def test_folder_merge_membership_drift_invalidates_apply(
         include_ignored_glob="docs/drafts/0[13]-*.md",
     )
     drifted = Snapshot(dict(base.files) | {overlay_path: content})
-    with pytest.raises(ConflictError) as drift:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(drifted)
-    assert drift.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize("pattern", ["", "   ", "/abs/*.md", "../up/*.md"])
@@ -375,9 +371,8 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
         source=VfsPath.parse("notes"),
         destination=VfsDestination(VfsPath.parse("handbook.md")),
     )
-    with pytest.raises(InputError) as error:
+    with raises_input(InputErrorCode.INVALID_GLOB):
         plan(base, (move,), include_ignored_glob=pattern)
-    assert error.value.code is InputErrorCode.INVALID_GLOB
 
 
 @pytest.mark.parametrize(
@@ -485,9 +480,8 @@ def test_folder_merge_refuses_invalid_sources_and_donors(
         source=VfsPath.parse(source) if source else VfsPath(()),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(expected_reason):
         plan(base, (move,))
-    assert error.value.reason == expected_reason
 
 
 def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol() -> (
@@ -561,9 +555,8 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
             Path("handbook.md"): b"# Handbook\n",
         }
     )
-    with pytest.raises(StorageError) as failure:
+    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
         plan(mixed, (move,))
-    assert failure.value.code is StorageErrorCode.UNSUPPORTED_LINE_ENDINGS
 
 
 @pytest.mark.parametrize(
@@ -630,9 +623,8 @@ def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
         dict(applied.files)
         | {index: applied.files[index] + b"And [Book](handbook.md#handbook).\n"}
     )
-    with pytest.raises(ConflictError) as link_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(linked_wrapper)
-    assert link_err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -667,9 +659,8 @@ def test_folder_merge_s17_wrapper_mutation_blocks_retry_and_undo(
         dict(applied.files) | {handbook: applied.files[handbook].replace(old, new, 1)}
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as err:
+        with raises_conflict(Reason.MODIFIED):
             check(drifted)
-        assert err.value.reason == Reason.MODIFIED
 
 
 def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
@@ -713,9 +704,8 @@ def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
         | {index: with_faq.files[index] + b"Also [Book](handbook.md#handbook).\n"}
     )
     merge_committed.verify_applied(with_faq_and_link)
-    with pytest.raises(ConflictError) as faq_err:
+    with raises_conflict(Reason.MODIFIED):
         merge_committed.prepare_undo(with_faq_and_link)
-    assert faq_err.value.reason == Reason.MODIFIED
 
     # Variant B: independent prose under wrapper also rejects folder-merge undo.
     with_prose = Snapshot(
@@ -727,9 +717,8 @@ def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
         }
     )
     merge_committed.verify_applied(with_prose)
-    with pytest.raises(ConflictError) as prose_err:
+    with raises_conflict(Reason.MODIFIED):
         merge_committed.prepare_undo(with_prose)
-    assert prose_err.value.reason == Reason.MODIFIED
 
     # Inserting inside an owned donor subtree refuses both retry and undo.
     inside_donor = Snapshot(
@@ -737,9 +726,8 @@ def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
         | {handbook: applied.files[handbook] + b"### Nested FAQ\n\nOwned.\n"}
     )
     for check in (merge_committed.verify_applied, merge_committed.prepare_undo):
-        with pytest.raises(ConflictError) as err:
+        with raises_conflict(Reason.MODIFIED):
             check(inside_donor)
-        assert err.value.reason == Reason.MODIFIED
 
 
 def test_folder_merge_single_donor_into_empty_receiver_omits_wrapper() -> None:
@@ -789,9 +777,8 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
         dict(applied.files) | {handbook: applied.files[handbook] + b"## FAQ\n\nKeep.\n"}
     )
     merge_committed.verify_applied(with_faq)
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         merge_committed.prepare_undo(with_faq)
-    assert err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -826,9 +813,8 @@ def test_folder_merge_empty_receiver_leading_blank_line_preserves_wrapper_body_e
         dict(applied.files) | {handbook: applied.files[handbook] + b"## FAQ\n\nKeep.\n"}
     )
     committed.verify_applied(with_faq)
-    with pytest.raises(ConflictError) as faq_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(with_faq)
-    assert faq_err.value.reason == Reason.MODIFIED
 
     with_prose = Snapshot(
         dict(applied.files)
@@ -839,9 +825,8 @@ def test_folder_merge_empty_receiver_leading_blank_line_preserves_wrapper_body_e
         }
     )
     committed.verify_applied(with_prose)
-    with pytest.raises(ConflictError) as prose_err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(with_prose)
-    assert prose_err.value.reason == Reason.MODIFIED
 
 
 def test_drop_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
@@ -882,12 +867,11 @@ def test_plan_rejects_mismatched_merge_donor_text() -> None:
                     return "# Stale\n"
             return super().read_text(path)
 
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         plan(
             _ShiftingDonorSession(
                 Snapshot({donor: b"# Expected\n", receiver: b"# Recv\n"})
             ),
             (move_file(donor, receiver),),
         )
-    assert err.value.reason == Reason.MODIFIED
     assert reads >= 2

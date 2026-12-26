@@ -15,8 +15,9 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import CommittedTransaction, plan
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from tests.assertions import raises_conflict
 
 from .support import commit, move_file, publish, snapshot_evidence
 from .support import section_update as update
@@ -56,9 +57,8 @@ def test_independent_previews_in_one_body(
 
 def test_contextual_selection_and_gap() -> None:
     base = snapshot("## Installation\n\nfoo bar foo\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         plan(base, (update("foo", "bar", context=UpdateContext()),))
-    assert exc.value.reason == Reason.AMBIGUOUS
     tx, tx_cand = plan(
         base, (update("foo", "bar", context=UpdateContext(after=" bar")),)
     )
@@ -76,9 +76,8 @@ def test_contextual_selection_and_gap() -> None:
     )
     committed, live = commit(base, tx)
     assert live.files == snapshot("## Installation\n\na door\n").files
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(snapshot("## Installation\n\na red door\n"))
-    assert exc.value.reason == Reason.AMBIGUOUS
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
@@ -87,13 +86,11 @@ def test_partial_satisfaction_rejected_and_conflicting_updates() -> None:
     tx, tx_cand = plan(base, (update("A", "B"),))
     live = snapshot("## Installation\n\nB A\n")
     assert tx_cand.effects.replacements == 2
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(live)
-    assert exc.value.reason == Reason.MODIFIED
     tx2, _ = plan(base, (update("A", "C"),))
-    with pytest.raises(ConflictError) as exc2:
+    with raises_conflict(Reason.MODIFIED):
         tx2.revalidate(live)
-    assert exc2.value.reason == Reason.MODIFIED
 
 
 def test_retry_verifies_committed_scoped_outcomes() -> None:
@@ -102,9 +99,8 @@ def test_retry_verifies_committed_scoped_outcomes() -> None:
     tx, _ = plan(base, (update("A", "B"),))
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(snapshot(heading + "First: B.\n\nSecond: C.\n"))
-    assert exc.value.reason == Reason.MODIFIED
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
@@ -143,12 +139,10 @@ def test_retry_and_undo_refuse_ambiguous_drift(
     assert publish(applied, committed.prepare_undo(applied).inverse) == preapply
 
     drift = snapshot(heading + drift_body)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(expected_reason):
         committed.verify_applied(drift)
-    assert exc.value.reason == expected_reason
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(expected_reason):
         committed.prepare_undo(drift)
-    assert exc.value.reason == expected_reason
 
 
 @pytest.mark.parametrize("other", ["Other:\n", "Other:\nB\n"], ids=["removed", "kept"])
@@ -168,12 +162,10 @@ def test_explicit_context_distinguishes_owned_line_after_drift(other: str) -> No
         heading + f"Note.\n\nOwned:\nA\n{other}"
     )
     unrelated = snapshot(heading + "Owned:\nOther:\nB\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(unrelated)
-    assert exc.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(unrelated)
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize("phase", ["retry", "undo"])
@@ -199,9 +191,8 @@ def test_exact_evidence_rejects_overlapping_candidates(
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
     verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         verify(snapshot(heading + drift_body))
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize(
@@ -235,9 +226,8 @@ def test_completely_satisfied_scoped_substitution_rejects_pending_apply() -> Non
     heading = "## Installation\n\n"
     tx, _ = plan(snapshot(heading + "A A\n"), (update("A", "B"),))
     live = snapshot(heading + "B B\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(live)
-    assert exc.value.reason is Reason.MISSING
 
 
 def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
@@ -250,9 +240,8 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
     assert second.before.start == len("\nCafé uses Go, then ")
     assert second.after.start == len("\nCafé uses BETA, then ")
     preapply = snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
-    assert exc.value.reason == Reason.MODIFIED
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -270,9 +259,8 @@ def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
     live = snapshot(
         "## Installation\n\nOur PostgreSQL-inspired design.\n\n### Advanced\n\nSQLite\n"
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(live)
-    assert exc.value.reason == Reason.MODIFIED
 
     tx, tx_cand = plan(
         base, (update("", "new ", context=UpdateContext(after="SQLite")),)
@@ -286,26 +274,22 @@ def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
 def test_ambiguous_partial_satisfaction_refused() -> None:
     base = snapshot("## Installation\n\naa\n")
     tx, _ = plan(base, (update("a", "aa"),))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(snapshot("## Installation\n\naaa\n"))
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
     base = snapshot("## Installation\n\nSQLite\n")
     tx, _ = plan(base, (update("SQLite", "PostgreSQL", scope=UpdateScope.PROSE),))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(
             snapshot("## Installation\n\nSQLite\n\n## Installation\n\nOther.\n")
         )
-    assert exc.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(snapshot("## Installation\n\n```\nSQLite\n```\n"))
-    assert exc.value.reason is Reason.MISSING
     committed = commit(base, tx)[0]
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(snapshot("## Installation\n\n```\nPostgreSQL\n```\n"))
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
@@ -341,12 +325,10 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
     changed = snapshot(
         "## Installation\n\na red door\n\n## Configuration\n\nKeep this.\n"
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(changed)
-    assert exc.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(changed)
-    assert exc.value.reason == Reason.AMBIGUOUS
     live = publish(base, validated.candidate)
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
@@ -358,9 +340,8 @@ def test_contextual_update_refuses_an_independently_satisfied_replacement(
 ) -> None:
     base = snapshot("## Installation\n\nUse Python here.\n")
     tx, _ = plan(base, (update("Python", new, context=UpdateContext()),))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(snapshot(f"## Installation\n\nUse {new} here.\n"))
-    assert exc.value.reason is Reason.MISSING
 
 
 @pytest.mark.parametrize("new", ["Rust", ""])
@@ -389,9 +370,8 @@ def test_prose_retry_rejects_when_replacement_is_only_in_code() -> None:
     base = snapshot("## Installation\n\nPython\n")
     tx, _ = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
     committed = commit(base, tx)[0]
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(snapshot("## Installation\n\n`Rust`\n"))
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_section_thematic_breaks_do_not_create_frontmatter() -> None:
@@ -489,12 +469,10 @@ def test_prose_undo_uses_exact_owned_code_postimage_after_shift() -> None:
         "## Installation\n\nNote.\n\nUse Python.\n\nUnowned `Rust`.\n"
     )
     now_fenced = snapshot("## Installation\n\n```text\nUse `Rust`.\n```\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(now_fenced)
-    assert exc.value.reason == Reason.MODIFIED
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(now_fenced)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
@@ -521,12 +499,10 @@ def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
     rewritten = snapshot(
         "## Installation\n\nA Rust-inspired tool.\n\n### Child\n\nRust.\n"
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(rewritten)
-    assert exc.value.reason == Reason.MODIFIED
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(rewritten)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize("phase", ["retry", "undo"])
@@ -556,9 +532,8 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
     )
     rewritten = snapshot(heading + "A Rust-inspired tool.\n" + other + "Use Rust.\n")
     verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         verify(rewritten)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_cross_fragment_collision_supplied_before_apply_rejects() -> None:
@@ -573,9 +548,8 @@ def test_cross_fragment_collision_supplied_before_apply_rejects() -> None:
     )
     tx, _ = plan(reviewed, (op,))
     preapply = snapshot(heading + "Use Python.\n" + other + "Use Rust.\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_loss_of_independently_satisfied_value_requires_exact_owned_postimage() -> None:
@@ -590,9 +564,8 @@ def test_loss_of_independently_satisfied_value_requires_exact_owned_postimage() 
     )
     tx, _ = plan(base, (op,))
     preapply = snapshot(first + "Use Rust.\n" + second + "Use Python.\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 def test_apply_allows_unreviewed_new_value_in_other_fragment() -> None:
@@ -656,9 +629,8 @@ def test_scoped_unique_value_ignores_unselected_destinations(
     )
     live = snapshot(heading + "A Rust-inspired tool.\n" + trailing)
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as exc:
+        with raises_conflict(Reason.MODIFIED):
             check(live)
-        assert exc.value.reason == Reason.MODIFIED
 
 
 def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned() -> (
@@ -682,9 +654,8 @@ def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned(
         "## Installation\n\nA Rust-inspired tool.\n\n## Other\n\nUse Rust.\n"
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as exc:
+        with raises_conflict(Reason.MODIFIED):
             check(live)
-        assert exc.value.reason == Reason.MODIFIED
 
 
 def test_scoped_postimage_follows_the_renamed_selection() -> None:
@@ -732,12 +703,10 @@ def test_overlapping_substitution_does_not_reverse_a_new_word(
         heading + "Note.\n\n" + original + "\n"
     )
     rewritten = snapshot(heading + unowned + "\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(rewritten)
-    assert exc.value.reason == Reason.MODIFIED
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(rewritten)
-    assert exc.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -760,31 +729,27 @@ def test_deleted_line_retry_and_undo_require_both_gap_boundaries(
     assert live == snapshot(heading + before + after)
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(snapshot(heading + drifted))
-    assert exc.value.reason == Reason.AMBIGUOUS
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(snapshot(heading + drifted))
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.HEADING, UpdateScope.ALL])
 def test_heading_update_refuses_to_move_text_into_body(scope: UpdateScope) -> None:
     base = snapshot("## Setup\n\nOriginal body.\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (update("Setup", "Install\nExtra", title="Setup", scope=scope),),
         )
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_mixed_unsupported_groups_refused() -> None:
     base = snapshot("## Installation\n\nOld.\n")
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (update("Old.", "New."), update("New.", "Final.")))
-    assert exc.value.reason == Reason.CONSTRAINT
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (
@@ -792,20 +757,17 @@ def test_mixed_unsupported_groups_refused() -> None:
                 update("Old.", "New."),
             ),
         )
-    assert exc.value.reason == Reason.CONSTRAINT
     hunk = update("Old.\n", "New.\n", context=UpdateContext(hunk=HunkConstraints()))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (hunk, update("Old.", "Different.")))
-    assert exc.value.reason == Reason.CONSTRAINT
     anchored = Move(
         source=VfsPath.parse("guide.md"),
         destination=VfsDestination(
             VfsPath.parse("new.md"), before=VfsPathPart.heading("Next", 2)
         ),
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (anchored,))
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_multiline_explicit_context_remains_required() -> None:
@@ -814,6 +776,5 @@ def test_multiline_explicit_context_remains_required() -> None:
         base,
         (update("Old.", "New.", context=UpdateContext(before="Previous line.\n")),),
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING):
         tx.revalidate(snapshot("## Installation\n\nChanged line.\nOld.\n"))
-    assert exc.value.reason is Reason.MISSING

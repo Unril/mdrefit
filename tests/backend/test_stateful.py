@@ -28,6 +28,7 @@ from mdrefit.persistence.codec import decode_record, encode_record
 from mdrefit.query import QueryTemplate, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import Snapshot, session
 from mdrefit.storage.workspace import resolve_workspace_root
+from tests.assertions import raises_transaction
 from tests.backend.support import commit, publish
 
 _GUIDE_DOC = (
@@ -556,9 +557,8 @@ def test_real_disk_backend_discard_undo_and_conflict_rollback(
             conflict_res = backend.prepare(op)
             edited_raw = guide_raw.replace(b"Setup", b"External")
             guide_file.write_bytes(edited_raw)
-            with pytest.raises(TransactionError) as exc:
+            with raises_transaction(TransactionCode.FILE_CHANGED):
                 backend.apply(conflict_res.edit_id)
-            assert exc.value.code is TransactionCode.FILE_CHANGED
             assert guide_file.read_bytes() == edited_raw
             assert notes_file.read_bytes() == notes_raw
         finally:

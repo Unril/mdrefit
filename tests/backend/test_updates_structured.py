@@ -13,14 +13,12 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
-from mdrefit.errors import (
-    ConflictError,
-    Reason,
-)
+from mdrefit.errors import ConflictError, Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict
 
 from .support import commit, publish
 
@@ -101,9 +99,8 @@ def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
         new="Changed",
     )
     tx, _ = plan(base, (op,))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(Snapshot({path: corrupted}))
-    assert exc.value.reason == Reason.AMBIGUOUS
 
 
 def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
@@ -174,7 +171,7 @@ def test_update_heading_level_respects_hierarchy_and_h6() -> None:
     committed, lvl_live = commit(level_base, lvl_tx)
     assert lvl_live.files[guide] == b"# Top\n\n### Mid\n\n#### Leaf\n"
     assert publish(lvl_live, committed.prepare_undo(lvl_live).inverse) == level_base
-    with pytest.raises(ConflictError) as bad_lvl:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             level_base,
             (
@@ -186,7 +183,6 @@ def test_update_heading_level_respects_hierarchy_and_h6() -> None:
                 ),
             ),
         )
-    assert bad_lvl.value.reason == Reason.CONSTRAINT
 
 
 def test_full_document_insert_into_vacant_path_and_undo() -> None:
@@ -235,7 +231,7 @@ def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
     guide = Path("guide.md")
     headings = "\n\n".join(f"## Note {i}\n\nBody {i}." for i in range(1, 8))
     base = Snapshot({guide: f"# Guide\n\n{headings}\n".encode()})
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING) as exc:
         plan(
             base,
             (
@@ -247,7 +243,6 @@ def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
                 ),
             ),
         )
-    assert exc.value.reason == Reason.MISSING
     message = str(exc.value)
     assert "Did you mean: " in message
     suggestions = message.split("Did you mean: ", 1)[1].rstrip("?").split(", ")
@@ -463,9 +458,8 @@ def test_update_scope_and_metadata_constraint_errors() -> None:
         ),
     ]
     for op, expected_reason in invalid_cases:
-        with pytest.raises(ConflictError) as err:
+        with raises_conflict(expected_reason):
             plan(base, (op,))
-        assert err.value.reason is expected_reason
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.PROSE, UpdateScope.ALL])
@@ -499,17 +493,15 @@ def test_c10_multi_document_update_lifecycle_counts_and_scoped_undo(
         dict(live.files) | {b: b"# Guide\n\nOur mdrefit-powered workflow.\n"}
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with pytest.raises(ConflictError) as err:
+        with raises_conflict(Reason.MODIFIED):
             check(drifted)
-        assert err.value.reason == Reason.MODIFIED
 
     # A new unowned destination collision also blocks drifted undo.
     colliding = Snapshot(
         dict(drifted.files) | {b: b"# Guide\n\nOur mdrefit-powered mdrefit workflow.\n"}
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(colliding)
-    assert err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -530,7 +522,7 @@ def test_c10_multi_document_update_rejects_duplicates_bad_targets_and_scopes(
             Path("b.md"): b"# B\n\nOld.\n",
         }
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
             (
@@ -542,7 +534,6 @@ def test_c10_multi_document_update_rejects_duplicates_bad_targets_and_scopes(
                 ),
             ),
         )
-    assert err.value.reason == Reason.CONSTRAINT
 
 
 def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
@@ -566,7 +557,7 @@ def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
 
 def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
     multi_base = Snapshot({Path("a.md"): b"# A\n\nhello\n"})
-    with pytest.raises(ConflictError) as miss_err:
+    with raises_conflict(Reason.MISSING):
         plan(
             multi_base,
             (
@@ -584,12 +575,11 @@ def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
                 ),
             ),
         )
-    assert miss_err.value.reason is Reason.MISSING
 
 
 def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
     base = Snapshot({Path("doc.md"): b"---\ntitle: Hi\n---\n\n# Guide\n"})
-    with pytest.raises(ConflictError) as fm_err:
+    with raises_conflict(Reason.OCCUPIED):
         plan(
             base,
             (
@@ -601,7 +591,6 @@ def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
                 ),
             ),
         )
-    assert fm_err.value.reason is Reason.OCCUPIED
 
 
 def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices() -> (
@@ -615,7 +604,7 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
             ),
         }
     )
-    with pytest.raises(ConflictError) as typo_err:
+    with raises_conflict(Reason.MISSING) as typo_err:
         plan(
             base,
             (
@@ -627,7 +616,6 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
                 ),
             ),
         )
-    assert typo_err.value.reason is Reason.MISSING
     assert "doc.md/# Guide/## Installation" in str(typo_err.value)
     assert str(typo_err.value).index("## Installation") < str(typo_err.value).index(
         "## Changelog"

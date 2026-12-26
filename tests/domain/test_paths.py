@@ -23,8 +23,9 @@ from mdrefit.domain.paths import (
 )
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.domain.virtual_overlay import VirtualOverlay
-from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
+from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot
+from tests.assertions import raises_conflict, raises_input
 
 
 def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> None:
@@ -47,16 +48,14 @@ def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> No
     ids=["abs", "dotdot", "empty-seg", "zero-occ", "physical-occ", "bad-escape"],
 )
 def test_virtual_addresses_refuse_invalid_components(address: str) -> None:
-    with pytest.raises(InputError) as exc:
+    with raises_input(InputErrorCode.INVALID_PATH):
         VfsPath.parse(address)
-    assert exc.value.code is InputErrorCode.INVALID_PATH
 
 
 def test_vfs_resolve_raises_for_missing_intermediate_heading() -> None:
     draft = VfsDraft(FileSystem(Snapshot({Path("a.md"): b"# A\n"})))
-    with pytest.raises(ConflictError) as missing_parent:
+    with raises_conflict(Reason.MISSING):
         draft.resolve(VfsPath.parse("a.md/# Missing/## Sub"))
-    assert missing_parent.value.reason == Reason.MISSING
     assert draft.resolve(VfsPath.parse("a.md/# Missing")) is None
 
 
@@ -165,9 +164,8 @@ def test_update_context_and_changeset_domain_predicates() -> None:
     """UpdateContext.verify, Update.is_trackable, and ChangeSet predicates live on domain types."""
     ctx = UpdateContext(before="use ", after=" now")
     ctx.verify("use uv now", 4, 6)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MODIFIED):
         ctx.verify("use pip later", 4, 7)
-    assert exc.value.reason is Reason.MODIFIED
 
     body_update = Update(
         target=VfsPath.parse("guide.md/# Guide"),
@@ -203,9 +201,8 @@ def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     new_path = VfsPath.parse("new.md")
     assert draft.read_text(old_path) == "# Old\n\nBody.\n"
     draft.relocate(old_path, new_path)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING):
         draft.read_text(old_path)
-    assert exc.value.reason is Reason.MISSING
     assert draft.read_text(new_path) == "# Old\n\nBody.\n"
 
 
@@ -248,13 +245,11 @@ def test_trailing_slash_normalizes_physical_paths_and_rejects_invalid_forms() ->
     assert VfsPath.parse("docs/guides/") == VfsPath.parse("docs/guides")
     assert VfsPath.parse(r"docs/a\/b").parts[1].name == "a/b"
     for bad in ("/", "docs//", "guide.md/# Title/", "guide.md/@frontmatter.yaml/"):
-        with pytest.raises(InputError) as exc:
+        with raises_input(InputErrorCode.INVALID_PATH):
             VfsPath.parse(bad)
-        assert exc.value.code is InputErrorCode.INVALID_PATH
 
 
 def test_vfs_path_parse_rejects_windows_drive_prefix() -> None:
     """VfsPath.parse rejects drive prefixes consistently with VfsPath.from_posix."""
-    with pytest.raises(InputError) as exc:
+    with raises_input(InputErrorCode.INVALID_PATH):
         VfsPath.parse("C:foo")
-    assert exc.value.code is InputErrorCode.INVALID_PATH

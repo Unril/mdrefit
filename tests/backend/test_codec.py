@@ -14,7 +14,7 @@ from mdrefit.domain.intents import Remove
 from mdrefit.domain.paths import VfsPath
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.engine import PendingTransaction, plan
-from mdrefit.errors import StorageError, StorageErrorCode
+from mdrefit.errors import StorageErrorCode
 from mdrefit.persistence.codec import decode_record, encode_record
 from mdrefit.persistence.store import SqliteTransactionStore
 from mdrefit.storage.filesystem import Snapshot
@@ -214,9 +214,8 @@ def test_codec_decode_rejects_corrupt_committed_evidence(
     elif case == "rev-bogus-tag":
         rev_pair[1] = {"t": "Bogus", "v": {}}
 
-    with pytest.raises(StorageError) as err:
+    with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(mutated), valid_blobs)
-    assert err.value.code is StorageErrorCode.STORE_ERROR
 
 
 _JSON_SCALARS = (

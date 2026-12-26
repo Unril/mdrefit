@@ -14,8 +14,9 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
+from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from tests.assertions import raises_conflict, raises_input
 
 from .support import CountingReader, commit, move_file, publish, snapshot_evidence
 
@@ -36,9 +37,8 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
     )
     tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
     late = Snapshot(dict(base.files) | {Path("late.md"): b"[Late](docs/guide.md)\n"})
-    with pytest.raises(ConflictError) as revalidate_error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(late)
-    assert revalidate_error.value.reason == Reason.MODIFIED
     committed, applied = commit(base, tx)
     assert applied.files[receiver].endswith(
         b"## guide\n\nPreamble [asset](docs/icon.png).\n\n### Example\n\nOne.\n\n### Example\n\nTwo.\n"
@@ -53,9 +53,8 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
     late = Snapshot(
         dict(applied.files) | {Path("late.md"): b"[Late](handbook.md#example-2)\n"}
     )
-    with pytest.raises(ConflictError) as undo_error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(late)
-    assert undo_error.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -82,20 +81,18 @@ def test_document_merge_refuses_conflicting_effective_definitions(
         source=path_to_vfs(donor),
         destination=VfsDestination(path_to_vfs(receiver), before),
     )
-    with pytest.raises(
-        ConflictError, match="Conflicting merge reference definition: ASSET LABEL"
-    ) as err:
+    with raises_conflict(
+        Reason.CONSTRAINT, match="Conflicting merge reference definition: ASSET LABEL"
+    ):
         plan(base, (move,))
-    assert err.value.reason == Reason.CONSTRAINT
 
     distinct = Snapshot(
         dict(base.files)
         | {receiver: receiver_body.replace(b"Asset Label", b"Other Label")}
     )
     tx, _ = plan(distinct, (move,))
-    with pytest.raises(ConflictError, match="ASSET LABEL") as err:
+    with raises_conflict(Reason.CONSTRAINT, match="ASSET LABEL"):
         tx.revalidate(base)
-    assert err.value.reason == Reason.CONSTRAINT
     committed, applied = commit(distinct, tx)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == distinct
@@ -144,11 +141,10 @@ def test_document_merge_refuses_equal_definitions_if_the_new_winner_cannot_rebas
             path_to_vfs(receiver), VfsPathPart.heading("Existing", 2)
         ),
     )
-    with pytest.raises(
-        ConflictError, match="Conflicting merge reference definition: ASSET"
-    ) as err:
+    with raises_conflict(
+        Reason.CONSTRAINT, match="Conflicting merge reference definition: ASSET"
+    ):
         plan(base, (move,))
-    assert err.value.reason == Reason.CONSTRAINT
     # Appending keeps the receiver's proven definition effective.
     tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
     committed, applied = commit(base, tx)
@@ -181,9 +177,8 @@ def test_document_merge_refuses_a_plain_link_to_an_unlinkable_root() -> None:
     base = Snapshot(
         {donor: b"# !!!\n", receiver: b"# Handbook\n", index: b"[Notes](notes.md)\n"}
     )
-    with pytest.raises(ConflictError, match="no linkable slug") as err:
+    with raises_conflict(Reason.AMBIGUOUS, match="no linkable slug"):
         plan(base, (move_file(donor, receiver),), repair_links=True)
-    assert err.value.reason == Reason.AMBIGUOUS
 
 
 def test_repair_links_in_heading_and_its_descendants() -> None:
@@ -357,17 +352,15 @@ def test_definition_change_reconciles_existing_and_absent_backlinks(
     new_backlink = Snapshot(
         dict(live.files) | {Path("late.md"): b"[Guide](guide.md#shownref)\n"}
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(new_backlink)
-    assert err.value.reason == Reason.MODIFIED
 
     drifted = Snapshot(
         dict(live.files)
         | {guide: live.files[guide] + b"## Added\n\n[REF]: alternate.md\n"}
     )
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(drifted)
-    assert err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
@@ -386,9 +379,8 @@ def test_definition_change_rejects_late_backlink_on_revalidate(
     )
     tx, _ = plan(base, (operation,), repair_links=True)
     changed = Snapshot(dict(base.files) | {index: b"[Guide](guide.md#shown)\n"})
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(changed)
-    assert err.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -428,9 +420,8 @@ def test_structural_revalidation_rejects_substituted_backlink() -> None:
     tx, _ = plan(base, (op,), repair_links=True)
     replacement = b"Intro.\n\nOutro.\n\n[Later](guide.md#shown)\n"
     live = Snapshot(dict(base.files) | {index: replacement})
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(live)
-    assert err.value.reason == Reason.AMBIGUOUS
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
@@ -446,9 +437,8 @@ def test_revalidation_refuses_new_semantic_anchor_change(scope: UpdateScope) -> 
     )
     tx, _ = plan(base, (op,), repair_links=True)
     live = Snapshot({guide: original.replace(b"Plain", b"[Shown][ref]")})
-    with pytest.raises(ConflictError) as err:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(live)
-    assert err.value.reason == Reason.MODIFIED
 
 
 def test_reorder_duplicate_slugs_preserves_both_original_targets() -> None:
@@ -486,7 +476,7 @@ def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
         "Unresolved reference" in w and "#notes" in w for w in tx_cand.effects.warnings
     )
     duplicate = Snapshot({path: source + b"\n## Notes\n\nSecond.\n"})
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.AMBIGUOUS):
         plan(
             duplicate,
             (
@@ -497,7 +487,6 @@ def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
                 ),
             ),
         )
-    assert error.value.reason == Reason.AMBIGUOUS
 
 
 def test_file_link_update_resolves_relative_spellings_and_preserves_query() -> None:
@@ -550,9 +539,8 @@ def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> Non
         dict(base.files) | {index: base.files[index] + b"\n[Late](guide.md#notes-1)\n"},
         base.directories,
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(late)
-    assert error.value.reason == Reason.MODIFIED
     committed, applied = commit(base, tx)
     assert (
         applied.files[directory / "notes-1.md"]
@@ -571,14 +559,12 @@ def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
     )
     tx, _ = plan(base, (move,), repair_links=True)
     edited = Snapshot(dict(base.files) | {readme: b"[Late](guide.md#setup)\n"})
-    with pytest.raises(ConflictError) as revalidate_error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(edited)
-    assert revalidate_error.value.reason == Reason.MODIFIED
     committed, live = commit(base, tx)
     edited = Snapshot(dict(live.files) | {readme: b"[Late](setup.md#setup)\n"})
-    with pytest.raises(ConflictError) as undo_error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)
-    assert undo_error.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -636,12 +622,10 @@ def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
         b"Intro.\n\nPrior\n[Use](old.md)\n"
     )
     edited = Snapshot({path: b"Prior\n\n```markdown\n[Use](new.md)\n```\n"})
-    with pytest.raises(ConflictError) as retry_error:
+    with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(edited)
-    assert retry_error.value.reason == Reason.MODIFIED
-    with pytest.raises(ConflictError) as undo_error:
+    with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)
-    assert undo_error.value.reason == Reason.MODIFIED
 
 
 def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
@@ -744,7 +728,7 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
 
 def test_file_link_with_context_raises_invalid_operation() -> None:
     base = Snapshot({Path("a.md"): b"See [B](b.md).\n", Path("b.md"): b"# B\n"})
-    with pytest.raises(InputError) as error:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         plan(
             base,
             (
@@ -757,7 +741,6 @@ def test_file_link_with_context_raises_invalid_operation() -> None:
                 ),
             ),
         )
-    assert error.value.code is InputErrorCode.INVALID_OPERATION
 
 
 def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> None:

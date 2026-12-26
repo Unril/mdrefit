@@ -7,7 +7,8 @@ from mdrefit.domain.frontmatter import (
     Frontmatter,
     FrontmatterFormat,
 )
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
+from tests.assertions import raises_conflict
 
 
 def test_yaml_data_uses_yaml_12_and_freezes_nested_structures() -> None:
@@ -76,9 +77,8 @@ def test_with_interior_normalizes_lf_and_rejects_premature_closure() -> None:
     updated = fm.with_interior("# comment\nstatus: published")
     assert updated.render() == "---\n# comment\nstatus: published\n---\n"
 
-    with pytest.raises(ConflictError) as exc_info:
+    with raises_conflict(Reason.CONSTRAINT):
         fm.with_interior("title: ok\n---\n# Injected\n")
-    assert exc_info.value.reason is Reason.CONSTRAINT
 
 
 def test_malformed_frontmatter_data_returns_none() -> None:
@@ -105,14 +105,12 @@ def test_extract_yaml_accepts_trailing_whitespace_on_opening_fence(
 @pytest.mark.parametrize("bad_interior", ["title: ok\r\n", "title: ok\r"])
 def test_frontmatter_rejects_carriage_returns(bad_interior: str) -> None:
     """Frontmatter enforces LF-only interiors in create() and with_interior()."""
-    with pytest.raises(ConflictError) as create_exc:
+    with raises_conflict(Reason.CONSTRAINT):
         Frontmatter.create(FrontmatterFormat.YAML, bad_interior)
-    assert create_exc.value.reason is Reason.CONSTRAINT
 
     fm = Frontmatter.create(FrontmatterFormat.YAML, "title: ok\n")
-    with pytest.raises(ConflictError) as update_exc:
+    with raises_conflict(Reason.CONSTRAINT):
         fm.with_interior(bad_interior)
-    assert update_exc.value.reason is Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize("bad_yaml", ['1: one\n"1": str_one\n', "true: yes\n"])
@@ -148,9 +146,8 @@ def test_frontmatter_parse_accepts_complete_blocks_and_rejects_trailing_text() -
     assert toml_fm.data() == freeze({"title": "Guide"})
 
     for bad in ("", "title: Guide\n", "---\ntitle: Guide\n---\n# Trailing\n"):
-        with pytest.raises(ConflictError) as exc_info:
+        with raises_conflict(Reason.CONSTRAINT):
             Frontmatter.parse(bad)
-        assert exc_info.value.reason is Reason.CONSTRAINT
 
 
 def test_frontmatter_data_stays_stateless_across_repeated_calls() -> None:
@@ -186,20 +183,18 @@ def test_frontmatter_empty_invalid_toml_and_delimiter_guards() -> None:
         assert Frontmatter.extract(raw) == (None, raw)
 
     # Empty delimiters or non-LF-terminated nonempty interior raise CONSTRAINT.
-    with pytest.raises(ConflictError) as delim_err:
+    with raises_conflict(Reason.CONSTRAINT):
         Frontmatter(
             format=FrontmatterFormat.YAML,
             opening="",
             interior="",
             closing="---\n",
         )
-    assert delim_err.value.reason is Reason.CONSTRAINT
 
-    with pytest.raises(ConflictError) as nl_err:
+    with raises_conflict(Reason.CONSTRAINT):
         Frontmatter(
             format=FrontmatterFormat.YAML,
             opening="---\n",
             interior="title: no-lf",
             closing="---\n",
         )
-    assert nl_err.value.reason is Reason.CONSTRAINT

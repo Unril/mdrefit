@@ -24,8 +24,9 @@ from mdrefit.domain.paths import (
     VfsPathPart,
 )
 from mdrefit.domain.vfs import VfsDraft
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
+from tests.assertions import raises_conflict
 
 
 def test_section_model_preserves_spelling_and_clone_independence() -> None:
@@ -72,9 +73,8 @@ def test_extended_headings_are_treated_as_body_text() -> None:
 def test_normalize_levels_preserves_setext_and_rejects_above_h6() -> None:
     root = Document.parse("Title\n=====\n\n#### Child\n\n###### Leaf\n").children[0]
     assert root.heading.at_level(2).source == "Title\n-----\n"
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         root.normalize_levels(5)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize(
@@ -95,9 +95,8 @@ def test_normalize_heading_preserves_literal_title_on_reload(
     assert root.heading_key == (title, 6)
     assert root.heading.source == spelling
     assert Document.parse(root.render()).children[0].heading_key == (title, 6)
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         root.normalize_levels(7)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_h6_document_renders_and_rejects_normalization_past_h6() -> None:
@@ -106,9 +105,8 @@ def test_h6_document_renders_and_rejects_normalization_past_h6() -> None:
     )
     doc = Document.parse(deep_heading_source)
     assert doc.render() == deep_heading_source
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         doc.children[0].normalize_levels(7)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_section_model_rejects_cycles_without_mutating_subtrees() -> None:
@@ -116,9 +114,8 @@ def test_section_model_rejects_cycles_without_mutating_subtrees() -> None:
     document = Document.parse(raw.decode())
     guide = document.children.select(VfsPathPart.heading("Guide", 1))
     notes = guide.children.select(VfsPathPart.heading("Notes", 2))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         notes.children.insert(guide)
-    assert exc.value.reason == Reason.CONSTRAINT
     assert document.render() == raw.decode()
 
 
@@ -142,7 +139,7 @@ def test_model_and_classify_invariants_reject_invalid_states() -> None:
         source=VfsPath.parse("a.md/# A"),
         destination=VfsDestination(path_to_vfs(Path("newdir"))),
     )
-    with pytest.raises(ConflictError) as exc_dir:
+    with raises_conflict(Reason.CONSTRAINT):
         move.classify(
             source=VfsEntry(VfsPath.parse("a.md/# A"), VfsEntryKind.SECTION),
             destination=VacantDestination(
@@ -151,9 +148,8 @@ def test_model_and_classify_invariants_reject_invalid_states() -> None:
                 VfsEntryKind.DIRECTORY,
             ),
         )
-    assert exc_dir.value.reason == Reason.CONSTRAINT
 
-    with pytest.raises(ConflictError) as exc_slice:
+    with raises_conflict(Reason.CONSTRAINT):
         TextSlice(
             owner=path_to_vfs(Path("a.md")),
             fragment=Fragment.BODY,
@@ -161,25 +157,21 @@ def test_model_and_classify_invariants_reject_invalid_states() -> None:
             start=CharOffset(0),
             value="WRONG",
         )
-    assert exc_slice.value.reason == Reason.CONSTRAINT
 
     doc = Document.parse("# Plain\n\nbody\n")
-    with pytest.raises(ConflictError) as exc_meta:
+    with raises_conflict(Reason.MISSING):
         doc.metadata_lines()
-    assert exc_meta.value.reason == Reason.MISSING
 
-    with pytest.raises(ConflictError) as exc_gain:
+    with raises_conflict(Reason.CONSTRAINT):
         doc.set_heading(
             doc.children[0], doc.children[0].heading.with_source("- # Plain\n")
         )
-    assert exc_gain.value.reason == Reason.CONSTRAINT
 
     listed = Document.parse("- # Outer\n\n  body\n")
-    with pytest.raises(ConflictError) as exc_drop:
+    with raises_conflict(Reason.CONSTRAINT):
         listed.set_heading(
             listed.children[0], Heading(source="# Outer\n", title="Outer", level=1)
         )
-    assert exc_drop.value.reason == Reason.CONSTRAINT
 
 
 @pytest.mark.parametrize(
@@ -215,9 +207,8 @@ def test_heading_atx_preserves_trailing_hashes(
     ],
 )
 def test_heading_atx_rejects_invalid_inputs(title: str, level: int) -> None:
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.CONSTRAINT):
         Heading.atx(title, level)
-    assert exc.value.reason == Reason.CONSTRAINT
 
 
 def test_document_open_fence_tracks_closure_prefix_end_and_frontmatter() -> None:
@@ -254,7 +245,6 @@ def test_missing_intermediate_heading_suggests_intermediate_segment() -> None:
     """Missing intermediate heading hints match the missing segment, not the leaf."""
     base = Snapshot({Path("doc.md"): b"# Alpha\n\n## Leaf\n\nBody.\n"})
     draft = VfsDraft(FileSystem(base))
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.MISSING) as exc:
         draft.resolve(VfsPath.parse("doc.md/# Alpa/## Leaf"))
-    assert exc.value.reason is Reason.MISSING
     assert "doc.md/# Alpha" in str(exc.value)

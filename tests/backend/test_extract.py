@@ -16,14 +16,12 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
-from mdrefit.errors import (
-    ConflictError,
-    Reason,
-)
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
+from tests.assertions import raises_conflict
 
 from .support import commit, publish, snapshot_evidence
 
@@ -51,9 +49,8 @@ def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
         },
         frozenset({directory}),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.MODIFIED):
         tx.revalidate(drifted)
-    assert error.value.reason == Reason.MODIFIED
 
 
 @pytest.mark.parametrize(
@@ -84,9 +81,8 @@ def test_extraction_uses_original_slug_and_normalizes_both_destination_forms(
     occupied = Snapshot(
         dict(base.files) | {Path(final): b"# Occupied\n"}, base.directories
     )
-    with pytest.raises(ConflictError) as exc:
+    with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(occupied)
-    assert exc.value.reason == Reason.OCCUPIED
     validated = tx.revalidate(base)
     committed = validated.commit(snapshot_evidence(base, validated.candidate))
     applied = publish(base, validated.candidate)
@@ -124,9 +120,8 @@ def test_extraction_refuses_unsafe_or_occupied_filename(
         source=VfsPath.parse(f"{donor_name}/## {title}"),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(reason):
         plan(base, (move,))
-    assert error.value.reason == reason
 
 
 def test_grouped_extraction_preserves_original_slugs_after_detach() -> None:
@@ -175,9 +170,8 @@ def test_extraction_rejects_a_list_owned_root(heading: str, destination: str) ->
         source=VfsPath.parse(f"guide.md/{parent}{heading}"),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move,))
-    assert error.value.reason == Reason.CONSTRAINT
 
 
 def test_extraction_preserves_nested_lists_in_a_standalone_h1_body() -> None:
@@ -205,9 +199,8 @@ def test_grouped_extraction_refuses_colliding_slugs() -> None:
         )
         for path in files
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         plan(base, moves)
-    assert error.value.reason == Reason.OCCUPIED
 
 
 def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
@@ -251,9 +244,8 @@ def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
             )
         }
     )
-    with pytest.raises(ConflictError) as error:
+    with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(occupied)
-    assert error.value.reason == Reason.OCCUPIED
     edited = Snapshot(
         dict(applied.files)
         | {guide: applied.files[guide].replace(b"Intro body.", b"Independent edit.")}
