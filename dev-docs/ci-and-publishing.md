@@ -27,8 +27,9 @@ References:
   - Confirm the extracted code and fixtures can be distributed.
   - Inspect both archives for private notes, local paths, private dependencies, and unintended files.
 - **GitHub.** Enable Actions and allow the actions listed below.
-  - Set read-only workflow defaults and require the CI check on `main` where supported.
-  - Protect version tags against unreviewed changes.
+  - Set read-only workflow defaults and enforce branch protection on `main` via two repository rulesets: `protect-main-history` (no bypass; blocks branch deletion and force pushes) and `protect-main-reviews-and-ci` (admin bypass enabled so direct fast-forward pushes remain possible; requires PR approval, up-to-date branches, and passing `test (ubuntu-latest)`, `test (windows-latest)`, and `test (macos-latest)` checks for non-admin changes).
+  - Protect `v*` release tags with the `protect-release-tags` ruleset (blocks deletion, update, and force-push of existing `refs/tags/v*` tags).
+  - Enable GitHub Immutable Releases on `Unril/mdrefit` so published releases automatically receive Sigstore release attestations (verifiable via `gh release verify` / `gh release verify-asset`) and lock their tag and assets upon publication.
   - Create `pypi` and optionally `mcp-registry` environments with deployment restrictions and required reviewers as needed on the public repository.
   - Review tracked files, Git history, and Actions logs before each public release.
 - **PyPI.** Confirm the name is available or controlled by the maintainer.
@@ -91,7 +92,7 @@ The [Scorecard workflow](../.github/workflows/scorecard.yml) runs OpenSSF Scorec
 | Publish to PyPI | Use a separate GitHub-hosted Ubuntu job in environment `pypi` when configured. Grant `id-token: write` to this job and use [`pypa/gh-action-pypi-publish`](https://github.com/pypa/gh-action-pypi-publish) with Trusted Publishing. Download the tested distributions and upload them without rebuilding or checking out project code. Keep the action's default PyPI attestations enabled. |
 | Verify the PyPI release | Wait for the exact version to be visible with a bounded retry. Compare the published file hashes with the build manifest, then exercise the pinned version, for example `uvx --python 3.15 mdrefit@0.1.0 query README.md -F tree` from a temporary fixture. Launch the pinned `mcp` command under the stdio test client. |
 | Publish to the MCP Registry | After PyPI verification, run `mcp-publisher validate server.json`, `mcp-publisher login github-oidc`, and `mcp-publisher publish server.json` as a job with `id-token: write` and read access to the manifest. Read back the exact Registry version and verify the package, transport, and arguments. |
-| Publish the GitHub Release | Give only the GitHub release job `contents: write`. Use the job's `GITHUB_TOKEN` via `GH_TOKEN` with `gh release create --verify-tag` against the existing tag. Attach the same distributions, checksums, and Registry manifest. Include release notes and links to the published package and listing. |
+| Publish the GitHub Release | Give only the GitHub release job `contents: write` (and optionally `attestations: write` + `id-token: write` if adding `actions/attest-build-provenance`). Because Immutable Releases lock assets as soon as a release is published, create a draft release first (`gh release create --draft --verify-tag`), attach the tested distributions, `SHA256SUMS`, and `server.json`, and then publish (`gh release edit --draft=false`) so GitHub generates the Sigstore release attestation for all attached assets. Include release notes and links to the published package and listing. |
 
 References:
 
@@ -120,7 +121,7 @@ Reference: [Server metadata format](https://github.com/modelcontextprotocol/regi
 | One PyPI file is missing (partial upload) | Compare any uploaded PyPI file hashes against `SHA256SUMS` from the original build artifact | Upload only the unchanged missing file from that exact build | Stop if the uploaded hash does not match `SHA256SUMS`; publish a new version instead |
 | Published PyPI release needs a code or metadata fix | Confirm the defect against the installed pinned version | Publish a new patch version and yank the broken release if appropriate | Never attempt to delete and re-upload the same version/filename |
 | MCP Registry publish fails after PyPI succeeded | Confirm the exact PyPI version is visible and matches `SHA256SUMS` | Re-run the `mcp-publisher` step (`validate`, `login github-oidc`, `publish`) using the same `server.json` | Stop if `server.json` version or `mcp-name` marker mismatches PyPI |
-| GitHub Release creation fails after PyPI/Registry succeeded | Confirm the existing tag and published PyPI/Registry versions | Re-run `gh release create --verify-tag` attaching the original distributions, checksums, and `server.json` | Stop if the tag points to a different commit than the built artifact |
+| GitHub Release creation fails after PyPI/Registry succeeded | Confirm the existing tag and published PyPI/Registry versions (Immutable Releases cannot be edited after publication; unpublished drafts can still be updated or deleted) | Finish attaching the original distributions, checksums, and `server.json` to the draft release and publish with `gh release edit --draft=false` (or create a fresh draft with `gh release create --draft --verify-tag` if none exists) | Stop if the tag points to a different commit than the built artifact or if an incomplete release was already published |
 
 References:
 
