@@ -61,9 +61,9 @@ Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -
 
 **Commands**:
 
-- [`copy`](#mdrefit-prepare-copy): Prepare a copy of section subtree(s) to destination(s).
+- [`copy`](#mdrefit-prepare-copy): Prepare a copy for files, directories, sections, frontmatter, or paired items.
 - [`insert`](#mdrefit-prepare-insert): Prepare inserting a section, new file, or frontmatter interior.
-- [`move`](#mdrefit-prepare-move): Prepare a move for files, directories, sections, or paired items.
+- [`move`](#mdrefit-prepare-move): Prepare a move for files, directories, sections, frontmatter, or paired items.
 - [`patch`](#mdrefit-prepare-patch): Prepare an atomic V4A patch on a document or section body.
 - [`remove`](#mdrefit-prepare-remove): Prepare removing directories, files, frontmatter, or sections.
 - [`update`](#mdrefit-prepare-update): Prepare scoped, contextual, or whole-fragment text replacements.
@@ -86,7 +86,7 @@ Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -
 mdrefit prepare move [OPTIONS] [ARGS...]
 ```
 
-Prepare a move for files, directories, sections, or paired items.
+Prepare a move for files, directories, sections, frontmatter, or paired items.
 
 **Arguments**:
 
@@ -112,16 +112,17 @@ Prepare a move for files, directories, sections, or paired items.
 mdrefit prepare copy [OPTIONS] [ARGS...]
 ```
 
-Prepare a copy of section subtree(s) to destination(s).
+Prepare a copy for files, directories, sections, frontmatter, or paired items.
 
 **Arguments**:
 
-- `SOURCES`: Section source virtual path(s); omit --to to pass a single source and destination pair.
+- `SOURCES`: Source virtual path(s); omit --to to pass a single source and destination pair.
 
 **Parameters**:
 
 - `--to STR`: Destination virtual path.
 - `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
+- `--drop-donor-frontmatter`: Allow dropping donor frontmatter on merge. _[default: False]_
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read JSON array or NDJSON records from file or '-'.

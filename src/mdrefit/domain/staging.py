@@ -165,14 +165,10 @@ def _load_doc_fragment_targets(
             loaded[found[0]] = found[1]
 
 
-def _load_fragment_targets(
-    draft: VfsDraft, operands: Iterable[VfsPath], loaded: dict[VfsPath, Document]
-) -> None:
-    """Load DOCUMENT targets of non-empty #fragment links inside operands for slug verification."""
-    for path in operands:
-        doc = loaded.get(path)
-        if doc is not None:
-            _load_doc_fragment_targets(draft, path, doc, loaded)
+def _load_fragment_targets(draft: VfsDraft, loaded: dict[VfsPath, Document]) -> None:
+    """Load DOCUMENT targets of non-empty #fragment links inside loaded operands for slug verification."""
+    for path, doc in tuple(loaded.items()):
+        _load_doc_fragment_targets(draft, path, doc, loaded)
 
 
 def _snapshot_anchors(draft: VfsDraft) -> dict[Owner, tuple[VfsPath, str]]:
@@ -273,7 +269,7 @@ def _stage_once(
         filter_links=discover and not metadata_only,
     )
     if need_index and not metadata_only:
-        _load_fragment_targets(draft, operands, loaded)
+        _load_fragment_targets(draft, loaded)
     index = ReferenceIndex(draft, loaded) if need_index else None
     before_anchors = (
         _snapshot_anchors(draft)
@@ -420,10 +416,12 @@ def _repair_references(
     """Check safety or propose, splice, and verify derived link repairs and warnings."""
     mapping = {move.source: move.destination for move in draft.active_relocations()}
     clones = transfers.clones
+    copy_mappings = transfers.copy_mappings
     merged = transfers.merged
     plan = RepairPlan(
         documents=draft.reference_documents(),
         path_mapping=mapping,
+        copy_mappings=copy_mappings,
         splices=draft.splices,
         clones=clones,
         merged=merged,
@@ -445,6 +443,7 @@ def _repair_references(
             RepairPlan(
                 documents=draft.reference_documents(),
                 path_mapping=mapping,
+                copy_mappings=copy_mappings,
                 splices=draft.splices,
                 clones=clones,
                 merged=merged,
@@ -720,6 +719,6 @@ def _execute(
     elif isinstance(operation, Update):
         apply_update(draft, operation)
     elif isinstance(operation, Insert):
-        transfers.insert(operation)
+        transfers.insert(operation, index=index)
     else:
         transfers.remove(operation)

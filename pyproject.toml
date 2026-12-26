@@ -87,7 +87,7 @@ typeCheckingMode = "strict"
 pythonVersion = "3.15"
 
 [tool.complexipy]
-max-complexity-allowed = 14
+max-complexity-allowed = 13
 cache-dir = ".cache/complexipy"
 
 [tool.deptry]

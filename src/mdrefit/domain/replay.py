@@ -46,7 +46,7 @@ from .matching import (
     merge_insertions,
     verify_postimage,
 )
-from .paths import EditWorkspace, VfsPath
+from .paths import EditWorkspace, VfsEntryKind, VfsPath
 from .references import (
     ReferenceIndex,
     RepairPlan,
@@ -299,14 +299,30 @@ def _reverse_text_run(
             _replay_inverse_group(draft, group)
 
 
+def _remove_created_directories(
+    draft: VfsDraft, directories: tuple[VfsPath, ...]
+) -> None:
+    """Verify created directories still exist and are empty bottom-up, then remove on undo."""
+    for directory in reversed(directories):
+        entry = draft.resolve(directory)
+        if entry is None or entry.kind is not VfsEntryKind.DIRECTORY:
+            raise ConflictError(
+                Reason.MODIFIED, f"Created directory missing or changed: {directory}"
+            )
+        if draft.list_children(directory, include_ignored=True):
+            raise ConflictError(
+                Reason.MODIFIED, f"Created directory changed: {directory}"
+            )
+        draft.remove_physical_directory(directory)
+
+
 def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
-    """Verify vacancy and restore removed entries, or verify and remove restored files."""
+    """Verify vacancy and restore removed entries, or remove verified created entries."""
     if change.action is PhysicalAction.RESTORE:
         for removed in change.files:
-            target = draft.physical_file(removed.path)
-            if draft.read_physical_bytes(target) != removed.raw:
-                raise ConflictError(Reason.MODIFIED, "Created document changed")
-            draft.remove_physical_file(target)
+            draft.remove_physical_file(draft.physical_file(removed.path))
+        if change.is_directory:
+            _remove_created_directories(draft, change.directories)
         draft.record_change(reverse_endpoints(change))
         return
     for path in unique_everseen(
@@ -387,6 +403,20 @@ def _reverse_changes(
     return retired_sections
 
 
+def _verify_merged_anchors(
+    draft: VfsDraft, owned: Mapping[SubtreeChange, Section]
+) -> None:
+    """Confirm all merged donor anchor expectations remain consistent and intact."""
+    expected_merged: dict[VfsPath, str] = {}
+    for change in owned:
+        for item in change.merged_anchors:
+            prior = expected_merged.get(item.path)
+            if prior is not None and prior != item.slug:
+                raise ConflictError(Reason.MODIFIED, "Reviewed heading anchors changed")
+            expected_merged[item.path] = item.slug
+    verify_anchor_slugs(draft.reference_documents(), expected_merged)
+
+
 def _verify_inverse_preconditions(
     draft: VfsDraft, effects: ChangeSet
 ) -> dict[SubtreeChange, Section]:
@@ -404,14 +434,7 @@ def _verify_inverse_preconditions(
         for change in effects.write_set
         if isinstance(change, SubtreeChange) and isinstance(change.after, PlacedSection)
     }
-    expected_merged: dict[VfsPath, str] = {}
-    for change in owned:
-        for item in change.merged_anchors:
-            prior = expected_merged.get(item.path)
-            if prior is not None and prior != item.slug:
-                raise ConflictError(Reason.MODIFIED, "Reviewed heading anchors changed")
-            expected_merged[item.path] = item.slug
-    verify_anchor_slugs(draft.reference_documents(), expected_merged)
+    _verify_merged_anchors(draft, owned)
     return owned
 
 

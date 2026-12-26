@@ -73,10 +73,11 @@ Merge all direct Markdown files from a folder into one document, dropping frontm
 mdrefit prepare move docs/notes handbook.md --drop-donor-frontmatter
 ```
 
-Copy a reusable section subtree into another file (creating the file if it does not exist yet):
+Copy a section, document, file, directory, or frontmatter node into another location (creating vacant destinations and rebasing relative outbound links automatically):
 
 ```sh
 mdrefit prepare copy "docs/guide.md/# Guide/## Setup" docs/tutorials/setup.md
+mdrefit prepare copy docs/guide.md guides/guide-copy.md
 ```
 
 Move a section before a sibling heading inside the same or another document:

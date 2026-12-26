@@ -230,7 +230,7 @@ CLI translates `"patch"` via pure `parse_v4a(target, patch)` and both adapters r
 | `op` | Surface | Target selector | Fields |
 | - | - | - | - |
 | `"move"` | MCP & CLI | `source: VfsPath` (or `list[VfsPath]`) with `destination: VfsPath`, `before?: VfsPathPart`; or paired `items: list[TransferItem]` | `repair_links: bool = True`, `drop_donor_frontmatter: bool = False` (+ CLI `include_ignored_glob?: str`) |
-| `"copy"` | MCP & CLI | `source: VfsPath` (or `list[VfsPath]`) with `destination: VfsPath`, `before?: VfsPathPart` (CLI `CliCopyOp` adds `items: list[TransferItem]`). Section scope only | `repair_links: bool = True` (+ CLI `include_ignored_glob?: str`) |
+| `"copy"` | MCP & CLI | `source: VfsPath` (or `list[VfsPath]`) with `destination: VfsPath`, `before?: VfsPathPart` (CLI `CliCopyOp` adds `items: list[TransferItem]`). Uniform across sections, frontmatter, documents, opaque files, and directories | `repair_links: bool = True`, `drop_donor_frontmatter: bool = False` (+ CLI `include_ignored_glob?: str`) |
 | `"insert"` | MCP & CLI | _(destination only)_ | `destination: VfsPath`, `before?: VfsPathPart`, `content: str` (section, full document on vacant `.md`, or raw YAML/TOML frontmatter interior), `repair_links: bool = True` (+ CLI `include_ignored_glob?: str`) |
 | `"remove"` | MCP & CLI | `target: VfsPath` (or `list[VfsPath]`) | _(no `repair_links` flag; safety checks always run)_ (+ CLI `include_ignored_glob?: str`) |
 | `"update"` | MCP & CLI | `target: VfsPath` (or `list[VfsPath]`, `DOCUMENT` with `PROSE`/`ALL` only for lists) | `scope: UpdateScope` (`@frontmatter.*` accepts `body` or `all`), `old?: str` (omit for whole-fragment replacement on `body`/`all`/`heading`), `new: str`, `repair_links?: bool` (default `True` on `heading`; rejected elsewhere) (+ CLI `before_context?: str`, `after_context?: str`, `unique: bool = False`, `include_ignored_glob?: str`) |
@@ -273,7 +273,7 @@ mdrefit prepare --from-json FILE|- [--diff stats|files|ops|trimmed|full] [--file
 | Command | Backend operation | Primary target input |
 | - | - | - |
 | `mdrefit prepare move` | `move` | `SOURCE DESTINATION`, `SOURCE... --to DESTINATION`, `--from-json`, or `--from-lines` (requires `--to`) |
-| `mdrefit prepare copy` | `copy` | `SOURCE DESTINATION`, `SOURCE... --to DESTINATION`, `--from-json`, or `--from-lines` (requires `--to`; section scope only) |
+| `mdrefit prepare copy` | `copy` | `SOURCE DESTINATION`, `SOURCE... --to DESTINATION`, `--from-json`, or `--from-lines` (requires `--to`; uniform across sections, frontmatter, documents, files, and directories) |
 | `mdrefit prepare insert` | `insert` | Positional `DESTINATION` + `--content TEXT` / `--content-file PATH` (or piped stdin) |
 | `mdrefit prepare remove` | `remove` | Positional target `VfsPath`(s), `--from-json` (allows mixed kinds), or `--from-lines` |
 | `mdrefit prepare update` | `update` | Positional `VfsPath`(s), `--from-json` (path records only), or `--from-lines` + `--scope` + optional `--old` + `--new` (see rules below) |
@@ -281,7 +281,7 @@ mdrefit prepare --from-json FILE|- [--diff stats|files|ops|trimmed|full] [--file
 
 Subcommand target rules:
 
-- **`move` / `copy`:** Pass two positionals (`SOURCE DESTINATION`) when `--to` is omitted, or `1+` positionals with `--to DESTINATION` (required for `2+` positionals, `--from-lines`, and path-only `--from-json`). For `copy`, a single section into a vacant `.md` file promotes to H1; 2+ copies targeting one vacant `.md` wrap under `# <receiver-stem>`.
+- **`move` / `copy`:** Pass two positionals (`SOURCE DESTINATION`) when `--to` is omitted, or `1+` positionals with `--to DESTINATION` (required for `2+` positionals, `--from-lines`, and path-only `--from-json`). Both work uniformly across sections, frontmatter, Markdown documents, opaque files, and directories. For both `move` and `copy`, extracting a single section into an existing directory derives `<slug>.md`, a single section into a vacant `.md` promotes to H1, and 2+ sections targeting one vacant `.md` wrap under `# <receiver-stem>`.
 - **`remove`:** `--from-json` and `--from-lines` materialize piped path records as explicit `target=[...]`, allowing mixed kinds.
 - **`update`:** Requires `--scope` (`prose`, `all`, `heading`, `body`, `file_link`). Pass `--old TEXT` / `--old-file PATH` (omit both for whole-fragment replacement; mutually exclusive with `--before-context`, `--after-context`, `--unique`) and `--new TEXT` (allows `""`) / `--new-file PATH` (or piped stdin only when stdin is not consumed by `--from-json -`, `--from-lines -`, or another `-` flag). Providing `--old` without context/`--unique` performs scoped multi-match replacement (`context=None`).
 
@@ -302,7 +302,7 @@ Shared `mdrefit prepare` flags (no `--apply` flag; run `mdrefit apply EDIT_ID` a
   - Passing `--old ""` requires non-empty `--before-context` or `--after-context` (`--unique` alone is rejected).
   - Rejected on `scope="file_link"` and cannot combine with omitted `--old`.
 - `--no-repair-links`: Opt out of automatic inbound and rebased link repair (applies to `move`, `copy`, `insert`, and `update` for `HEADING`; rejected on other `update` scopes; default on).
-- `--drop-donor-frontmatter`: Allow `mdrefit prepare move` merges to discard donor frontmatter with a warning (restored verbatim on undo; rejected on non-merge `move`; default off).
+- `--drop-donor-frontmatter`: Allow `mdrefit prepare move` and `mdrefit prepare copy` merges to discard donor frontmatter with a warning (restored verbatim on `move` undo; rejected on non-merge `move`; default off).
 - `--include-ignored GLOB`: Opt into matching `.gitignore`-excluded entries for `Backend.prepare` discovery and backlink scans on `move`, `copy`, `insert`, `remove`, and `update` (maps to `include_ignored_glob`; **not** `mdrefit prepare patch`). Omitting it when editing, moving, or renaming an ignored operand with `repair_links=True` emits a preview warning.
 - `--from-lines -` / `--from-lines FILE`: Read one `VfsPath` per non-empty line (ignoring blank lines; no JSON parsing) on `move`, `copy`, `remove`, and `update` (not `insert`, `patch`, or top-level `prepare`).
   - Mutually exclusive with positional targets and `--from-json`. `move` and `copy` require `--to DESTINATION`.

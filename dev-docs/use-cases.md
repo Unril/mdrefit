@@ -6,7 +6,8 @@ Companion docs cover the deeper details: [engine architecture](./architecture.md
 
 Two global defaults govern edits across the guide:
 
-- **Automatic link repair (`repair_links=True`):** Moves, copies, inserts, and heading updates (`scope="heading"`) update inbound links and rebase relative links inside moved or copied content unless you opt out with `repair_links=False` (or `--no-repair-links` in the CLI).
+- **Unified link-repair policy (`repair_links=True`):** Moving or renaming a directory, file, or section -- and renaming a heading via `update(..., scope="heading")` -- follows one rule: repair inbound links whenever a node's path or anchor slug changes, and rebase outbound relative links whenever content moves or is copied to a different file or directory. Opt out with `repair_links=False` (CLI `--no-repair-links`).
+  - **No-op inbound scan skipping:** `copy` leaves the source and its inbound links untouched, and reordering a section within the same file without changing heading titles or duplicate-heading slugs shifts no paths or anchors -- both skip inbound link scanning automatically.
 - **Single vs. multi-section wrapper rule:** Target file shape depends on how many sections or donors land in a vacant or empty `.md` file:
   - One lone non-list root without preamble promotes to H1 with no wrapper.
   - Two or more sections extracted or copied into the same vacant `.md` file -- or multiple donors, or a single donor with preamble or multiple/zero roots, merged into an existing empty file -- wrap as H2 siblings under `# <receiver-stem>`, preserving filename stem casing (for example `docs/FAQ.md` -> `# FAQ`).
@@ -80,134 +81,81 @@ Every edit runs through the same preview-first lifecycle across **5 lean MCP ope
 
 See [S22](./architecture-scenarios.md#s22-discard-a-preview-and-retry-a-committed-apply) and [apply, undo, and maintenance commands](./cli-mcp-design.md#applying-and-undoing-edits).
 
-## Basic section, file, and frontmatter edits
+## Uniform node operations
+
+All mutating operations act uniformly over `VfsPath` nodes (`directory`, `document`, `section`, `frontmatter`, `file`), differing only where a concrete physical or CommonMark invariant applies:
 
 | Operation | Surface | Targets | `repair_links` | CLI `--include-ignored` |
 | - | - | - | - | - |
-| `move` | MCP & CLI | Section, document, directory, or opaque file | Default `True` | Yes |
-| `copy` | MCP & CLI | Section only | Default `True` | Yes |
-| `insert` | MCP & CLI | Section, existing/vacant `.md` document, or `@frontmatter.*` | Default `True` | Yes |
+| `move` | MCP & CLI | Any node kind (`directory`, `document`, `section`, `frontmatter`, `file`) | Default `True` | Yes |
+| `copy` | MCP & CLI | Any node kind (`directory`, `document`, `section`, `frontmatter`, `file`) | Default `True` | Yes |
+| `insert` | MCP & CLI | Section, existing/vacant `.md` document, or vacant `@frontmatter.*` | Default `True` | Yes |
 | `remove` | MCP & CLI | Any node kind (`directory`, `document`, `section`, `frontmatter`, `file`) | None (safety checks always run) | Yes |
 | `update` | MCP & CLI | Section, document, or `@frontmatter.*` | Default `True` (`HEADING` only) | Yes |
 | `patch` | CLI-only | One explicit section or post-frontmatter document | None | No |
 
-### Insert, update, copy, or remove a node
+### Move and copy nodes (`move` / `copy`)
 
-- **Insert (`insert`):** Pass `content` and a concrete `destination` (parent heading, document, or vacant `.md` path for a full document with frontmatter, preamble, and zero or more root headings).
-  - Pass optional `before` (a sibling heading segment such as `"### Steps"`) to insert immediately before that sibling.
-  - Omit `before` to append as the last child (or at EOF of a document, inferring the enclosing parent from the last shallower heading).
-  - Supports CLI `--include-ignored GLOB`. See [S23](./architecture-scenarios.md#s23-insert-sections-and-update-a-document-preamble).
-- **Update body, preamble, or heading (`update`):** Matches `old` literally across direct body, preamble (`scope="body"` on the document path), or heading line without touching unrelated subsections or frontmatter.
-  - Omit `old` to replace the entire direct body, heading line, or frontmatter interior without echoing existing text.
-  - With `scope="heading"`, change a section's title or level within CommonMark H1--H6 (keeping children deeper than their parent): pass the full heading line in `new` (for example `"### Setup"`) when `old` is omitted, or pass the substring replacement (for example `old="Installation", new="Setup"`) when `old` is supplied.
-  - Unrelated body edits survive apply and undo. Renaming a heading and updating body prose referencing the old title requires two transactions because scopes do not combine. See [S07](./architecture-scenarios.md#s07-rename-a-heading-and-repair-inbound-links) and [S23](./architecture-scenarios.md#s23-insert-sections-and-update-a-document-preamble).
-- **Copy a reusable section (`copy`):** **Section scope only** -- clones a section and its descendants into an existing section, document, or vacant `.md` file (applying the global H1 / `# <receiver-stem>` wrapper rule).
-  - Rejects files, directories, and frontmatter blocks. Existing inbound links stay pointed at the source, while relative links inside the copy rebase to the destination directory. Repeating `copy` clones normally (uniform with `insert`). See [S05](./architecture-scenarios.md#s05-copy-a-reusable-section).
-- **Remove any node (`remove`):** Works uniformly across sections, frontmatter, Markdown documents, opaque files, and directories, including grouped multi-target removal in one transaction. `remove` has **no `repair_links` flag** -- non-modifying safety checks always run:
-  - Undoing a section removal restores it to its original gap. Removing the only `## Notes` section warns about newly dangling inbound links; removing the first of two duplicate `## Notes` siblings when an inbound link would silently switch targets to the remaining sibling is rejected before writing.
-  - Removing a document, opaque file, or directory warns on newly dangling links and captures original bytes and inventory for undo, subject to the [size caps under Limits and safety boundaries](#limits-and-safety-boundaries).
+`move` and `copy` share one transfer model across every `VfsPath` node kind using mutually exclusive selectors: `source` (one path or a list sharing `destination` and optional `before`) or paired `items` (`{source, destination, before?}`, CLI-only on `copy`). See [move endpoints](./architecture-contracts.md#move-endpoints) for exact pairing rules.
+
+- **`move`** relocates, renames, reorders, extracts, or merges the source, repairing inbound links whenever a path or anchor slug changes and rebasing relative outbound links inside the moved content. Pass `repair_links=False` for metadata-only moves without scanning other documents.
+- **`copy`** is the non-destructive twin of `move`: it accepts the same source/destination pairings, leaves the source and existing inbound links untouched, and rebases relative outbound links in copied Markdown (keeping intra-document `#fragment` and intra-directory links local to each copy). Repeating `copy` clones normally (uniform with `insert`).
+
+How each endpoint pairing behaves:
+
+- **Rename or relocate files and directories (`file`, `document`, `directory` -> vacant path or existing directory):**
+  - Moving `guide.md` to `manual.md` or `docs/manual.md`, or moving a directory (`tutorials` -> `learning/`) or grouped files together, relocates every physical entry inside each source (Markdown, ignored files, opaque assets, empty directories) in one transaction. Case-only renames (`Readme.md` -> `readme.md`) work even on case-insensitive filesystems; overlapping paths, chains, cycles, and other aliases are rejected.
+  - Copying a Markdown document, opaque file, or directory clones discovered entries (respecting `.gitignore` / `--include-ignored GLOB`, refusing symlinks and opaque-binary-to-`.md` copies, and enforcing `5 MiB` file / `20 MiB` undo caps).
+  - Pre-existing broken local links still rebase and warn under `repair_links=True`. See [S08](./architecture-scenarios.md#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links), [S09](./architecture-scenarios.md#s09-move-several-linked-files-together), and [S24](./architecture-scenarios.md#s24-fast-metadata-only-rename-and-case-only-file-rename).
+- **Reorder, reparent, split, or extract sections (`section` -> section, document, vacant `.md`, or existing directory):**
+  - Moving or copying a section into an existing document or section places it at `before` (or appends as last child). Reordering a section within the same file resolves sibling positions before detachment and skips inbound link scanning when no heading or duplicate-heading slug shifts.
+  - Moving or copying a section into a vacant `.md` file or existing directory extracts/clones it into a new document (existing directories derive `<slug>.md` automatically; bare missing directories without `.md` are rejected). Mutual cross-links and relative asset links rebase, separated reference definitions emit a warning, and fenced code stays verbatim.
+  - See [S01](./architecture-scenarios.md#s01-move-one-section-to-another-document), [S02](./architecture-scenarios.md#s02-split-mutually-linked-sections), [S04](./architecture-scenarios.md#s04-reorder-siblings-within-a-file), [S05](./architecture-scenarios.md#s05-copy-a-reusable-section), and [S16](./architecture-scenarios.md#s16-restore-adjacent-sections-in-source-order).
+- **Merge documents and folders (`document` or `directory` -> existing document or section):**
+  - Merges (on `move`, removing donors) and merge-copies (on `copy`, keeping donors) place each donor root one level below the destination heading with contiguous increments, assigning duplicate-heading anchors in destination order (`#examples`, `#examples-1`) and routing original inbound links on `move`.
+  - Folder merges expand direct discovered Markdown files in ascending filename order (an explicitly named `.gitignore`d source directory opts in its direct Markdown files while honoring deeper `.gitignore` rules and excluding `.git/`; subdirectories, ignored files, and non-Markdown assets stay in place).
+  - Donors with frontmatter are refused by default; pass `drop_donor_frontmatter=True` to discard donor frontmatter with a preview warning (restored verbatim on `move` undo; rejected on non-merge `move`). Receiver frontmatter stays intact, and receiver writes publish before donor removals.
+  - See [S03](./architecture-scenarios.md#s03-merge-sections-with-duplicate-titles), [S17](./architecture-scenarios.md#s17-undo-a-folder-merge-into-an-empty-file), and [S18](./architecture-scenarios.md#s18-reject-folder-merge-undo-after-edits-under-the-wrapper).
+- **Transfer frontmatter (`@frontmatter.*` -> vacant matching `@frontmatter.*`):**
+  - `move` and `copy` transfer a leading YAML (`---`) or TOML (`+++`) frontmatter block into another document that has no frontmatter (requiring matching format and no sibling anchor; `move` removes the source block, `copy` keeps it).
+- **Format safeguards, `.gitignore`, and transfer undo:**
+  - Single-section extraction/copy into a vacant `.md` inherits donor line endings (and document clones preserve BOM/CRLF); multi-section extractions/copies and `insert` new files default to UTF-8 LF (`\n`). Re-leveling emits ATX headings (multi-line Setext headings cannot be moved or extracted). Hard breaks, tabs, indentation, and code stay intact; unclosed top-level code fences reject placement with `ConflictError(Reason.CONSTRAINT)`.
+  - Pass CLI `--include-ignored GLOB` to include matching `.gitignore`d files in discovery and backlink scans; targeting an ignored operand with `repair_links=True` and no `include_ignored_glob` warns that ignored referrers were not scanned.
+  - Undoing an extraction or physical copy deletes a created file only when its bytes/content remain unchanged (no independent edits, including BOM/EOL edits); deleting an empty created receiver warns on remaining file-level inbound links while rejecting late `#fragment` links targeting a moving section (`UNDO_FILE_CHANGED` under `repair_links=True`).
+  - See [S28](./architecture-scenarios.md#s28-undo-extraction-consistently-with-forward-removal) and [S29](./architecture-scenarios.md#s29-refuse-silent-target-switch-and-unclosed-code-fences).
+
+### Insert and remove nodes (`insert` / `remove`)
+
+- **Insert (`insert`):** Create new content at a concrete `destination`:
+  - **Section or document:** Pass `content` targeting an existing parent heading, document, or vacant `.md` path (which accepts a full document with frontmatter, preamble, and zero or more root headings). Pass optional `before` to insert before a sibling heading, or omit `before` to append.
+  - **Frontmatter (`@frontmatter.yaml` / `@frontmatter.toml`):** Write raw metadata interior (**without** `---` or `+++` delimiter lines) into an existing document that has neither format; targeting a missing file (`new.md/@frontmatter.yaml`) is rejected.
+  - Supports CLI `--include-ignored GLOB`. See [S23](./architecture-scenarios.md#s23-insert-sections-and-update-a-document-preamble) and [S25](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter).
+- **Remove (`remove`):** Delete any node kind (`section`, `frontmatter`, `document`, `file`, `directory`), including grouped multi-target removal in one transaction. `remove` has **no `repair_links` flag** -- non-modifying safety checks always run:
+  - Removing a section warns on newly dangling inbound links and rejects before writing if removing one of two duplicate siblings would silently switch an inbound link to the remaining sibling. Undo restores the section into its original gap.
+  - Removing frontmatter deletes the entire block including delimiters, leaving preamble and headings intact.
+  - Removing a document, opaque file, or directory warns on newly dangling links and captures original bytes and inventory for undo within the [size caps under Limits and safety boundaries](#limits-and-safety-boundaries).
   - Removing a directory refuses at preview if it contains `.gitignore`d entries (naming them) unless CLI `--include-ignored GLOB` matches them, and rejects symlinks/junctions inside the directory.
   - See [S06](./architecture-scenarios.md#s06-remove-an-obsolete-section-and-restore-it), [S29](./architecture-scenarios.md#s29-refuse-silent-target-switch-and-unclosed-code-fences), and [S30](./architecture-scenarios.md#s30-uniform-and-grouped-removal-across-any-vfs-node-kind).
 
-### Rename or move a single file
+### Update content, headings, links, and V4A patches (`update` / `patch`)
 
-Move or rename `guide.md` to `manual.md` or `docs/manual.md` with automatic inbound and internal link repair. Pass `repair_links=False` for a metadata-only move without scanning or modifying other documents.
-
-Case-only renames (such as `Readme.md` to `readme.md`) work even on case-insensitive filesystems, while other path aliases and collisions are rejected. For batch, split, merge, and directory moves, see [Splitting, merging, reorganizing, and moving directories](#splitting-merging-reorganizing-and-moving-directories) and [S24](./architecture-scenarios.md#s24-fast-metadata-only-rename-and-case-only-file-rename).
-
-### Create, update, or remove frontmatter
-
-Leading YAML (`---`, closing `---` or `...`) and TOML (`+++`) blocks expose a single `@frontmatter.yaml` or `@frontmatter.toml` leaf beneath the document:
-
-- **Create (`insert`):** Write raw metadata interior via `content` (**without** `---` or `+++` delimiter lines) into an existing document that has neither format; the leaf name selects YAML or TOML delimiters. Targeting a missing file (`new.md/@frontmatter.yaml`) is rejected.
-- **Update (`update`):** Supports `scope="body"` or `scope="all"` (both edit raw metadata interior only, never delimiters). Edit matching interior text (preserving comments, key order, and delimiters), or omit `old` to replace the entire interior.
-- **Remove (`remove`):** Remove the entire frontmatter block including delimiters, leaving preamble and headings intact.
-
-Frontmatter is excluded from link discovery and `FILE_LINK` repair. See [S25](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter).
-
-## Targeted text, link, and V4A replacements
-
-Literal, contextual, and V4A (line-number-free diff patch format) edits update text or link destinations without churning unrelated Markdown.
-
-### Choose the right scope
-
-Lowercase wire values (`"prose"`, `"all"`, `"heading"`, `"body"`, `"file_link"`) correspond to the uppercase scopes documented in [Update scope](./architecture-contracts.md#update-scope):
+Literal, contextual, and V4A (line-number-free diff patch format) edits update text, headings, frontmatter interior, or link destinations without churning unrelated Markdown. Lowercase wire values (`"prose"`, `"all"`, `"heading"`, `"body"`, `"file_link"`) map to [Update scope](./architecture-contracts.md#update-scope):
 
 | Task | Scope | Behavior |
 | - | - | - |
 | Replace prose words only | `PROSE` | Updates body text and visible link labels; skips headings, frontmatter, code blocks, inline code, and link destinations |
 | Replace everywhere including code | `ALL` | Updates all eligible Markdown inside the target (body, code blocks, and inline text; preserves headings, frontmatter boundaries, and list ownership), or raw interior on an explicit `@frontmatter.*` path |
-| Rename or relevel a heading | `HEADING` | Updates only the selected section's title or H1--H6 level (keeping tree hierarchy valid) and repairs inbound `#fragment` links by default; link rewrites inside a title must not alter its slug |
-| Update direct body or preamble | `BODY` | Edits a section's direct body before its first subsection, a document's preamble (text after frontmatter and before the first heading), or raw interior on `@frontmatter.*` |
+| Rename or relevel a heading | `HEADING` | Updates only the selected section's title or H1--H6 level (keeping tree hierarchy valid) and repairs inbound `#fragment` links by default -- following the same link-repair rule as `move`; link rewrites inside a title must not alter its slug |
+| Update direct body, preamble, or frontmatter | `BODY` | Edits a section's direct body before its first subsection, a document's preamble (text after frontmatter and before the first heading), or raw interior on `@frontmatter.*` (preserving comments, key order, and delimiters; frontmatter is excluded from link discovery and `FILE_LINK` repair) |
 | Rewrite a link destination | `FILE_LINK` | Matches supported local destinations resolving to escaped **workspace-root** virtual file path `old` and rewrites to escaped path `new`, preserving `#fragment`, query strings, link titles, and relative spelling where possible (`repair_links` on `update` applies only to `HEADING`) |
 
-### Workspace-wide, contextual, cross-section, and V4A edits
+Key update modes:
 
-- **Workspace-wide find-and-replace:** Replace a literal term across an explicit `target` list (or CLI piped selection) with `scope="prose"` or `scope="all"` in one transaction.
-  - Preview warns if `new` already appears in scope.
-  - Single-target `Update(context=None)` raises `ConflictError(Reason.MISSING)` on zero matches.
-  - Multi-target `Update(context=None)` (`PROSE`/`ALL`) skips individual 0-match documents and prunes them at `prepare`, failing with `MISSING` only if total matches equal `0`.
-  - Any single-file conflict rejects the entire group without partial writes. See [S26](./architecture-scenarios.md#s26-workspace-wide-replacement-cli-pipeline-and-explicit-link-rewrite-mcp).
-- **Contextual replacement (CLI-only `--before-context`, `--after-context`, `--unique`):** Supply `old="foo"`, `new="bar"`, and `--after-context " bar"` in `mdrefit prepare update` (or `CliUpdateOp` via `--from-json`) to change only the first word of `foo bar` to `bar`.
-  - `--before-context` and `--after-context` require immediate adjacency (including whitespace) and imply a unique match. Omitting all three replaces all eligible matches; `--unique` requires exactly one match.
-  - Omitting `old` cannot combine with context or `--unique`. Passing `old=""` requires non-empty context to insert into a gap (rejected on `scope="file_link"`).
-  - In MCP, use `update` or the agent's built-in file-edit tool. See [S10](./architecture-scenarios.md#s10-replace-matching-text-inside-a-direct-body) and [S27](./architecture-scenarios.md#s27-contextually-disambiguate-a-match-cli-and-edit-across-a-section-boundary-mcp).
-- **All-or-nothing V4A patch (CLI-only `mdrefit prepare patch`):** Apply single- or multi-hunk V4A (line-number-free diff patch format) diffs (`@@` / `@@ <anchor>` headers) against one explicit `VfsPath`.
-  - Standard git `---`/`+++` unified headers are rejected with `InputError(INVALID_OPERATION)`.
-  - Targets a section body (`UpdateScope.BODY`) or full post-frontmatter document (`UpdateScope.ALL`, preserving frontmatter and headings); rejects `@frontmatter.*` and does not accept `--include-ignored`.
-  - Any stale hunk rejects the whole patch; unanchored bare `@@` matching multiple sites never turns into replace-all.
-  - In MCP, use `update` or the agent's built-in file-edit tool. See [V4A translation](./architecture-contracts.md#update-examples-and-v4a-translation) and [S12](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch-cli-only).
-- **Cross-section replacements:** Whole-document `ALL` literal replacements can span the boundary from one section body into the next heading, applying disjoint ranges together and reparsing to verify structure, frontmatter, and list ownership stay intact. Use `HEADING` to rename or relevel a heading, `insert` to add a section, and `remove` to remove one. See [S27](./architecture-scenarios.md#s27-contextually-disambiguate-a-match-cli-and-edit-across-a-section-boundary-mcp).
-
-## Splitting, merging, reorganizing, and moving directories
-
-One `move` operation covers single-file renames, sibling reorders, section extractions/splits, document/folder merges, and grouped physical relocations using mutually exclusive selectors: `source` (one path or a list of paths sharing `destination`) or `items` (paired `{source, destination, before?}` list). See [move endpoints](./architecture-contracts.md#move-endpoints) for exact pairing rules.
-
-### Split and extract sections
-
-In the [Atlas workspace](../tests/fixtures/workspace) (the repository's sample fixture), moving `## Move a guide` and `## Split a checklist` out of `docs/operations.md` into `docs/tutorials/move.md` and `docs/tutorials/split.md` updates the donor and creates both receiver files. Mutual cross-links and shared relative asset links rebase, separated reference definitions emit a warning (not copied or moved), and fenced code examples stay verbatim.
-
-- Directory extraction naming: extracting a section into an existing directory derives `<slug>.md` automatically. Bare missing directories (missing paths without `.md`, unlike `docs/tutorials/move.md` which creates parent directories for a `.md` file) are rejected.
-- All-or-nothing grouping: a conflicting item rejects the entire split before writing.
-- Consistent extraction undo: undoing an extraction restores moved section(s) into the donor gap (adjacent siblings in source order) and deletes a created receiver file only if it holds no independent added content.
-  - If deleting an empty created receiver leaves **file-level** inbound links dangling (such as `[Setup](tutorials/setup.md)`), undo succeeds with a dangling-link warning -- matching forward `remove`.
-  - A late `#fragment` link targeting the moving section (such as `[Setup](tutorials/setup.md#installation)`) rejects undo with `UNDO_FILE_CHANGED` under `repair_links=True`.
-
-See [S01](./architecture-scenarios.md#s01-move-one-section-to-another-document), [S02](./architecture-scenarios.md#s02-split-mutually-linked-sections), [S16](./architecture-scenarios.md#s16-restore-adjacent-sections-in-source-order), and [S28](./architecture-scenarios.md#s28-undo-extraction-consistently-with-forward-removal).
-
-### Merge documents and folders
-
-- Duplicate headings: merging sections or documents containing `## Examples` into `handbook.md` assigns final anchors in destination order (`#examples`, `#examples-1`) and routes original inbound links to their specific heading.
-- Donor frontmatter: donors with frontmatter are refused by default so metadata cannot be lost; pass `drop_donor_frontmatter=True` to discard it with a preview warning (restored verbatim on undo; rejected on non-merge `move`). Receiver metadata stays intact.
-- Receiver-before-donor write ordering: receiver changes publish before donor removals so an interrupted write never leaves both copies missing.
-- Folder merge: merging a directory such as `docs/notes` into an existing `.md` document or section heading expands direct eligible Markdown files in ascending filename order:
-  - Explicitly naming a `.gitignore`d source directory opts in its direct Markdown files while honoring deeper `.gitignore` rules inside it and excluding `.git/`.
-  - Frontmatter-bearing donors still require `drop_donor_frontmatter=True`.
-  - The folder, subdirectories, ignored files, and non-Markdown assets stay in place.
-  - If the receiver is modified independently under the synthesized `# <receiver-stem>` wrapper, undo rejects with `UNDO_FILE_CHANGED` (keeping `S28` extraction-undo receiver retention).
-
-See [S03](./architecture-scenarios.md#s03-merge-sections-with-duplicate-titles), [S17](./architecture-scenarios.md#s17-undo-a-folder-merge-into-an-empty-file), and [S18](./architecture-scenarios.md#s18-reject-folder-merge-undo-after-edits-under-the-wrapper).
-
-### Reorder siblings, format safeguards, and open code fences
-
-- Sibling reorder and reparent: moving a section before a sibling preserves the moved subtree and resolves sibling anchor positions before detachment. See [S04](./architecture-scenarios.md#s04-reorder-siblings-within-a-file).
-- EOL defaults and level normalization:
-  - Extracting or copying one section into a vacant `.md` file inherits the donor's line endings; multi-section extractions/copies and files created by `insert` default to UTF-8 LF (`\n`).
-  - Merging places each donor root one level below the destination heading with contiguous increments, emitting ATX headings when re-leveling (including Setext headings, which parse untouched when not re-leveled). Multi-line Setext headings cannot be moved or extracted.
-- Hard-break preservation: two-space hard breaks, tabs, indentation, code, and literal data stay intact; only insignificant trailing prose spaces are ignored for matching and duplicate detection.
-- Open-fence refusal: inserting or moving content after an unclosed top-level code fence is rejected with `ConflictError(Reason.CONSTRAINT)` naming the unclosed fence line rather than auto-closing it. See [S29](./architecture-scenarios.md#s29-refuse-silent-target-switch-and-unclosed-code-fences).
-
-### Move directories, grouped files, and ignored files
-
-Moving a directory (such as `tutorials` to `learning/`) or moving several linked files together relocates every physical entry inside each source -- Markdown files, ignored entries, opaque assets, and empty directories -- in one transaction:
-
-- Endpoints validate together against overlaps, chains, cycles, and case-folded aliases (while preserving case-only renames).
-- When `repair_links=True`, pre-existing broken local links still rebase and warn. See [S08](./architecture-scenarios.md#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links) and [S09](./architecture-scenarios.md#s09-move-several-linked-files-together).
-
-Workspace discovery respects `.gitignore` rules (including nested directory negation):
-
-- To refactor files inside an ignored path (such as `drafts/` or `build/`), pass CLI `--include-ignored GLOB` (or `include_ignored_glob` on `CliEditOperation`) for `move`, `copy`, `insert`, `remove`, or `update`. This also expands backlink scans to matching ignored Markdown files.
-- Editing, moving, or renaming an explicitly targeted ignored operand with `repair_links=True` and no `include_ignored_glob` emits a preview warning noting that links inside `.gitignore`-excluded files were not scanned.
+- **Whole-fragment or substring update:** Supply `old` to replace literal matches, or omit `old` to replace the entire direct body, preamble, heading line (e.g., `"### Setup"`), or frontmatter interior without echoing existing text. Unrelated body edits survive apply and undo. Renaming a heading and updating prose referencing the old title requires two transactions because scopes do not combine. See [S07](./architecture-scenarios.md#s07-rename-a-heading-and-repair-inbound-links), [S23](./architecture-scenarios.md#s23-insert-sections-and-update-a-document-preamble), and [S25](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter).
+- **Workspace-wide find-and-replace:** Pass an explicit `target` list (or CLI piped selection) with `scope="prose"` or `scope="all"` in one transaction. Preview warns if `new` already appears in scope; single-target `Update(context=None)` raises `ConflictError(Reason.MISSING)` on zero matches, while multi-target `Update(context=None)` skips 0-match documents and fails with `MISSING` only if total matches equal `0`. Any single-file conflict rejects the entire group. See [S26](./architecture-scenarios.md#s26-workspace-wide-replacement-cli-pipeline-and-explicit-link-rewrite-mcp).
+- **Contextual replacement (CLI-only `--before-context`, `--after-context`, `--unique`):** Supply immediate adjacency context (`--before-context`, `--after-context`, implying a unique match) or `--unique` on `mdrefit prepare update`. Omitting `old` cannot combine with context or `--unique`; passing `old=""` requires non-empty context (rejected on `scope="file_link"`). See [S10](./architecture-scenarios.md#s10-replace-matching-text-inside-a-direct-body) and [S27](./architecture-scenarios.md#s27-contextually-disambiguate-a-match-cli-and-edit-across-a-section-boundary-mcp).
+- **All-or-nothing V4A patch (CLI-only `mdrefit prepare patch`):** Apply single- or multi-hunk V4A diffs (`@@` / `@@ <anchor>` headers; standard git `---`/`+++` unified headers are rejected with `InputError(INVALID_OPERATION)`) against one explicit section body (`BODY`) or full post-frontmatter document (`ALL`); rejects `@frontmatter.*` and `--include-ignored`. Stale or ambiguous unanchored hunks reject the whole patch. See [V4A translation](./architecture-contracts.md#update-examples-and-v4a-translation) and [S12](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch-cli-only).
+- **Cross-section replacements:** Whole-document `ALL` literal replacements can span a section body into the next heading, applying disjoint ranges together and reparsing to verify structure, frontmatter, and list ownership stay intact. See [S27](./architecture-scenarios.md#s27-contextually-disambiguate-a-match-cli-and-edit-across-a-section-boundary-mcp).
 
 ## Bulk query operations
 

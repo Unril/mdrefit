@@ -593,3 +593,29 @@ def test_backend_undo_translates_toctou_file_changed_to_undo_file_changed(
         with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
             backend.undo(prepared.edit_id)
     assert store.list_records()[0].status is TransactionStatus.COMMITTED
+
+
+def test_transactions_readable_view_formats_jsonb_and_timestamps(
+    tmp_path: Path,
+) -> None:
+    """`transactions_readable` exposes pretty-printed JSONB payload and readable local timestamps."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(ws, db_path=tmp_path / "state.db")
+    backend = _make_backend(ws, store)
+    prepared = backend.prepare(_body_update())
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        row = conn.execute(
+            "SELECT edit_id, created_at, updated_at, uncertain_paths, payload "
+            "FROM transactions_readable"
+        ).fetchone()
+    assert row is not None
+    edit_id, created_at, updated_at, uncertain_paths, payload = row
+    assert edit_id == str(prepared.edit_id)
+    assert len(created_at) == 19
+    assert "T" not in created_at
+    assert len(updated_at) == 19
+    assert "T" not in updated_at
+    assert uncertain_paths == "[]"
+    assert "\n" in payload
+    assert json.loads(payload)["k"] == "pending"

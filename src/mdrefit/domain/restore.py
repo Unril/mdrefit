@@ -174,6 +174,15 @@ def restore(
     restore_at(bound.parent, bound.index(), before, node)
 
 
+def _reverse_created_document(draft: VfsDraft, after: ConsumedDocument) -> None:
+    """Verify an inserted document remained unchanged and remove it on undo."""
+    target = draft.physical_file(after.path)
+    current = draft.resolve_owner(target)
+    if not isinstance(current, Document) or current.render() != after.text:
+        raise ConflictError(Reason.MODIFIED, "Created document changed")
+    draft.remove_document(target)
+
+
 def reverse_subtree(
     draft: VfsDraft,
     change: SubtreeChange,
@@ -187,11 +196,7 @@ def reverse_subtree(
     if isinstance(change.before, GapEvidence) and isinstance(
         change.after, ConsumedDocument
     ):
-        target = draft.physical_file(change.after.path)
-        current = draft.resolve_owner(target)
-        if not isinstance(current, Document) or current.render() != change.after.text:
-            raise ConflictError(Reason.MODIFIED, "Created document changed")
-        draft.remove_document(target)
+        _reverse_created_document(draft, change.after)
         return
     # Owned nodes were bound against the final image before the first inverse step.
     if node is not None and isinstance(change.after, PlacedSection):

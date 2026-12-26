@@ -15,6 +15,8 @@ hero:
       variant: minimal
 ---
 
+![mdrefit: CLI and MCP server for Markdown refactoring](/mdrefit/og-image.png)
+
 > [!NOTE]
 > `mdrefit` is currently in pre-release testing ahead of `0.1.0` on PyPI. Install directly from Git with `uv` or run from a local checkout -- see [Getting Started](/mdrefit/guides/getting-started/).
 

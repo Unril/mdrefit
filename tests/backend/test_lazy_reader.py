@@ -723,9 +723,16 @@ class _StorageSessionProxy:
         self._inner.verify_exact_files(expected, reason=reason)
 
     def verify_evidence_postimages(
-        self, evidence: PhysicalEvidence, paths: Iterable[VfsPath]
+        self,
+        evidence: PhysicalEvidence,
+        paths: Iterable[VfsPath],
+        *,
+        reason: Reason = Reason.AMBIGUOUS,
+        message: str = "Repeated heading cannot be identified after revision drift",
     ) -> None:
-        self._inner.verify_evidence_postimages(evidence, paths)
+        self._inner.verify_evidence_postimages(
+            evidence, paths, reason=reason, message=message
+        )
 
     def undo_scope(self, prior: PhysicalEvidence) -> UndoScope:
         return self._inner.undo_scope(prior)

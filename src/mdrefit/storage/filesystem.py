@@ -159,9 +159,14 @@ class StorageSession(EditWorkspace, Protocol):
         ...
 
     def verify_evidence_postimages(
-        self, evidence: PhysicalEvidence, paths: Iterable[VfsPath]
+        self,
+        evidence: PhysicalEvidence,
+        paths: Iterable[VfsPath],
+        *,
+        reason: Reason = Reason.AMBIGUOUS,
+        message: str = "Repeated heading cannot be identified after revision drift",
     ) -> None:
-        """Reject drift on committed occurrence-indexed files via stored FileGuard digests."""
+        """Reject drift on committed files via stored FileGuard digests."""
         ...
 
     def undo_scope(self, prior: PhysicalEvidence) -> UndoScope:
@@ -823,9 +828,14 @@ class FileSystem:
                 )
 
     def verify_evidence_postimages(
-        self, evidence: PhysicalEvidence, paths: Iterable[VfsPath]
+        self,
+        evidence: PhysicalEvidence,
+        paths: Iterable[VfsPath],
+        *,
+        reason: Reason = Reason.AMBIGUOUS,
+        message: str = "Repeated heading cannot be identified after revision drift",
     ) -> None:
-        """Reject drift on committed occurrence-indexed files via stored FileGuard digests."""
+        """Reject drift on committed files via stored FileGuard digests."""
         revisions = evidence.revisions
         for vfs_path in paths:
             path = vfs_to_path(vfs_path)
@@ -836,10 +846,7 @@ class FileSystem:
                 continue
             raw = self.observed_raw(path)
             if raw is None or FileDigest.of(raw) != expected.digest:
-                raise ConflictError(
-                    Reason.AMBIGUOUS,
-                    "Repeated heading cannot be identified after revision drift",
-                )
+                raise ConflictError(reason, message)
 
     def undo_scope(self, prior: PhysicalEvidence) -> UndoScope:
         """Derive pure virtual operands, created receivers, absent paths, and cleanup_dirs."""

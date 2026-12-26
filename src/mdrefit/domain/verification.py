@@ -37,7 +37,7 @@ __all__ = [
     "indexed_paths",
     "validate_group",
     "verify_hunk_position",
-    "verify_physical_removal",
+    "verify_physical_change",
     "verify_reviewed_context",
     "verify_reviewed_hunks",
     "verify_text_effect",
@@ -144,9 +144,29 @@ def indexed_paths(
     )
 
 
-def verify_physical_removal(live: EditWorkspace, change: PhysicalChange) -> None:
-    """Confirm removed physical path and members remain unoccupied on committed retry."""
-    if change.action is not PhysicalAction.REMOVE:
+def _verify_physical_restore(live: EditWorkspace, change: PhysicalChange) -> None:
+    """Confirm created physical directories and files still exist on committed retry."""
+    if change.is_directory:
+        for directory in change.directories:
+            entry = live.resolve(directory)
+            if entry is None or entry.kind is not VfsEntryKind.DIRECTORY:
+                raise ConflictError(
+                    Reason.MODIFIED,
+                    f"Created directory missing or changed: {directory}",
+                )
+    for removed in change.files:
+        entry = live.resolve(removed.path)
+        if entry is None or entry.kind is VfsEntryKind.DIRECTORY:
+            raise ConflictError(
+                Reason.MODIFIED,
+                f"Created file missing or changed: {removed.path}",
+            )
+
+
+def verify_physical_change(live: EditWorkspace, change: PhysicalChange) -> None:
+    """Confirm removed physical entries stay absent and created physical entries still exist on retry."""
+    if change.action is PhysicalAction.RESTORE:
+        _verify_physical_restore(live, change)
         return
     if live.occupied_entry(change.path) is not None:
         raise ConflictError(
@@ -199,9 +219,8 @@ def _validate_move_group(view: VfsDraft, moves: tuple[Move, ...]) -> None:
             kinds.add("section")
             continue
         if entry.kind == VfsEntryKind.FRONTMATTER:
-            raise ConflictError(
-                Reason.CONSTRAINT, "Metadata cannot be moved independently"
-            )
+            kinds.add("frontmatter")
+            continue
         dest = view.resolve(op.destination.path)
         if (
             dest is not None

@@ -228,6 +228,21 @@ class VfsDraft:
                 resolved.append(VfsPath())
         return tuple(resolved)
 
+    def _load_operand_path(self, path: VfsPath) -> None:
+        """Load one operand document, or all discovered documents inside a directory operand."""
+        if not path.parts:
+            return
+        entry = self.resolve(path)
+        if entry is None:
+            return
+        if entry.kind == VfsEntryKind.DOCUMENT:
+            self.resolve_owner(path)
+            return
+        if entry.kind == VfsEntryKind.DIRECTORY:
+            for child in self.physical_entries(path, include_ignored=False):
+                if child.kind == VfsEntryKind.DOCUMENT:
+                    self.resolve_owner(child.path)
+
     def load_documents(
         self,
         paths_to_load: Iterable[VfsPath],
@@ -237,11 +252,7 @@ class VfsDraft:
     ) -> dict[VfsPath, Document]:
         """Load unique operand documents, optionally discover workspace docs, and return snapshot."""
         for path in unique_everseen(paths_to_load):
-            if not path.parts:
-                continue  # Operation validation owns invalid operand diagnostics.
-            entry = self.resolve(path)
-            if entry is not None and entry.kind == VfsEntryKind.DOCUMENT:
-                self.resolve_owner(path)
+            self._load_operand_path(path)
         if discover:
             self.discover_documents(filter_links=filter_links)
         return self.reference_documents()
@@ -733,7 +744,10 @@ class VfsDraft:
             doc, owner, fragment, edits, result, allow_level_change=allow_level_change
         )
         final_path = self.addresses().get(owner, path)
-        if derived_kind is not None and self._is_placed_owner(owner):
+        if derived_kind is not None and (
+            self._is_placed_owner(owner)
+            or self.physical_file(path) in self._overlay.created
+        ):
             return
         final_excluded = self.exclusions(final_path, fragment, scope)
         self._record_splice_changes(

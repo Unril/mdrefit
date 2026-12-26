@@ -59,8 +59,11 @@ class RepairPlan:
 
     documents: ReferenceDocuments
     path_mapping: Mapping[VfsPath, VfsPath] = field(default_factory=lambda: freeze({}))
+    copy_mappings: Mapping[Owner, Mapping[VfsPath, VfsPath]] = field(
+        default_factory=lambda: freeze({})
+    )
     splices: Sequence[TextSplice] = ()
-    clones: Mapping[Section, Section] = field(default_factory=lambda: freeze({}))
+    clones: Mapping[Owner, Owner] = field(default_factory=lambda: freeze({}))
     merged: Mapping[VfsPath, Section] = field(default_factory=lambda: freeze({}))
     retired_sections: tuple[Section, ...] = ()
     inverse: bool = False
@@ -301,6 +304,26 @@ def _merged_target(
     return target, "#" + slug, root
 
 
+def _apply_copy_mapping(
+    target: VfsPath | None,
+    fragment: str,
+    section: Section | None,
+    copy_mapping: Mapping[VfsPath, VfsPath] | None,
+    by_anchor: Mapping[tuple[VfsPath, str], Section],
+) -> tuple[VfsPath | None, str, Section | None]:
+    """Remap a target into a physical copy's destination tree when applicable."""
+    if (
+        copy_mapping
+        and target is not None
+        and (remapped := target.relocated(copy_mapping)) != target
+    ):
+        resolved = (
+            by_anchor.get((remapped, anchor_slug(fragment))) if fragment else None
+        )
+        return remapped, fragment, resolved
+    return target, fragment, section
+
+
 def _final_target(
     reference: Reference,
     mapping: Mapping[VfsPath, VfsPath],
@@ -308,6 +331,7 @@ def _final_target(
     by_anchor: Mapping[tuple[VfsPath, str], Section],
     merged: Mapping[VfsPath, Section] | None,
     retired: frozenset[Section],
+    copy_mapping: Mapping[VfsPath, VfsPath] | None = None,
 ) -> tuple[VfsPath | None, str, Section | None]:
     """Resolve a reference's target path, fragment, and section while guarding retired or colliding anchors."""
     original = reference.occurrence
@@ -325,17 +349,17 @@ def _final_target(
     if (resolved := _merged_target(reference, anchors, merged)) is not None:
         return resolved
     if section is None:
-        return target, fragment, None
+        return _apply_copy_mapping(target, fragment, None, copy_mapping, by_anchor)
     if section in anchors:
         target, slug = anchors[section]
         if slug != anchor_slug(fragment):
             fragment = "#" + (quote(slug) if "%" in fragment else slug)
-        return target, fragment, section
+        return _apply_copy_mapping(target, fragment, section, copy_mapping, by_anchor)
     if target is not None and (target, anchor_slug(fragment)) in by_anchor:
         raise ConflictError(
             Reason.AMBIGUOUS, "Removed heading reference would switch targets"
         )
-    return target, fragment, None
+    return _apply_copy_mapping(target, fragment, None, copy_mapping, by_anchor)
 
 
 def _require_same_spelling(
@@ -354,7 +378,7 @@ def _require_same_spelling(
 
 def _reference_destinations(
     original: Occurrence,
-    clones: Mapping[Owner, list[Section]],
+    clones: Mapping[Owner, list[Owner]],
     merged: Mapping[VfsPath, Section] | None,
 ) -> list[tuple[Owner, Fragment]]:
     """Route an occurrence to its merged root body or to its original owner and clones."""
@@ -365,7 +389,12 @@ def _reference_destinations(
     ):
         return [(root, Fragment.BODY)]
     return [
-        (node, original.fragment)
+        (
+            node,
+            Fragment.BODY
+            if isinstance(node, Section) and original.fragment == Fragment.PREAMBLE
+            else original.fragment,
+        )
         for node in (original.owner, *clones.get(original.owner, ()))
     ]
 
@@ -387,6 +416,7 @@ class _ProposeContext:
     view: VfsView
     documents: ReferenceDocuments
     mapping: Mapping[VfsPath, VfsPath]
+    copy_mappings: Mapping[Owner, Mapping[VfsPath, VfsPath]]
     anchors: Mapping[Section, tuple[VfsPath, str]]
     by_anchor: Mapping[tuple[VfsPath, str], Section]
     merged: Mapping[VfsPath, Section] | None
@@ -533,7 +563,7 @@ class ReferenceIndex:
         documents: ReferenceDocuments,
         *,
         text_splices: Sequence[TextSplice],
-        source_nodes: Mapping[Section, Section],
+        source_nodes: Mapping[Owner, Owner],
         merged: Mapping[VfsPath, Section] | None,
         inverse: bool,
     ) -> Iterator[tuple[Reference, Occurrence]]:
@@ -543,7 +573,7 @@ class ReferenceIndex:
         splices: defaultdict[tuple[Owner, Fragment], list[Edits]] = defaultdict(list)
         for owner, fragment, edits in text_splices:
             splices[owner, fragment].append(edits)
-        clones: defaultdict[Owner, list[Section]] = defaultdict(list)
+        clones: defaultdict[Owner, list[Owner]] = defaultdict(list)
         for clone, source in source_nodes.items():
             clones[source].append(clone)
         actual = {
@@ -606,7 +636,7 @@ class ReferenceIndex:
         )
 
     def _split_reference_warnings(
-        self, documents: ReferenceDocuments, clones: Mapping[Section, Section]
+        self, documents: ReferenceDocuments, clones: Mapping[Owner, Owner]
     ) -> Iterator[str]:
         """Warn for each reference-using section that moved to a different document."""
         current_docs = {
@@ -654,6 +684,7 @@ class ReferenceIndex:
             ctx.by_anchor,
             ctx.merged,
             ctx.retired,
+            ctx.copy_mappings.get(found.owner),
         )
         missing_path = not _path_present(ctx.view, target, old.spelling)
         if not ctx.repair_links:
@@ -688,6 +719,7 @@ class ReferenceIndex:
             view=view,
             documents=plan.documents,
             mapping=plan.path_mapping,
+            copy_mappings=plan.copy_mappings,
             anchors=anchors,
             by_anchor={key: node for node, key in anchors.items()},
             merged=plan.merged or None,

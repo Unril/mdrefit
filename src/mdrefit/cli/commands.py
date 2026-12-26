@@ -7,6 +7,7 @@ __lazy_modules__ = [
     "pydantic",
 ]
 
+import difflib
 import re
 import sys
 from collections.abc import Sequence
@@ -77,7 +78,22 @@ _SERVER_GROUP = Group("Server", sort_key=4)
 
 _STACK_REF_RE = re.compile(r"^-([1-9][0-9]*)$")
 _EDIT_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{3,7}$")
-_PREPARE_SUBCOMMANDS = "move, copy, insert, remove, update, patch"
+_GLOBAL_VALUE_OPTIONS = frozenset({"-W", "--workspace", "--error-format", "--color"})
+_PREPARE_SYNONYMS_BY_CMD: dict[str, tuple[str, ...]] = {
+    "move": ("mv", "rename"),
+    "copy": ("cp", "clone"),
+    "insert": ("add", "create"),
+    "remove": ("rm", "delete", "del"),
+    "update": ("edit", "replace"),
+    "patch": (),
+}
+_PREPARE_SUBCOMMAND_NAMES = tuple(_PREPARE_SYNONYMS_BY_CMD)
+_PREPARE_SUBCOMMANDS = ", ".join(_PREPARE_SUBCOMMAND_NAMES)
+_PREPARE_SYNONYMS: dict[str, str] = {
+    synonym: cmd
+    for cmd, synonyms in _PREPARE_SYNONYMS_BY_CMD.items()
+    for synonym in synonyms
+}
 
 _QueryFormat = Literal["tree", "ndjson", "json", "table", "raw"]
 _CheckFormat = Literal["text", "json"]
@@ -145,7 +161,7 @@ _MoveSourcesArg = Annotated[
 _CopySourcesArg = Annotated[
     str,
     Parameter(
-        help="Section source virtual path(s); omit --to to pass a single source and destination pair."
+        help="Source virtual path(s); omit --to to pass a single source and destination pair."
     ),
 ]
 _InsertDestArg = Annotated[
@@ -487,7 +503,7 @@ class QueryFlagOptions:
     ] = False
 
 
-@app.command(name="query", group=_INSPECT_GROUP)
+@app.command(name="query", group=_INSPECT_GROUP, synonym=["search", "find", "ls"])
 def cmd_query(
     root: _RootArg = "",
     *,
@@ -565,7 +581,9 @@ def _format_broken_links_text(items: Sequence[object]) -> str:
     return "\n".join(lines) + ("\n" if lines else "")
 
 
-@app.command(name="check-links", group=_INSPECT_GROUP)
+@app.command(
+    name="check-links", group=_INSPECT_GROUP, synonym=["lint", "audit", "verify"]
+)
 def cmd_check_links(
     root: _RootArg = "",
     *,
@@ -645,9 +663,10 @@ def _parse_edit_ref(ref: str, *, include_prepare_hint: bool = False) -> str | in
     if match := _STACK_REF_RE.fullmatch(ref):
         return int(match.group(1))
     if include_prepare_hint:
+        did_you_mean = _suggest_prepare_subcommand(ref)
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {ref!r}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+            f"Invalid edit ID {ref!r}{did_you_mean}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
         )
     raise InputError(
         InputErrorCode.INVALID_OPERATION,
@@ -814,7 +833,57 @@ def _check_stream_stdin(from_json: str | None, from_lines: str | None) -> None:
     validate_single_stdin(*stdin_uses)
 
 
-@prepare_app.command(name="move")
+def _run_transfer_prepare(
+    op_kind: Literal["move", "copy"],
+    sources: Sequence[str],
+    *,
+    to: str | None,
+    before: str | None,
+    drop_donor_frontmatter: bool,
+    no_repair_links: bool,
+    include_ignored: str | None,
+    from_json: str | None,
+    from_lines: str | None,
+    preview_opts: PreviewFlagOptions | None,
+) -> ExitCode:
+    """Resolve transfer CLI arguments and prepare a move or copy operation."""
+    ctx = active_context()
+    _check_stream_stdin(from_json, from_lines)
+    src, items, dest, anchor = _resolve_transfer_args(
+        ctx,
+        sources=sources,
+        to=to,
+        before=before,
+        from_json=from_json,
+        from_lines=from_lines,
+    )
+    op: CliMoveOp | CliCopyOp
+    if op_kind == "move":
+        op = CliMoveOp(
+            op="move",
+            source=src,
+            items=items,
+            destination=dest,
+            before=anchor,
+            repair_links=not no_repair_links,
+            drop_donor_frontmatter=drop_donor_frontmatter,
+            include_ignored_glob=include_ignored,
+        )
+    else:
+        op = CliCopyOp(
+            op="copy",
+            source=src,
+            items=items,
+            destination=dest,
+            before=anchor,
+            repair_links=not no_repair_links,
+            drop_donor_frontmatter=drop_donor_frontmatter,
+            include_ignored_glob=include_ignored,
+        )
+    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
+
+
+@prepare_app.command(name="move", synonym=list(_PREPARE_SYNONYMS_BY_CMD["move"]))
 def cmd_prepare_move(
     *sources: _MoveSourcesArg,
     to: _ToOpt = None,
@@ -829,65 +898,52 @@ def cmd_prepare_move(
     from_lines: _FromLinesOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare a move for files, directories, sections, or paired items."""
-    ctx = active_context()
-    _check_stream_stdin(from_json, from_lines)
-    src, items, dest, anchor = _resolve_transfer_args(
-        ctx,
-        sources=sources,
+    """Prepare a move for files, directories, sections, frontmatter, or paired items."""
+    return _run_transfer_prepare(
+        "move",
+        sources,
         to=to,
         before=before,
+        drop_donor_frontmatter=drop_donor_frontmatter,
+        no_repair_links=no_repair_links,
+        include_ignored=include_ignored,
         from_json=from_json,
         from_lines=from_lines,
+        preview_opts=preview_opts,
     )
-    op = CliMoveOp(
-        op="move",
-        source=src,
-        items=items,
-        destination=dest,
-        before=anchor,
-        repair_links=not no_repair_links,
-        drop_donor_frontmatter=drop_donor_frontmatter,
-        include_ignored_glob=include_ignored,
-    )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
 
 
-@prepare_app.command(name="copy")
+@prepare_app.command(name="copy", synonym=list(_PREPARE_SYNONYMS_BY_CMD["copy"]))
 def cmd_prepare_copy(
     *sources: _CopySourcesArg,
     to: _ToOpt = None,
     before: _BeforeOpt = None,
+    drop_donor_frontmatter: Annotated[
+        bool,
+        Parameter(negative="", help="Allow dropping donor frontmatter on merge."),
+    ] = False,
     no_repair_links: _NoRepairLinksOpt = False,
     include_ignored: _IgnoreGlobOpt = None,
     from_json: _FromJsonOpt = None,
     from_lines: _FromLinesOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare a copy of section subtree(s) to destination(s)."""
-    ctx = active_context()
-    _check_stream_stdin(from_json, from_lines)
-    src, items, dest, anchor = _resolve_transfer_args(
-        ctx,
-        sources=sources,
+    """Prepare a copy for files, directories, sections, frontmatter, or paired items."""
+    return _run_transfer_prepare(
+        "copy",
+        sources,
         to=to,
         before=before,
+        drop_donor_frontmatter=drop_donor_frontmatter,
+        no_repair_links=no_repair_links,
+        include_ignored=include_ignored,
         from_json=from_json,
         from_lines=from_lines,
+        preview_opts=preview_opts,
     )
-    op = CliCopyOp(
-        op="copy",
-        source=src,
-        items=items,
-        destination=dest,
-        before=anchor,
-        repair_links=not no_repair_links,
-        include_ignored_glob=include_ignored,
-    )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
 
 
-@prepare_app.command(name="insert")
+@prepare_app.command(name="insert", synonym=list(_PREPARE_SYNONYMS_BY_CMD["insert"]))
 def cmd_prepare_insert(
     destination: _InsertDestArg,
     *,
@@ -943,7 +999,7 @@ def _resolve_simple_targets(
     return list(targets)
 
 
-@prepare_app.command(name="remove")
+@prepare_app.command(name="remove", synonym=list(_PREPARE_SYNONYMS_BY_CMD["remove"]))
 def cmd_prepare_remove(
     *targets: _TargetsArg,
     include_ignored: _IgnoreGlobOpt = None,
@@ -963,7 +1019,7 @@ def cmd_prepare_remove(
     return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
 
 
-@prepare_app.command(name="update")
+@prepare_app.command(name="update", synonym=list(_PREPARE_SYNONYMS_BY_CMD["update"]))
 def cmd_prepare_update(
     *targets: _TargetsArg,
     scope: Annotated[
@@ -1084,7 +1140,7 @@ def _run_tx_command(
     return ExitCode.SUCCESS
 
 
-@app.command(name="apply", group=_TX_GROUP)
+@app.command(name="apply", group=_TX_GROUP, synonym=["commit", "run"])
 def cmd_apply(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
@@ -1092,7 +1148,7 @@ def cmd_apply(
     return _run_tx_command(edit_id, "apply", output_format)
 
 
-@app.command(name="undo", group=_TX_GROUP)
+@app.command(name="undo", group=_TX_GROUP, synonym=["revert", "rollback"])
 def cmd_undo(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
@@ -1154,7 +1210,7 @@ def _format_status_table_rows(
     return rows
 
 
-@app.command(name="status", group=_TX_GROUP)
+@app.command(name="status", group=_TX_GROUP, synonym=["show", "list", "log"])
 def cmd_status(
     *,
     limit: Annotated[
@@ -1204,7 +1260,7 @@ def cmd_status(
     return ExitCode.SUCCESS
 
 
-@app.command(name="gc", group=_TX_GROUP)
+@app.command(name="gc", group=_TX_GROUP, synonym=["clean", "prune", "vacuum"])
 def cmd_gc(
     *,
     all_workspaces: Annotated[
@@ -1265,6 +1321,53 @@ def _coerce_exit_code(result: object) -> ExitCode:
     raise TypeError(f"Unexpected command result: {type(result).__name__}")
 
 
+def _first_command_index(tokens: Sequence[str]) -> int | None:
+    """Return the index of the top-level command token, skipping global options and values."""
+    idx = 0
+    while idx < len(tokens):
+        arg = tokens[idx]
+        if arg == "--":
+            return None
+        if arg in _GLOBAL_VALUE_OPTIONS:
+            idx += 2
+            continue
+        if arg.startswith("-"):
+            idx += 1
+            continue
+        return idx
+    return None
+
+
+def _suggest_prepare_subcommand(token: str) -> str:
+    """Return a `(did you mean '...'?)` suffix for a mistyped or synonym prepare subcommand."""
+    lower = token.lower()
+    if lower in _PREPARE_SYNONYMS:
+        return f" (did you mean {_PREPARE_SYNONYMS[lower]!r}?)"
+    matches = difflib.get_close_matches(lower, _PREPARE_SUBCOMMAND_NAMES, n=1)
+    return f" (did you mean {matches[0]!r}?)" if matches else ""
+
+
+def _prepare_typo_message(tokens: Sequence[str]) -> str | None:
+    """Return a clearer error when Cyclopts fails on a mistyped `prepare` subcommand."""
+    cmd_idx = _first_command_index(tokens)
+    if cmd_idx is None or tokens[cmd_idx] != "prepare" or cmd_idx + 1 >= len(tokens):
+        return None
+    first = tokens[cmd_idx + 1]
+    if first.startswith("-") or first in _PREPARE_SUBCOMMAND_NAMES:
+        return None
+    lower = first.lower()
+    if lower not in _PREPARE_SYNONYMS and (
+        is_valid_edit_id(first) or _EDIT_ID_PREFIX_RE.fullmatch(first)
+    ):
+        return None
+    did_you_mean = _suggest_prepare_subcommand(first)
+    return (
+        f"Invalid prepare subcommand or edit ID {first!r}{did_you_mean}. "
+        f"Pass a subcommand ({_PREPARE_SUBCOMMANDS}), an 8-hex EDIT_ID (or 3+ hex prefix), "
+        "or a recent index (e.g. -1)."
+    )
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -1286,8 +1389,11 @@ def main(
         err = initial_ctx.make_console(for_stderr=True, markup=True)
         return _coerce_exit_code(app.meta(tokens, console=out, error_console=err))
     except (CycloptsError, ValidationError) as error:
+        message = (
+            _prepare_typo_message(tokens) if isinstance(error, CycloptsError) else None
+        ) or str(error)
         return active_context().report_message_error(
-            str(error),
+            message,
             code="INVALID_OPERATION",
             error_name="InputError",
             exit_code=ExitCode.INVALID_INPUT,

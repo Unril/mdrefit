@@ -283,11 +283,19 @@ def _copy_intents(
     items: list[TransferItem] | None,
     destination: str | None,
     before: str | None,
+    drop_donor_frontmatter: bool = False,
 ) -> tuple[Operation, ...]:
     pairs = _build_transfer_items(
         source, items, destination, before, unique_source=False
     )
-    return tuple(Insert(content=src, destination=dest) for src, dest in pairs)
+    return tuple(
+        Insert(
+            content=src,
+            destination=dest,
+            drop_donor_frontmatter=drop_donor_frontmatter,
+        )
+        for src, dest in pairs
+    )
 
 
 def _insert_intents(
@@ -351,17 +359,26 @@ class MoveOp(_PairedTransferOp):
 
 
 class CopyOp(_StrictModel):
-    """Copy section subtree(s) to a destination."""
+    """Copy directory, file, frontmatter, or section node(s) to a destination."""
 
     op: Literal["copy"]
-    source: str | list[str] = Field(description="Section source(s)")
+    source: str | list[str] = Field(description="Source path(s)")
     destination: str = Field(description="Target path")
     before: str | None = Field(default=None, description="Sibling anchor")
     repair_links: bool = Field(default=True, description="Repair links")
+    drop_donor_frontmatter: bool = Field(
+        default=False, description="Drop source frontmatter on merge"
+    )
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Insert intents from source VfsPaths."""
-        return _copy_intents(self.source, None, self.destination, self.before)
+        return _copy_intents(
+            self.source,
+            None,
+            self.destination,
+            self.before,
+            self.drop_donor_frontmatter,
+        )
 
 
 class InsertOp(_StrictModel):
@@ -422,13 +439,22 @@ class CliMoveOp(MoveOp, _CliIgnoreOp):
 
 
 class CliCopyOp(_PairedTransferOp, _CliIgnoreOp):
-    """CLI copy operation adding paired items and include_ignored_glob."""
+    """CLI copy operation adding paired items, drop_donor_frontmatter, and include_ignored_glob."""
 
     op: Literal["copy"]
+    drop_donor_frontmatter: bool = Field(
+        default=False, description="Drop source frontmatter on merge"
+    )
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Insert intents from source VfsPaths."""
-        return _copy_intents(self.source, self.items, self.destination, self.before)
+        return _copy_intents(
+            self.source,
+            self.items,
+            self.destination,
+            self.before,
+            self.drop_donor_frontmatter,
+        )
 
 
 class CliInsertOp(InsertOp, _CliIgnoreOp):

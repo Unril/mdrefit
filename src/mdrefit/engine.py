@@ -41,7 +41,7 @@ from .domain.staging import stage
 from .domain.verification import (
     indexed_paths,
     validate_group,
-    verify_physical_removal,
+    verify_physical_change,
     verify_reviewed_context,
     verify_reviewed_hunks,
     verify_text_effect,
@@ -586,7 +586,7 @@ class CommittedTransaction:
             elif isinstance(change, SubtreeChange):
                 self._verify_subtree(fs, draft, change)
             elif isinstance(change, PhysicalChange):
-                verify_physical_removal(fs, change)
+                verify_physical_change(fs, change)
         links = self._verify_text_changes(draft)
         documents = draft.reference_documents()
         verify_link_destinations(documents, links)
@@ -623,12 +623,30 @@ class CommittedTransaction:
             inverse = CommitCandidate.from_draft(self._draft(fs), fs)
         return ValidatedUndo(committed=self, inverse=inverse)
 
+    def _created_physical_paths(self) -> tuple[VfsPath, ...]:
+        """Collect all file paths created via PhysicalChange(RESTORE)."""
+        return tuple(
+            removed.path
+            for change in self.effects.write_set
+            if isinstance(change, PhysicalChange)
+            and change.action is PhysicalAction.RESTORE
+            for removed in change.files
+        )
+
     def _check_postimage_identity(
         self, live: StorageSession, *, retry: bool = False
     ) -> None:
-        """Reject revision drift on committed files containing occurrence-indexed headings."""
+        """Reject revision drift on committed occurrence-indexed and physically created files."""
         paths = indexed_paths(self.effects, inverse=True, retry=retry)
         live.verify_evidence_postimages(self.evidence, paths)
+        created = self._created_physical_paths()
+        if created:
+            live.verify_evidence_postimages(
+                self.evidence,
+                created,
+                reason=Reason.MODIFIED,
+                message="Created file changed or is missing",
+            )
 
 
 type TransactionRecord = PendingTransaction | CommittedTransaction

@@ -2,8 +2,10 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from ntpath import isreserved
 
+from .._compat import freeze
 from ..errors import (
     MAX_UNDO_PAYLOAD_BYTES,
     ConflictError,
@@ -21,10 +23,20 @@ from .documents import (
     Document,
     Owner,
     Section,
+    walk,
 )
 from .frontmatter import Frontmatter
-from .intents import Insert, Move, MoveKind, Operation, Remove, ResolvedMove
-from .merges import DocumentMerger
+from .intents import (
+    Insert,
+    Move,
+    MoveKind,
+    Operation,
+    Remove,
+    ResolvedMove,
+    classify_transfer,
+)
+from .link_checks import collect_anchors
+from .merges import DocumentMerger, ensure_not_self_contained
 from .paths import (
     ResolvedDestination,
     VacantDestination,
@@ -81,23 +93,47 @@ def _destination(
     return section_placement(parent, before, level)
 
 
-def _insert_metadata(
-    draft: VfsDraft, operation: Insert, target: ResolvedDestination
+def _sorted_directories(paths: Iterable[VfsPath]) -> tuple[VfsPath, ...]:
+    """Order directory paths top-down by depth then lexicographically."""
+    return tuple(sorted(paths, key=lambda item: (len(item.parts), str(item))))
+
+
+def _write_vacant_metadata(
+    draft: VfsDraft,
+    target: ResolvedDestination,
+    before: VfsPathPart | None,
+    content: str,
+    *,
+    action: str,
 ) -> None:
-    """Populate vacant frontmatter from literal text without allowing a sibling anchor."""
-    if operation.destination.before is not None or not isinstance(
-        operation.content, str
-    ):
+    """Validate and populate a vacant frontmatter destination with no sibling anchor."""
+    if before is not None:
+        raise ConflictError(
+            Reason.CONSTRAINT, f"Metadata {action} cannot select a sibling"
+        )
+    if target.kind != VfsEntryKind.FRONTMATTER:
         raise ConflictError(
             Reason.CONSTRAINT,
-            "Metadata insert requires literal text and no sibling",
+            f"Frontmatter {action} requires a frontmatter destination",
         )
     if not isinstance(target, VacantDestination):
         raise ConflictError(Reason.OCCUPIED, "Document already has metadata")
     format_name = target.path.parts[-1].metadata_format
     assert format_name is not None
-    draft.write_metadata(
-        target.path, Frontmatter.create(format_name, operation.content).render()
+    draft.write_metadata(target.path, Frontmatter.create(format_name, content).render())
+
+
+def _insert_metadata(
+    draft: VfsDraft, operation: Insert, target: ResolvedDestination
+) -> None:
+    """Populate vacant frontmatter from literal text without allowing a sibling anchor."""
+    if not isinstance(operation.content, str):
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Metadata insert requires literal text and no sibling",
+        )
+    _write_vacant_metadata(
+        draft, target, operation.destination.before, operation.content, action="insert"
     )
 
 
@@ -229,28 +265,35 @@ def _move_section(
         finalizer.record_donor_tail(old_parent, before_file, owner, fragment)
 
 
-class _PhysicalRemovals:
-    """Execute physical removals while enforcing MAX_UNDO_PAYLOAD_BYTES."""
+class _PhysicalTransfers:
+    """Execute physical removals and raw copies while enforcing MAX_UNDO_PAYLOAD_BYTES."""
 
     def __init__(self, draft: VfsDraft) -> None:
-        """Initialize the physical transfer executor and zero its removal byte counter."""
+        """Initialize the physical transfer executor and zero its payload byte counter."""
         self._draft = draft
-        self._removed_bytes = 0
+        self._payload_bytes = 0
 
-    def _charge_removed_bytes(self, count: int) -> None:
-        """Enforce MAX_UNDO_PAYLOAD_BYTES across physical removals."""
-        self._removed_bytes += count
-        if self._removed_bytes > MAX_UNDO_PAYLOAD_BYTES:
+    def charge_payload_bytes(self, count: int) -> None:
+        """Enforce MAX_UNDO_PAYLOAD_BYTES across physical removals, copies, and full-doc inserts."""
+        self._payload_bytes += count
+        if self._payload_bytes > MAX_UNDO_PAYLOAD_BYTES:
             raise StorageError(
                 StorageErrorCode.FILE_TOO_LARGE,
-                "Removed payload exceeds 20 MiB undo limit",
+                "Physical payload exceeds 20 MiB undo limit",
             )
+
+    def copy_raw_file(self, source: VfsPath, dest_path: VfsPath) -> RemovedFile:
+        """Read raw bytes from source, enforce the undo cap, and write them to dest_path."""
+        raw = self._draft.read_physical_bytes(source)
+        self.charge_payload_bytes(len(raw))
+        self._draft.restore_physical_file(dest_path, raw)
+        return RemovedFile(path=dest_path, raw=raw)
 
     def remove_file(self, source: VfsPath) -> None:
         """Remove a document or opaque file and retain exact bytes for undo."""
         source.physical_parts()
         raw = self._draft.read_physical_bytes(source)
-        self._charge_removed_bytes(len(raw))
+        self.charge_payload_bytes(len(raw))
         self._draft.remove_physical_file(source)
         self._draft.record_change(
             PhysicalChange(
@@ -294,17 +337,17 @@ class _PhysicalRemovals:
         entries = self._draft.physical_entries(source, include_ignored=True)
         self._check_directory_discovered(source, entries)
         files: list[RemovedFile] = []
-        directories: list[VfsPath] = []
+        raw_dirs: list[VfsPath] = []
         for item in entries:
             if item.kind == VfsEntryKind.DIRECTORY:
-                directories.append(item.path)
+                raw_dirs.append(item.path)
             else:
                 raw = self._draft.read_physical_bytes(item.path)
-                self._charge_removed_bytes(len(raw))
+                self.charge_payload_bytes(len(raw))
                 files.append(RemovedFile(path=item.path, raw=raw))
         for removed_file in files:
             self._draft.remove_physical_file(removed_file.path)
-        directories.sort(key=lambda item: (len(item.parts), str(item)))
+        directories = _sorted_directories(raw_dirs)
         for directory in reversed(directories):
             self._draft.remove_physical_directory(directory)
         files.sort(key=lambda item: str(item.path))
@@ -314,9 +357,20 @@ class _PhysicalRemovals:
                 path=source,
                 is_directory=True,
                 files=tuple(files),
-                directories=tuple(directories),
+                directories=directories,
             )
         )
+
+
+@dataclass(frozen=True, slots=True)
+class _CreatedPhysical:
+    """Defer PhysicalChange(RESTORE) capture until link rebasing finishes."""
+
+    path: VfsPath
+    is_directory: bool
+    documents: tuple[VfsPath, ...]
+    raw_files: tuple[RemovedFile, ...]
+    directories: tuple[VfsPath, ...] = ()
 
 
 class TransferTracker:
@@ -325,11 +379,13 @@ class TransferTracker:
     def __init__(self, draft: VfsDraft) -> None:
         """Initialize collaborator trackers and per-draft wrapper and clone registries."""
         self._draft = draft
-        self._physical = _PhysicalRemovals(draft)
+        self._physical = _PhysicalTransfers(draft)
         self._finalizer = TransferFinalizer(draft)
         self._merges = DocumentMerger(draft, self._finalizer)
         self._extraction_wrappers: dict[VfsPath, Section] = {}
-        self.clones: dict[Section, Section] = {}
+        self.clones: dict[Owner, Owner] = {}
+        self.copy_mappings: dict[Owner, Mapping[VfsPath, VfsPath]] = {}
+        self._created_physical: list[_CreatedPhysical] = []
 
     @property
     def merged(self) -> dict[VfsPath, Section]:
@@ -350,21 +406,252 @@ class TransferTracker:
             return node
         return _parse_insert_document(content)
 
+    def _transfer_frontmatter(
+        self,
+        source: VfsPath,
+        target: ResolvedDestination,
+        before: VfsPathPart | None,
+        *,
+        remove_source: bool,
+    ) -> None:
+        """Move or copy a frontmatter block into a vacant matching-format frontmatter node."""
+        action = "move" if remove_source else "copy"
+        src_fmt = source.parts[-1].metadata_format
+        dst_fmt = target.path.parts[-1].metadata_format
+        if src_fmt is None or dst_fmt is None or src_fmt != dst_fmt:
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Frontmatter {action} requires matching YAML/TOML formats",
+            )
+        source_doc = self._draft.resolve_owner(self._draft.physical_file(source))
+        assert isinstance(source_doc, Document)
+        assert source_doc.frontmatter is not None
+        _write_vacant_metadata(
+            self._draft,
+            target,
+            before,
+            source_doc.frontmatter.interior,
+            action=action,
+        )
+        if remove_source:
+            self._draft.write_metadata(source, "")
+            self._draft.record_move(
+                ResolvedMove(
+                    kind=MoveKind.MOVE_FRONTMATTER,
+                    source=source,
+                    destination=VfsDestination(target.path),
+                )
+            )
+
+    def _resolve_physical_copy_dest(
+        self, source: VfsPath, target: ResolvedDestination, before: VfsPathPart | None
+    ) -> VfsPath:
+        """Compute and validate a vacant physical copy destination (nesting under existing dirs)."""
+        if before is not None:
+            raise ConflictError(
+                Reason.CONSTRAINT, "Physical copy cannot select a sibling"
+            )
+        if isinstance(target, VfsEntry) and target.kind == VfsEntryKind.DIRECTORY:
+            dest_path = target.path.child(source.name)
+            self._draft.verify_vacant_file(dest_path)
+            return dest_path
+        if not isinstance(target, VacantDestination):
+            raise ConflictError(
+                Reason.OCCUPIED, f"Copy destination already exists: {target.path}"
+            )
+        target.path.physical_parts()
+        return target.path
+
+    def _clone_document_to(
+        self,
+        source: VfsPath,
+        dest_path: VfsPath,
+        group_mapping: Mapping[VfsPath, VfsPath],
+    ) -> None:
+        """Clone a Markdown document to dest_path with owner-scoped copy link rebasing."""
+        source_doc = self._draft.resolve_owner(source)
+        assert isinstance(source_doc, Document)
+        cloned = Document.parse(source_doc.render())
+        self._draft.create_document(dest_path, cloned)
+        self._draft.record_format_source(dest_path, source)
+        self.clones.update(zip(walk(cloned), walk(source_doc), strict=True))
+        for cloned_owner in walk(cloned):
+            self.copy_mappings[cloned_owner] = group_mapping
+
+    def _copy_file_physical(
+        self, source: VfsPath, target: ResolvedDestination, before: VfsPathPart | None
+    ) -> None:
+        """Copy a document or opaque file to a vacant file path or existing directory."""
+        dest_path = self._resolve_physical_copy_dest(source, target, before)
+        if (
+            source.file_kind == VfsEntryKind.FILE
+            and dest_path.file_kind == VfsEntryKind.DOCUMENT
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "Cannot copy a non-Markdown file to a Markdown path",
+            )
+        if (
+            source.file_kind == VfsEntryKind.DOCUMENT
+            and dest_path.file_kind == VfsEntryKind.DOCUMENT
+        ):
+            group_mapping = freeze({source: dest_path})
+            self._clone_document_to(source, dest_path, group_mapping)
+            self._created_physical.append(
+                _CreatedPhysical(dest_path, False, (dest_path,), ())
+            )
+            return
+        removed = self._physical.copy_raw_file(source, dest_path)
+        self._created_physical.append(
+            _CreatedPhysical(dest_path, False, (), (removed,))
+        )
+
+    def _copy_directory_physical(
+        self, source: VfsPath, target: ResolvedDestination, before: VfsPathPart | None
+    ) -> None:
+        """Copy a discovered directory subtree to a vacant path or existing directory."""
+        source.physical_parts()
+        if not source.parts:
+            raise ConflictError(Reason.CONSTRAINT, "Cannot copy workspace root")
+        dest_root = self._resolve_physical_copy_dest(source, target, before)
+        ensure_not_self_contained(self._draft, source, dest_root, action="copy")
+        entries = self._draft.physical_entries(source, include_ignored=False)
+        group_mapping = freeze({source: dest_root})
+        raw_dirs: list[VfsPath] = []
+        created_docs: list[VfsPath] = []
+        created_raw: list[RemovedFile] = []
+        for item in entries:
+            tail = item.path.parts[len(source.parts) :]
+            dest_item = VfsPath((*dest_root.parts, *tail))
+            if item.kind == VfsEntryKind.DIRECTORY:
+                self._draft.restore_physical_directory(dest_item)
+                raw_dirs.append(dest_item)
+            elif item.kind == VfsEntryKind.DOCUMENT:
+                self._clone_document_to(item.path, dest_item, group_mapping)
+                created_docs.append(dest_item)
+            else:
+                created_raw.append(self._physical.copy_raw_file(item.path, dest_item))
+        self._created_physical.append(
+            _CreatedPhysical(
+                dest_root,
+                True,
+                tuple(created_docs),
+                tuple(created_raw),
+                _sorted_directories(raw_dirs),
+            )
+        )
+
+    def _resolve_extraction_target(
+        self, target: ResolvedDestination, before: VfsPathPart | None, slug: str
+    ) -> VacantDestination:
+        """Resolve a vacant `.md` extraction target, deriving `<slug>.md` for directories."""
+        if before is not None:
+            raise ConflictError(Reason.CONSTRAINT, "Extraction cannot select a sibling")
+        if target.kind == VfsEntryKind.DIRECTORY:
+            name = f"{slug}.md"
+            if not slug or not valid_disk_part(slug) or isreserved(name):
+                raise ConflictError(
+                    Reason.CONSTRAINT, "Cannot derive a safe extraction filename"
+                )
+            target = self._draft.resolve_destination(target.path.child(name))
+        if (
+            not isinstance(target, VacantDestination)
+            or target.kind != VfsEntryKind.DOCUMENT
+        ):
+            raise ConflictError(Reason.OCCUPIED, "Extraction filename is not vacant")
+        return target
+
+    def _copy_section(
+        self,
+        source: VfsPath,
+        kind: MoveKind,
+        target: ResolvedDestination,
+        before: VfsPathPart | None,
+        index: ReferenceIndex | None,
+    ) -> None:
+        """Clone a section into an existing owner, vacant `.md`, or existing directory."""
+        if kind == MoveKind.EXTRACT_SECTION:
+            owner = self._draft.resolve_owner(source)
+            assert isinstance(owner, Section)
+            if index is not None:
+                slug = index.original_slug(owner)
+            else:
+                source_file = self._draft.physical_file(source)
+                slug = collect_anchors(
+                    {source_file: self._draft.documents[source_file]}
+                )[owner][1]
+            target = self._resolve_extraction_target(target, before, slug)
+            before = None
+        node = self._prepare_insert_node(source, target)
+        parent, slot_index = _destination(
+            self._draft, target, before, node.heading.level
+        )
+        _insert_section_at(self._draft, self._finalizer, parent, slot_index, node)
+
+    def _copy_entry(
+        self, operation: Insert, index: ReferenceIndex | None = None
+    ) -> None:
+        """Uniformly copy any addressed VfsPath using the shared transfer classifier."""
+        assert isinstance(operation.content, VfsPath)
+        source = operation.content
+        slot = operation.destination
+        entry = self._draft.resolve(source)
+        if entry is None:
+            label = "Metadata" if source.is_metadata else "Copy source"
+            raise ConflictError(Reason.MISSING, f"{label} missing: {source}")
+        if (
+            entry.kind == VfsEntryKind.SECTION
+            and slot.before is None
+            and (target_file := self._wrapped_extraction_target(slot.path)) is not None
+        ):
+            self._insert_into_wrapper(operation, target_file)
+            return
+        target = self._draft.resolve_destination(slot.path)
+        kind = classify_transfer(entry, target)
+        if operation.drop_donor_frontmatter and kind not in (
+            MoveKind.MERGE_DOCUMENT,
+            MoveKind.MERGE_DIRECTORY,
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "drop_donor_frontmatter is only valid on document or directory merges",
+            )
+        if kind in (MoveKind.MOVE_SECTION, MoveKind.EXTRACT_SECTION):
+            self._copy_section(source, kind, target, slot.before, index)
+        elif kind == MoveKind.MOVE_FRONTMATTER:
+            self._transfer_frontmatter(source, target, slot.before, remove_source=False)
+        elif kind == MoveKind.MERGE_DOCUMENT:
+            self._merges.merge_document(
+                source,
+                target.path,
+                slot.before,
+                drop_donor_frontmatter=operation.drop_donor_frontmatter,
+                remove_donor=False,
+                clones=self.clones,
+            )
+        elif kind == MoveKind.MERGE_DIRECTORY:
+            self._merges.merge_directory(
+                source,
+                target.path,
+                slot.before,
+                drop_donor_frontmatter=operation.drop_donor_frontmatter,
+                remove_donor=False,
+                clones=self.clones,
+            )
+        elif entry.kind == VfsEntryKind.DIRECTORY:
+            self._copy_directory_physical(source, target, slot.before)
+        else:
+            self._copy_file_physical(source, target, slot.before)
+
     def _insert_full_document(
         self, parsed: Document, target: VacantDestination, before: VfsPathPart | None
     ) -> None:
         """Create a full Markdown document (frontmatter, preamble, 0..N roots) at a vacant path."""
         if before is not None:
             raise ConflictError(Reason.MISSING, "A vacant document has no siblings")
-        doc = self._draft.create_document(target.path, parsed)
-        rendered = doc.render()
-        self._draft.record_change(
-            PhysicalChange(
-                action=PhysicalAction.RESTORE,
-                path=target.path,
-                is_directory=False,
-                files=(RemovedFile(path=target.path, raw=rendered.encode("utf-8")),),
-            )
+        self._draft.create_document(target.path, parsed)
+        self._created_physical.append(
+            _CreatedPhysical(target.path, False, (target.path,), ())
         )
 
     def _prepare_insert_node(
@@ -396,24 +683,19 @@ class TransferTracker:
         index = len(wrapper.children)
         _insert_section_at(self._draft, self._finalizer, wrapper, index, node)
 
-    def insert(self, operation: Insert) -> None:
-        """Stage a metadata, full-document, or subtree insertion, recording duplicates."""
-        slot = operation.destination
-        if (
-            isinstance(operation.content, VfsPath)
-            and slot.before is None
-            and (target_file := self._wrapped_extraction_target(slot.path)) is not None
-        ):
-            self._insert_into_wrapper(operation, target_file)
+    def insert(self, operation: Insert, *, index: ReferenceIndex | None = None) -> None:
+        """Stage a metadata, full-document, subtree insertion, or uniform VfsPath copy."""
+        if isinstance(operation.content, VfsPath):
+            self._copy_entry(operation, index=index)
             return
+        slot = operation.destination
         target = self._draft.resolve_destination(slot.path)
         if target.kind == VfsEntryKind.FRONTMATTER:
             _insert_metadata(self._draft, operation, target)
             return
         preparsed: Section | None = None
         if (
-            isinstance(operation.content, str)
-            and isinstance(target, VacantDestination)
+            isinstance(target, VacantDestination)
             and target.kind == VfsEntryKind.DOCUMENT
         ):
             parsed = Document.parse(operation.content)
@@ -427,10 +709,10 @@ class TransferTracker:
                 self._insert_full_document(parsed, target, slot.before)
                 return
         node = self._prepare_insert_node(operation.content, target, preparsed=preparsed)
-        parent, index = _destination(
+        parent, slot_index = _destination(
             self._draft, target, slot.before, node.heading.level
         )
-        _insert_section_at(self._draft, self._finalizer, parent, index, node)
+        _insert_section_at(self._draft, self._finalizer, parent, slot_index, node)
 
     def remove(self, operation: Remove, *, prebound: Section | None = None) -> None:
         """Remove any VFS node uniformly (frontmatter, section, document, file, or directory)."""
@@ -460,10 +742,15 @@ class TransferTracker:
     def _extraction_dest_path(
         self, op: Operation, donors: Mapping[Move, Section]
     ) -> VfsPath | None:
-        """Return the unanchored destination path for a multi-extraction move or copy."""
+        """Return the unanchored destination path for a multi-section extraction or copy."""
         is_extract_move = isinstance(op, Move) and op in donors
-        is_copy = isinstance(op, Insert) and isinstance(op.content, VfsPath)
-        if not (is_extract_move or is_copy):
+        is_section_copy = (
+            isinstance(op, Insert)
+            and isinstance(op.content, VfsPath)
+            and (src := self._draft.resolve(op.content)) is not None
+            and src.kind == VfsEntryKind.SECTION
+        )
+        if not (is_extract_move or is_section_copy):
             return None
         assert isinstance(op, (Move, Insert))
         if op.destination.before is not None:
@@ -561,6 +848,10 @@ class TransferTracker:
                 slot.before,
                 drop_donor_frontmatter=operation.drop_donor_frontmatter,
             )
+        elif kind == MoveKind.MOVE_FRONTMATTER:
+            self._transfer_frontmatter(
+                source.path, destination, slot.before, remove_source=True
+            )
         else:
             raise ConflictError(
                 Reason.CONSTRAINT, f"{kind.value} execution is not supported"
@@ -616,23 +907,10 @@ class TransferTracker:
         slug: str,
     ) -> None:
         """Move a section into a vacant Markdown file, deriving a safe slug name for directories."""
-        if before is not None:
-            raise ConflictError(Reason.CONSTRAINT, "Extraction cannot select a sibling")
-        if target.kind == VfsEntryKind.DIRECTORY:
-            name = f"{slug}.md"
-            if not slug or not valid_disk_part(slug) or isreserved(name):
-                raise ConflictError(
-                    Reason.CONSTRAINT, "Cannot derive a safe extraction filename"
-                )
-            target = self._draft.resolve_destination(target.path.child(name))
-        if (
-            not isinstance(target, VacantDestination)
-            or target.kind != VfsEntryKind.DOCUMENT
-        ):
-            raise ConflictError(Reason.OCCUPIED, "Extraction filename is not vacant")
+        vacant = self._resolve_extraction_target(target, before, slug)
         donor_file = self._draft.physical_file(self._draft.addresses()[node])
-        parent, index = _destination(self._draft, target, None, 1)
-        self._draft.record_format_source(target.path, donor_file)
+        parent, index = _destination(self._draft, vacant, None, 1)
+        self._draft.record_format_source(vacant.path, donor_file)
         _move_section(
             self._draft, self._finalizer, node, parent, index, MoveKind.EXTRACT_SECTION
         )
@@ -684,5 +962,21 @@ class TransferTracker:
         self._finalizer.finalize_extraction_runs()
 
     def finalize(self) -> None:
-        """Finalize placed subtree postimages and separator adjustments."""
+        """Finalize placed subtree postimages, separator adjustments, and created physical copies."""
+        for created in self._created_physical:
+            files = list(created.raw_files)
+            for doc_path in created.documents:
+                raw = self._draft.documents[doc_path].render().encode("utf-8")
+                self._physical.charge_payload_bytes(len(raw))
+                files.append(RemovedFile(path=doc_path, raw=raw))
+            files.sort(key=lambda item: str(item.path))
+            self._draft.record_change(
+                PhysicalChange(
+                    action=PhysicalAction.RESTORE,
+                    path=created.path,
+                    is_directory=created.is_directory,
+                    files=tuple(files),
+                    directories=created.directories,
+                )
+            )
         self._finalizer.finalize(self._merges.anchors)

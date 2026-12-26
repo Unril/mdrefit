@@ -973,10 +973,11 @@ class Move:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Insert:
-    """Insert new Markdown/frontmatter content or copy an existing Section subtree (non-section copy sources are rejected)."""
+    """Insert new Markdown/frontmatter content or uniformly copy any addressed VfsPath node."""
 
     content: str | VfsPath
     destination: VfsDestination
+    drop_donor_frontmatter: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1035,6 +1036,7 @@ class MoveKind(StrEnum):
     EXTRACT_SECTION = "extract_section"
     MERGE_DOCUMENT = "merge_document"
     MERGE_DIRECTORY = "merge_directory"
+    MOVE_FRONTMATTER = "move_frontmatter"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1052,15 +1054,16 @@ class ResolvedMove:
 
 ### Move endpoints
 
-One `Move` takes two `VfsPath` addresses. Resolve entry kinds before classifying the move:
+One `Move` (and its non-destructive twin `Copy`, modeled as `Insert(content=VfsPath, ...)`) takes two `VfsPath` addresses. Resolve entry kinds before classifying the transfer through the shared classifier:
 
 | Source | Destination | Result |
 | - | - | - |
-| Document, opaque file, or directory | Directory or vacant physical name | Relocate under original basename or rename to the specified path |
-| Section | Existing document or section | Transfer or reorder the subtree at the requested position |
-| Section | Directory or vacant Markdown filename | Extract the subtree into a new document |
-| Document | Another document or its section | Merge the source into the receiver and remove the source file in the same batch |
-| Directory | Document or section | Merge its direct Markdown files as ordered sibling subtrees in one transaction |
+| Document, opaque file, or directory | Directory or vacant physical name | Relocate/copy under original basename or target path (rejecting opaque-binary -> `.md` copies) |
+| Section | Existing document or section | Transfer, reorder, or copy the subtree at the requested position |
+| Section | Directory or vacant Markdown filename | Extract/copy the subtree into a new document (`<dir>/<slug>.md` for an existing directory) |
+| Document | Another document or its section | Merge (or merge-copy) the source into the receiver (`move` removes the donor in the same batch) |
+| Directory | Document or section | Merge (or merge-copy) its direct Markdown files as ordered sibling subtrees in one transaction |
+| Frontmatter | Vacant matching-format frontmatter node | Relocate or copy the YAML/TOML block (`move` removes the source block; `copy` keeps it) |
 
 Rules:
 
@@ -1095,6 +1098,9 @@ flowchart TD
     S -->|Document| D1{"Resolved destination"}
     S -->|Directory| D2{"Resolved destination"}
     S -->|Opaque file| D3{"Resolved destination"}
+    S -->|Frontmatter| D4{"Resolved destination"}
+    D4 -->|Vacant matching frontmatter| MF["MOVE_FRONTMATTER"]
+    D4 -->|Occupied, mismatched, or other| X
     D1 -->|Exact self-address| X
     D1 -->|Directory or vacant name| R["RELOCATE"]
     D1 -->|Document or section| MD["MERGE_DOCUMENT"]
@@ -1114,6 +1120,7 @@ flowchart TD
     MG --> F
     T --> F
     R --> F
+    MF --> F
     F --> B["Compile guarded candidate"]
 ```
 
@@ -1805,7 +1812,7 @@ Ordered publication, Windows mechanics, and compensation:
 
 ```py
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 7
+SCHEMA_VERSION: int = 8
 
 
 class PublicationGuard(Protocol):
@@ -2061,7 +2068,7 @@ Store wiring and global SQLite setup:
 
 SQLite schema and concurrency (`WAL`):
 
-- Requires SQLite `3.45+` (native `JSONB`). Configures `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and per-connection `PRAGMA foreign_keys = ON`.
+- Requires SQLite `3.46+` (native `JSONB` and `json_pretty`). Configures `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 5000`, and per-connection `PRAGMA foreign_keys = ON`.
 - Keep SQLite write transactions brief; never hold them across workspace filesystem I/O.
 - `transactions` table columns:
   - `edit_id TEXT PRIMARY KEY`: globally unique 8-hex `EditId` (retrying only on `edit_id` primary-key collision and raising `StorageError(STORE_ERROR)` if exhausted).
@@ -2075,6 +2082,8 @@ SQLite schema and concurrency (`WAL`):
 - `payload_blobs` child table: `edit_id TEXT NOT NULL`, `ordinal INTEGER NOT NULL`, `data BLOB NOT NULL`, `PRIMARY KEY (edit_id, ordinal)`, `FOREIGN KEY (edit_id) REFERENCES transactions(edit_id) ON DELETE CASCADE`.
   - Stores only binary `RemovedFile.raw` payloads natively and cascades deletes automatically whenever a row is deleted.
   - UTF-8 text (`ConsumedDocument.text`, `PlacedSection.source`, unique `TextSlice.source`, and `operations` strings) stays directly in `JSONB`.
+
+- `transactions_readable` read-only SQLite `VIEW`: formats `created_at`/`updated_at` via `strftime('%Y-%m-%d %H:%M:%S', ..., 'localtime')` and expands `uncertain_paths`/`payload` (`JSONB`) via `json_pretty(...)` ordered by `updated_at DESC, rowid DESC` for browsing `state.db` in SQLite GUI tools.
 
 ID lookup scoping and read purity:
 
@@ -2374,7 +2383,7 @@ All CLI commands, MCP tool signatures, wire `TypedDict` payloads, workspace-reso
 | Operation | Read set and apply checks | Net write set | Undo or conflict |
 | - | - | - | - |
 | Frontmatter | Verify format and affected source, or absence of both formats on insert | Change only selected `Frontmatter` on the document | Verify committed interior or absence before restoring removed block; preserve unrelated body edits |
-| Insert or copy | Verify parent, slot, and any copy source | Fresh subtree (always clones normally, uniform with `insert`) or full document on vacant `.md` | Remove only the intact owned insertion |
+| Insert or copy | Verify parent, slot, and any copy source (section, frontmatter, document, opaque file, or directory) | Fresh subtree, frontmatter block, document/directory merge without donor removal, or `PhysicalChange(RESTORE)` with rebased outbound links | Remove only the intact owned insertion, created files, and empty created directories |
 | Remove | Verify ownership (any `VfsEntryKind`), inventory, `.gitignore` / symlink guards, and `5`/`20 MiB` caps | Vacated slot or `PhysicalChange(REMOVE)` plus dangling-link warnings | Restore into verified gap, frontmatter verbatim, or vacant path with exact bytes and format |
 | Section move | Verify intact donor and destination slot | One `SubtreeChange` per moved subtree | Return intact subtree to proven gap; reject occupied gaps |
 | Extract section | Verify source(s) and resolved filename vacancy | Create receiver, transfer subtree(s), repair links by default | Restore donor gap(s), remove owned content/wrapper, delete receiver only if empty |

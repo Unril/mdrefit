@@ -648,6 +648,26 @@ def _collect_as_node(
     _collect_ast_fields(items[3], found, bound_vars | extra, slurp=slurp)
 
 
+def _collect_tuple_fields(
+    items: tuple[object, ...],
+    found: set[str],
+    bound_vars: frozenset[str],
+    *,
+    slurp: bool,
+) -> None:
+    """Collect direct top-level field names referenced inside one tuple AST node."""
+    if len(items) == 4 and items[0] == "as":
+        _collect_as_node(items, found, bound_vars, slurp=slurp)
+        return
+    if _is_introspection_call(items):
+        found.update(_ALL_LAZY_FIELDS)
+    field = _direct_field_name(items, bound_vars, slurp=slurp)
+    if field is not None:
+        found.add(field)
+    for child in items:
+        _collect_ast_fields(child, found, bound_vars, slurp=slurp)
+
+
 def _collect_ast_fields(
     node: object,
     found: set[str],
@@ -657,17 +677,9 @@ def _collect_ast_fields(
 ) -> None:
     """Collect direct top-level node field names referenced in a purejq AST."""
     if isinstance(node, tuple):
-        items = cast(tuple[object, ...], node)
-        if len(items) == 4 and items[0] == "as":
-            _collect_as_node(items, found, bound_vars, slurp=slurp)
-            return
-        if _is_introspection_call(items):
-            found.update(_ALL_LAZY_FIELDS)
-        field = _direct_field_name(items, bound_vars, slurp=slurp)
-        if field is not None:
-            found.add(field)
-        for child in items:
-            _collect_ast_fields(child, found, bound_vars, slurp=slurp)
+        _collect_tuple_fields(
+            cast(tuple[object, ...], node), found, bound_vars, slurp=slurp
+        )
     elif isinstance(node, list):
         for child in cast(list[object], node):
             _collect_ast_fields(child, found, bound_vars, slurp=slurp)
@@ -1076,6 +1088,39 @@ class _RootSkipFlag:
         self._tracker.on_skipped(path, reason)
 
 
+def _attach_virtual_root_links(
+    doc_path: VfsPath,
+    doc: Document,
+    fm_lines: int,
+    target_node: VfsNode,
+    rebased: list[VfsNode],
+    tracker: _ScanTracker,
+) -> Iterator[VfsNode]:
+    """Resolve links inside a virtual root's line span and attach them to rebased sections."""
+    doc_links: tuple[ResolvedLink, ...]
+    if target_node.line is not None and target_node.end_line is not None:
+        doc_links = tracker.resolve_document_links(
+            doc_path,
+            doc,
+            fm_lines,
+            line_range=(int(target_node.line), int(target_node.end_line)),
+        )
+    else:
+        doc_links = ()
+    for node in rebased:
+        if (
+            node.kind is VfsEntryKind.SECTION
+            and node.line is not None
+            and node.end_line is not None
+        ):
+            yield replace(
+                node,
+                links=_section_links(doc_links, node.path, node.line, node.end_line),
+            )
+        else:
+            yield node
+
+
 def _walk_virtual_root(
     doc_path: VfsPath,
     tail: tuple[VfsPathPart, ...],
@@ -1115,28 +1160,9 @@ def _walk_virtual_root(
         yield from rebased
         return
     target_node = next(n for n in all_nodes if n.path == target)
-    doc_links: tuple[ResolvedLink, ...]
-    if target_node.line is not None and target_node.end_line is not None:
-        doc_links = tracker.resolve_document_links(
-            doc_path,
-            doc,
-            fm_lines,
-            line_range=(int(target_node.line), int(target_node.end_line)),
-        )
-    else:
-        doc_links = ()
-    for node in rebased:
-        if (
-            node.kind is VfsEntryKind.SECTION
-            and node.line is not None
-            and node.end_line is not None
-        ):
-            yield replace(
-                node,
-                links=_section_links(doc_links, node.path, node.line, node.end_line),
-            )
-        else:
-            yield node
+    yield from _attach_virtual_root_links(
+        doc_path, doc, fm_lines, target_node, rebased, tracker
+    )
 
 
 def _walk_with_tracker(

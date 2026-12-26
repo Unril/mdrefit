@@ -25,6 +25,7 @@ __all__ = [
     "Update",
     "UpdateContext",
     "UpdateScope",
+    "classify_transfer",
     "is_hunk_group",
     "needs_backlinks",
     "operation_targets",
@@ -39,6 +40,7 @@ class MoveKind(StrEnum):
     EXTRACT_SECTION = "extract_section"
     MERGE_DOCUMENT = "merge_document"
     MERGE_DIRECTORY = "merge_directory"
+    MOVE_FRONTMATTER = "move_frontmatter"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -98,6 +100,25 @@ def _classify_physical_move(
     raise ConflictError(Reason.CONSTRAINT, "Unsupported move endpoints")
 
 
+def classify_transfer(source: VfsEntry, destination: ResolvedDestination) -> MoveKind:
+    """Classify a uniform move or copy transfer from its resolved endpoints."""
+    if source.kind == VfsEntryKind.FRONTMATTER:
+        if destination.kind == VfsEntryKind.FRONTMATTER:
+            return MoveKind.MOVE_FRONTMATTER
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Frontmatter transfer requires a frontmatter destination",
+        )
+    if destination.kind == VfsEntryKind.FRONTMATTER:
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Only frontmatter can target a frontmatter destination",
+        )
+    if source.kind == VfsEntryKind.SECTION:
+        return _classify_section_move(destination)
+    return _classify_physical_move(source, destination)
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Move:
     """Relocate, reorder, extract, or merge an addressed entry into a destination."""
@@ -109,25 +130,17 @@ class Move:
     def classify(
         self, *, source: VfsEntry, destination: ResolvedDestination
     ) -> MoveKind:
-        """Infer the move kind from endpoints, rejecting metadata and unsupported pairings."""
-        if (
-            destination.kind == VfsEntryKind.FRONTMATTER
-            or source.kind == VfsEntryKind.FRONTMATTER
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT, "Metadata cannot be moved independently"
-            )
-        if source.kind == VfsEntryKind.SECTION:
-            return _classify_section_move(destination)
-        return _classify_physical_move(source, destination)
+        """Infer the move kind from endpoints, rejecting unsupported pairings."""
+        return classify_transfer(source, destination)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Insert:
-    """Insert inline Markdown text or a staged source entry at a destination."""
+    """Insert inline Markdown text or uniformly copy a staged source entry at a destination."""
 
     content: str | VfsPath
     destination: VfsDestination
+    drop_donor_frontmatter: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

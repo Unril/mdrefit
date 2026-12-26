@@ -64,15 +64,16 @@ Inspect, set, or reset the active workspace root.
 
 ### `CopyOp`
 
-Copy section subtree(s) to a destination.
+Copy directory, file, frontmatter, or section node(s) to a destination.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
 | `op` | `"copy"` | Yes | - | |
-| `source` | `string, array[string]` | Yes | - | Section source(s) |
+| `source` | `string, array[string]` | Yes | - | Source path(s) |
 | `destination` | `string` | Yes | - | Target path |
 | `before` | `string, null` | No | `null` | Sibling anchor |
 | `repair_links` | `boolean` | No | `true` | Repair links |
+| `drop_donor_frontmatter` | `boolean` | No | `false` | Drop source frontmatter on merge |
 
 ### `DiffMode`
 

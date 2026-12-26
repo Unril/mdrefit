@@ -5,7 +5,7 @@ from operator import attrgetter
 
 from ..errors import ConflictError, Reason
 from .changes import AnchorTarget, ConsumedDocument
-from .documents import Document, Fragment, Heading, MarkdownText, Owner, Section
+from .documents import Document, Fragment, Heading, MarkdownText, Owner, Section, walk
 from .edits import CharOffset, Edit
 from .intents import MoveKind, ResolvedMove
 from .link_checks import (
@@ -21,16 +21,18 @@ from .vfs import VfsDraft
 
 __all__ = [
     "DocumentMerger",
+    "ensure_not_self_contained",
 ]
 
 
 def _check_merge_target_alias(
     draft: VfsDraft, source_file: VfsPath, target_file: VfsPath
 ) -> None:
-    """Reject merging a document into itself or a physical alias of the same file."""
+    """Reject merging or copying a document into itself or a physical alias of the same file."""
     if source_file == target_file or draft.is_same_entry(source_file, target_file):
         raise ConflictError(
-            Reason.CONSTRAINT, "Cannot merge a document into itself or an alias"
+            Reason.CONSTRAINT,
+            "Cannot merge or copy a document into itself or an alias",
         )
 
 
@@ -57,16 +59,20 @@ def _validate_merge_donor(
     return source_file, donor
 
 
-def _check_directory_not_self_contained(
-    draft: VfsDraft, source_dir: VfsPath, target_file: VfsPath
+def ensure_not_self_contained(
+    draft: VfsDraft,
+    source_dir: VfsPath,
+    target_path: VfsPath,
+    *,
+    action: str = "merge",
 ) -> None:
-    """Reject merging a directory into a document contained within itself or its physical alias."""
-    if target_file.has_prefix(source_dir) or any(
-        draft.is_same_entry(source_dir, VfsPath(target_file.parts[:depth]))
-        for depth in range(len(target_file.parts) - 1, -1, -1)
+    """Reject placing a directory into a path inside itself or its physical alias."""
+    if target_path.has_prefix(source_dir) or any(
+        draft.is_same_entry(source_dir, VfsPath(target_path.parts[:depth]))
+        for depth in range(len(target_path.parts) - 1, -1, -1)
     ):
         raise ConflictError(
-            Reason.CONSTRAINT, "Cannot merge a directory into a file inside itself"
+            Reason.CONSTRAINT, f"Cannot {action} a directory into itself"
         )
 
 
@@ -135,24 +141,19 @@ class DocumentMerger:
         """Expose captured donor-to-receiver anchor mappings for finalization."""
         return self._merged_anchors
 
-    def _merge_one_donor(
+    def _consume_donor(
         self,
         source: VfsPath,
         source_file: VfsPath,
-        donor: Document,
+        donor_text: str,
+        root: Section,
         parent: Owner,
         index: int,
-        level: int,
-        *,
-        drop_leading: bool = False,
+        leading: str,
     ) -> None:
-        """Normalize and place one validated donor under parent, remove its file and emit warnings."""
-        consumed = ConsumedDocument(path=source, text=donor.render())
-        root, leading = _merge_root(self._draft, source, donor)
-        if drop_leading:
-            leading = ""
-        normalize_subtree(self._draft, root, level)
+        """Place root into parent and remove the consumed donor document."""
         setext = "\n" in root.heading.source.removesuffix("\n")
+        consumed = ConsumedDocument(path=source, text=donor_text)
         self._finalizer.place_transfer(
             parent,
             index,
@@ -163,11 +164,60 @@ class DocumentMerger:
         )
         self._draft.remove_document(source_file)
         self.merged[source] = root
-        if donor.frontmatter is not None:
-            self._draft.warn(
-                f"Merge discards frontmatter from {source} (restored verbatim on undo)"
+
+    def _clone_donor(
+        self,
+        donor: Document,
+        active_donor: Document,
+        root: Section,
+        parent: Owner,
+        index: int,
+        leading: str,
+        clones: dict[Owner, Owner] | None,
+    ) -> None:
+        """Place a cloned donor root into parent while leaving the source document intact."""
+        setext = "\n" in root.heading.source.removesuffix("\n")
+        before_gap = self._draft.gap(parent, index)
+        self._finalizer.place_transfer(
+            parent, index, root, before_gap, blank_before=setext, leading=leading
+        )
+        if clones is not None:
+            clones.update(zip(walk(active_donor), walk(donor), strict=True))
+            clones.setdefault(root, donor)
+
+    def _merge_one_donor(
+        self,
+        source: VfsPath,
+        source_file: VfsPath,
+        donor: Document,
+        parent: Owner,
+        index: int,
+        level: int,
+        *,
+        drop_leading: bool = False,
+        remove_donor: bool = True,
+        clones: dict[Owner, Owner] | None = None,
+    ) -> None:
+        """Normalize and place one validated donor under parent, optionally removing its file."""
+        donor_text = donor.render()
+        active_donor = donor if remove_donor else Document.parse(donor_text)
+        root, leading = _merge_root(self._draft, source, active_donor)
+        normalize_subtree(self._draft, root, level)
+        placed_leading = "" if drop_leading else leading
+        if remove_donor:
+            self._consume_donor(
+                source, source_file, donor_text, root, parent, index, placed_leading
             )
-        self._draft.warn(f"Merge consumes {source} (removes the donor file)")
+        else:
+            self._clone_donor(
+                donor, active_donor, root, parent, index, placed_leading, clones
+            )
+        if donor.frontmatter is not None:
+            suffix = " (restored verbatim on undo)" if remove_donor else ""
+            action = "Merge" if remove_donor else "Copy"
+            self._draft.warn(f"{action} discards frontmatter from {source}{suffix}")
+        if remove_donor:
+            self._draft.warn(f"Merge consumes {source} (removes the donor file)")
 
     def _merge_donors(
         self,
@@ -178,8 +228,10 @@ class DocumentMerger:
         before: VfsPathPart | None,
         *,
         donors: tuple[VfsPath, ...] = (),
+        remove_donor: bool = True,
+        clones: dict[Owner, Owner] | None = None,
     ) -> None:
-        """Merge one or more validated donor documents into target and record the ResolvedMove."""
+        """Merge or copy one or more validated donor documents into target."""
         target_file = self._draft.physical_file(target)
         parent = _merge_parent(self._draft, target)
         shared = shared_merge_definitions(
@@ -213,15 +265,18 @@ class DocumentMerger:
                 level,
                 drop_leading=(created_wrapper and offset == 0)
                 or donor.frontmatter is not None,
+                remove_donor=remove_donor,
+                clones=clones,
             )
-        self._draft.record_move(
-            ResolvedMove(
-                kind=kind,
-                source=source,
-                destination=resolved_destination,
-                donors=donors,
+        if remove_donor:
+            self._draft.record_move(
+                ResolvedMove(
+                    kind=kind,
+                    source=source,
+                    destination=resolved_destination,
+                    donors=donors,
+                )
             )
-        )
 
     def merge_document(
         self,
@@ -230,8 +285,10 @@ class DocumentMerger:
         before: VfsPathPart | None,
         *,
         drop_donor_frontmatter: bool = False,
+        remove_donor: bool = True,
+        clones: dict[Owner, Owner] | None = None,
     ) -> None:
-        """Consume a validated donor into a distinct receiver and track shared definitions."""
+        """Merge or copy a validated donor document into a distinct receiver."""
         target_file = self._draft.physical_file(target)
         source_file, donor = _validate_merge_donor(
             self._draft,
@@ -245,6 +302,8 @@ class DocumentMerger:
             [(source, source_file, donor)],
             target,
             before,
+            remove_donor=remove_donor,
+            clones=clones,
         )
 
     def merge_directory(
@@ -254,11 +313,13 @@ class DocumentMerger:
         before: VfsPathPart | None,
         *,
         drop_donor_frontmatter: bool = False,
+        remove_donor: bool = True,
+        clones: dict[Owner, Owner] | None = None,
     ) -> None:
-        """Merge direct eligible Markdown files from source in filename order into target."""
+        """Merge or copy direct eligible Markdown files from source in filename order into target."""
         source.physical_parts()
         target_file = self._draft.physical_file(target)
-        _check_directory_not_self_contained(self._draft, source, target_file)
+        ensure_not_self_contained(self._draft, source, target_file, action="merge")
         donor_paths = _eligible_directory_donors(self._draft, source)
         loaded = [
             (
@@ -279,6 +340,8 @@ class DocumentMerger:
             target,
             before,
             donors=donor_paths,
+            remove_donor=remove_donor,
+            clones=clones,
         )
 
     def verify_merge_definitions(self, index: ReferenceIndex) -> None:

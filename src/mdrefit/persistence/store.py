@@ -46,7 +46,7 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 7
+SCHEMA_VERSION: int = 8
 _MAX_ID_ATTEMPTS: int = 16
 _BUSY_TIMEOUT_MS: int = 5000
 _OPPORTUNISTIC_TIMEOUT_MS: int = 50
@@ -76,6 +76,22 @@ CREATE TABLE payload_blobs (
 """
 
 _DDL_IDX = "CREATE INDEX idx_transactions_ws_updated ON transactions(workspace_root, busy, updated_at)"
+
+_DDL_VIEW_READABLE = """
+CREATE VIEW transactions_readable AS
+SELECT
+    edit_id,
+    workspace_root,
+    status,
+    busy,
+    strftime('%Y-%m-%d %H:%M:%S', created_at, 'localtime') AS created_at,
+    strftime('%Y-%m-%d %H:%M:%S', updated_at, 'localtime') AS updated_at,
+    diff_stats,
+    json_pretty(uncertain_paths) AS uncertain_paths,
+    json_pretty(payload) AS payload
+FROM transactions
+ORDER BY updated_at DESC, rowid DESC
+"""
 
 
 class TransactionStatus(StrEnum):
@@ -405,11 +421,13 @@ class SqliteTransactionStore:
                 found_version,
                 SCHEMA_VERSION,
             )
+        conn.execute("DROP VIEW IF EXISTS transactions_readable")
         conn.execute("DROP TABLE IF EXISTS payload_blobs")
         conn.execute("DROP TABLE IF EXISTS transactions")
         conn.execute(_DDL_TRANSACTIONS)
         conn.execute(_DDL_BLOBS)
         conn.execute(_DDL_IDX)
+        conn.execute(_DDL_VIEW_READABLE)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     def _opportunistic_sweep(self) -> None:

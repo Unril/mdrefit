@@ -507,3 +507,59 @@ def test_ambiguous_hex_prefix_returns_conflict_with_candidates(
     err = cli.err.getvalue()
     assert "abc11111" in err
     assert "abc22222" in err
+
+
+def test_mistyped_prepare_subcommand_with_subcommand_flags_suggests_command(
+    make_cli: MakeCli,
+) -> None:
+    """Mistyped `prepare` subcommand with flags like `--to` reports the typo instead of `Unknown option`."""
+    cli = make_cli()
+    assert (
+        cli.run(
+            ["prepare", "cope", "notes/decisions.md/# Decisions", "--to", "test.md"]
+        )
+        is ExitCode.INVALID_INPUT
+    )
+    err = cli.err.getvalue()
+    assert "'cope'" in err
+    assert "did you mean 'copy'" in err
+    assert "Unknown option" not in err
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_suggestion"),
+    [
+        (["show"], "status"),
+        (["revert", "-1"], "undo"),
+        (["prepare", "rm", "docs/a.md"], "remove"),
+        (["prepare", "cp", "docs/a.md", "docs/b.md"], "copy"),
+        (["prepare", "add", "docs/a.md/# Intro", "--content", "hi"], "insert"),
+    ],
+    ids=[
+        "show-status",
+        "revert-undo",
+        "prepare-rm",
+        "prepare-cp",
+        "prepare-add-insert",
+    ],
+)
+def test_command_synonyms_steer_did_you_mean_suggestions(
+    make_cli: MakeCli, argv: list[str], expected_suggestion: str
+) -> None:
+    """Common command synonyms remain non-executable and suggest the canonical command."""
+    cli = make_cli()
+    assert cli.run(argv) is ExitCode.INVALID_INPUT
+    err = cli.err.getvalue().lower()
+    assert "did you mean" in err
+    assert expected_suggestion in err
+
+
+def test_workspace_named_prepare_does_not_trigger_prepare_typo_hint(
+    make_cli: MakeCli,
+) -> None:
+    """F05: `-W prepare nonexistent_cmd` skips global option values when checking for `prepare`."""
+    cli = make_cli()
+    assert cli.run(["-W", "prepare", "nonexistent_cmd"]) is ExitCode.INVALID_INPUT
+    err = cli.err.getvalue()
+    assert "Invalid prepare subcommand" not in err
+    assert "nonexistent_cmd" in err

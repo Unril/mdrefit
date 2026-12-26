@@ -38,7 +38,7 @@ A caller describes the desired reorganization once and receives one concise prev
 
 Treat Markdown as ordered, movable pieces of source. Documents and sections both own a direct body and ordered children; only sections have headings, and only documents can own a `Frontmatter` value. A subtree move changes its parent and position once, moving its text and rebasing its relative links to the destination. A file move changes its path, and repaired links and physical edits derive from the final arrangement.
 
-The [Atlas workspace](../tests/fixtures/workspace) (the repository's sample documentation fixture) exercises splits, merges, moves, and link repair. See the [repository constraints](../AGENTS.md#rollback-and-undo) for rollback and undo rules.
+The [Atlas workspace](../tests/fixtures/workspace) (the repository's sample documentation fixture) exercises splits, merges, moves, and link repair. See the [repository constraints](../AGENTS.md#safety-rollback-and-undo-invariants) for rollback and undo rules.
 
 ## Guiding principles: least surprise, uniformity, and flexibility
 
@@ -245,7 +245,7 @@ For example, deleting `"blue "` (including its trailing space) from `a blue door
 | Topic | Decision |
 | - | - |
 | Primitives and surface | Express backend mutations through the four logical `Operation` primitives (`Move`, `Insert`, `Remove`, `Update`) and expose five lean MCP edit operations (`move`, `copy`, `insert`, `remove`, `update`) plus CLI `patch` (six CLI edit operations). |
-| Section copy mapping | `copy` (section scope only) maps to `Insert(content=source_path, ...)` reading and cloning the source subtree while retaining source bindings for revalidation and relative link rebasing. |
+| Uniform copy mapping | `copy` maps uniformly to `Insert(content=source_path, ...)` across sections, frontmatter, Markdown documents, opaque files, and directories, keeping inbound links on the untouched source while rebasing outbound relative links inside copied Markdown (preserving intra-copy links). |
 | Physical vs. heading rename | Rename a physical entry with `Move`; rename a heading with `Update(scope=HEADING)`. Repair references from final addresses when `repair_links=True`. |
 | Scoped and contextual updates | Use `Update` for scoped literal substitutions and contextual text edits (including insertions and deletions). |
 | Match cardinality | Omitted `context` selects all eligible matches; explicit empty `UpdateContext()` (zero before/after strings) requires exactly one unique match. |
