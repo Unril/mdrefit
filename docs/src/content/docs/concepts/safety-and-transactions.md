@@ -39,7 +39,7 @@ Invalid `edit_id` handling:
 - **Malformed ID** (not 8 hex characters, or invalid CLI stack ref such as `-0` / `-01`): raises `INVALID_OPERATION` on every command.
 - **Absent, expired, or out-of-range `-N` ref**: raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo -N`; `undo` on a genuinely absent valid 8-hex ID returns `noop`.
 - **Wrong-workspace ID** (valid ID belonging to another workspace): raises `EDIT_EXPIRED` on `apply`, re-preview, and `undo`.
-- **CLI-only stack indices (`-1`, `-2`, ...):** `mdrefit status` assigns `-1`, `-2`, ... to live and `busy=1` workspace transactions ordered by `updated_at DESC, rowid DESC` (excluding expired non-busy rows). MCP tools accept strict 8-hex `edit_id` only.
+- **CLI-only stack indices (`-1`, `-2`, ...) and hex prefixes (3--7 lowercase hex chars):** `mdrefit status` assigns `-1`, `-2`, ... to live and `busy=1` workspace transactions ordered by `updated_at DESC, rowid DESC` (excluding expired non-busy rows). On `prepare`, `apply`, and `undo`, a unique 3--7 hex prefix resolves against the same current-workspace list (0 matches raise `EDIT_EXPIRED`; 2+ matches raise `AMBIGUOUS` listing candidates). MCP tools accept strict 8-hex `edit_id` only.
 
 ## Global state directory
 

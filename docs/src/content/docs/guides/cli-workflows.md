@@ -174,7 +174,7 @@ mdrefit apply -1
 mdrefit undo -1
 ```
 
-`mdrefit status` shows live and `busy=1` transactions ordered newest first (`-n 5` by default in table mode; all rows by default in `-F json`; `-n 0` shows all). Any `busy=1` (`MANUAL_RECOVERY`) row stays visible even beyond `-n`. Stack indices (`-1`, `-2`, ...) are CLI-only interactive shorthand; use explicit 8-hex `edit_id`s in scripts, concurrent MCP sessions, and MCP tool calls (`apply -N` updates `updated_at`, promoting that row to `-1`).
+`mdrefit status` shows live and `busy=1` transactions ordered newest first (`-n 5` by default in table mode; all rows by default in `-F json`; `-n 0` shows all). Any `busy=1` (`MANUAL_RECOVERY`) row stays visible even beyond `-n`. Stack indices (`-1`, `-2`, ...) and unique 3--7 lowercase hex prefixes (for example `2e5` or `2e50`) are CLI-only interactive shorthand; use explicit 8-hex `edit_id`s in scripts, concurrent MCP sessions, and MCP tool calls (`apply -N` updates `updated_at`, promoting that row to `-1`).
 
 ## Audit links in CI
 

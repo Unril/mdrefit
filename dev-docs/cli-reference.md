@@ -73,7 +73,7 @@ Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: Existing 8-hex edit ID or recent stack index (e.g. -1) to re-preview.
+- `EDIT-ID, --edit-id`: Existing 8-hex edit ID (or 3+ hex prefix) or recent stack index (e.g. -1) to re-preview.
 - `--from-json STR`: Read one edit operation JSON object from file or '-'.
 - `--diff CHOICE`: Preview detail level (default: files; full for -F patch). _[choices: stats, files, ops, trimmed, full]_
 - `--file STR...`: Filter preview entries/hunks to path or dir prefix (repeatable). _[default: ()]_
@@ -285,7 +285,7 @@ Apply a pending edit ID or stack index (e.g. -1), or verify if already committed
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: 8-hex edit ID returned by prepare, or recent stack index (e.g. -1). **[required]**
+- `EDIT-ID, --edit-id`: 8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit undo
@@ -301,7 +301,7 @@ Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if 
 - `--workspace, -W STR`: Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).
 - `--error-format CHOICE`: Stderr diagnostic format (human or json). _[choices: human, json]_ _[default: human]_
 - `--color CHOICE`: ANSI color policy (auto, always, or never). _[choices: auto, always, never]_ _[default: auto]_
-- `EDIT-ID, --edit-id`: 8-hex edit ID returned by prepare, or recent stack index (e.g. -1). **[required]**
+- `EDIT-ID, --edit-id`: 8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1). **[required]**
 - `--output-format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit status

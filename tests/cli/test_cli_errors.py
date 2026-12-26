@@ -1,6 +1,7 @@
 """Isolated CLI tests for exit codes, help, color policy, validation matrix, and errors."""
 
 import json
+from datetime import UTC, datetime
 from io import StringIO
 from pathlib import Path
 from typing import cast
@@ -14,6 +15,7 @@ from mdrefit.domain.preview import DiffMode, PreviewOptions
 from mdrefit.errors import (
     CommitError,
     ConflictError,
+    EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
@@ -23,7 +25,7 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
-from mdrefit.persistence.store import TransactionSummary
+from mdrefit.persistence.store import TransactionStatus, TransactionSummary
 
 from .helpers import MakeCli
 
@@ -447,3 +449,61 @@ def test_out_of_range_stack_refs_return_conflict(
     cli = make_cli(summaries=summaries)
     assert cli.run(argv) is ExitCode.CONFLICT
     assert "EDIT_EXPIRED" in cli.err.getvalue()
+
+
+@pytest.mark.parametrize("argv", [["prepare", "ab"], ["apply", "ab"], ["undo", "ABC"]])
+def test_short_or_uppercase_hex_prefix_rejected_as_invalid_input(
+    make_cli: MakeCli, argv: list[str]
+) -> None:
+    """Prefixes shorter than 3 hex chars or uppercase hex fail with INVALID_INPUT without opening backend."""
+    cli = make_cli(summaries=())
+    assert cli.run(argv) is ExitCode.INVALID_INPUT
+    assert "invalid_operation" in cli.err.getvalue().lower()
+    assert cli.calls == []
+
+
+@pytest.mark.parametrize(
+    "argv", [["prepare", "fff"], ["apply", "fff"], ["undo", "fff"]]
+)
+def test_unmatched_hex_prefix_returns_edit_expired(
+    make_cli: MakeCli, argv: list[str]
+) -> None:
+    """Unmatched 3--7 hex prefixes exit with CONFLICT (EDIT_EXPIRED), including on undo."""
+    cli = make_cli(summaries=())
+    assert cli.run(argv) is ExitCode.CONFLICT
+    assert "EDIT_EXPIRED" in cli.err.getvalue()
+
+
+@pytest.mark.parametrize(
+    "argv", [["prepare", "abc"], ["apply", "abc"], ["undo", "abc"]]
+)
+def test_ambiguous_hex_prefix_returns_conflict_with_candidates(
+    make_cli: MakeCli, argv: list[str]
+) -> None:
+    """Ambiguous 3--7 hex prefixes fail with CONFLICT (ambiguous) listing matching full IDs."""
+    now = datetime(2026, 12, 25, 19, 0, tzinfo=UTC)
+    summaries = (
+        TransactionSummary(
+            edit_id=EditId("abc11111"),
+            workspace_root="/ws",
+            status=TransactionStatus.PENDING,
+            busy=False,
+            diff_stats="+1 -1",
+            created_at=now,
+            updated_at=now,
+        ),
+        TransactionSummary(
+            edit_id=EditId("abc22222"),
+            workspace_root="/ws",
+            status=TransactionStatus.COMMITTED,
+            busy=False,
+            diff_stats="+2 -2",
+            created_at=now,
+            updated_at=now,
+        ),
+    )
+    cli = make_cli(summaries=summaries)
+    assert cli.run(argv) is ExitCode.CONFLICT
+    err = cli.err.getvalue()
+    assert "abc11111" in err
+    assert "abc22222" in err

@@ -1,5 +1,6 @@
 """Isolated MCP unit tests using shared DI doubles and operation schema fuzzing."""
 
+import os
 import threading
 from types import SimpleNamespace
 from typing import cast
@@ -320,7 +321,7 @@ async def test_workspace_precedence_and_codex_roots() -> None:
         ),
     )
     assert discover_client_roots(uri_ctx) == (
-        "//server/share/repo",
+        "//server/share/repo" if os.name == "nt" else "file://server/share/repo",
         "/ws/codex",
         "/ws/local",
     )

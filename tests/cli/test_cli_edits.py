@@ -590,6 +590,52 @@ def test_direct_hex_id_skips_list_records(make_cli: MakeCli, action: str) -> Non
     assert [c[0] for c in cli.calls] == [action]
 
 
+@pytest.mark.parametrize(
+    ("argv", "expected_op", "expected_id"),
+    [
+        (["prepare", "abc"], "preview_transaction", "abc11111"),
+        (["apply", "abc1"], "apply", "abc11111"),
+        (["undo", "def"], "undo", "def22222"),
+        (["apply", "def2222"], "apply", "def22222"),
+    ],
+    ids=["prepare-3hex", "apply-4hex", "undo-3hex", "apply-7hex"],
+)
+def test_cli_hex_prefix_resolves_uniquely(
+    make_cli: MakeCli, argv: list[str], expected_op: str, expected_id: str
+) -> None:
+    """Unique 3--7 lowercase hex prefixes resolve via list_records() across prepare, apply, and undo."""
+    base = _make_summaries(2)
+    summaries = (
+        TransactionSummary(
+            edit_id=EditId("abc11111"),
+            workspace_root=base[0].workspace_root,
+            status=base[0].status,
+            busy=False,
+            diff_stats=base[0].diff_stats,
+            created_at=base[0].created_at,
+            updated_at=base[0].updated_at,
+        ),
+        TransactionSummary(
+            edit_id=EditId("def22222"),
+            workspace_root=base[1].workspace_root,
+            status=base[1].status,
+            busy=False,
+            diff_stats=base[1].diff_stats,
+            created_at=base[1].created_at,
+            updated_at=base[1].updated_at,
+        ),
+    )
+    cli = make_cli(summaries=summaries)
+    assert cli.run(argv) is ExitCode.SUCCESS, cli.err.getvalue()
+    op, _, payload = cli.calls[-1]
+    assert op == expected_op
+    if op == "preview_transaction":
+        assert isinstance(payload, tuple)
+        assert payload[0] == expected_id
+    else:
+        assert payload == expected_id
+
+
 def test_prepare_update_contextual_flags_and_include_ignored(
     make_cli: MakeCli,
 ) -> None:

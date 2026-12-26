@@ -259,14 +259,15 @@ mdrefit prepare EDIT_ID|-N [--diff stats|files|ops|trimmed|full] [--file PATH]..
 mdrefit prepare --from-json FILE|- [--diff stats|files|ops|trimmed|full] [--file PATH]... [--max-lines N] [-F text|json|patch]
 ```
 
-`EDIT_ID` (shown as `EDIT-ID` in generated CLI help) and `--from-json` are mutually exclusive: passing neither or both fails with `ExitCode.INVALID_INPUT` (`2`). On the CLI, `prepare`, `apply`, and `undo` accept either a stable 8-hex `edit_id` or a CLI-only relative stack index `-1`, `-2`, ... referring to the current workspace's live and `busy=1` transactions ordered by `updated_at DESC, rowid DESC` (expired non-busy rows are excluded, matching `mdrefit status`):
+`EDIT_ID` (shown as `EDIT-ID` in generated CLI help) and `--from-json` are mutually exclusive: passing neither or both fails with `ExitCode.INVALID_INPUT` (`2`). On the CLI, `prepare`, `apply`, and `undo` accept a stable 8-hex `edit_id`, a unique CLI-only 3--7 lowercase hex prefix (e.g. `2e5` or `2e50`), or a CLI-only relative stack index `-1`, `-2`, ... referring to the current workspace's live and `busy=1` transactions ordered by `updated_at DESC, rowid DESC` (expired non-busy rows are excluded, matching `mdrefit status`):
 
 - Direct 8-hex IDs bypass `list_records()`.
+- Short hex prefixes match strict `^[0-9a-f]{3,7}$` against the current workspace's `list_records(all_workspaces=False)`: 1 match resolves to that full 8-hex `EditId` (including `busy=1` rows, which surface `MANUAL_RECOVERY`); 0 matches fail with `TransactionError(EDIT_EXPIRED)` (`ExitCode.CONFLICT` `3`, including on `undo`); 2+ matches fail with `ConflictError(Reason.AMBIGUOUS)` (`ExitCode.CONFLICT` `3`) listing matching IDs.
 - Cyclopts keeps default `allow_leading_hyphen=False` on `EDIT_ID` so negative numeric literals (`-1`, `-2`, `-0`) parse as positional refs while `-W PATH` after subcommands keeps working and unknown options (`--bogus`) fail with Cyclopts `UnknownOptionError` (`ExitCode.INVALID_INPUT` `2`, no subcommand hint).
 - Stack refs match strict `^-([1-9][0-9]*)$` (rejecting `-0`, `-01`, `-0x1`, `-1.5` as `InputError(INVALID_OPERATION)` / exit `2`).
 - Out-of-range `-N` (including on an empty workspace) fails with `TransactionError(EDIT_EXPIRED)` (`ExitCode.CONFLICT` `3`).
-- Malformed positional refs (`-0`, `-01`, `mov`, non-8-hex tokens) raise `InputError(INVALID_OPERATION)` (`ExitCode.INVALID_INPUT` `2`); when `@prepare_app.default` receives one (such as a mistyped subcommand `mdrefit prepare mov`), it appends a hint listing the valid subcommands (`move`, `copy`, `insert`, `remove`, `update`, `patch`), an 8-hex `EDIT_ID`, or a recent stack index (`-1`).
-- `-N` is interactive convenience only (use stable 8-hex `EDIT_ID` in scripts or concurrent MCP sessions; `apply -N` updates `updated_at`, promoting that row to `-1`).
+- Malformed positional refs (`-0`, `-01`, `mov`, `<3`-char or non-lowercase-hex tokens) raise `InputError(INVALID_OPERATION)` (`ExitCode.INVALID_INPUT` `2`); when `@prepare_app.default` receives one (such as a mistyped subcommand `mdrefit prepare mov`), it appends a hint listing the valid subcommands (`move`, `copy`, `insert`, `remove`, `update`, `patch`), an 8-hex `EDIT_ID` (or 3+ hex prefix), or a recent stack index (`-1`).
+- `-N` and short prefixes are interactive convenience only (use stable 8-hex `EDIT_ID` in scripts or concurrent MCP sessions; `apply -N` updates `updated_at`, promoting that row to `-1`).
 - MCP (`prepare_edit`, `apply_edit`, `undo_edit`), `Backend`, and `SqliteTransactionStore` accept strict 8-hex `EditId` only (zero MCP schema changes).
 
 | Command | Backend operation | Primary target input |
@@ -365,7 +366,7 @@ Both CLI and MCP return compact `ApplyResult` / `ApplyResponse` payloads (`edit_
 
 Both commands accept `-F text` (default) or `-F json` (`ApplyResult`: `edit_id`, `status`, `stats`, `replacements`, `warnings`). Neither accepts `--dry-run`, `--diff`, or `-F patch`.
 
-- On `undo`, a committed reversal deletes the transaction row and cascading `payload_blobs`. Malformed (non-8-hex, non-`-N`, or `-0`) refs raise `InputError(INVALID_OPERATION)`, out-of-range `-N` and wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED`, and `busy=1` rows raise `MANUAL_RECOVERY`.
+- On `undo`, a committed reversal deletes the transaction row and cascading `payload_blobs`. Malformed (non-3..8-hex, non-`-N`, or `-0`) refs raise `InputError(INVALID_OPERATION)`, unmatched prefixes / out-of-range `-N` / wrong-workspace valid 8-hex IDs raise `EDIT_EXPIRED`, ambiguous prefixes raise `ConflictError(Reason.AMBIGUOUS)`, and `busy=1` rows raise `MANUAL_RECOVERY`.
 
 ### MCP `apply_edit` and `undo_edit` tools
 

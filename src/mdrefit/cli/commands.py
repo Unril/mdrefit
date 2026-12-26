@@ -22,10 +22,12 @@ from ..backend import DiffMode, EditBackend, TransactionSummary
 from ..domain.intents import UpdateScope
 from ..domain.paths import VfsEntryKind, VfsPath, VirtualWorkspace
 from ..errors import (
+    ConflictError,
     EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
+    Reason,
     TransactionCode,
     TransactionError,
     is_valid_edit_id,
@@ -74,6 +76,7 @@ _TX_GROUP = Group("Transactions", sort_key=3)
 _SERVER_GROUP = Group("Server", sort_key=4)
 
 _STACK_REF_RE = re.compile(r"^-([1-9][0-9]*)$")
+_EDIT_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{3,7}$")
 _PREPARE_SUBCOMMANDS = "move, copy, insert, remove, update, patch"
 
 _QueryFormat = Literal["tree", "ndjson", "json", "table", "raw"]
@@ -124,13 +127,13 @@ _RootArg = Annotated[
 _OptionalEditIdArg = Annotated[
     str | None,
     Parameter(
-        help="Existing 8-hex edit ID or recent stack index (e.g. -1) to re-preview."
+        help="Existing 8-hex edit ID (or 3+ hex prefix) or recent stack index (e.g. -1) to re-preview."
     ),
 ]
 _EditIdArg = Annotated[
     str,
     Parameter(
-        help="8-hex edit ID returned by prepare, or recent stack index (e.g. -1)."
+        help="8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1)."
     ),
 ]
 _MoveSourcesArg = Annotated[
@@ -635,34 +638,49 @@ def _run_prepare_op(
     return ExitCode.SUCCESS
 
 
-def _parse_edit_ref(ref: str, *, include_prepare_hint: bool = False) -> EditId | int:
-    """Validate an 8-hex edit ID or CLI-only relative stack index (-1, -2, ...) without opening storage."""
-    if is_valid_edit_id(ref):
-        return EditId(ref)
+def _parse_edit_ref(ref: str, *, include_prepare_hint: bool = False) -> str | int:
+    """Validate an 8-hex edit ID, 3--7 hex prefix, or stack index (-1, -2, ...) without opening storage."""
+    if is_valid_edit_id(ref) or _EDIT_ID_PREFIX_RE.fullmatch(ref):
+        return ref
     if match := _STACK_REF_RE.fullmatch(ref):
         return int(match.group(1))
     if include_prepare_hint:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {ref!r}. Pass an 8-hex EDIT_ID, a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+            f"Invalid edit ID {ref!r}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
         )
     raise InputError(
         InputErrorCode.INVALID_OPERATION,
-        f"Invalid edit ID {ref!r}. Expected an 8-hex EDIT_ID or recent index (e.g. -1).",
+        f"Invalid edit ID {ref!r}. Expected an 8-hex EDIT_ID (or 3+ hex prefix) or recent index (e.g. -1).",
     )
 
 
-def _resolve_edit_ref(backend: EditBackend, parsed: EditId | int) -> EditId:
-    """Resolve a pre-validated EditId or positive stack index against workspace transactions."""
-    if isinstance(parsed, str):
+def _resolve_edit_ref(backend: EditBackend, parsed: str | int) -> EditId:
+    """Resolve a pre-validated EditId, hex prefix, or positive stack index against workspace transactions."""
+    if isinstance(parsed, str) and is_valid_edit_id(parsed):
         return EditId(parsed)
     summaries = backend.list_records(all_workspaces=False)
-    if parsed > len(summaries):
+    if isinstance(parsed, int):
+        if parsed > len(summaries):
+            raise TransactionError(
+                TransactionCode.EDIT_EXPIRED,
+                f"No transaction at index -{parsed} (workspace has {len(summaries)} transaction(s)).",
+            )
+        return summaries[parsed - 1].edit_id
+    matches = [row.edit_id for row in summaries if row.edit_id.startswith(parsed)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
         raise TransactionError(
             TransactionCode.EDIT_EXPIRED,
-            f"No transaction at index -{parsed} (workspace has {len(summaries)} transaction(s)).",
+            f"No active transaction matching prefix '{parsed}'.",
         )
-    return summaries[parsed - 1].edit_id
+    preview = ", ".join(matches[:5])
+    suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
+    raise ConflictError(
+        Reason.AMBIGUOUS,
+        f"Ambiguous edit ID prefix '{parsed}'; matches: {preview}{suffix}. Pass more characters.",
+    )
 
 
 @prepare_app.default
