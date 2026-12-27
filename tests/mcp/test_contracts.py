@@ -89,7 +89,7 @@ async def test_mcp_tool_annotations_and_common_schema_invariants(
         assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint) == (
             False,
             True,
-            True,
+            False,
         )
 
 

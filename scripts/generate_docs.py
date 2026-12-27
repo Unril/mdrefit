@@ -34,19 +34,40 @@ def _as_str_set(value: object) -> set[str]:
     return {item for item in _as_list(value) if isinstance(item, str)}
 
 
-def _normalize_cli_markdown(markdown: str) -> str:
-    """Match repository Markdown list and emphasis conventions."""
+def _cli_markdown() -> str:
+    """Expand usage forms Cyclopts omits and normalize Markdown for both references."""
+    markdown = app.generate_docs()
+    markdown = markdown.replace(
+        "mdrefit prepare COMMAND [OPTIONS] [ARGS]",
+        "mdrefit prepare COMMAND [OPTIONS] [ARGS]\n"
+        "mdrefit prepare EDIT-ID [OPTIONS]\n"
+        "mdrefit prepare --from-json FILE [OPTIONS]",
+    )
+    for operation in ("move", "copy"):
+        command = f"mdrefit prepare {operation}"
+        markdown = markdown.replace(
+            f"{command} [OPTIONS] [ARGS...]",
+            f"{command} SOURCE DESTINATION [OPTIONS]\n"
+            f"{command} SOURCES... --to DESTINATION [OPTIONS]\n"
+            f"{command} --from-json FILE [--to DESTINATION] [OPTIONS]\n"
+            f"{command} --from-lines FILE --to DESTINATION [OPTIONS]",
+        )
     normalized = re.sub(r"\n    [*-] ", "\n  - ", markdown)
     normalized = normalized.replace("\n* ", "\n- ")
-    return re.sub(r"\*(\[(?:choices|default): [^\n\]]+\])\*", r"_\1_", normalized)
+    normalized = re.sub(r"\*(\[(?:choices|default): [^\n\]]+\])\*", r"_\1_", normalized)
+    return _strip_repeated_global_options(normalized)
 
 
 def render_dev_cli_markdown() -> str:
     """Render dev-docs/cli-reference.md from the Cyclopts app."""
-    markdown = _normalize_cli_markdown(app.generate_docs())
+    markdown = _cli_markdown()
     text = (
         "<!-- Generated from src/mdrefit/cli/commands.py by just docs. -->\n\n"
-        + markdown
+        + markdown.replace(
+            "## Table of Contents",
+            "Global options apply to every command. See the [CLI and MCP design](./cli-mcp-design.md) "
+            "for planned changes to edit history.\n\n## Table of Contents",
+        )
     )
     return (
         text
@@ -67,9 +88,9 @@ _CLI_EXIT_CODES_MD = """## Exit codes
 | Exit | Meaning |
 | -: | - |
 | `0` | Success (or committed `apply` retry verified) |
-| `1` | File, storage, store, symlink, or `MANUAL_RECOVERY` failure |
+| `1` | File, storage, store, symlink, or `EDIT_INCOMPLETE` failure |
 | `2` | Invalid input, CLI flag, glob, or `VfsPath` |
-| `3` | Conflict (`FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED`, `WORKSPACE_BUSY`), or zero matches with `-e` |
+| `3` | Conflict (including ambiguous edit ID prefixes, `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED` and `WORKSPACE_BUSY`) or zero matches with `-e` |
 | `4` | Broken local links found (takes precedence over exit `5`) |
 | `5` | Incomplete link scan (skipped files), with zero broken links found |
 | `130` | Interrupted (`SIGINT`) |
@@ -77,12 +98,12 @@ _CLI_EXIT_CODES_MD = """## Exit codes
 
 _MCP_RETURN_SHAPES_MD = """## Return shapes and errors
 
-All tools return JSON objects (and raise structured `MdrefitError` diagnostics on invalid inputs, conflicts, or storage errors):
+Tools return JSON objects. Invalid inputs, conflicts and storage errors raise structured `MdrefitError` diagnostics. If inspection or reset cannot resolve a workspace, the tool returns `workspace: null`, `source: "unresolved"` and an `error` message.
 
 | Tool | Key response fields |
 | - | - |
-| `workspace` | `workspace_root`, `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`) |
-| `query` | `items` (matched node/link records), `truncated`, `next_skip`, plus `meta` (`scanned`, `excluded`, `skipped`, `total`) for `broken_links` |
+| `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
+| `query` | `items` (summaries, template results or values from `select`), `truncated`, `next_skip` and `meta` (`scanned`, `excluded`, `skipped`, `total` for `broken_links`, otherwise `null`) |
 | `prepare_edit` | `edit_id` (8-hex), `mode` (`"preview"` or `"undo_preview"`), `summary`, `diff`, `stats`, `diff_stats`, `replacements`, `warnings` |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"`, `"discarded"`, or `"noop"`), `stats`, `replacements`, `warnings` |
@@ -98,16 +119,16 @@ def _strip_repeated_global_options(body: str) -> str:
     head, rest = body[:split_at], body[split_at:]
     filtered = [line for line in rest.splitlines() if line not in _GLOBAL_OPTION_LINES]
     cleaned = re.sub(
-        r"\*\*Parameters\*\*:\n\n(?=\n*##|\Z)",
+        r"\*\*Parameters\*\*:\n+(?=##|\Z)",
         "",
         "\n".join(filtered),
     )
-    return head + cleaned
+    return head + cleaned.rstrip() + "\n"
 
 
 def render_cli_markdown() -> str:
     """Render the Starlight CLI reference page from the Cyclopts app."""
-    body = _normalize_cli_markdown(app.generate_docs()).lstrip()
+    body = _cli_markdown().lstrip()
     if body.startswith("# "):
         body = body.split("\n", 1)[1].lstrip()
     toc_start = body.find("## Table of Contents\n")
@@ -120,7 +141,6 @@ def render_cli_markdown() -> str:
         body = body[:toc_start] + header + body[params_start:]
     elif params_start >= 0:
         body = body[:params_start] + header + body[params_start:]
-    body = _strip_repeated_global_options(body)
     return (
         "---\n"
         "title: CLI Reference\n"

@@ -10,12 +10,12 @@ import pytest
 
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliContext, CliDependencies, ColorMode
+from mdrefit.common import EditId
 from mdrefit.domain.paths import VirtualWorkspace
 from mdrefit.domain.preview import DiffMode, PreviewOptions
 from mdrefit.errors import (
     CommitError,
     ConflictError,
-    EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
@@ -58,7 +58,7 @@ from .helpers import MakeCli
         ),
         (CommitError("write failed"), ExitCode.FAILURE),
         (TransactionError(TransactionCode.WRITE_FAILED, "wf"), ExitCode.FAILURE),
-        (TransactionError(TransactionCode.MANUAL_RECOVERY, "busy"), ExitCode.FAILURE),
+        (TransactionError(TransactionCode.EDIT_INCOMPLETE, "busy"), ExitCode.FAILURE),
         (TransactionError(TransactionCode.FILE_CHANGED, "drift"), ExitCode.CONFLICT),
         (
             TransactionError(TransactionCode.UNDO_FILE_CHANGED, "udrift"),
@@ -144,6 +144,7 @@ def test_color_policy_and_uncolored_patch_output(
     assert "\x1b[" not in cli.out.getvalue()
     assert cli.out.getvalue().startswith("diff --git a/a.md b/a.md\n")
     assert "undo-warn" in cli.err.getvalue()
+    assert "Undo preview · Edit ID: 0123abcd" in cli.err.getvalue()
     assert "Edit ID:" not in cli.out.getvalue()
     _, preview_opts = cast(tuple[str, PreviewOptions], cli.calls[0][2])
     assert preview_opts.diff is DiffMode.FULL
@@ -160,12 +161,30 @@ def test_color_policy_and_uncolored_patch_output(
     )
 
 
+def test_patch_rejects_file_filters_before_preparing(make_cli: MakeCli) -> None:
+    cli = make_cli()
+    code = cli.run(["prepare", "0123abcd", "--file", "a.md", "-F", "patch"])
+    assert code is ExitCode.INVALID_INPUT
+    assert "--file" in cli.err.getvalue()
+    assert cli.out.getvalue() == ""
+    assert cli.calls == []
+
+
 def test_broken_multiline_json_reports_whole_json_error(make_cli: MakeCli) -> None:
     """Broken multi-line JSON array reports whole-JSON error instead of line-1 NDJSON error."""
     cli = make_cli(stdin="[\n  {\n")
     assert cli.run(["prepare", "remove", "--from-json", "-"]) == ExitCode.INVALID_INPUT
     assert "Invalid JSON in --from-json input:" in cli.err.getvalue()
     assert "line 1 of --from-json" not in cli.err.getvalue()
+
+
+def test_invalid_ndjson_reports_physical_line_before_preparing(
+    make_cli: MakeCli,
+) -> None:
+    cli = make_cli(stdin='{"path":"guide.md"}\n\n{bad}\n')
+    assert cli.run(["prepare", "remove", "--from-json", "-"]) == ExitCode.INVALID_INPUT
+    assert "line 3 of --from-json" in cli.err.getvalue()
+    assert cli.calls == []
 
 
 def test_missing_from_json_file_and_interactive_tty_missing_new(
@@ -283,7 +302,7 @@ def test_default_serve_mcp_delegates_and_unexpected_oserror_maps_to_failure(
         ),
         (
             ["prepare", "move", "--from-lines", "-", "--to", "dest"],
-            "   \n",
+            "\r\n\n",
             ExitCode.CONFLICT,
             "empty",
         ),
@@ -362,7 +381,7 @@ def test_default_serve_mcp_delegates_and_unexpected_oserror_maps_to_failure(
         "move-json-empty-stdin",
         "move-json-bad-object",
         "move-json-before-conflict",
-        "move-lines-blank",
+        "move-lines-empty",
         "move-lines-no-to",
         "move-single-positional",
         "move-three-positional-no-to",

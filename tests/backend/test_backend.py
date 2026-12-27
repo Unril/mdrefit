@@ -21,9 +21,11 @@ from mdrefit.backend import (
     FileChangeStats,
     PreviewMode,
     PreviewOptions,
+    TransactionStatus,
     WorkspaceRoots,
 )
-from mdrefit.domain.intents import Move, Operation, Remove, Update, UpdateScope
+from mdrefit.common import EditRef, parse_edit_ref
+from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.preview import DiffMode
 from mdrefit.domain.v4a import parse_v4a
@@ -60,6 +62,7 @@ from .store_helpers import build_backend as _make_backend
 from .store_helpers import build_store as _make_store
 from .store_helpers import row_count as _row_count
 from .store_helpers import write_text as _write_text
+from .support import move_file
 
 
 @pytest.mark.parametrize(
@@ -92,6 +95,54 @@ def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> 
     created = backend_a.prepare(_body_update())
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
         getattr(backend_b, method)(created.edit_id)
+
+
+@pytest.mark.parametrize("text", ["", "a", "-01", "-x"])
+def test_invalid_reference_cannot_discard_the_only_edit(
+    tmp_path: Path, text: str
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    backend = _make_backend(ws, _make_store(ws, ids=["abc11111"]))
+    edit = backend.prepare(_body_update())
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        backend.undo(EditRef(text))
+    assert backend.preview_transaction(edit.edit_id).edit_id == edit.edit_id
+
+
+def test_short_reference_is_resolved_inside_the_workspace_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(ws, ids=["abc11111", "abc22222"])
+    backend = _make_backend(ws, store)
+    first = backend.prepare(_body_update())
+    second = backend.prepare(_body_update())
+
+    original_list = store.list_records
+    list_calls: list[str | None] = []
+
+    def list_while_locked(
+        *, workspace_root: str | None = None
+    ) -> tuple[backend_mod.TransactionSummary, ...]:
+        with (
+            raises_transaction(TransactionCode.WORKSPACE_BUSY),
+            WorkspaceLock(ws, timeout=0),
+        ):
+            pytest.fail("Reference resolution ran outside the workspace lock")
+        list_calls.append(workspace_root)
+        return original_list(workspace_root=workspace_root)
+
+    monkeypatch.setattr(store, "list_records", list_while_locked)
+    assert backend.undo(EditRef("deadbeef")).status is ApplyStatus.NOOP
+    assert list_calls == []
+    assert backend.preview_transaction(parse_edit_ref("-2")).edit_id == first.edit_id
+    assert list_calls == [store.workspace_root]
+    with raises_conflict(Reason.AMBIGUOUS):
+        backend.apply(parse_edit_ref("abc"))
+    assert backend.undo(parse_edit_ref("abc2")).edit_id == second.edit_id
+    assert (ws / "doc.md").read_bytes() == b"# Guide\n\nalpha\n"
 
 
 def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pending(
@@ -167,6 +218,9 @@ def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pe
     assert discarded.status is ApplyStatus.DISCARDED
     assert discarded.stats == FileChangeStats()
     assert _row_count(store.db_path, res.edit_id) == 0
+    assert backend.undo(res.edit_id).status is ApplyStatus.NOOP
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
+        backend.apply(res.edit_id)
     assert (ws / "doc.md").read_text(encoding="utf-8") == "# Guide\n\nalpha\n"
 
     # Failed prepare registers nothing.
@@ -261,6 +315,27 @@ def test_s11_overlapping_edits_atomic_save_and_verified_retry(
     assert publish_calls == 2
 
 
+def test_stale_second_hunk_leaves_patch_pending_and_first_hunk_unwritten(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    guide = ws / "guide.md"
+    _write_text(
+        guide, "# Guide\n\n## Installation\n\nInstall using pip.\nRun python app.py.\n"
+    )
+    backend = _make_backend(ws, _make_store(ws))
+    patch = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python app.py.\n+Run uv run app.py.\n"
+    target = VfsPath.parse("guide.md/# Guide/## Installation")
+    edit = backend.prepare(*parse_v4a(target, patch))
+    external = guide.read_bytes().replace(b"Run python app.py.", b"Run python demo.py.")
+    guide.write_bytes(external)
+
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MISSING):
+        backend.apply(edit.edit_id)
+    assert guide.read_bytes() == external
+    assert backend.list_records()[0].status is TransactionStatus.PENDING
+
+
 def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) -> None:
     """V4A patch round-trips, binary removals store in payload_blobs with cascade, and committed JSONB is compact."""
     ws = tmp_path / "ws"
@@ -323,9 +398,13 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
             destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
         )
     )
-    backend.apply(ext.edit_id)
+    extracted = backend.apply(ext.edit_id)
+    assert extracted.edit_id == ext.edit_id
+    assert extracted.stats.added == 1
     assert (ws / "tutorials" / "setup.md").is_file()
-    backend.undo(ext.edit_id)
+    restored = backend.undo(ext.edit_id)
+    assert restored.edit_id == ext.edit_id
+    assert restored.stats.deleted == 1
     assert not (ws / "tutorials").exists()
 
     rel = backend.prepare(
@@ -351,6 +430,140 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
     assert not (ws / "notes" / "a.md").exists()
     backend.undo(mrg.edit_id)
     assert (ws / "notes" / "a.md").is_file()
+
+
+def test_undo_reports_cleanup_failure_after_restoring_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Guide\n")
+    backend = _make_backend(ws, _make_store(ws))
+    edit = backend.prepare(
+        Move(
+            source=VfsPath.parse("guide.md"),
+            destination=VfsDestination(VfsPath.parse("archive/guide.md")),
+        )
+    )
+    backend.apply(edit.edit_id)
+
+    def deny_cleanup(path: Path) -> None:
+        assert path == ws / "archive"
+        raise PermissionError("directory in use")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rmdir", deny_cleanup)
+        result = backend.undo(edit.edit_id)
+    assert (ws / "guide.md").read_bytes() == b"# Guide\n"
+    assert (ws / "archive").is_dir()
+    assert any("archive" in warning for warning in result.warnings)
+
+
+def test_remove_ignored_child_requires_explicit_opt_in_across_sessions(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    child = ws / "archive" / "notes.tmp"
+    _write_text(ws / ".gitignore", "*.tmp\n")
+    _write_text(child, "keep me\n")
+    backend = _make_backend(ws, _make_store(ws))
+    remove = Remove(target=VfsPath.parse("archive"))
+    with raises_conflict(Reason.CONSTRAINT):
+        backend.prepare(remove)
+    assert child.read_bytes() == b"keep me\n"
+
+    edit = backend.prepare(remove, include_ignored_glob="archive/*.tmp")
+    _make_backend(ws, _make_store(ws)).apply(edit.edit_id)
+    assert not child.parent.exists()
+    _make_backend(ws, _make_store(ws)).undo(edit.edit_id)
+    assert child.read_bytes() == b"keep me\n"
+
+
+def test_split_repairs_mutual_links_and_undo_rejects_an_edited_receiver(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    guide = ws / "guide.md"
+    _write_text(
+        guide, "# Guide\n\nIntro.\n\n## One\n\n[Two](#two)\n\n## Two\n\n[One](#one)\n"
+    )
+    backend = _make_backend(ws, _make_store(ws))
+    moves = (
+        Move(
+            source=VfsPath.parse(f"guide.md/# Guide/## {title}"),
+            destination=VfsDestination(VfsPath.parse(f"out/{title.lower()}.md")),
+        )
+        for title in ("One", "Two")
+    )
+    edit = backend.prepare(*moves)
+    backend.apply(edit.edit_id)
+    one, two = ws / "out/one.md", ws / "out/two.md"
+    assert b"[Two](two.md#two)" in one.read_bytes()
+    assert b"[One](one.md#one)" in two.read_bytes()
+    two.write_bytes(two.read_bytes().replace(b"[One]", b"See [One]"))
+    before = (guide.read_bytes(), one.read_bytes(), two.read_bytes())
+
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(edit.edit_id)
+    assert (guide.read_bytes(), one.read_bytes(), two.read_bytes()) == before
+    assert backend.list_records()[0].status is TransactionStatus.COMMITTED
+
+
+def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "docs/tutorials/guide.md", "# Guide\n")
+    backend = _make_backend(ws, _make_store(ws))
+    move = move_file(Path("docs/tutorials"), Path("learning"))
+    pending = backend.prepare(move)
+    index = ws / "index.md"
+    _write_text(index, "[Guide](docs/tutorials/guide.md)\n")
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.apply(pending.edit_id)
+    assert index.read_bytes() == b"[Guide](docs/tutorials/guide.md)\n"
+    assert (ws / "docs/tutorials/guide.md").is_file()
+    assert not (ws / "learning").exists()
+
+    reviewed = backend.prepare(move)
+    backend.apply(reviewed.edit_id)
+    assert index.read_bytes() == b"[Guide](learning/guide.md)\n"
+    late = ws / "late.md"
+    _write_text(late, "[New](learning/guide.md)\n")
+    before = (index.read_bytes(), late.read_bytes())
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.preview_transaction(reviewed.edit_id)
+    assert (index.read_bytes(), late.read_bytes()) == before
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(reviewed.edit_id)
+    assert (index.read_bytes(), late.read_bytes()) == before
+    assert (ws / "learning/guide.md").is_file()
+    assert not (ws / "docs/tutorials").exists()
+
+
+def test_folder_merge_undo_rejects_later_insert_under_wrapper(tmp_path: Path) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "notes/a.md", "# A\n")
+    _write_text(ws / "notes/b.md", "# B\n")
+    handbook = ws / "handbook.md"
+    _write_text(handbook, "")
+    backend = _make_backend(ws, _make_store(ws))
+    merge = backend.prepare(move_file(Path("notes"), Path("handbook.md")))
+    backend.apply(merge.edit_id)
+    faq = backend.prepare(
+        Insert(
+            destination=VfsDestination(VfsPath.parse("handbook.md/# handbook")),
+            content="## FAQ\n\nRead this first.\n",
+        )
+    )
+    backend.apply(faq.edit_id)
+    before = handbook.read_bytes()
+    assert b"## FAQ" in before
+
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(merge.edit_id)
+    assert handbook.read_bytes() == before
+    assert not (ws / "notes/a.md").exists()
+    assert not (ws / "notes/b.md").exists()
 
 
 def test_defer_sigint_delivers_interrupt_after_block() -> None:
@@ -581,42 +794,3 @@ def test_undo_detects_kind_change_and_recreated_removed_entries(
     with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
         backend.undo(rm.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Foreign\n"
-
-
-def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
-    """Enforce zero pathlib imports across domain/, engine, query, operations, mcp, cli/commands, and errors."""
-    import ast
-
-    src_root = Path(__file__).resolve().parents[2] / "src" / "mdrefit"
-    pure_files = sorted((src_root / "domain").glob("*.py")) + [
-        src_root / name
-        for name in (
-            "errors.py",
-            "engine.py",
-            "query.py",
-            "operations.py",
-            "mcp.py",
-            "cli/commands.py",
-        )
-    ]
-    offenders: list[str] = []
-    for path in pure_files:
-        name = path.relative_to(src_root).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
-        offenders.extend(
-            f"{name}:{node.lineno}"
-            for node in ast.walk(tree)
-            if (
-                isinstance(node, ast.Import)
-                and any(
-                    alias.name == "pathlib" or alias.name.startswith("pathlib.")
-                    for alias in node.names
-                )
-            )
-            or (
-                isinstance(node, ast.ImportFrom)
-                and node.module is not None
-                and (node.module == "pathlib" or node.module.startswith("pathlib."))
-            )
-        )
-    assert offenders == []

@@ -23,10 +23,10 @@ from .backend import (
     WorkspaceInfo,
     WorkspaceRoots,
 )
+from .common import EditRef, parse_edit_ref
 from .domain.paths import VfsPath, VirtualWorkspace
 from .domain.preview import DiffMode, PreviewOptions
 from .errors import (
-    EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
@@ -246,18 +246,16 @@ _PREPARE_ANNOTATIONS = ToolAnnotations(
     idempotent_hint=False,
     open_world_hint=False,
 )
-_APPLY_ANNOTATIONS = ToolAnnotations(
+_MUTATION_ANNOTATIONS = ToolAnnotations(
     read_only_hint=False,
     destructive_hint=True,
-    idempotent_hint=True,
+    idempotent_hint=False,
     open_world_hint=False,
 )
-_UNDO_ANNOTATIONS = ToolAnnotations(
-    read_only_hint=False,
-    destructive_hint=True,
-    idempotent_hint=True,
-    open_world_hint=False,
+_EDIT_REF_HELP = (
+    "8-hex ID, unique 3-7 hex prefix or position (-1 most recently updated)"
 )
+_EditRefArg = Annotated[str, Field(description=_EDIT_REF_HELP)]
 
 
 def format_mcp_error(error: MdrefitError) -> str:
@@ -343,6 +341,14 @@ def _preview_options(diff: DiffMode, files: list[str] | None) -> PreviewOptions:
     else:
         file_paths = ()
     return PreviewOptions(diff=diff, files=file_paths)
+
+
+def _parse_mcp_ref(text: str) -> EditRef:
+    """Report malformed references before workspace discovery."""
+    try:
+        return parse_edit_ref(text)
+    except InputError as err:
+        raise ToolError(format_mcp_error(err)) from err
 
 
 async def _run_tool[ResourceT, ResultT](
@@ -461,19 +467,23 @@ def _register_edit_tools(
         operation: Annotated[
             McpEditOperation | None, Field(description="Edit to plan")
         ] = None,
-        edit_id: Annotated[
-            str | None, Field(description="8-hex ID to re-preview")
-        ] = None,
+        edit_id: Annotated[str | None, Field(description=_EDIT_REF_HELP)] = None,
         diff: Annotated[DiffMode, Field(description="Preview detail")] = DiffMode.FILES,
-        files: Annotated[list[str] | None, Field(description="Filter paths")] = None,
+        files: Annotated[
+            list[str] | None,
+            Field(
+                description="Filter preview paths only. Apply covers the whole edit."
+            ),
+        ] = None,
         workspace: Annotated[
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> PreviewResponse:
-        """Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`."""
+        """Preview an edit. Pass exactly one of `operation` (new edit) or `edit_id` (existing edit)."""
+        ref = _parse_mcp_ref(edit_id) if edit_id is not None else None
 
         def _exec(backend: EditBackend) -> PreviewResponse:
-            if (operation is None) == (edit_id is None):
+            if (operation is None) == (ref is None):
                 raise InputError(
                     InputErrorCode.INVALID_OPERATION,
                     "Specify exactly one of operation or edit_id.",
@@ -483,49 +493,49 @@ def _register_edit_tools(
                 return _preview_response(
                     prepare_operation(backend, operation, preview=preview)
                 )
-            assert edit_id is not None
-            return _preview_response(
-                backend.preview_transaction(EditId(edit_id), preview=preview)
-            )
+            assert ref is not None
+            return _preview_response(backend.preview_transaction(ref, preview=preview))
 
         return await _run_tool(
             ctx, deps, workspace, fallback_state, deps.open_backend, _exec
         )
 
-    @server.tool(annotations=_APPLY_ANNOTATIONS)
+    @server.tool(annotations=_MUTATION_ANNOTATIONS)
     async def apply_edit(
         ctx: Context,
-        edit_id: Annotated[str, Field(description="8-hex edit ID")],
+        edit_id: _EditRefArg,
         workspace: Annotated[
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> ApplyResponse:
-        """Apply a pending `edit_id` or verify a committed one."""
+        """Apply a pending edit or verify a committed one. Retry by full ID."""
+        ref = _parse_mcp_ref(edit_id)
         return await _run_tool(
             ctx,
             deps,
             workspace,
             fallback_state,
             deps.open_backend,
-            lambda backend: _apply_response(backend.apply(EditId(edit_id))),
+            lambda backend: _apply_response(backend.apply(ref)),
         )
 
-    @server.tool(annotations=_UNDO_ANNOTATIONS)
+    @server.tool(annotations=_MUTATION_ANNOTATIONS)
     async def undo_edit(
         ctx: Context,
-        edit_id: Annotated[str, Field(description="8-hex edit ID")],
+        edit_id: _EditRefArg,
         workspace: Annotated[
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> ApplyResponse:
-        """Undo a committed `edit_id`, discard pending, or do nothing if absent."""
+        """Undo a committed edit or discard a pending one. Retry by full ID."""
+        ref = _parse_mcp_ref(edit_id)
         return await _run_tool(
             ctx,
             deps,
             workspace,
             fallback_state,
             deps.open_backend,
-            lambda backend: _apply_response(backend.undo(EditId(edit_id))),
+            lambda backend: _apply_response(backend.undo(ref)),
         )
 
 

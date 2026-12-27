@@ -4,7 +4,7 @@
 __lazy_modules__ = ["ruamel.yaml"]
 
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import assert_never, cast
@@ -36,6 +36,12 @@ class FrontmatterFormat(StrEnum):
     def delimiter(self) -> str:
         """Return the canonical opening and closing fence line for this format."""
         return "---" if self is FrontmatterFormat.YAML else "+++"
+
+    def closes(self, fence: str, opening_len: int) -> bool:
+        """TOML requires exactly three pluses. YAML also accepts dots or a longer fence."""
+        if self is FrontmatterFormat.TOML:
+            return fence == self.delimiter
+        return fence == "..." or (len(fence) >= opening_len and not fence.strip("-"))
 
 
 def _freeze_value(value: object, active: set[int] | None = None) -> object:
@@ -111,60 +117,6 @@ def _parse_frontmatter(
             assert_never(unreachable)
 
 
-def _match_yaml_closing(line: str, opening_len: int) -> bool:
-    """Check whether a line closes a YAML frontmatter fence (`---` or `...`)."""
-    stripped = line.rstrip("\n").rstrip(" \t")
-    if stripped == "...":
-        return True
-    return len(stripped) >= opening_len and not stripped.strip("-")
-
-
-def _extract_delimited(
-    lines: list[str],
-    fmt: FrontmatterFormat,
-    matches_closing: Callable[[str], bool],
-) -> tuple[Frontmatter, int] | None:
-    """Scan lines after line 0 for the first matching closing fence and build Frontmatter."""
-    for index in range(1, len(lines)):
-        if matches_closing(lines[index]):
-            end = sum(len(line) for line in lines[: index + 1])
-            return (
-                Frontmatter(
-                    format=fmt,
-                    opening=lines[0],
-                    interior="".join(lines[1:index]),
-                    closing=lines[index],
-                ),
-                end,
-            )
-    return None
-
-
-def _extract_yaml(lines: list[str]) -> tuple[Frontmatter, int] | None:
-    """Extract a leading YAML frontmatter block if properly delimited and closed."""
-    first = lines[0].rstrip("\n").rstrip(" \t")
-    if not first.startswith("---") or first.strip("-") or not lines[0].endswith("\n"):
-        return None
-    opening_len = len(first)
-    return _extract_delimited(
-        lines,
-        FrontmatterFormat.YAML,
-        lambda line: _match_yaml_closing(line, opening_len),
-    )
-
-
-def _extract_toml(lines: list[str]) -> tuple[Frontmatter, int] | None:
-    """Extract a leading TOML frontmatter block delimited by `+++`."""
-    first = lines[0].rstrip("\n").rstrip(" \t")
-    if first != "+++" or not lines[0].endswith("\n"):
-        return None
-    return _extract_delimited(
-        lines,
-        FrontmatterFormat.TOML,
-        lambda line: line.rstrip("\n").rstrip(" \t") == "+++",
-    )
-
-
 def _normalize_interior(interior: str) -> str:
     """Ensure nonempty frontmatter interior ends with a newline before the closing fence."""
     return interior + "\n" if interior and not interior.endswith("\n") else interior
@@ -217,20 +169,26 @@ class Frontmatter:
     @classmethod
     def extract(cls, source: str) -> tuple[Frontmatter | None, str]:
         """Split optional leading YAML or TOML frontmatter from Markdown body text."""
+        if not source.startswith(("---", "+++")):
+            return None, source
         lines = split_lines_keepends(source)
-        if not lines:
+        opening = lines[0].rstrip("\n \t")
+        if opening == "+++":
+            fmt = FrontmatterFormat.TOML
+        elif not opening.strip("-"):
+            fmt = FrontmatterFormat.YAML
+        else:
             return None, source
-        extracted = (
-            _extract_yaml(lines)
-            if lines[0].startswith("---")
-            else _extract_toml(lines)
-            if lines[0].startswith("+++")
-            else None
-        )
-        if extracted is None:
-            return None, source
-        block, end = extracted
-        return block, source[end:]
+        for index in range(1, len(lines)):
+            if fmt.closes(lines[index].rstrip("\n \t"), len(opening)):
+                block = cls(
+                    format=fmt,
+                    opening=lines[0],
+                    interior="".join(lines[1:index]),
+                    closing=lines[index],
+                )
+                return block, "".join(lines[index + 1 :])
+        return None, source
 
     def _verify_boundary(self) -> None:
         """Reparse rendered frontmatter to reject interiors that prematurely close the fence."""

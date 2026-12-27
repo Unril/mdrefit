@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from mdrefit.common import MAX_FILE_BYTES, MAX_UNDO_PAYLOAD_BYTES
 from mdrefit.domain.changes import (
     PhysicalAction,
     PhysicalChange,
@@ -13,8 +14,6 @@ from mdrefit.domain.intents import Move, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import CommittedTransaction, PendingTransaction, plan
 from mdrefit.errors import (
-    MAX_FILE_BYTES,
-    MAX_UNDO_PAYLOAD_BYTES,
     Reason,
     StorageErrorCode,
 )

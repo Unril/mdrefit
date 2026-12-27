@@ -189,12 +189,15 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
     assert _row_count(store.db_path, old.edit_id) == 1
 
     # Registering a new edit opportunistically sweeps expired non-busy rows in the active workspace only.
-    _make_backend(other, _make_store(other, clock=lambda: now[0])).prepare(
-        _body_update()
-    )
+    other_backend = _make_backend(other, _make_store(other, clock=lambda: now[0]))
+    other_edit = other_backend.prepare(_body_update())
     fresh = backend.prepare(_body_update())
     assert _row_count(store.db_path, old.edit_id) == 0
-    assert len(backend.list_records(all_workspaces=True)) == 2
+    assert [row.edit_id for row in backend.list_records()] == [fresh.edit_id]
+    assert {row.edit_id for row in backend.list_records(all_workspaces=True)} == {
+        fresh.edit_id,
+        other_edit.edit_id,
+    }
 
     # Validation guards on sweep_expired.
     with raises_input(InputErrorCode.INVALID_OPERATION):
@@ -238,7 +241,7 @@ def test_publication_guard_clears_busy_pre_publish_and_retains_post_publish(
         raise RuntimeError("sqlite down after publish")
 
     delegating = _DelegatingStore(raw_store, on_complete=fail_complete)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY):
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE):
         _make_backend(ws, delegating).apply(second.edit_id)
     summary = raw_store.list_records()[0]
     assert summary.edit_id == second.edit_id
@@ -403,13 +406,13 @@ def test_store_ttl_none_compact_and_absent_publication_errors(tmp_path: Path) ->
         pass
 
     with (
-        raises_transaction(TransactionCode.MANUAL_RECOVERY),
+        raises_transaction(TransactionCode.EDIT_INCOMPLETE),
         store.publication(prepared.edit_id) as guard,
     ):
         guard.mark_published()
 
     with (
-        raises_transaction(TransactionCode.MANUAL_RECOVERY),
+        raises_transaction(TransactionCode.EDIT_INCOMPLETE),
         store.publication(prepared.edit_id),
     ):
         pass
@@ -581,17 +584,24 @@ def test_backend_undo_translates_toctou_file_changed_to_undo_file_changed(
     prepared = backend.prepare(_body_update())
     backend.apply(prepared.edit_id)
 
+    applied_bytes = (ws / "doc.md").read_bytes()
+
     def fail_undo_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
         raise TransactionError(
             TransactionCode.FILE_CHANGED,
             "external change right before undo write",
             reason=Reason.MODIFIED,
+            uncertain_paths=("doc.md",),
         )
 
     with monkeypatch.context() as mp:
         mp.setattr(FileSystem, "publish", fail_undo_publish)
-        with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        with raises_transaction(
+            TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED
+        ) as error:
             backend.undo(prepared.edit_id)
+    assert error.value.uncertain_paths == ("doc.md",)
+    assert (ws / "doc.md").read_bytes() == applied_bytes
     assert store.list_records()[0].status is TransactionStatus.COMMITTED
 
 

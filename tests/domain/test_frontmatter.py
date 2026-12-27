@@ -87,17 +87,20 @@ def test_malformed_frontmatter_data_returns_none() -> None:
     assert fm.data() is None
 
 
-@pytest.mark.parametrize("opening", ["--- \n", "---\t\n"])
-def test_extract_yaml_accepts_trailing_whitespace_on_opening_fence(
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("--- \n", "---\n"), ("---\t\n", "---\n"), ("----\n", "----- \n")],
+)
+def test_extract_yaml_preserves_fence_width_and_whitespace(
     opening: str,
+    closing: str,
 ) -> None:
-    """YAML extraction tolerates trailing spaces or tabs on the opening delimiter line."""
-    fm, body = Frontmatter.extract(f"{opening}title: hi\n---\nBody\n")
+    fm, body = Frontmatter.extract(f"{opening}title: hi\n{closing}Body\n")
     assert fm is not None
     assert fm.format is FrontmatterFormat.YAML
     assert fm.opening == opening
     assert fm.interior == "title: hi\n"
-    assert fm.closing == "---\n"
+    assert fm.closing == closing
     assert fm.data() == freeze({"title": "hi"})
     assert body == "Body\n"
 
@@ -179,7 +182,13 @@ def test_frontmatter_empty_invalid_toml_and_delimiter_guards() -> None:
     assert bad_toml.data() is None
 
     # Malformed YAML/TOML opening lines and unclosed blocks return None cleanly.
-    for raw in ("--- extra\n---\nBody\n", "+++\nkey = 1\n"):
+    for raw in (
+        "--- extra\n---\nBody\n",
+        "+++\nkey = 1\n",
+        "----\n---\n",
+        "++++\n+++\n",
+        "+++\n++++\n",
+    ):
         assert Frontmatter.extract(raw) == (None, raw)
 
     # Empty delimiters or non-LF-terminated nonempty interior raise CONSTRAINT.

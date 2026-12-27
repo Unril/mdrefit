@@ -99,11 +99,11 @@ class PreviewOptions:
                     f"max_lines must be between 1 and {_MAX_LINES_CEILING}",
                 )
         if self.untruncated and (
-            self.diff is not DiffMode.FULL or self.max_lines is not None
+            self.diff is not DiffMode.FULL or self.max_lines is not None or self.files
         ):
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
-                "untruncated requires diff='full' and no max_lines",
+                "untruncated requires diff='full' without files or max_lines",
             )
 
 
@@ -112,12 +112,23 @@ _DEFAULT_PREVIEW = PreviewOptions()
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Diff:
-    """Separate structural summary, bounded diff body, and complete line statistics."""
+    """Include (shown, total) entry counts only when path selection hides changes."""
 
     summary: str
     diff: str
     diff_stats: str
     compact_stats: str = ""
+    filtered_counts: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _FileEntry:
+    """A content change, a rename (including empty directories), or both."""
+
+    path: VfsPath
+    source: VfsPath | None = None
+    edit: FilePreview | None = None
+    is_directory: bool = False
 
 
 def _matches_filter(path: VfsPath, filters: tuple[VfsPath, ...]) -> bool:
@@ -125,36 +136,62 @@ def _matches_filter(path: VfsPath, filters: tuple[VfsPath, ...]) -> bool:
     return any(path.has_prefix(flt) for flt in filters)
 
 
-def _filter_paths(
-    paths: tuple[VfsPath, ...], filters: tuple[VfsPath, ...]
-) -> tuple[VfsPath, ...]:
-    """Keep only paths matching any validated filter."""
-    return tuple(path for path in paths if _matches_filter(path, filters))
-
-
-def _filter_batch(batch: BatchPreview, filters: tuple[VfsPath, ...]) -> BatchPreview:
-    """Restrict preview entries to matching filters, raising INVALID_OPERATION on zero hits."""
-    if not filters:
-        return batch
-    files = tuple(item for item in batch.files if _matches_filter(item.path, filters))
-    relocations = tuple(
-        pair
-        for pair in batch.relocations
-        if _matches_filter(pair[0], filters) or _matches_filter(pair[1], filters)
+def _file_entries(batch: BatchPreview) -> list[_FileEntry]:
+    """Keep edits in batch order, then append remaining moves in relocation order."""
+    sources = {dst: src for src, dst in batch.relocations}
+    entries = [
+        _FileEntry(path=item.path, source=sources.pop(item.path, None), edit=item)
+        for item in batch.files
+    ]
+    entries.extend(_FileEntry(path=dst, source=src) for dst, src in sources.items())
+    entries.extend(
+        _FileEntry(path=dst, source=src, is_directory=True)
+        for src, dst in batch.directory_relocations
     )
-    removed_dirs = _filter_paths(batch.removed_directories, filters)
-    if not files and not relocations and not removed_dirs:
+    return entries
+
+
+def _directory_entries(
+    batch: BatchPreview, entries: list[_FileEntry]
+) -> dict[VfsPath, PhysicalAction]:
+    """A new directory needs its own row only when no child path already shows it."""
+    directories = dict.fromkeys(batch.removed_directories, PhysicalAction.REMOVE)
+    if batch.created_directories:
+        parents = {entry.path.parent for entry in entries}
+        parents.update(path.parent for path in batch.created_directories)
+        for path in batch.created_directories:
+            if path not in parents:
+                directories[path] = PhysicalAction.RESTORE
+    return directories
+
+
+def _select_entries(
+    batch: BatchPreview, filters: tuple[VfsPath, ...]
+) -> tuple[list[_FileEntry], dict[VfsPath, PhysicalAction], tuple[int, int] | None]:
+    """Count matching entries before rendering, including directory-only changes."""
+    entries = _file_entries(batch)
+    directories = _directory_entries(batch, entries)
+    if not filters:
+        return entries, directories, None
+    selected = [
+        entry
+        for entry in entries
+        if _matches_filter(entry.path, filters)
+        or (entry.source is not None and _matches_filter(entry.source, filters))
+    ]
+    selected_dirs = {
+        path: action
+        for path, action in directories.items()
+        if _matches_filter(path, filters)
+    }
+    shown = len(selected) + len(selected_dirs)
+    if not shown:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
             f"files filter matched no affected entries: {', '.join(item.as_posix() for item in filters)}",
         )
-    return BatchPreview(
-        files=files,
-        relocations=relocations,
-        created_directories=_filter_paths(batch.created_directories, filters),
-        removed_directories=removed_dirs,
-        cleanup_directories=_filter_paths(batch.cleanup_directories, filters),
-    )
+    total = len(entries) + len(directories)
+    return selected, selected_dirs, (shown, total) if shown < total else None
 
 
 def _diff_margins(
@@ -351,6 +388,12 @@ def _git_file_lines(
         else []
     )
     if item.before_binary_bytes is not None or item.after_binary_bytes is not None:
+        if untruncated:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                f"Cannot export binary content for {label} as a patch. "
+                "Review the edit without -F patch, then apply or undo by ID.",
+            )
         out.append(
             _git_binary_line(
                 src_hdr, label, absent_before=absent_before, absent_after=absent_after
@@ -537,8 +580,10 @@ def _format_file_line(
     return f"{label} (+{added} -{removed}{suffix})"
 
 
-def _removed_dir_lines(effects: ChangeSet, filtered: BatchPreview) -> list[str]:
-    """Format compact removed-directory summary lines with optional file counts."""
+def _directory_lines(
+    effects: ChangeSet, directories: dict[VfsPath, PhysicalAction]
+) -> list[str]:
+    """Show newly created empty directories and directory removals with file counts."""
     dir_counts = {
         change.path: len(change.files)
         for change in effects.write_set
@@ -547,7 +592,10 @@ def _removed_dir_lines(effects: ChangeSet, filtered: BatchPreview) -> list[str]:
         and change.action is PhysicalAction.REMOVE
     }
     lines: list[str] = []
-    for path in filtered.removed_directories:
+    for path, action in directories.items():
+        if action is PhysicalAction.RESTORE:
+            lines.append(f"{path.as_posix()}/ (new dir)")
+            continue
         count = dir_counts.get(path)
         detail = f", {count} {'file' if count == 1 else 'files'}" if count else ""
         lines.append(f"{path.as_posix()}/ (removed dir{detail})")
@@ -556,32 +604,30 @@ def _removed_dir_lines(effects: ChangeSet, filtered: BatchPreview) -> list[str]:
 
 def _build_summary(
     effects: ChangeSet,
-    filtered: BatchPreview,
+    entries: list[_FileEntry],
+    directories: dict[VfsPath, PhysicalAction],
     counts: dict[VfsPath, tuple[int, int]],
     *,
     include_ops: bool,
 ) -> str:
     """Build `files` or `ops` summary text without trailing warnings."""
-    if not effects.write_set and filtered.is_empty():
-        return "No changes."
     notes, derived_only = _collect_op_notes(effects)
-    reloc_by_dst = {dst: src for src, dst in filtered.relocations}
     lines: list[str] = []
-    emitted_relocs: set[tuple[VfsPath, VfsPath]] = set()
-    for item in filtered.files:
-        src = reloc_by_dst.get(item.path)
-        if src is not None:
-            emitted_relocs.add((src, item.path))
-        added, removed = counts.get(item.path, (0, 0))
-        lines.append(_format_file_line(item, added, removed, derived_only, src))
+    for entry in entries:
+        if entry.edit is None:
+            assert entry.source is not None
+            suffix = "/" if entry.is_directory else ""
+            lines.append(
+                f"{entry.source.as_posix()}{suffix} -> {entry.path.as_posix()}{suffix} (moved)"
+            )
+            continue
+        added, removed = counts[entry.path]
+        lines.append(
+            _format_file_line(entry.edit, added, removed, derived_only, entry.source)
+        )
         if include_ops:
-            lines.extend(f"  - {note}" for note in notes.get(item.path, ()))
-    lines.extend(
-        f"{src.as_posix()} -> {dst.as_posix()} (moved)"
-        for src, dst in filtered.relocations
-        if (src, dst) not in emitted_relocs
-    )
-    lines.extend(_removed_dir_lines(effects, filtered))
+            lines.extend(f"  - {note}" for note in notes.get(entry.path, ()))
+    lines.extend(_directory_lines(effects, directories))
     if effects.replacements is not None:
         lines.append(f"replacements: {effects.replacements}")
     return "\n".join(lines)
@@ -591,16 +637,13 @@ def _apply_budget(
     summary: str,
     diff_text: str,
     stats: str,
-    compact: str,
     *,
     line_truncated: bool,
     untruncated: bool,
-) -> Diff:
+) -> tuple[str, str, str]:
     """Enforce the 40,000-character inline ceiling (unless untruncated patch output)."""
     if untruncated:
-        return Diff(
-            summary=summary, diff=diff_text, diff_stats=stats, compact_stats=compact
-        )
+        return summary, diff_text, stats
     over = False
     marker = f"\n... [truncated at {_PREVIEW_CHAR_LIMIT} characters]"
     if len(summary) > _PREVIEW_CHAR_LIMIT:
@@ -616,9 +659,7 @@ def _apply_budget(
         )
     if line_truncated or over:
         stats += "\nPreview truncated."
-    return Diff(
-        summary=summary, diff=diff_text, diff_stats=stats, compact_stats=compact
-    )
+    return summary, diff_text, stats
 
 
 def _join_diff_blocks(blocks: list[list[str]]) -> list[str]:
@@ -631,45 +672,36 @@ def _join_diff_blocks(blocks: list[list[str]]) -> list[str]:
     return all_lines
 
 
-def _pure_rename_blocks(
-    relocations: tuple[tuple[VfsPath, VfsPath], ...],
-    emitted: set[tuple[VfsPath, VfsPath]],
-) -> list[list[str]]:
-    """Emit git rename-only blocks for relocations without content edits."""
-    return [
-        [
-            f"diff --git a/{src.as_posix()} b/{dst.as_posix()}",
-            f"rename from {src.as_posix()}",
-            f"rename to {dst.as_posix()}",
-        ]
-        for src, dst in relocations
-        if (src, dst) not in emitted
-    ]
-
-
 def _render_diff_body(
-    filtered: BatchPreview, preview: PreviewOptions
+    entries: list[_FileEntry], preview: PreviewOptions
 ) -> tuple[str, bool, dict[VfsPath, tuple[int, int]]]:
     """Build trimmed/full unified diff text and per-file line counts in one pass."""
     full = preview.diff is DiffMode.FULL
-    reloc_by_dst = {dst: src for src, dst in filtered.relocations}
     blocks: list[list[str]] = []
     counts: dict[VfsPath, tuple[int, int]] = {}
-    emitted_relocs: set[tuple[VfsPath, VfsPath]] = set()
-    for item in filtered.files:
-        rename_src = reloc_by_dst.get(item.path)
-        if rename_src is not None:
-            emitted_relocs.add((rename_src, item.path))
+    for entry in entries:
+        if entry.edit is None:
+            if full and not entry.is_directory:
+                assert entry.source is not None
+                source = entry.source.as_posix()
+                blocks.append(
+                    _git_header_lines(
+                        entry.path.as_posix(),
+                        source,
+                        absent_before=False,
+                        absent_after=False,
+                        rename_from=source,
+                    )
+                )
+            continue
         block, item_counts = _git_file_lines(
-            item,
+            entry.edit,
             full=full,
             untruncated=preview.untruncated,
-            rename_from=rename_src.as_posix() if rename_src is not None else None,
+            rename_from=entry.source.as_posix() if entry.source is not None else None,
         )
         blocks.append(block)
-        counts[item.path] = item_counts
-    if full:
-        blocks.extend(_pure_rename_blocks(filtered.relocations, emitted_relocs))
+        counts[entry.path] = item_counts
     if not blocks:
         return "", False, counts
     all_lines = _join_diff_blocks(blocks)
@@ -694,12 +726,12 @@ def _format_stats(counts: dict[VfsPath, tuple[int, int]]) -> tuple[str, str]:
 
 
 def _compute_preview_body(
-    batch: BatchPreview, filtered: BatchPreview, preview: PreviewOptions
+    batch: BatchPreview, entries: list[_FileEntry], preview: PreviewOptions
 ) -> tuple[str, bool, dict[VfsPath, tuple[int, int]]]:
     """Compute diff body, truncation flag, and complete per-file counts in one pass."""
     if preview.diff in (DiffMode.FILES, DiffMode.OPS):
         return "", False, {item.path: _count_file_lines(item) for item in batch.files}
-    diff_text, truncated, counts = _render_diff_body(filtered, preview)
+    diff_text, truncated, counts = _render_diff_body(entries, preview)
     for item in batch.files:
         if item.path not in counts:
             counts[item.path] = _count_file_lines(item)
@@ -717,21 +749,37 @@ def render_preview(
         counts = {item.path: _count_file_lines(item) for item in batch.files}
         stats, compact = _format_stats(counts)
         return Diff(summary="", diff="", diff_stats=stats, compact_stats=compact)
-    filtered = _filter_batch(batch, preview.files)
-    diff_text, truncated, counts = _compute_preview_body(batch, filtered, preview)
-    summary = (
-        ""
-        if preview.untruncated
-        else _build_summary(
-            effects, filtered, counts, include_ops=preview.diff is DiffMode.OPS
+    entries, directories, filtered_counts = _select_entries(batch, preview.files)
+    if preview.untruncated and (directories or batch.directory_relocations):
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "Cannot export directory changes as a patch. "
+            "Review the edit without -F patch, then apply or undo by ID.",
         )
-    )
+    diff_text, truncated, counts = _compute_preview_body(batch, entries, preview)
+    summary = ""
+    if not preview.untruncated:
+        summary = _build_summary(
+            effects,
+            entries,
+            directories,
+            counts,
+            include_ops=preview.diff is DiffMode.OPS,
+        )
+        if not effects.write_set and batch.is_empty():
+            summary = "No changes."
     stats, compact = _format_stats(counts)
-    return _apply_budget(
+    summary, diff_text, stats = _apply_budget(
         summary,
         diff_text,
         stats,
-        compact,
         line_truncated=truncated,
         untruncated=preview.untruncated,
+    )
+    return Diff(
+        summary=summary,
+        diff=diff_text,
+        diff_stats=stats,
+        compact_stats=compact,
+        filtered_counts=filtered_counts,
     )

@@ -1,16 +1,10 @@
-"""Unified mdrefit error hierarchy, typed error codes, and EditId handle."""
+"""Unified mdrefit error hierarchy and typed error codes."""
 
-import re
 from enum import StrEnum
-from typing import NewType
 
 __all__ = [
-    "MAX_FILE_BYTES",
-    "MAX_FILE_SIZE_MESSAGE",
-    "MAX_UNDO_PAYLOAD_BYTES",
     "CommitError",
     "ConflictError",
-    "EditId",
     "InputError",
     "InputErrorCode",
     "MdrefitError",
@@ -19,19 +13,7 @@ __all__ = [
     "StorageErrorCode",
     "TransactionCode",
     "TransactionError",
-    "is_valid_edit_id",
 ]
-
-MAX_FILE_BYTES: int = 5 * 1024 * 1024
-MAX_FILE_SIZE_MESSAGE: str = f"file exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB"
-MAX_UNDO_PAYLOAD_BYTES: int = 20 * 1024 * 1024
-EditId = NewType("EditId", str)
-_EDIT_ID_RE = re.compile(r"^[0-9a-f]{8}$")
-
-
-def is_valid_edit_id(raw: str) -> bool:
-    """Return True when raw is a lowercase 8-hex transaction ID."""
-    return _EDIT_ID_RE.fullmatch(raw) is not None
 
 
 class MdrefitError(Exception):
@@ -112,7 +94,7 @@ class TransactionCode(StrEnum):
     UNDO_FILE_CHANGED = "UNDO_FILE_CHANGED"
     WORKSPACE_BUSY = "WORKSPACE_BUSY"
     WRITE_FAILED = "WRITE_FAILED"
-    MANUAL_RECOVERY = "MANUAL_RECOVERY"
+    EDIT_INCOMPLETE = "EDIT_INCOMPLETE"
 
 
 class TransactionError(MdrefitError):

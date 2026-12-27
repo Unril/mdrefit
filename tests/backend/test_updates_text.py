@@ -104,6 +104,25 @@ def test_retry_verifies_committed_scoped_outcomes() -> None:
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
+@pytest.mark.parametrize(("left", "right"), [("See", "guide"), ("Read", "manual")])
+def test_scoped_update_requires_both_adjacent_words(left: str, right: str) -> None:
+    heading = "## Installation\n\n"
+    base = snapshot(heading + "Read blue guide now\n")
+    tx, _ = plan(base, (update("blue", "green"),))
+    with raises_conflict(Reason.MODIFIED):
+        tx.revalidate(snapshot(heading + f"{left} blue {right} now\n"))
+
+    distant = snapshot(heading + "Read blue guide tomorrow\n")
+    committed, applied = commit(distant, tx)
+    assert applied == snapshot(heading + "Read green guide tomorrow\n")
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(snapshot(heading + f"{left} green {right} tomorrow\n"))
+    later = snapshot(heading + "Read green guide later\n")
+    assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
+        heading + "Read blue guide later\n"
+    )
+
+
 @pytest.mark.parametrize(
     ("base_body", "drift_body", "warning_substr", "expected_reason"),
     [

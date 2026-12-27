@@ -13,10 +13,11 @@ from pydantic import TypeAdapter, ValidationError
 from mdrefit.backend import Backend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import parse_duration
+from mdrefit.common import EditId
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
-from mdrefit.domain.paths import VfsPath
+from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.preview import PreviewOptions
-from mdrefit.errors import ConflictError, EditId, InputError, InputErrorCode, Reason
+from mdrefit.errors import ConflictError, InputError, InputErrorCode, Reason
 from mdrefit.operations import (
     CliCopyOp,
     CliEditOperation,
@@ -108,13 +109,13 @@ def test_prepare_copy_from_lines_and_remove_from_json_and_crlf_lines(
         VfsPath.parse("docs/links.md"),
     ]
 
-    rm_crlf = make_cli(stdin="docs/guide.md\r\ndocs/links.md\r\n")
+    rm_crlf = make_cli(stdin=" guide.md\r\n\r\ndocs/links.md \nlast.md")
     assert (
         rm_crlf.run(["prepare", "remove", "--from-lines", "-"]) == ExitCode.SUCCESS
     ), rm_crlf.err.getvalue()
     assert [
         str(op.target) for op in rm_crlf.prepared_ops() if isinstance(op, Remove)
-    ] == ["docs/guide.md", "docs/links.md"]
+    ] == [" guide.md", "docs/links.md ", "last.md"]
 
 
 def test_prepare_from_json_file_and_full_patch_op(
@@ -270,6 +271,18 @@ def test_status_gc_and_mcp_dispatch_and_formatting(make_cli: MakeCli) -> None:
     assert mcp_cli.calls == [("mcp", "/proj", None)]
 
 
+@pytest.mark.parametrize(
+    ("args", "direction"),
+    [(["remove", "docs/guide.md"], "Apply"), (["0123abcd"], "Undo")],
+)
+def test_text_preview_identifies_direction(
+    make_cli: MakeCli, args: list[str], direction: str
+) -> None:
+    cli = make_cli()
+    assert cli.run(["prepare", *args, "-F", "text"]) == ExitCode.SUCCESS
+    assert f"{direction} preview · Edit ID: 0123abcd" in cli.out.getvalue()
+
+
 def test_colored_prepare_preview_and_apply_emit_ansi(
     make_cli: MakeCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -366,6 +379,21 @@ def test_cli_move_op_model_rejects_invalid_combinations(
     """CliMoveOp Pydantic validation rejects incomplete or conflicting fields."""
     with pytest.raises(ValidationError):
         CliMoveOp.model_validate(bad_kwargs)
+
+
+def test_only_copies_can_reuse_a_source_at_distinct_destinations() -> None:
+    first = TransferItem(source="a.md", destination="b.md")
+    second = TransferItem(source="a.md", destination="c.md")
+    copies = CliCopyOp(op="copy", items=[first, second]).to_intents()
+    source = VfsPath.parse("a.md")
+    assert copies == (
+        Insert(content=source, destination=VfsDestination(VfsPath.parse("b.md"))),
+        Insert(content=source, destination=VfsDestination(VfsPath.parse("c.md"))),
+    )
+    with raises_conflict(Reason.AMBIGUOUS):
+        CliCopyOp(op="copy", items=[first, first]).to_intents()
+    with raises_conflict(Reason.AMBIGUOUS):
+        CliMoveOp(op="move", items=[first, second]).to_intents()
 
 
 def test_prepare_operation_rejects_invalid_before_empty_and_duplicate_remove(

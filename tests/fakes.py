@@ -9,18 +9,19 @@ from mdrefit.backend import (
     EditResult,
     FileChangeStats,
     PreviewMode,
+    resolve_edit_ref,
 )
+from mdrefit.common import EditId, EditRef
 from mdrefit.domain.intents import Operation
 from mdrefit.domain.paths import (
     VfsEntry,
     VfsEntryKind,
     VfsPath,
-    VirtualWorkspace,
     glob_matches_parts,
     glob_may_match_under_parts,
 )
 from mdrefit.domain.preview import PreviewOptions
-from mdrefit.errors import EditId, MdrefitError, StorageError, StorageErrorCode
+from mdrefit.errors import MdrefitError, StorageError, StorageErrorCode
 from mdrefit.persistence.store import TransactionStatus, TransactionSummary
 
 DEFAULT_PREVIEW = PreviewOptions()
@@ -168,7 +169,6 @@ class FakeBackend:
 
     def __init__(
         self,
-        workspace: VirtualWorkspace,
         *,
         label: str | None,
         calls: list[tuple[str, str | None, object]],
@@ -182,7 +182,6 @@ class FakeBackend:
         undo_warnings: tuple[str, ...] = ("undo-warn",),
         summaries: tuple[TransactionSummary, ...] | None = None,
     ) -> None:
-        self._workspace = workspace
         self._label = label
         self._calls = calls
         self._error = error
@@ -194,9 +193,6 @@ class FakeBackend:
         self._preview_warnings = preview_warnings
         self._undo_warnings = undo_warnings
         self._summaries = summaries
-
-    def open_workspace(self) -> VirtualWorkspace:
-        return self._workspace
 
     def list_records(
         self, *, all_workspaces: bool = False
@@ -264,10 +260,11 @@ class FakeBackend:
 
     def preview_transaction(
         self,
-        edit_id: EditId,
+        edit_id: EditRef,
         *,
         preview: PreviewOptions = DEFAULT_PREVIEW,
     ) -> EditResult:
+        edit_id = resolve_edit_ref(self, edit_id)
         self._calls.append(
             ("preview_transaction", self._label, (str(edit_id), preview))
         )
@@ -284,7 +281,8 @@ class FakeBackend:
             diff_stats="+1 -1 lines",
         )
 
-    def apply(self, edit_id: EditId) -> ApplyResult:
+    def apply(self, edit_id: EditRef) -> ApplyResult:
+        edit_id = resolve_edit_ref(self, edit_id)
         self._calls.append(("apply", self._label, str(edit_id)))
         if self._error is not None:
             raise self._error
@@ -296,7 +294,8 @@ class FakeBackend:
             warnings=(),
         )
 
-    def undo(self, edit_id: EditId) -> ApplyResult:
+    def undo(self, edit_id: EditRef) -> ApplyResult:
+        edit_id = resolve_edit_ref(self, edit_id)
         self._calls.append(("undo", self._label, str(edit_id)))
         if self._error is not None:
             raise self._error

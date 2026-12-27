@@ -17,6 +17,7 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
 from mdrefit.errors import Reason
+from mdrefit.operations import CopyOp, MoveOp
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
@@ -257,6 +258,38 @@ def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
     assert publish(edited, inverse).files == {
         guide: original.replace(b"Intro body.", b"Independent edit.")
     }
+
+
+@pytest.mark.parametrize("destination", ["new.md", "a.md/# Z"])
+@pytest.mark.parametrize(
+    "sources",
+    [["a.md/# A/## X"], ["a.md/# A/## X", "a.md/# A/## Y"]],
+    ids=["single", "group"],
+)
+@pytest.mark.parametrize("op", ["move", "copy"])
+def test_section_transfers_reject_drop_donor_frontmatter(
+    op: str, sources: list[str], destination: str
+) -> None:
+    base = Snapshot({Path("a.md"): b"# A\n\n## X\n\n## Y\n\n# Z\n"})
+    transfer = (
+        MoveOp(
+            op="move",
+            source=sources,
+            destination=destination,
+            drop_donor_frontmatter=True,
+        )
+        if op == "move"
+        else CopyOp(
+            op="copy",
+            source=sources,
+            destination=destination,
+            drop_donor_frontmatter=True,
+        )
+    )
+    operations = transfer.to_intents()
+
+    with raises_conflict(Reason.CONSTRAINT, match="drop_donor_frontmatter"):
+        plan(base, operations)
 
 
 def test_s21_multi_section_extraction_into_absent_file_synthesizes_wrapper_and_undoes() -> (

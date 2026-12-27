@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 
 from ._compat import freeze
+from .common import MAX_UNDO_PAYLOAD_BYTES
 from .domain.changes import (
     BatchPreview,
     ChangeOrigin,
@@ -49,7 +50,6 @@ from .domain.verification import (
 )
 from .domain.vfs import VfsDraft
 from .errors import (
-    MAX_UNDO_PAYLOAD_BYTES,
     ConflictError,
     Reason,
     StorageError,

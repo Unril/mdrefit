@@ -5,11 +5,12 @@ sidebar:
   order: 1
 ---
 
-This guide installs `mdrefit`, inspects a Markdown workspace, explains virtual path addressing, and walks through a reversible heading rename with automatic cross-file link repair.
+Rename a heading in a scratch project, check that mdrefit repairs a link in another file, then undo the change.
 
 ## Prerequisites
 
-- [`uv`](https://docs.astral.sh/uv/) -- automatically downloads and manages Python `3.15+` for `mdrefit`, so you do not need to install Python `3.15` manually.
+- [`uv`](https://docs.astral.sh/uv/) can download and manage Python `3.15+` for `mdrefit`.
+- For the Git commands below, install Git on your `PATH` and make sure you can access the repository.
 
 ## Install mdrefit
 
@@ -35,26 +36,29 @@ uv run --locked mdrefit --version
 
 ## Inspect a workspace
 
-Run `query` from inside your Markdown repository (or pass `-W /path/to/workspace` before the subcommand). On a terminal, `query` renders a Rich tree by default:
+The examples use the installed `mdrefit` command. For a one-off run, replace `mdrefit` with `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
+
+Use a POSIX shell such as Git Bash on Windows. Create a fresh directory outside any ignored folders. If any step fails, stop and check the directory before continuing.
 
 ```sh
-mdrefit query docs -F tree
+mkdir mdrefit-demo && cd mdrefit-demo && \
+  printf '# Setup\n\nInstall `uv` first.\n' > guide.md && \
+  printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
 ```
 
-Add `-C 2` to include up to two excerpt lines under each heading, or list exact virtual paths (`VfsPath`) you can pass to `prepare`:
+Run the following commands in `mdrefit-demo`. If using a local checkout, run them from the checkout instead and replace `mdrefit` with `uv run --locked mdrefit -W /absolute/path/to/mdrefit-demo`.
+
+The first query shows the workspace tree and the first line of text below each heading. `-C 1` skips leading blank lines and keeps the tree format on a pipe. The second query prints paths you can pass to `prepare`.
 
 ```sh
-mdrefit query docs -F tree -C 2
-mdrefit query docs/guide.md -s '.path'
+mdrefit query -C 1
+mdrefit query guide.md -s '.path' -F raw
 ```
 
-Audit local file links and `#fragment` anchors across a directory, document, or section (`check-links` writes broken targets to stdout and scan metadata to stderr; external `http(s)://` URLs are not fetched):
+Check local links and `#fragment` anchors. The two example files should pass. Broken targets go to stdout and scan metadata goes to stderr. External URLs are never fetched.
 
 ```sh
-$ mdrefit check-links docs
-docs/guide.md:3: missing.md (broken_file)
-docs/guide.md:3: #nope (broken_fragment in docs/guide.md)
-meta: scanned=1 excluded=0 skipped=0 total=2
+mdrefit check-links
 ```
 
 It exits `0` when all scanned links are valid, `4` when broken links are found, and `5` when zero broken links are found but one or more files were skipped (for example, symlinks or files over `5 MiB`).
@@ -73,21 +77,13 @@ It exits `0` when all scanned links are valid, `4` when broken links are found, 
 | YAML frontmatter | `docs/guide.md/@frontmatter.yaml` | Virtual node for frontmatter interior |
 | TOML frontmatter | `docs/guide.md/@frontmatter.toml` | Virtual node for `+++` TOML frontmatter |
 
-Escape literal `/`, `\`, `[`, and `]` characters inside a heading title with a backslash (`\`). You never need to guess a heading path: run `mdrefit query <file> -s '.path'` to print every valid `VfsPath` in that document.
+Escape literal `/`, `\`, `[` and `]` inside a heading title with a backslash (`\`), or copy the path from the query above.
 
 ## Preview, apply, and undo an edit
 
-Every mutating command runs under `mdrefit prepare`, leaving files untouched on disk and returning an 8-character hexadecimal `edit_id`.
+`mdrefit prepare` saves a preview outside your workspace. It returns an eight-character hexadecimal `edit_id`. Your files stay unchanged until you apply the edit.
 
-Create a tiny scratch workspace with a cross-file `#fragment` link to try it out:
-
-```sh
-mkdir mdrefit-demo && cd mdrefit-demo
-printf '# Setup\n\nInstall `uv` first.\n' > guide.md
-printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
-```
-
-1. Preview renaming `# Setup` to `# Installation` -- `mdrefit` automatically detects and repairs the link in `index.md`:
+1. In the [demo workspace](#inspect-a-workspace), preview renaming `# Setup` to `# Installation`. Check that the preview includes the link in `index.md`. Stop here if preparation fails.
 
    ```sh
    $ mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
@@ -96,14 +92,13 @@ printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
    index.md (+1 -1, derived)
    replacements: 1
    Stats: +2 -2 lines
-   Edit ID: 145e5bb8
+   Apply preview · Edit ID: 145e5bb8
    ```
 
-2. Inspect the full unified diff for that pending edit without creating a new transaction (`-1` refers to the most recent edit from `mdrefit status`):
+2. The default preview lists files. Inspect the changed lines with the command below. Substitute your own ID for `145e5bb8` here and in the remaining commands. The excerpt below shows the two file diffs.
 
    ```sh
-   mdrefit status
-   mdrefit prepare -1 --diff full
+   mdrefit prepare 145e5bb8 --diff full
    ```
 
    ```diff frame="none"
@@ -124,23 +119,25 @@ printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
    +Start with [Setup](guide.md#installation).
    ```
 
-3. Apply the reviewed edit to disk, then reverse it with `undo`:
+3. If both changes look correct, apply the review.
 
    ```sh
-   $ mdrefit apply -1
+   $ mdrefit apply 145e5bb8
    Applied: 2 modified
    Replacements: 1
    Edit ID: 145e5bb8
+   ```
 
-   $ mdrefit undo -1
+4. To reverse the example, use the same ID. Check that the heading and link are back to `Setup` and `guide.md#setup`.
+
+   ```sh
+   $ mdrefit undo 145e5bb8
    Undone: 2 modified
    Replacements: 1
    Edit ID: 145e5bb8
    ```
 
-Stack indices (`-1`, `-2`, ...) and unique 3--7 hex prefixes are CLI-only interactive shorthand matching `mdrefit status` (defaults to 5 rows on a TTY; `-n 0` for all). Full 8-hex `edit_id`s work identically everywhere and remain required in scripts, concurrent MCP sessions, and MCP tool calls.
-
-Transaction state lives under `~/.mdrefit/state.db` (overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect active records or `mdrefit gc` to sweep expired entries and compact the database.
+`mdrefit status -n 0` lists all available edits. CLI and MCP accept the full ID, a unique 3–7 character lowercase hex prefix or a position. `-1` selects the most recently updated entry. Undo removes the entry, so [retry with the full ID](/mdrefit/concepts/safety-and-transactions/#current-behavior).
 
 ## Next steps
 

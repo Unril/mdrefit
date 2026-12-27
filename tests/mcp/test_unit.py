@@ -87,7 +87,6 @@ def _make_deps(
     def open_be(roots: WorkspaceRoots) -> EditBackend:
         info = resolve(roots)
         return FakeBackend(
-            FakeWorkspace(workspaces[info.root]),
             label=info.root,
             calls=calls,
             error=error,
@@ -346,7 +345,6 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
         del roots
         observed_threads.append(threading.get_ident())
         return FakeBackend(
-            FakeWorkspace({"a.md": "# A\n\nBody.\n"}),
             label="/ws/a",
             calls=[],
             edit_id="abcdef01",
@@ -397,13 +395,13 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
         (ConflictError(Reason.MISSING, "missing"), "ConflictError", "missing"),
         (
             TransactionError(
-                TransactionCode.MANUAL_RECOVERY,
+                TransactionCode.EDIT_INCOMPLETE,
                 "uncertain",
                 reason=Reason.MODIFIED,
                 uncertain_paths=("a.md",),
             ),
             "TransactionError",
-            "MANUAL_RECOVERY",
+            "EDIT_INCOMPLETE",
         ),
         (
             CommitError("io fail", path="a.md", cleanup_warnings=("w",)),

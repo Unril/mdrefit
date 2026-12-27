@@ -75,7 +75,13 @@ class _PairedTransferOp(_StrictModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        _validate_transfer_shape(self.source, self.items, self.destination, self.before)
+        if (self.source is None) == (self.items is None):
+            raise ValueError("Specify exactly one of source or items.")
+        if self.items is not None:
+            if self.destination is not None or self.before is not None:
+                raise ValueError("items cannot be combined with destination or before.")
+        elif self.destination is None:
+            raise ValueError("destination is required with source.")
         return self
 
 
@@ -124,32 +130,11 @@ def _ensure_non_empty_list(
     return tuple(VfsPath.parse(item) for item in values)
 
 
-def _validate_transfer_shape(
-    source: str | list[str] | None,
-    items: list[TransferItem] | None,
-    destination: str | None,
-    before: str | None,
-) -> None:
-    """Enforce mutually exclusive source+destination vs items selectors."""
-    if (source is None) == (items is None):
-        raise ValueError("Specify exactly one of source or items.")
-    if items is not None:
-        if destination is not None or before is not None:
-            raise ValueError("items cannot be combined with destination or before.")
-        return
-    if destination is None:
-        raise ValueError("destination is required with source.")
-
-
 def _build_transfer_items(
-    source: str | list[str] | None,
-    items: list[TransferItem] | None,
-    destination: str | None,
-    before: str | None,
-    *,
-    unique_source: bool,
+    transfer: MoveOp | CopyOp | CliCopyOp,
 ) -> tuple[tuple[VfsPath, VfsDestination], ...]:
-    """Validate and resolve transfer selectors, rejecting empty lists and duplicates."""
+    """Moves consume each source once. Copies may reuse it at distinct destinations."""
+    items = transfer.items if isinstance(transfer, _PairedTransferOp) else None
     if items is not None:
         if not items:
             raise InputError(
@@ -160,9 +145,12 @@ def _build_transfer_items(
             for entry in items
         ]
     else:
-        assert destination is not None
-        dest = _destination(destination, before)
-        pairs = [(src, dest) for src in _ensure_non_empty_list("source", source)]
+        assert transfer.destination is not None
+        dest = _destination(transfer.destination, transfer.before)
+        pairs = [
+            (src, dest) for src in _ensure_non_empty_list("source", transfer.source)
+        ]
+    unique_source = transfer.op == "move"
     seen: set[VfsPath | tuple[VfsPath, VfsDestination]] = set()
     for src, dest in pairs:
         key: VfsPath | tuple[VfsPath, VfsDestination] = (
@@ -258,43 +246,15 @@ def _validate_update_rules(
     )
 
 
-def _move_intents(
-    source: str | list[str] | None,
-    items: list[TransferItem] | None,
-    destination: str | None,
-    before: str | None,
-    drop_donor_frontmatter: bool,
-) -> tuple[Operation, ...]:
-    pairs = _build_transfer_items(
-        source, items, destination, before, unique_source=True
-    )
-    return tuple(
-        Move(
-            source=src,
-            destination=dest,
-            drop_donor_frontmatter=drop_donor_frontmatter,
-        )
-        for src, dest in pairs
-    )
-
-
-def _copy_intents(
-    source: str | list[str] | None,
-    items: list[TransferItem] | None,
-    destination: str | None,
-    before: str | None,
-    drop_donor_frontmatter: bool = False,
-) -> tuple[Operation, ...]:
-    pairs = _build_transfer_items(
-        source, items, destination, before, unique_source=False
-    )
+def _copy_intents(transfer: CopyOp | CliCopyOp) -> tuple[Operation, ...]:
+    """Represent copies as inserts whose content is a source path."""
     return tuple(
         Insert(
             content=src,
             destination=dest,
-            drop_donor_frontmatter=drop_donor_frontmatter,
+            drop_donor_frontmatter=transfer.drop_donor_frontmatter,
         )
-        for src, dest in pairs
+        for src, dest in _build_transfer_items(transfer)
     )
 
 
@@ -340,7 +300,7 @@ def _update_intents(
 
 
 class MoveOp(_PairedTransferOp):
-    """Move directory, file, frontmatter, or section node(s), or paired items."""
+    """Move using `source` and `destination`. For paired moves, put both fields and optional `before` inside each entry in `items` instead."""
 
     op: Literal["move"]
     drop_donor_frontmatter: bool = Field(
@@ -349,17 +309,18 @@ class MoveOp(_PairedTransferOp):
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Move intents."""
-        return _move_intents(
-            self.source,
-            self.items,
-            self.destination,
-            self.before,
-            self.drop_donor_frontmatter,
+        return tuple(
+            Move(
+                source=src,
+                destination=dest,
+                drop_donor_frontmatter=self.drop_donor_frontmatter,
+            )
+            for src, dest in _build_transfer_items(self)
         )
 
 
 class CopyOp(_StrictModel):
-    """Copy directory, file, frontmatter, or section node(s) to a destination."""
+    """Copy one or more sources to one destination. Paired copies require the CLI."""
 
     op: Literal["copy"]
     source: str | list[str] = Field(description="Source path(s)")
@@ -372,13 +333,7 @@ class CopyOp(_StrictModel):
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Insert intents from source VfsPaths."""
-        return _copy_intents(
-            self.source,
-            None,
-            self.destination,
-            self.before,
-            self.drop_donor_frontmatter,
-        )
+        return _copy_intents(self)
 
 
 class InsertOp(_StrictModel):
@@ -412,7 +367,10 @@ class UpdateOp(_StrictModel):
     op: Literal["update"]
     target: str | list[str] = Field(description="Target path(s)")
     scope: UpdateScope = Field(description="Replacement scope")
-    old: str | None = Field(default=None, description="Match text (omit: replace all)")
+    old: str | None = Field(
+        default=None,
+        description="Replace all eligible matches. Omit for a whole fragment. Required for prose and file_link.",
+    )
     new: str = Field(description="Replacement text")
     repair_links: bool | None = Field(default=None, description="Repair heading links")
 
@@ -448,13 +406,7 @@ class CliCopyOp(_PairedTransferOp, _CliIgnoreOp):
 
     def to_intents(self) -> tuple[Operation, ...]:
         """Translate into Insert intents from source VfsPaths."""
-        return _copy_intents(
-            self.source,
-            self.items,
-            self.destination,
-            self.before,
-            self.drop_donor_frontmatter,
-        )
+        return _copy_intents(self)
 
 
 class CliInsertOp(InsertOp, _CliIgnoreOp):

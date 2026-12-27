@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from fastmcp import Client
 
 from mdrefit.cli import ExitCode
@@ -111,6 +112,74 @@ def test_cli_update_repreview_patch_status_apply_and_undo(tmp_path: Path) -> Non
     assert code is ExitCode.SUCCESS, err
     assert json.loads(out)["status"] == "undone"
     assert guide.read_bytes() == original
+
+
+@pytest.mark.parametrize(
+    "payload", [b"\x89PNG\xff", b"\x00\x01\x02"], ids=["invalid-utf8", "nul"]
+)
+def test_patch_refuses_binary_content_without_partial_output(
+    tmp_path: Path, payload: bytes
+) -> None:
+    ws, _, _ = _seed_guide_workspace(tmp_path)
+    (ws / "image.png").write_bytes(payload)
+    root = ["-W", str(ws)]
+    code, out, err = run_cli(
+        [*root, "prepare", "copy", "image.png", "new.png", "-F", "json"]
+    )
+    assert code is ExitCode.SUCCESS, err
+    edit_id = json.loads(out)["edit_id"]
+    code, out, err = run_cli([*root, "prepare", edit_id, "-F", "patch"])
+    assert code is ExitCode.INVALID_INPUT
+    assert out == ""
+    assert "new.png" in err
+    assert "binary" in err
+    assert "apply" in err
+    assert not (ws / "new.png").exists()
+    code, _, err = run_cli([*root, "apply", edit_id])
+    assert code is ExitCode.SUCCESS, err
+    assert (ws / "new.png").read_bytes() == payload
+
+
+def test_patch_refuses_a_directory_only_change(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    code, out, err = run_cli(
+        ["-W", str(tmp_path), "prepare", "copy", "empty", "backup", "-F", "patch"]
+    )
+    assert code is ExitCode.INVALID_INPUT
+    assert out == ""
+    assert "directory" in err
+
+
+@pytest.mark.parametrize(
+    ("leaf", "with_file"),
+    [("", False), ("nested/empty", False), ("empty", True)],
+    ids=["empty-root", "nested-empty", "mixed"],
+)
+def test_patch_refuses_partial_directory_move_before_and_after_apply(
+    tmp_path: Path,
+    leaf: str,
+    with_file: bool,
+) -> None:
+    (tmp_path / "old" / leaf).mkdir(parents=True)
+    if with_file:
+        (tmp_path / "old" / "a.md").write_bytes(b"hi\n")
+    root = ["-W", str(tmp_path)]
+    code, out, err = run_cli([*root, "prepare", "move", "old", "new", "-F", "json"])
+    assert code is ExitCode.SUCCESS, err
+    edit_id = json.loads(out)["edit_id"]
+    patch = [*root, "prepare", edit_id, "-F", "patch"]
+    code, out, err = run_cli(patch)
+    assert code is ExitCode.INVALID_INPUT, out
+    assert out == ""
+    assert "directory" in err
+
+    code, _, err = run_cli([*root, "apply", edit_id])
+    assert code is ExitCode.SUCCESS, err
+    assert (tmp_path / "new" / leaf).is_dir()
+    code, out, err = run_cli(patch)
+    assert code is ExitCode.INVALID_INPUT, out
+    assert out == ""
+    assert "directory" in err
 
 
 def test_cli_v4a_patch_apply_and_undo(tmp_path: Path) -> None:

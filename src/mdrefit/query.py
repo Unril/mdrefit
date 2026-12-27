@@ -63,9 +63,6 @@ _LINE_SPAN_FIELDS = frozenset({"line", "end_line", "body_start", "body_end"})
 _ALL_LAZY_FIELDS = (
     _CONTENT_FIELDS | _LINK_FIELDS | _FRONTMATTER_FIELDS | _LINE_SPAN_FIELDS
 )
-_INTROSPECTION_BUILTINS = frozenset(
-    {"keys", "keys_unsorted", "to_entries", "with_entries", "map_values"}
-)
 _SUGGESTION_LIMIT = 5
 
 
@@ -501,191 +498,88 @@ def _matches_kinds(node: VfsNode, kinds: frozenset[VfsEntryKind] | None) -> bool
     return kinds is None or node.kind in kinds
 
 
-def _const_str(node: object) -> str | None:
-    """Extract a string value from a purejq `('const', str)` tuple."""
-    if not isinstance(node, tuple):
-        return None
-    pair = cast(tuple[object, ...], node)
-    if len(pair) == 2 and pair[0] == "const" and isinstance(pair[1], str):
-        return pair[1]
-    return None
+def _key_fields(key: object, variables: Mapping[str, object]) -> frozenset[str]:
+    """Only external bindings are known here. Local jq bindings use the full record."""
+    match key:
+        case ("const", str(name)):
+            return frozenset({name})
+        case ("var", str(name)) if isinstance(value := variables.get(name), str):
+            return frozenset({value})
+        case _:
+            return _ALL_LAZY_FIELDS
 
 
-def _getpath_head_const(node: object) -> str | None:
-    """Return the first constant path segment of a purejq getpath([...]) call."""
-    if not isinstance(node, tuple):
-        return None
-    cur_tuple = cast(tuple[object, ...], node)
-    if len(cur_tuple) < 2 or cur_tuple[0] != "collect":
-        return None
-    cur: object = cur_tuple[1]
-    while isinstance(cur, tuple):
-        items = cast(tuple[object, ...], cur)
-        if len(items) < 2 or items[0] != "comma":
-            return _const_str(items)
-        cur = items[1]
-    return _const_str(cur)
+type _JqNode = tuple[_JqNode, ...] | list[_JqNode] | str | int | float | None
 
 
-def _call_field_name(target: object, arg: object) -> str | None:
-    """Extract top-level field name from `has(...)` or `getpath([...])` calls."""
-    if not isinstance(arg, list):
-        return None
-    args = cast(list[object], arg)
-    if len(args) != 1:
-        return None
-    if target == "has":
-        return _const_str(args[0])
-    if target == "getpath":
-        return _getpath_head_const(args[0])
-    return None
-
-
-def _is_select_call(node: object) -> bool:
-    """Return True if node is a purejq `select(...)` call AST tuple."""
-    if not isinstance(node, tuple):
-        return False
-    items = cast(tuple[object, ...], node)
-    return len(items) == 3 and items[0] == "call" and items[1] == "select"
-
-
-def _is_node_target(target: object, bound_vars: frozenset[str], *, slurp: bool) -> bool:
-    """Return True if target refers to a VfsNode root, bound alias, select(), or slurp element."""
-    if target == ("identity",):
-        return True
-    if not isinstance(target, tuple):
-        return False
-    items = cast(tuple[object, ...], target)
-    if (
-        len(items) == 2
-        and items[0] == "var"
-        and isinstance(items[1], str)
-        and items[1] in bound_vars
-    ):
-        return True
-    if _is_select_call(items):
-        return True
-    if len(items) == 3 and items[0] == "pipe" and _is_select_call(items[2]):
-        return _is_node_target(items[1], bound_vars, slurp=slurp)
-    return (
-        slurp
-        and len(items) >= 2
-        and items[0] in ("iterate", "index")
-        and _is_node_target(items[1], bound_vars, slurp=False)
-    )
-
-
-def _collect_pobject_keys(entries: object, found: set[str]) -> None:
-    """Extract constant keys from purejq `('pobject', [(key_node, pat, default), ...])` entries."""
-    if not isinstance(entries, list):
-        return
-    for entry in cast(list[object], entries):
-        if isinstance(entry, tuple):
-            parts = cast(tuple[object, ...], entry)
-            if parts and (key := _const_str(parts[0])) is not None:
-                found.add(key)
-
-
-def _extract_as_patterns(
-    patterns: object, found: set[str], *, from_node: bool
+def _object_fields(
+    entries: list[_JqNode], variables: Mapping[str, object]
 ) -> frozenset[str]:
-    """Extract bound variable names and (for node targets) destructured object keys."""
-    if not isinstance(patterns, list):
-        return frozenset()
-    names: set[str] = set()
-    for pat in cast(list[object], patterns):
-        if not isinstance(pat, tuple):
-            continue
-        pair = cast(tuple[object, ...], pat)
-        if len(pair) == 2 and pair[0] == "pvar" and isinstance(pair[1], str):
-            names.add(pair[1])
-        elif from_node and len(pair) == 2 and pair[0] == "pobject":
-            _collect_pobject_keys(pair[1], found)
-    return frozenset(names)
+    """Computed keys and values both read the original record."""
+    fields: set[str] = set()
+    for entry in entries:
+        if not isinstance(entry, tuple):
+            return _ALL_LAZY_FIELDS
+        for part in entry:
+            fields.update(_projection_fields(part, variables))
+    return frozenset(fields)
 
 
-def _direct_field_name(
-    items: tuple[object, ...], bound_vars: frozenset[str], *, slurp: bool
-) -> str | None:
-    """Return the top-level VfsNode field accessed by a purejq AST node, if any."""
-    if len(items) < 3:
-        return None
-    kind, target, arg = items[0], items[1], items[2]
-    if _is_node_target(target, bound_vars, slurp=slurp):
-        if kind == "field" and isinstance(arg, str):
-            return arg
-        if kind == "index":
-            return _const_str(arg)
-    if kind == "call":
-        return _call_field_name(target, arg)
-    return None
+def _projection_fields(node: object, variables: Mapping[str, object]) -> frozenset[str]:
+    """Restrict loading only for expressions whose input fields are known."""
+    match cast(_JqNode, node):
+        case ("field", ("identity",), str(name)):
+            return frozenset({name})
+        case (
+            ("index", ("identity",), key)
+            | ("call", "has", [key])
+            | ("call", "getpath", [("collect", key)])
+        ):
+            return _key_fields(key, variables)
+        case ("const" | "var", _):
+            return frozenset()
+        case ("object", list(entries)):
+            return _object_fields(entries, variables)
+        case (
+            ("pipe", ("call", "select", [left]), right)
+            | ("binop", _, left, right)
+            | ("and" | "or" | "alt" | "comma", left, right)
+        ):
+            # Both sides read the same input, including when select passes it through.
+            return _projection_fields(left, variables) | _projection_fields(
+                right, variables
+            )
+        case ("field" | "pipe", source, _) | ("collect" | "iterate" | "opt", source):
+            # Only the value produced by source is visible downstream.
+            return _projection_fields(source, variables)
+        case _:
+            # Identity, aliases and unknown syntax can expose any field.
+            return _ALL_LAZY_FIELDS
 
 
-def _is_introspection_call(items: tuple[object, ...]) -> bool:
-    """Return True when a purejq AST node calls a whole-object introspection builtin."""
-    return (
-        len(items) >= 2
-        and items[0] == "call"
-        and isinstance(items[1], str)
-        and items[1] in _INTROSPECTION_BUILTINS
-    )
+def _slurp_fields(node: object, variables: Mapping[str, object]) -> frozenset[str]:
+    """Slurp supplies an array, so only element projections operate on node fields."""
+    match cast(_JqNode, node):
+        case ("call", "length", []):
+            return frozenset()
+        case ("call", "map", [projection]) | (
+            "pipe",
+            ("iterate", ("identity",)),
+            projection,
+        ):
+            return _projection_fields(projection, variables)
+        case ("pipe", source, _) | ("collect", source):
+            return _slurp_fields(source, variables)
+        case _:
+            return _ALL_LAZY_FIELDS
 
 
-def _collect_as_node(
-    items: tuple[object, ...],
-    found: set[str],
-    bound_vars: frozenset[str],
-    *,
-    slurp: bool,
-) -> None:
-    """Propagate node-alias bindings and destructured keys across a purejq `as` expression."""
-    _collect_ast_fields(items[1], found, bound_vars, slurp=slurp)
-    extra: frozenset[str] = (
-        _extract_as_patterns(items[2], found, from_node=True)
-        if _is_node_target(items[1], bound_vars, slurp=slurp)
-        else frozenset()
-    )
-    _collect_ast_fields(items[3], found, bound_vars | extra, slurp=slurp)
-
-
-def _collect_tuple_fields(
-    items: tuple[object, ...],
-    found: set[str],
-    bound_vars: frozenset[str],
-    *,
-    slurp: bool,
-) -> None:
-    """Collect direct top-level field names referenced inside one tuple AST node."""
-    if len(items) == 4 and items[0] == "as":
-        _collect_as_node(items, found, bound_vars, slurp=slurp)
-        return
-    if _is_introspection_call(items):
-        found.update(_ALL_LAZY_FIELDS)
-    field = _direct_field_name(items, bound_vars, slurp=slurp)
-    if field is not None:
-        found.add(field)
-    for child in items:
-        _collect_ast_fields(child, found, bound_vars, slurp=slurp)
-
-
-def _collect_ast_fields(
-    node: object,
-    found: set[str],
-    bound_vars: frozenset[str] = frozenset(),
+def _compile_select(
+    expression: str,
     *,
     slurp: bool = False,
-) -> None:
-    """Collect direct top-level node field names referenced in a purejq AST."""
-    if isinstance(node, tuple):
-        _collect_tuple_fields(
-            cast(tuple[object, ...], node), found, bound_vars, slurp=slurp
-        )
-    elif isinstance(node, list):
-        for child in cast(list[object], node):
-            _collect_ast_fields(child, found, bound_vars, slurp=slurp)
-
-
-def _compile_select(expression: str, *, slurp: bool = False) -> tuple[Any, _LoadFlags]:
+    variables: Mapping[str, object] | None = None,
+) -> tuple[Any, _LoadFlags]:
     """Parse and compile a jq filter once, returning the program and auto-load flags."""
     jq_mod: Any = purejq
     try:
@@ -695,8 +589,8 @@ def _compile_select(expression: str, *, slurp: bool = False) -> tuple[Any, _Load
         raise InputError(
             InputErrorCode.INVALID_QUERY, f"Invalid jq query {expression!r}: {err}"
         ) from err
-    fields: set[str] = set()
-    _collect_ast_fields(ast_node, fields, slurp=slurp)
+    project = _slurp_fields if slurp else _projection_fields
+    fields = project(ast_node, variables or {})
     return program, _LoadFlags(
         content=bool(fields & _CONTENT_FIELDS),
         links=bool(fields & _LINK_FIELDS),
@@ -1459,8 +1353,6 @@ def _run_template_stream(
 def query_vfs(
     workspace: VirtualWorkspace,
     query: VfsQuery = VfsQuery(),
-    *,
-    force_content: bool = False,
 ) -> QueryResult[object]:
     """Filter VFS nodes through purejq with templates, AST auto-loading, slurp, and opt-in meta."""
     excludes = query.validate()
@@ -1469,15 +1361,13 @@ def query_vfs(
     user_program: Any | None = None
     user_flags = _LoadFlags()
     if query.select is not None:
-        user_program, user_flags = _compile_select(query.select, slurp=query.slurp)
-    if force_content:
-        user_flags = replace(user_flags, content=True)
+        user_program, user_flags = _compile_select(
+            query.select, slurp=query.slurp, variables=query.vars
+        )
     if query.template is not None:
         scan_query, kinds, flags, template_expr, tvars = _template_plan(
             query.template, query, tracker
         )
-        if force_content:
-            flags = replace(flags, content=True)
         outputs = _run_template_stream(
             scan_query,
             excludes,
@@ -1498,7 +1388,7 @@ def query_vfs(
                 query,
                 excludes,
                 None,
-                _LoadFlags(content=force_content),
+                user_flags,
                 tracker,
                 report_excluded=include_meta,
             )

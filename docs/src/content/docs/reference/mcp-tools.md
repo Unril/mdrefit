@@ -10,23 +10,23 @@ Start the stdio server with `mdrefit mcp`. See [MCP Server Setup](/mdrefit/guide
 
 ## `apply_edit`
 
-Apply a pending `edit_id` or verify a committed one.
+Apply a pending edit or verify a committed one. Retry by full ID.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
-| `edit_id` | `string` | Yes | - | 8-hex edit ID |
+| `edit_id` | `string` | Yes | - | 8-hex ID, unique 3-7 hex prefix or position (-1 most recently updated) |
 | `workspace` | `string, null` | No | `null` | Workspace override |
 
 ## `prepare_edit`
 
-Plan an edit (returns `edit_id`) or re-preview an existing `edit_id`.
+Preview an edit. Pass exactly one of `operation` (new edit) or `edit_id` (existing edit).
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
 | `operation` | `McpEditOperation, null` | No | `null` | Edit to plan |
-| `edit_id` | `string, null` | No | `null` | 8-hex ID to re-preview |
+| `edit_id` | `string, null` | No | `null` | 8-hex ID, unique 3-7 hex prefix or position (-1 most recently updated) |
 | `diff` | `DiffMode` | No | `"files"` | Preview detail |
-| `files` | `array[string], null` | No | `null` | Filter paths |
+| `files` | `array[string], null` | No | `null` | Filter preview paths only. Apply covers the whole edit. |
 | `workspace` | `string, null` | No | `null` | Workspace override |
 
 ## `query`
@@ -46,11 +46,11 @@ Query workspace files, headings, frontmatter, links, or backlinks.
 
 ## `undo_edit`
 
-Undo a committed `edit_id`, discard pending, or do nothing if absent.
+Undo a committed edit or discard a pending one. Retry by full ID.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
-| `edit_id` | `string` | Yes | - | 8-hex edit ID |
+| `edit_id` | `string` | Yes | - | 8-hex ID, unique 3-7 hex prefix or position (-1 most recently updated) |
 | `workspace` | `string, null` | No | `null` | Workspace override |
 
 ## `workspace`
@@ -66,7 +66,7 @@ Inspect, set, or reset the active workspace root.
 
 ### `CopyOp`
 
-Copy directory, file, frontmatter, or section node(s) to a destination.
+Copy one or more sources to one destination. Paired copies require the CLI.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
@@ -101,7 +101,7 @@ One of: `MoveOp`, `CopyOp`, `InsertOp`, `RemoveOp`, `UpdateOp`
 
 ### `MoveOp`
 
-Move directory, file, frontmatter, or section node(s), or paired items.
+Move using `source` and `destination`. For paired moves, put both fields and optional `before` inside each entry in `items` instead.
 
 | Parameter | Type | Required | Default | Description |
 | - | - | :-: | - | - |
@@ -147,7 +147,7 @@ Replace literal or whole-fragment text in target node(s).
 | `op` | `"update"` | Yes | - | |
 | `target` | `string, array[string]` | Yes | - | Target path(s) |
 | `scope` | `UpdateScope` | Yes | - | Replacement scope |
-| `old` | `string, null` | No | `null` | Match text (omit: replace all) |
+| `old` | `string, null` | No | `null` | Replace all eligible matches. Omit for a whole fragment. Required for prose and file_link. |
 | `new` | `string` | Yes | - | Replacement text |
 | `repair_links` | `boolean, null` | No | `null` | Repair heading links |
 
@@ -159,12 +159,12 @@ Values: `"all"`, `"prose"`, `"body"`, `"heading"`, `"file_link"`
 
 ## Return shapes and errors
 
-All tools return JSON objects (and raise structured `MdrefitError` diagnostics on invalid inputs, conflicts, or storage errors):
+Tools return JSON objects. Invalid inputs, conflicts and storage errors raise structured `MdrefitError` diagnostics. If inspection or reset cannot resolve a workspace, the tool returns `workspace: null`, `source: "unresolved"` and an `error` message.
 
 | Tool | Key response fields |
 | - | - |
-| `workspace` | `workspace_root`, `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`) |
-| `query` | `items` (matched node/link records), `truncated`, `next_skip`, plus `meta` (`scanned`, `excluded`, `skipped`, `total`) for `broken_links` |
+| `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
+| `query` | `items` (summaries, template results or values from `select`), `truncated`, `next_skip` and `meta` (`scanned`, `excluded`, `skipped`, `total` for `broken_links`, otherwise `null`) |
 | `prepare_edit` | `edit_id` (8-hex), `mode` (`"preview"` or `"undo_preview"`), `summary`, `diff`, `stats`, `diff_stats`, `replacements`, `warnings` |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"`, `"discarded"`, or `"noop"`), `stats`, `replacements`, `warnings` |

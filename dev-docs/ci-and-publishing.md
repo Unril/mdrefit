@@ -1,56 +1,10 @@
-# CI and publishing plan
+# CI and publishing
 
-**Status** The [CI workflow](../.github/workflows/ci.yml) and [manual rehearsal](../.github/workflows/release.yml) are ready for hosted verification. Both have read-only repository permissions. Neither publishes packages, tags or releases. The production steps below remain proposals for the [first release checklist](#first-release-checklist-010).
-
-## Release destinations
-
-The [distribution and launch strategy](./distribution-and-launch.md) covers `uvx` quickstarts, optional Homebrew and WinGet packages, and MCP discovery.
-
-| Destination | What goes there | What users get |
-| - | - | - |
-| GitHub Releases | A release on `v0.1.0` with release notes, the tested wheel and source distribution, and their SHA-256 checksums. | A tagged source revision, change history, and downloadable artifacts for users who can access the repository. |
-| PyPI | The `mdrefit` wheel and source distribution. This is the primary install channel for both interfaces. | `uv tool install mdrefit` for the CLI and `uvx mdrefit mcp` for the stdio server. |
-| Official MCP Registry | Versioned `server.json` metadata under `io.github.Unril/mdrefit`, pointing to the matching PyPI package. | Discovery and launch metadata for clients and catalogs that consume the registry. |
-
-TestPyPI is optional for rehearsing upload and is configured separately. The official MCP Registry resolves Python packages from production PyPI. The first release uses one package with local stdio. Treat container images, hosted servers, and client marketplace listings as separate distribution decisions. Verify installation in a real MCP client and publish setup instructions with the project.
-
-References:
-
-- [Registry overview](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/about.mdx)
-- [PyPI package support](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/package-types.mdx#pypi-packages)
-- [uv tool usage](https://docs.astral.sh/uv/guides/tools/)
+The [CI workflow](../.github/workflows/ci.yml) and [manual rehearsal](../.github/workflows/release.yml) test the package with read-only repository permissions. Package publication requires a separate decision. See the [distribution and launch strategy](./distribution-and-launch.md) for installation and client setup.
 
 ## Repository and account setup
 
-- **Package metadata.** Verify the release version, CLI entry point, README, and MIT license in [pyproject.toml](../pyproject.toml).
-  - Keep `uv.lock` under version control for CI.
-  - Confirm the extracted code and fixtures can be distributed.
-  - Inspect both archives for private notes, local paths, private dependencies, and unintended files.
-- **GitHub.** Enable Actions and allow the actions listed below.
-  - Set read-only workflow defaults and enforce branch protection on `main` via two repository rulesets: `protect-main-history` (no bypass; blocks branch deletion and force pushes) and `protect-main-reviews-and-ci` (admin bypass enabled so direct fast-forward pushes remain possible; requires PR approval, up-to-date branches, and passing `test (ubuntu-latest)`, `test (windows-latest)`, and `test (macos-latest)` checks for non-admin changes).
-  - Protect `v*` release tags with the `protect-release-tags` ruleset (blocks deletion, update, and force-push of existing `refs/tags/v*` tags).
-  - Enable GitHub Immutable Releases on `Unril/mdrefit` so published releases automatically receive Sigstore release attestations (verifiable via `gh release verify` / `gh release verify-asset`) and lock their tag and assets upon publication.
-  - Create `pypi` and optionally `mcp-registry` environments with deployment restrictions and required reviewers as needed on the public repository.
-  - Review tracked files, Git history, and Actions logs before each public release.
-- **PyPI.** Confirm the name is available or controlled by the maintainer.
-  - For the first upload, create a pending GitHub Trusted Publisher using project `mdrefit`, owner `Unril`, repository `mdrefit`, and workflow filename `release.yml`.
-  - Use the same environment name in PyPI and the GitHub job, or omit it from both when unavailable.
-  - The project name remains available to other publishers until the first successful upload. For an existing project, configure the publisher in that project's settings.
-- **MCP Registry.** Keep `<!-- mcp-name: io.github.Unril/mdrefit -->` in the package README before building the wheel and source distribution.
-  - The marker must appear in the PyPI description and match the `server.json` name exactly.
-  - Use a pinned release of the official `mcp-publisher` CLI with GitHub OIDC.
-
-References:
-
-- [uv packaging guide](https://docs.astral.sh/uv/guides/package/)
-- [GitHub Environments](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments)
-- [GitHub Rulesets](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/creating-rulesets-for-a-repository)
-- [Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage)
-- [Visibility changes](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/managing-repository-settings/setting-repository-visibility)
-- [PyPI first upload](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
-- [PyPI existing project](https://docs.pypi.org/trusted-publishers/adding-a-publisher/)
-- [PyPI ownership verification](https://github.com/modelcontextprotocol/registry/blob/main/docs/modelcontextprotocol-io/package-types.mdx#pypi-packages)
-- [Publisher CLI](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/cli/commands.md)
+Check the entry point, version, README and license in [pyproject.toml](../pyproject.toml). Keep `uv.lock` under version control. Review tracked files, Git history and workflow logs before public release. Confirm redistribution rights for code and fixtures and inspect both archives for private notes, local paths, private dependencies and unintended files.
 
 ## Pull request and main-branch CI
 
@@ -78,29 +32,7 @@ The [Scorecard workflow](../.github/workflows/scorecard.yml) runs OpenSSF Scorec
 
 ## Release workflow
 
-**Proposed production jobs (not yet in `.github/workflows/release.yml`, which is currently a rehearsal stub calling `ci.yml`).** When implemented, start `.github/workflows/release.yml` via `workflow_dispatch` from `main` with an existing `vX.Y.Z` release tag after reviewing CI:
-
-- Require the workflow ref to be `refs/heads/main`.
-- Verify the tag format and that it points to a commit on `main`.
-- Compare the tag version with the package and Registry versions before uploading, then build and test the tagged revision.
-- Serialize production releases without canceling a run in progress.
-- Keep these jobs in one workflow so each job follows verified results from the previous step (GitHub suppresses workflow runs triggered by a `release` event created with `GITHUB_TOKEN`).
-
-| Job (proposed) | Actions and permissions |
-| - | - |
-| Validate, build, and test | Use read-only repository access. Build once from the tag, validate the wheel and source distribution metadata, and run the installed-package smoke checks. Pass the distributions, checksum manifest, and validated `server.json` between jobs using [`actions/upload-artifact`](https://github.com/actions/upload-artifact) and [`actions/download-artifact`](https://github.com/actions/download-artifact). Keep the two distributions in their own artifact so only those files reach PyPI. |
-| Publish to PyPI | Use a separate GitHub-hosted Ubuntu job in environment `pypi` when configured. Grant `id-token: write` to this job and use [`pypa/gh-action-pypi-publish`](https://github.com/pypa/gh-action-pypi-publish) with Trusted Publishing. Download the tested distributions and upload them without rebuilding or checking out project code. Keep the action's default PyPI attestations enabled. |
-| Verify the PyPI release | Wait for the exact version to be visible with a bounded retry. Compare the published file hashes with the build manifest, then exercise the pinned version, for example `uvx --python 3.15 mdrefit@0.1.0 query README.md -F tree` from a temporary fixture. Launch the pinned `mcp` command under the stdio test client. |
-| Publish to the MCP Registry | After PyPI verification, run `mcp-publisher validate server.json`, `mcp-publisher login github-oidc`, and `mcp-publisher publish server.json` as a job with `id-token: write` and read access to the manifest. Read back the exact Registry version and verify the package, transport, and arguments. |
-| Publish the GitHub Release | Give only the GitHub release job `contents: write` (and optionally `attestations: write` + `id-token: write` if adding `actions/attest-build-provenance`). Because Immutable Releases lock assets as soon as a release is published, create a draft release first (`gh release create --draft --verify-tag`), attach the tested distributions, `SHA256SUMS`, and `server.json`, and then publish (`gh release edit --draft=false`) so GitHub generates the Sigstore release attestation for all attached assets. Include release notes and links to the published package and listing. |
-
-References:
-
-- [Workflow triggers](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow)
-- [GitHub workflow artifacts](https://docs.github.com/en/actions/concepts/workflows-and-actions/workflow-artifacts)
-- [PyPI JSON API](https://docs.pypi.org/api/json/)
-- [Registry API](https://github.com/modelcontextprotocol/registry/blob/main/docs/reference/api/official-registry-api.md)
-- [GitHub CLI releases](https://cli.github.com/manual/gh_release_create)
+The manual workflow calls CI on the selected revision. It stops after verification. It cannot create a tag, upload packages to PyPI or publish a GitHub Release.
 
 ### Registry manifest
 
@@ -110,28 +42,12 @@ Reference: [Server metadata format](https://github.com/modelcontextprotocol/regi
 
 ## Rehearsal and recovery
 
-1. Rehearse the full build and install path with publishing disabled before enabling production upload jobs. Use a deliberately separate TestPyPI job and Trusted Publisher if an upload rehearsal is useful. Treat production PyPI files and Registry entries as public even if GitHub is still private.
-2. Before tagging `v0.1.0`, verify the [first release checklist](#first-release-checklist-010), including the MCP contracts against the packaged server. Confirm the package name and publishing identity, review the supported host instructions and public demo, and verify an unauthenticated user can access the intended public project links.
-3. If a later destination fails after publishing begins, keep the tag and original artifacts and follow the recovery table below.
-
-> **Warning (PyPI filename immutability):** PyPI does not allow reusing an uploaded distribution filename, even after deletion. Verify hashes against `SHA256SUMS` before retrying any upload.
-
-| Failure | Check | Action | Stop condition |
-| - | - | - | - |
-| One PyPI file is missing (partial upload) | Compare any uploaded PyPI file hashes against `SHA256SUMS` from the original build artifact | Upload only the unchanged missing file from that exact build | Stop if the uploaded hash does not match `SHA256SUMS`; publish a new version instead |
-| Published PyPI release needs a code or metadata fix | Confirm the defect against the installed pinned version | Publish a new patch version and yank the broken release if appropriate | Never attempt to delete and re-upload the same version/filename |
-| MCP Registry publish fails after PyPI succeeded | Confirm the exact PyPI version is visible and matches `SHA256SUMS` | Re-run the `mcp-publisher` step (`validate`, `login github-oidc`, `publish`) using the same `server.json` | Stop if `server.json` version or `mcp-name` marker mismatches PyPI |
-| GitHub Release creation fails after PyPI/Registry succeeded | Confirm the existing tag and published PyPI/Registry versions (Immutable Releases cannot be edited after publication; unpublished drafts can still be updated or deleted) | Finish attaching the original distributions, checksums, and `server.json` to the draft release and publish with `gh release edit --draft=false` (or create a fresh draft with `gh release create --draft --verify-tag` if none exists) | Stop if the tag points to a different commit than the built artifact or if an incomplete release was already published |
-
-References:
-
-- [PyPI upload recovery](https://docs.pypi.org/publishing/troubleshooting/)
-- [PyPI yanking](https://docs.pypi.org/project-management/yanking/)
+Run the [local distribution checks and hosted rehearsal](#pull-request-and-main-branch-ci) before tagging. If a job fails or skips, inspect its logs and rerun the rehearsal on the corrected commit. Save results and checksums from the successful run together.
 
 ## First release checklist (0.1.0)
 
 - Run `just check` and `just md-check` on changed docs.
-- Build artifacts with `just build`, inspect metadata with `just test tests/test_workflows.py --dist-dir dist`, and opt into `just smoke --dist-dir dist` across Linux, Windows, and macOS via the manual **Release rehearsal** workflow.
+- Complete the [local distribution checks and hosted release rehearsal](#pull-request-and-main-branch-ci). Verify the same artifacts passed on Linux, Windows and macOS.
 - Confirm `pyproject.toml` and `server.json` share version `0.1.0` and `README.md` retains `<!-- mcp-name: io.github.Unril/mdrefit -->`.
-- Verify fresh-client MCP setup (Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, Antigravity CLI/App), public repository links, and demo fixtures before tagging `v0.1.0`.
-- Re-check PyPI package availability and Trusted Publisher settings before the first upload.
+- Verify fresh-client MCP setup (Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, Antigravity CLI/App) and demo fixtures.
+- Before tagging `v0.1.0`, confirm how the tested artifacts will be published. The [release workflow](#release-workflow) currently runs a rehearsal only. Complete the [visibility review](#repository-and-account-setup) and check that the repository and demo links work while signed out.

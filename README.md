@@ -8,7 +8,7 @@
 
 [![Python 3.15+](https://img.shields.io/badge/python-3.15%2B-blue)](https://www.python.org/) [![MCP](https://img.shields.io/badge/MCP-stdio%20server-6f42c1)](https://modelcontextprotocol.io/) [![Documentation](https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5)](https://unril.github.io/mdrefit/) [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-black)](https://github.com/Unril/mdrefit)
 
-CLI and MCP server for inspecting Markdown structure, auditing broken links, refactoring sections/files/folders, and repairing local links with reversible previews. Edits preserve untouched bytes, code blocks, indentation, BOM, and `CRLF`/`LF` line endings verbatim without reformatting whole files. Works from the terminal (`query`, `check-links`, `prepare`, `apply`, `undo`, `status`, `gc`, `mcp`) or with any standard stdio MCP client (tested with Claude, Codex, Grok, Pi, and Antigravity).
+Use mdrefit from a terminal or MCP client to inspect Markdown, reorganize sections and files, and repair local links. Preview the changes before applying them. Untouched text, code blocks, indentation, BOM and line endings stay intact.
 
 The first release is in development. With [`uv`](https://docs.astral.sh/uv/) (which downloads and manages Python `3.15+` automatically), install from Git:
 
@@ -17,36 +17,22 @@ uv tool install --python 3.15 git+https://github.com/Unril/mdrefit
 mdrefit --version
 ```
 
-Or run from a local checkout:
+From a local checkout, prefix commands with `uv run --locked`. Try these read-only checks from the repository root.
 
 ```sh
 uv run --locked mdrefit query README.md -F tree
 uv run --locked mdrefit check-links dev-docs
-uv run --locked mdrefit mcp
 ```
 
-Browse the [documentation](https://unril.github.io/mdrefit/) ([Getting Started](https://unril.github.io/mdrefit/guides/getting-started/), [Querying with jq](https://unril.github.io/mdrefit/guides/querying-with-jq/), [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/), [MCP Setup](https://unril.github.io/mdrefit/guides/mcp-setup/), [CLI Reference](https://unril.github.io/mdrefit/reference/cli/), [MCP Tool Reference](https://unril.github.io/mdrefit/reference/mcp-tools/), and [`llms.txt`](https://unril.github.io/mdrefit/llms.txt)). Use `mdrefit --help` or `-h` for help and `mdrefit --version` for the installed version.
+Run `mdrefit --help` for commands or follow [Getting Started](https://unril.github.io/mdrefit/guides/getting-started/) to rename a heading in a scratch project.
 
 ## Preview, apply, and undo
 
-Every mutating command runs under `mdrefit prepare` without modifying files on disk and returns an 8-character hexadecimal `edit_id` (for example, `2e50d8e9`). Transaction state lives in a single global SQLite store (`~/.mdrefit/state.db`, overridable via `MDREFIT_STATE_DIR`) and expires after 1 day by default. Run `mdrefit status` to inspect recent edits with short stack indices (`-1`, `-2`, ...), or `mdrefit gc` to sweep expired entries sooner. No `.mdrefit/` folder or lock file is created inside user workspaces.
-
-```sh
-mdrefit query guide.md -F tree
-mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
-mdrefit status
-mdrefit prepare -1 --diff full
-mdrefit apply -1
-mdrefit undo -1
-```
-
-`-1`, `-2`, ... and unique 3--7 hex prefixes are CLI-only interactive shorthand pointing at the current workspace's recent edits from `mdrefit status` (stable 8-hex `edit_id`s work everywhere and stay required on MCP).
-
-Link repair is enabled by default for moves, copies, inserts, and heading renames (opt out with `--no-repair-links`). Pass `--diff stats|files|ops|trimmed|full` (default `files`) to tune preview detail, or `-F patch` to emit an uncolored untruncated unified diff suitable for `git apply`. Re-preview a pending `edit_id` or inspect a committed edit's reversed undo diff with `mdrefit prepare <edit_id>`.
+`mdrefit prepare` saves a preview outside your workspace and returns an eight-character `edit_id`. Moves, copies, inserts and heading renames repair links by default. Use `--no-repair-links` to opt out.
 
 ### Example: move a folder with automatic link repair, then query links
 
-Move `docs/tutorials` to `guides/tutorials` to preview all relocated files and automatic inbound/outbound link updates before touching disk:
+Run the move with an installed `mdrefit` from a disposable copy of [the sample workspace](tests/fixtures/workspace/). Start with a vacant `guides/tutorials` destination. Stop if preparation fails.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
@@ -66,29 +52,44 @@ docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved, derive
 notes/glossary.md (+1 -1, derived)
 README.md (+1 -1, derived)
 Stats: +16 -16 lines
-Edit ID: 2e50d8e9
+Apply preview · Edit ID: 2e50d8e9
 ```
 
-Inspect recent edits, apply, and undo with `-1` (or the explicit 8-hex `edit_id` `2e50d8e9`):
+Substitute your ID for `2e50d8e9`. The default preview lists files. Inspect the diff before applying. For a longer text diff, use `-F patch` to remove the line cap. It rejects binary content changes and moves that include empty directories.
 
 ```sh
 mdrefit status
-# ref  edit_id   status   updated_at            changes
-# -1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
+mdrefit prepare 2e50d8e9 --diff full
+```
 
-mdrefit apply -1
+Apply only after reviewing all affected files.
+
+```sh
+mdrefit apply 2e50d8e9
 # Applied: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
+```
 
-mdrefit undo -1
+To reverse the move, preview the same ID again and review the inverse before running `undo`.
+
+```sh
+mdrefit prepare 2e50d8e9 --diff full
+```
+
+If the inverse is correct, undo the move.
+
+```sh
+mdrefit undo 2e50d8e9
 # Undone: 7 modified, 3 moved
 # Edit ID: 2e50d8e9
 ```
 
-Query every H2 section under `docs/` that links to `notes/decisions.md` using built-in `jq` filtering (resolving relative links across nested directories, ignoring code blocks and `.gitignore`d files, and pinning each match to its virtual path `file.md/# Heading` and line number):
+Both CLI and MCP accept a full ID, a unique 3–7 character lowercase hex prefix or a position. `-1` selects the most recently updated edit. **Retry with the full ID.** Undo removes the entry, so repeating `undo -1` can undo another edit. Before upgrading, read the compatibility notice in [Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/).
+
+For a separate read-only example, run this query from the checkout root. It lists H2 sections that link to `notes/decisions.md` in the sample workspace.
 
 ```sh
-mdrefit query docs --arg t notes/decisions.md -F table \
+uv run --locked mdrefit -W tests/fixtures/workspace query docs --arg t notes/decisions.md -F table \
   -s 'select(.level == 2 and .links[]?.resolved == $t) | {section: .path, line}'
 ```
 
@@ -111,13 +112,23 @@ docs/index.md/# Index/## Other material                       13
 
 ## CLI results
 
-`mdrefit query` includes built-in `jq` filtering (`--select` / `-s`, `--arg`, `--argjson`, `--slurp`; no external `jq` install needed) and built-in presets (`--template broken-links|links|backlinks|frontmatter`; both `broken-links` and `broken_links` are accepted). Results write to stdout (`-F tree|table|ndjson|json|raw`); `--meta`, warnings, and errors write to stderr.
+Use `mdrefit query` with a built-in template (`links`, `backlinks`, `broken-links` or `frontmatter`) or a `jq` filter. No separate `jq` installation is needed. Choose `tree`, `table`, `ndjson`, `json` or `raw` with `-F`. Results go to stdout. Scan metadata and errors go to stderr. JSON edit results include a `warnings` field.
 
-Exit codes: `0` success, `1` storage/file/symlink/recovery error, `2` invalid input, `3` conflict / expired or out-of-range ref / empty `-e` match, `4` broken local links, `5` skipped files with zero broken links, `130` interrupted. See the [CLI Reference](https://unril.github.io/mdrefit/reference/cli/#exit-codes) and [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci) for full details and CI pipelines.
+| Exit | Meaning |
+| - | - |
+| `0` | Success |
+| `1` | File, storage, symlink or incomplete edit error |
+| `2` | Invalid input |
+| `3` | Conflict, expired or out-of-range reference, or no results with `-e` |
+| `4` | `check-links` found broken local links |
+| `5` | `check-links` skipped files and found no broken links |
+| `130` | Interrupted |
+
+See the [CLI Reference](https://unril.github.io/mdrefit/reference/cli/#exit-codes) for flags and [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci) for CI pipelines.
 
 ## MCP server
 
-Launch `mdrefit mcp` from the target workspace, set `MCP_WORKSPACE_ROOT`, or call the `workspace` tool to inspect, set, or reset the active root. Works with any standard stdio MCP client (actively tested with Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, and Antigravity CLI/App).
+Configure your stdio client to launch `mdrefit mcp`. Set `MCP_WORKSPACE_ROOT` to the project you intend to edit and confirm the resolved path with `workspace()` before querying.
 
 The server exposes 5 lean tools (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`). Pre-release registration example:
 
@@ -129,7 +140,9 @@ See [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/) for Co
 
 ## Platform and safety notes
 
-See [Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/) for formatting guarantees, symlink handling, `.gitignore` case sensitivity, concurrent move caveats, Windows NTFS metadata behavior, and `MANUAL_RECOVERY` steps.
+CLI and MCP share `~/.mdrefit/state.db` outside your workspace. `MDREFIT_STATE_DIR` overrides the state directory. Use `mdrefit status` to inspect recent edits and `mdrefit gc` to clean up history.
+
+If you see `EDIT_INCOMPLETE`, follow [the recovery steps in Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/) to check the affected files. The same guide covers formatting, symlinks, ignore rules, concurrent moves and Windows file metadata.
 
 ## Documentation
 
@@ -143,11 +156,16 @@ User guides and reference:
 - [Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/)
 - [CLI Reference](https://unril.github.io/mdrefit/reference/cli/) and [MCP Tool Reference](https://unril.github.io/mdrefit/reference/mcp-tools/)
 
-Architecture and contributor docs:
+### Contributor guide
 
-- [Use cases](dev-docs/use-cases.md)
-- [Engine architecture](dev-docs/architecture.md) and [contracts](dev-docs/architecture-contracts.md)
-- [CLI and MCP design](dev-docs/cli-mcp-design.md) and [CLI reference](dev-docs/cli-reference.md)
-- [Module layout](dev-docs/module-layout.md)
-- [Performance benchmarks](dev-docs/performance.md)
-- [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md)
+| What do you need to know? | Start here |
+| - | - |
+| What should users be able to do? | [User stories and requirements](dev-docs/use-cases.md) |
+| Why is the engine designed this way? | [Architecture, boundaries and trade-offs](dev-docs/architecture.md) |
+| What fields can I query and what will I see? | [Query data, CLI output and preview examples](dev-docs/query-and-preview.md) |
+| What must a component accept, return or reject? | [Types, protocols and behavioral contracts](dev-docs/architecture-contracts.md) |
+| How do the components interact in a specific case? | [Worked scenarios and failure paths](dev-docs/architecture-scenarios.md) |
+| What does each interface expose? | [CLI and MCP design](dev-docs/cli-mcp-design.md) and [generated CLI reference](dev-docs/cli-reference.md) |
+| Where do I make and test a change? | [Module layout](dev-docs/module-layout.md) and [performance benchmarks](dev-docs/performance.md) |
+| How does mdrefit compare with other tools? | [Markdown editing tools](dev-docs/agent-tool-comparison.md) |
+| How do releases reach users? | [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md) |

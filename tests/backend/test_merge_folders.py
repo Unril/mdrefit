@@ -117,13 +117,9 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
             donors=(path_to_vfs(install), path_to_vfs(debug)),
         ),
     )
-    assert any(
-        "01-install.md" in warning and "consum" in warning.lower()
-        for warning in tx_cand.effects.warnings
-    )
-    assert any(
-        "02-debug.md" in warning and "consum" in warning.lower()
-        for warning in tx_cand.effects.warnings
+    assert (
+        f"Merge 2 files from docs/notes into {notes_target} and remove the source files on apply."
+        in tx_cand.effects.warnings
     )
     assert not any("reaches H" in warning for warning in tx_cand.effects.warnings)
 
@@ -604,6 +600,7 @@ def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
     ]
     assert len(wrappers) == 1
     assert wrappers[0].heading_text == "# handbook\n\n"
+    assert "Create # handbook in handbook.md." in tx_cand.effects.warnings
 
     committed, applied = commit(base, tx)
     assert applied.files[handbook] == (
@@ -728,6 +725,27 @@ def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
     for check in (merge_committed.verify_applied, merge_committed.prepare_undo):
         with raises_conflict(Reason.MODIFIED):
             check(inside_donor)
+
+
+@pytest.mark.parametrize("op", ["move", "copy"])
+def test_folder_merge_can_drop_donor_frontmatter(op: str) -> None:
+    donor = Path("notes/intro.md")
+    receiver = Path("handbook.md")
+    base = Snapshot({donor: b"---\ntitle: Intro\n---\n\n# Intro\n", receiver: b""})
+    source = VfsPath.parse("notes")
+    destination = VfsDestination(path_to_vfs(receiver))
+    operation = (
+        Move(source=source, destination=destination, drop_donor_frontmatter=True)
+        if op == "move"
+        else Insert(
+            content=source, destination=destination, drop_donor_frontmatter=True
+        )
+    )
+
+    tx, _ = plan(base, (operation,))
+    _, applied = commit(base, tx)
+
+    assert applied.files[receiver] == b"# Intro\n"
 
 
 def test_folder_merge_single_donor_into_empty_receiver_omits_wrapper() -> None:

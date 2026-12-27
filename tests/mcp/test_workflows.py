@@ -26,6 +26,80 @@ def _seed_src_dir(workspace: Path) -> Path:
     return doc
 
 
+async def test_empty_directory_copy_and_restoration_appear_in_previews(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    (workspace / "empty").mkdir()
+    copied = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {"operation": {"op": "copy", "source": "empty", "destination": "backup"}},
+    )
+    assert copied["summary"] == "backup/ (new dir)"
+    assert not (workspace / "backup").exists()
+    removal = await call_ok(
+        mcp_client, "prepare_edit", {"operation": {"op": "remove", "target": "empty"}}
+    )
+    ref = {"edit_id": removal["edit_id"]}
+    await call_ok(mcp_client, "apply_edit", ref)
+    inverse = await call_ok(mcp_client, "prepare_edit", {**ref, "files": ["empty"]})
+    assert inverse["summary"] == "empty/ (new dir)"
+    await call_ok(mcp_client, "undo_edit", ref)
+    assert (workspace / "empty").is_dir()
+
+
+async def test_filtered_copy_counts_an_empty_sibling_once(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    (workspace / "src" / "empty").mkdir(parents=True)
+    (workspace / "src" / "guide.md").write_bytes(b"# Guide\n")
+    result = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {
+            "operation": {"op": "copy", "source": "src", "destination": "backup"},
+            "files": ["backup/guide.md"],
+        },
+    )
+    assert result["warnings"] == [
+        "Showing 1 of 2 entries. Applying this edit changes all 2."
+    ]
+    assert result["stats"] == {"moved": 0, "modified": 0, "deleted": 0, "added": 1}
+    assert "empty" not in result["summary"]
+
+
+async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    (workspace / "old.md").write_bytes(b"# Guide\n")
+    index = workspace / "index.md"
+    index.write_bytes(b"[Read](old.md)\n")
+    preview = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {
+            "operation": {"op": "move", "source": "old.md", "destination": "new.md"},
+            "files": ["old.md"],
+        },
+    )
+    assert preview["warnings"] == [
+        "Showing 1 of 2 files. Applying this edit changes all 2."
+    ]
+    assert preview["stats"] == {"moved": 1, "modified": 1, "deleted": 0, "added": 0}
+    assert "index.md" not in preview["diff"]
+    ref = {"edit_id": preview["edit_id"]}
+    await call_ok(mcp_client, "apply_edit", ref)
+    assert index.read_bytes() == b"[Read](new.md)\n"
+
+    inverse = await call_ok(mcp_client, "prepare_edit", {**ref, "files": ["new.md"]})
+    assert inverse["warnings"] == [
+        "Showing 1 of 2 files. Undoing this edit changes all 2."
+    ]
+    assert inverse["stats"] == preview["stats"]
+    await call_ok(mcp_client, "undo_edit", ref)
+    assert index.read_bytes() == b"[Read](old.md)\n"
+
+
 async def test_mcp_extract_section_repreview_apply_and_undo(
     mcp_client: Client[FastMCPTransport], atlas_workspace: Path
 ) -> None:
@@ -320,6 +394,46 @@ async def test_mcp_insert_full_doc_and_before_anchor_and_undo(
     assert not note.exists()
     await call_ok(mcp_client, "undo_edit", {"edit_id": rem_p["edit_id"]})
     assert note.read_bytes() == note_bytes
+
+
+async def test_mcp_bulk_preview_includes_the_last_query_page(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    """Collect both pages of a 101-document selection before preparing one edit."""
+    documents = [f"guide-{index:03}.md" for index in range(101)]
+    for path in documents:
+        (workspace / path).write_text("Legacy text.\n", encoding="utf-8")
+
+    query: dict[str, object] = {
+        "heading_depth": 0,
+        "select": 'select(.kind == "document") | .path',
+    }
+    first = await call_ok(mcp_client, "query", query)
+    assert first["truncated"] is True
+    assert first["next_skip"] == 100
+    second = await call_ok(mcp_client, "query", {**query, "skip": first["next_skip"]})
+    assert second["truncated"] is False
+    assert second["next_skip"] is None
+    (last_path,) = second["items"]
+    targets = first["items"] + second["items"]
+    assert sorted(targets) == documents
+
+    preview = await call_ok(
+        mcp_client,
+        "prepare_edit",
+        {
+            "operation": {
+                "op": "update",
+                "target": targets,
+                "scope": "prose",
+                "old": "Legacy",
+                "new": "Current",
+            }
+        },
+    )
+    assert preview["stats"]["modified"] == 101
+    assert preview["replacements"] == 101
+    assert preview["summary"].count(last_path) == 1
 
 
 async def test_mcp_update_prose_heading_and_file_link_and_undo(

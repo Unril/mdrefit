@@ -56,7 +56,7 @@ async def test_mcp_query_summary_and_lazy_pagination(
 
 
 @pytest.mark.usefixtures("atlas_workspace")
-async def test_mcp_query_full_record_omits_unloaded_nulls(
+async def test_mcp_query_full_record_omits_inapplicable_fields(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
     """select='.' returns non-null document node fields at heading_depth=0."""
@@ -77,7 +77,14 @@ async def test_mcp_query_full_record_omits_unloaded_nulls(
         "suffix",
         "size",
         "document",
+        "line",
+        "end_line",
+        "body",
+        "content",
+        "links",
     }
+    assert rec["content"].startswith("# Setup\n")
+    assert rec["end_line"] == 34
     assert rec["path"] == "docs/setup.md"
     assert rec["document"] == "docs/setup.md"
     assert rec["suffix"] == ".md"

@@ -9,6 +9,7 @@ from typing import Protocol
 from more_itertools import unique_everseen
 
 from .._compat import freeze
+from ..common import MAX_FILE_BYTES, MAX_FILE_SIZE_MESSAGE
 from ..domain.changes import FileDigest, RemovedFile, UndoScope
 from ..domain.paths import (
     EditWorkspace,
@@ -20,8 +21,6 @@ from ..domain.paths import (
     validate_glob,
 )
 from ..errors import (
-    MAX_FILE_BYTES,
-    MAX_FILE_SIZE_MESSAGE,
     ConflictError,
     Reason,
     StorageError,
@@ -394,11 +393,8 @@ class FileSystem:
         if include_ignored:
             return False
         is_dir_hint = self._is_dir_no_follow(child)
-        opt_in = self._opt_in_root(child)
-        ignored = (
-            self._ignore.is_ignored_from(child, root=opt_in, is_dir=is_dir_hint)
-            if opt_in is not None
-            else self._ignore.is_ignored(child, is_dir=is_dir_hint)
+        ignored = self._ignore.is_ignored(
+            child, is_dir=is_dir_hint, opt_in=self._opt_in_root(child)
         )
         return ignored and not _bypass_matches(child.parts, is_dir_hint, pattern)
 
@@ -1041,10 +1037,9 @@ class FileSystem:
         """Evaluate ancestor (disk-only) and workspace .gitignore rules, honoring opted-in roots."""
         entry = self.resolve_physical(path)
         is_dir = entry is not None and entry.is_directory
-        opt_in = self._opt_in_root(path)
-        if opt_in is not None:
-            return self._ignore.is_ignored_from(path, root=opt_in, is_dir=is_dir)
-        return self._ignore.is_ignored(path, is_dir=is_dir)
+        return self._ignore.is_ignored(
+            path, is_dir=is_dir, opt_in=self._opt_in_root(path)
+        )
 
 
 def session(source: Snapshot | StorageSession) -> StorageSession:

@@ -219,9 +219,16 @@ def test_to_summary_vs_full_to_record_and_omitted_nulls(
     rec = cast(dict[str, object], full.items[0])
     assert rec["path"] == "docs/guide.md"
     assert rec["suffix"] == ".md"
-    assert "content" not in rec
-    assert "body" not in rec
-    assert "links" not in rec
+    assert rec["content"] == query_snapshot.files[Path("docs/guide.md")].decode()
+    assert rec["body"] == "\n"
+    assert rec["links"] == []
+    assert rec["line"] == 1
+    assert rec["end_line"] == 21
+    assert rec["frontmatter"] == {
+        "title": "Guide",
+        "status": "draft",
+        "updated": "2026-12-01",
+    }
     assert "occurrence" not in rec
     assert all(value is not None for value in rec.values())
 
@@ -296,6 +303,93 @@ def test_query_vfs_auto_content_and_direct_body_avoid_ancestor_false_positives(
     fs = FileSystem(query_snapshot)
     result = query_vfs(fs, VfsQuery(root=VfsPath.parse("docs/guide.md"), select=expr))
     assert result.items == expected
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        ".content",
+        ".[$field]",
+        "getpath([$field])",
+        ". as $node | $node[$field]",
+        '("con" + "tent") as $key | .[$key]',
+        'select(.kind == "document") | .[$field]',
+    ],
+)
+def test_query_dynamic_fields_match_literal_access(expression: str) -> None:
+    source = "Read [this](guide.md).\n"
+    fs = FileSystem(Snapshot({Path("guide.md"): source.encode()}))
+    result = query_vfs(
+        fs,
+        VfsQuery(
+            root=VfsPath.parse("guide.md"),
+            heading_depth=0,
+            select=expression,
+            vars={"field": "content"},
+        ),
+    )
+    assert result.items == (source,)
+
+
+@pytest.mark.parametrize(
+    ("slurp", "expression"),
+    [
+        (False, 'select(.kind == "document")'),
+        (False, ". as $node | $node"),
+        (False, "{path, record: .} | .record"),
+        (True, ".[]"),
+    ],
+)
+def test_query_preserves_whole_records_through_filters(
+    slurp: bool, expression: str
+) -> None:
+    source = "Read [this](guide.md).\n"
+    result = query_vfs(
+        FileSystem(Snapshot({Path("guide.md"): source.encode()})),
+        VfsQuery(
+            heading_depth=0,
+            root=VfsPath.parse("guide.md"),
+            slurp=slurp,
+            select=expression,
+        ),
+    )
+    (record,) = result.items
+    assert isinstance(record, dict)
+    assert record["body"] == source
+    assert record["content"] == source
+    assert record["links"][0]["target"] == "guide.md"
+
+
+@pytest.mark.parametrize(
+    ("expression", "slurp"),
+    [
+        (None, False),
+        (".path", False),
+        ("{path,kind,size}", False),
+        ('select(.kind == "document") | .path', False),
+        (".[$field]", False),
+        ("map(.[$field])", True),
+        ("map(.path) | sort", True),
+        ("[.[] | .path]", True),
+        ("length", True),
+    ],
+)
+def test_shallow_query_listing_never_reads_documents(
+    query_snapshot: Snapshot, expression: str | None, slurp: bool
+) -> None:
+    reader = CountingReader(query_snapshot)
+    result = query_vfs(
+        reader,
+        VfsQuery(
+            root=VfsPath.parse("docs"),
+            heading_depth=0,
+            select=expression,
+            vars={"field": "path"},
+            slurp=slurp,
+        ),
+    )
+    assert result.items
+    assert reader.read == []
 
 
 def test_query_vfs_ast_auto_load_precision(query_snapshot: Snapshot) -> None:

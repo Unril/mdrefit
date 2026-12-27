@@ -202,6 +202,30 @@ def test_full_document_insert_into_vacant_path_and_undo() -> None:
     assert publish(ins_live, committed.prepare_undo(ins_live).inverse) == base
 
 
+@pytest.mark.parametrize(
+    ("operation", "warning"),
+    [
+        (Move, "Merge guide.md into manual.md and remove guide.md on apply."),
+        (Insert, "Copy guide.md into manual.md and keep guide.md."),
+    ],
+)
+def test_document_merge_preview_identifies_both_files_and_source_fate(
+    operation: type[Move] | type[Insert], warning: str
+) -> None:
+    base = Snapshot({Path("guide.md"): b"# Guide\n", Path("manual.md"): b"# Manual\n"})
+    source = VfsPath.parse("guide.md")
+    destination = VfsDestination(VfsPath.parse("manual.md"))
+    step = (
+        Move(source=source, destination=destination)
+        if operation is Move
+        else Insert(content=source, destination=destination)
+    )
+
+    _, candidate = plan(base, (step,))
+
+    assert warning in candidate.effects.warnings
+
+
 def test_move_drop_donor_frontmatter_strips_on_apply_and_restores_on_undo() -> None:
     donor, recv = Path("donor.md"), Path("recv.md")
     merge_base = Snapshot(

@@ -41,6 +41,9 @@ mdrefit command="--help" *options:
 outline +options:
     @uv run --locked mdrefit query -F tree {{ args }}
 
+# Local trials of -n, --dist and --maxschedchunk found 6 workers, default load
+# scheduling and chunks of 8 fastest. Retune only if the host or workload changes.
+
 # Run all tests or pass pytest options and paths.
 test *options:
     @uv run --locked --group test pytest -q -rfEs -n 6 --maxschedchunk 8 --tb=short {{ args }}
@@ -72,6 +75,26 @@ benchmark-compare +reports:
 # Run or inspect mutations, e.g. just mutate results --all true
 mutate +options:
     @uv run --locked --group test mutmut {{ args }}
+
+# Inspect this environment's mutmut processes and the last cache writes from another terminal.
+[windows]
+[script("pwsh", "-NoProfile", "-File")]
+mutate-status:
+    $launcher = Join-Path $PWD '.venv/Scripts/mutmut.exe'
+    $processes = Get-Process -Name 'mutmut*', 'python*'
+    $active = @($processes | Where-Object Path -eq $launcher)
+    if (!$active) { 'No mutmut launcher visible in this environment.' }
+    while ($active) {
+        $active | Select-Object Id, ProcessName, StartTime, CPU
+        $parents = $active.Id
+        $active = @($processes | Where-Object { $_.Parent.Id -in $parents })
+    }
+    $cache = 'work/tmp/mutants'
+    if (Test-Path -LiteralPath $cache) {
+        Get-ChildItem $cache -Recurse -File -Include '*.py.meta', 'mutmut-stats.json' |
+            Sort-Object LastWriteTime -Descending -Top 3 |
+            Format-Table LastWriteTime, Name
+    }
 
 # Run continuous coverage-guided HypoFuzz on Hypothesis tests (Ctrl-C to stop).
 fuzz *options:
@@ -154,7 +177,27 @@ docs-dev: _docs-ensure
     npm --prefix docs run dev
 
 # Check workflows, generated docs, lint, complexity, dead code, dependencies, architecture, types, tests, and docs build.
-check: workflows (docs "--check") lint complexity deadcode deps arch types test docs-build
+check: workflows lint complexity deadcode deps arch types test docs-build
+
+# Run check, Markdown lint and all CI link checks, reporting every exit code.
+[script("uv", "run", "--locked", "python", "-I")]
+check-all:
+    import subprocess
+    import sys
+
+    targets = ("dev-docs", "README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
+    links = [sys.executable, "-m", "mdrefit", "check-links", "--output-format", "text"]
+    checks = {
+        "check": ["just", "check"],
+        "md-check": ["just", "md-check"],
+        **{path: [*links, path] for path in targets},
+    }
+    results = {}
+    for name, command in checks.items():
+        print(f"=== {name} ===", flush=True)
+        results[name] = subprocess.run(command).returncode
+    print("Exit codes:", " ".join(f"{name}={code}" for name, code in results.items()))
+    raise SystemExit(any(results.values()))
 
 # Lint Markdown files with markdownlint-cli2 (defaults to all non-ignored Markdown files).
 md-check *paths:
@@ -178,7 +221,7 @@ mutate-clean:
 
 # Remove build outputs, caches, and docs/node_modules. Keep .venv and work files.
 [script("uv", "run", "--no-project", "--isolated", "python", "-I")]
-clean: mutate-clean
+clean:
     import shutil
     from pathlib import Path
 

@@ -77,6 +77,7 @@ class BatchPreview:
 
     files: tuple[FilePreview, ...] = ()
     relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
+    directory_relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
     cleanup_directories: tuple[VfsPath, ...] = ()
@@ -86,6 +87,7 @@ class BatchPreview:
         return not (
             self.files
             or self.relocations
+            or self.directory_relocations
             or self.created_directories
             or self.removed_directories
             or self.cleanup_directories
@@ -392,9 +394,13 @@ class ChangeSet:
     write_set: tuple[Change, ...]
     warnings: tuple[str, ...] = ()
     resolved_moves: tuple[ResolvedMove, ...] = ()
-    target_counts: Mapping[VfsPath, int] = field(default_factory=lambda: freeze({}))
+    target_counts: Mapping[VfsPath, int] = field(default_factory=dict[VfsPath, int])
     replacements: int | None = None
     anchor_changes: tuple[AnchorChange, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Keep reviewed match counts independent of the caller's working map."""
+        object.__setattr__(self, "target_counts", freeze(dict(self.target_counts)))
 
     @property
     def edits_heading(self) -> bool:

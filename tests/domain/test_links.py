@@ -1,11 +1,26 @@
 import pytest
 
 from mdrefit.domain.documents import Document
-from mdrefit.domain.links import LinkKind, rebase_spelling, scan_links
+from mdrefit.domain.links import LinkKind, rebase_spelling, scan_links, target_path
 from mdrefit.domain.paths import VfsPath, VfsView
 from mdrefit.domain.references import ReferenceIndex, RepairPlan
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("a%2Fb.md", None),
+        ("a%5Cb.md", None),
+        ("a%ff.md", None),
+        ("a%0Ab.md", None),
+        ("%2e%2e/C:/a.md", None),
+        ("a%20b.md", "docs/a b.md"),
+    ],
+)
+def test_local_target_decoding(url: str, expected: str | None) -> None:
+    assert target_path(url, "docs") == expected
 
 
 @pytest.mark.parametrize("stop", [" ", "\u2003", "<", ">"])

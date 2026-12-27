@@ -88,9 +88,7 @@ def build_cli_harness(
         return ws
 
     def open_be(root: str | None) -> EditBackend:
-        return FakeBackend(
-            ws, label=root, calls=calls, error=error, summaries=summaries
-        )
+        return FakeBackend(label=root, calls=calls, error=error, summaries=summaries)
 
     def serve_mcp(root: str | None) -> None:
         calls.append(("mcp", root, None))

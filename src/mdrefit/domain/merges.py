@@ -216,8 +216,6 @@ class DocumentMerger:
             suffix = " (restored verbatim on undo)" if remove_donor else ""
             action = "Merge" if remove_donor else "Copy"
             self._draft.warn(f"{action} discards frontmatter from {source}{suffix}")
-        if remove_donor:
-            self._draft.warn(f"Merge consumes {source} (removes the donor file)")
 
     def _merge_donors(
         self,
@@ -245,9 +243,11 @@ class DocumentMerger:
             created_wrapper = True
             if before is not None:
                 parent.children.select(before)
-            placement_parent: Owner = create_stem_wrapper(
-                self._draft, parent, target_file
+            wrapper = create_stem_wrapper(self._draft, parent, target_file)
+            self._draft.warn(
+                f"Create {wrapper.heading.source.rstrip()} in {target_file}."
             )
+            placement_parent: Owner = wrapper
             start_index, level = 0, 2
             resolved_destination = VfsDestination(target_file)
         else:
@@ -268,7 +268,14 @@ class DocumentMerger:
                 remove_donor=remove_donor,
                 clones=clones,
             )
+        origin = originals = str(loaded[0][0])
+        if len(donors) > 1:
+            origin = f"{len(donors)} files from {source}"
+            originals = "the source files"
         if remove_donor:
+            self._draft.warn(
+                f"Merge {origin} into {target} and remove {originals} on apply."
+            )
             self._draft.record_move(
                 ResolvedMove(
                     kind=kind,
@@ -277,6 +284,8 @@ class DocumentMerger:
                     donors=donors,
                 )
             )
+        else:
+            self._draft.warn(f"Copy {origin} into {target} and keep {originals}.")
 
     def merge_document(
         self,

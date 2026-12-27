@@ -12,17 +12,16 @@ from enum import StrEnum
 from pathlib import Path
 from typing import ClassVar, Protocol, cast
 
+from ..common import EditId, is_valid_edit_id
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from ..errors import (
     CommitError,
-    EditId,
     InputError,
     InputErrorCode,
     StorageError,
     StorageErrorCode,
     TransactionCode,
     TransactionError,
-    is_valid_edit_id,
 )
 from ..storage.locks import is_cancellation
 from ..storage.workspace import (
@@ -144,7 +143,7 @@ class TransactionStore(Protocol):
         ...
 
     def require(self, edit_id: EditId) -> TransactionRecord:
-        """Pure read: load an active record or raise INVALID_OPERATION/EDIT_EXPIRED/MANUAL_RECOVERY."""
+        """Pure read: load an active record or raise INVALID_OPERATION/EDIT_EXPIRED/EDIT_INCOMPLETE."""
         ...
 
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
@@ -236,13 +235,13 @@ def _parse_uncertain(raw: str) -> tuple[str, ...]:
     return tuple(cast(list[str], parsed))
 
 
-def _manual_recovery_error(
+def _edit_incomplete_error(
     edit_id: EditId, uncertain: tuple[str, ...]
 ) -> TransactionError:
     names = ", ".join(f"'{p}'" for p in uncertain)
     prefix = f"Inspect {names} manually; " if names else "Inspect workspace manually; "
     return TransactionError(
-        TransactionCode.MANUAL_RECOVERY,
+        TransactionCode.EDIT_INCOMPLETE,
         f"{prefix}transaction '{edit_id}' requires manual recovery.",
         uncertain_paths=uncertain,
     )
@@ -378,7 +377,7 @@ class SqliteTransactionStore:
                 "Transaction belongs to another workspace.",
             )
         if busy:
-            raise _manual_recovery_error(edit_id, _parse_uncertain(uncertain_raw))
+            raise _edit_incomplete_error(edit_id, _parse_uncertain(uncertain_raw))
 
     def _ensure_schema(self) -> None:
         with self._connection(f"on '{self._db_path}'") as conn:
@@ -662,7 +661,7 @@ class SqliteTransactionStore:
             raise
         if not guard.finished:
             if guard.published:
-                raise _manual_recovery_error(edit_id, ())
+                raise _edit_incomplete_error(edit_id, ())
             with suppress(StorageError, sqlite3.Error):
                 self._clear_busy(edit_id, original_updated_at)
 
@@ -680,13 +679,13 @@ class SqliteTransactionStore:
             return
         if (
             isinstance(exc, TransactionError)
-            and exc.code is TransactionCode.MANUAL_RECOVERY
+            and exc.code is TransactionCode.EDIT_INCOMPLETE
         ):
             with suppress(StorageError, sqlite3.Error):
                 self._record_uncertain(edit_id, exc.uncertain_paths)
             return
         if guard.published:
-            raise _manual_recovery_error(edit_id, ()) from exc
+            raise _edit_incomplete_error(edit_id, ()) from exc
 
     def list_records(
         self, *, workspace_root: str | None = None

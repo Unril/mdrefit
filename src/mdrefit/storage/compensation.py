@@ -1,4 +1,4 @@
-"""Reverse-order publication compensation, rollback verification, and MANUAL_RECOVERY reporting."""
+"""Reverse-order publication compensation, rollback verification, and EDIT_INCOMPLETE reporting."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -117,7 +117,7 @@ class CompensationHost(Protocol):
 
 
 class BatchCompensator:
-    """Reverse completed publication steps and report MANUAL_RECOVERY on uncertainty."""
+    """Reverse completed publication steps and report EDIT_INCOMPLETE on uncertainty."""
 
     def __init__(self, host: CompensationHost) -> None:
         """Bind the compensator to its owning publisher host."""
@@ -281,10 +281,10 @@ class BatchCompensator:
         uncertain: list[str],
         problems: list[str],
     ) -> None:
-        """Record MANUAL_RECOVERY uncertainty from the triggering error without skipping safe rollbacks."""
+        """Record EDIT_INCOMPLETE uncertainty from the triggering error without skipping safe rollbacks."""
         if (
             not isinstance(error, TransactionError)
-            or error.code is not TransactionCode.MANUAL_RECOVERY
+            or error.code is not TransactionCode.EDIT_INCOMPLETE
         ):
             return
         initial = error.uncertain_paths or (
@@ -316,7 +316,7 @@ class BatchCompensator:
         return restored
 
     def compensate(self, error: BaseException) -> Never:
-        """Compensate completed steps in reverse order and raise CommitError or MANUAL_RECOVERY."""
+        """Compensate completed steps in reverse order and raise CommitError or EDIT_INCOMPLETE."""
         failed = self._host.failed_path
         root_cause = (
             error.__cause__
@@ -339,7 +339,7 @@ class BatchCompensator:
         problems.extend(self._rollback_completed(restored, uncertain))
         problems.extend(self._verify_restored_files(restored, uncertain))
         if problems:
-            self._raise_manual_recovery(uncertain, problems, root_cause)
+            self._raise_edit_incomplete(uncertain, problems, root_cause)
         dir_warnings = cleanup_directories(
             self._host.root, self._host.tracker.snapshot()
         )
@@ -352,13 +352,13 @@ class BatchCompensator:
             cleanup_warnings=all_warnings,
         ) from root_cause
 
-    def _raise_manual_recovery(
+    def _raise_edit_incomplete(
         self,
         uncertain: list[str],
         problems: list[str],
         cause: BaseException,
     ) -> Never:
-        """Raise MANUAL_RECOVERY naming every unique uncertain workspace-relative POSIX path."""
+        """Raise EDIT_INCOMPLETE naming every unique uncertain workspace-relative POSIX path."""
         unique = tuple(unique_everseen(uncertain))
         names = ", ".join(f"'{p}'" for p in unique)
         detail = "; ".join(problems)
@@ -366,7 +366,7 @@ class BatchCompensator:
             f"Inspect {names} manually; " if names else "Inspect workspace manually; "
         )
         raise TransactionError(
-            TransactionCode.MANUAL_RECOVERY,
+            TransactionCode.EDIT_INCOMPLETE,
             f"{prefix}publication or recovery could not be verified. {detail}",
             uncertain_paths=unique,
         ) from cause

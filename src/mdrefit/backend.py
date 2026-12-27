@@ -8,6 +8,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Protocol
 
+from .common import EditId, EditRef, parse_edit_ref
 from .domain.intents import Operation
 from .domain.paths import VirtualWorkspace
 from .domain.preview import Diff, DiffMode, PreviewOptions
@@ -19,9 +20,9 @@ from .engine import (
 )
 from .errors import (
     ConflictError,
-    EditId,
     InputError,
     InputErrorCode,
+    Reason,
     TransactionCode,
     TransactionError,
 )
@@ -54,6 +55,7 @@ __all__ = [
     "TransactionSummary",
     "WorkspaceInfo",
     "WorkspaceRoots",
+    "resolve_edit_ref",
 ]
 
 
@@ -172,11 +174,7 @@ _DEFAULT_PREVIEW = PreviewOptions()
 
 
 class EditBackend(Protocol):
-    """Adapter-facing edit/query boundary implemented by Backend and test fakes."""
-
-    def open_workspace(self) -> VirtualWorkspace:
-        """Open a fresh read-only VirtualWorkspace view without creating state files."""
-        ...
+    """Edit and history operations shared by the CLI and MCP adapters."""
 
     def list_records(
         self, *, all_workspaces: bool = False
@@ -207,20 +205,52 @@ class EditBackend(Protocol):
 
     def preview_transaction(
         self,
-        edit_id: EditId,
+        edit_id: EditRef,
         *,
         preview: PreviewOptions = _DEFAULT_PREVIEW,
     ) -> EditResult:
         """Re-preview a pending edit or preview a committed edit's reversed undo diff without updating TTL."""
         ...
 
-    def apply(self, edit_id: EditId) -> ApplyResult:
+    def apply(self, edit_id: EditRef) -> ApplyResult:
         """Publish a pending edit or idempotently verify a committed one."""
         ...
 
-    def undo(self, edit_id: EditId) -> ApplyResult:
+    def undo(self, edit_id: EditRef) -> ApplyResult:
         """Reverse a committed edit, discard a pending one, or return NOOP for an absent valid 8-hex ID."""
         ...
+
+
+def resolve_edit_ref(backend: EditBackend, ref: EditRef) -> EditId:
+    """Resolve under the workspace lock, including references from direct callers."""
+    if not isinstance(ref, EditId):
+        ref = parse_edit_ref(ref)
+    if isinstance(ref, EditId):
+        return ref
+    summaries = backend.list_records()
+    if ref.startswith("-"):
+        count = len(summaries)
+        digits = ref[1:]
+        if len(digits) <= len(str(count)) and 1 <= (position := int(digits)) <= count:
+            return summaries[position - 1].edit_id
+        raise TransactionError(
+            TransactionCode.EDIT_EXPIRED,
+            f"No transaction at index {ref} (workspace has {count} transaction(s)).",
+        )
+    matches = [row.edit_id for row in summaries if row.edit_id.startswith(ref)]
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise TransactionError(
+            TransactionCode.EDIT_EXPIRED,
+            f"No active transaction matching prefix '{ref}'.",
+        )
+    preview = ", ".join(matches[:5])
+    suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
+    raise ConflictError(
+        Reason.AMBIGUOUS,
+        f"Ambiguous edit ID prefix '{ref}' matches {preview}{suffix}. Pass more characters.",
+    )
 
 
 def _translate_conflict[T](code: TransactionCode, action: Callable[[], T]) -> T:
@@ -252,13 +282,23 @@ def _edit_result(
     edit_id: EditId, mode: PreviewMode, candidate: CommitCandidate, rendered: Diff
 ) -> EditResult:
     """Construct a public EditResult from a planned/revalidated CommitCandidate and rendered Diff."""
+    stats = FileChangeStats.from_batch(candidate.batch)
+    warnings = candidate.effects.warnings
+    if rendered.filtered_counts is not None:
+        shown, total = rendered.filtered_counts
+        unit = "files" if total == sum(stats.to_dict().values()) else "entries"
+        action = "Applying" if mode is PreviewMode.PREVIEW else "Undoing"
+        warnings = (
+            *warnings,
+            f"Showing {shown} of {total} {unit}. {action} this edit changes all {total}.",
+        )
     return EditResult(
         edit_id=edit_id,
         mode=mode,
         summary=rendered.summary,
         diff=rendered.diff,
-        warnings=candidate.effects.warnings,
-        stats=FileChangeStats.from_batch(candidate.batch),
+        warnings=warnings,
+        stats=stats,
         replacements=candidate.effects.replacements,
         diff_stats=rendered.diff_stats,
     )
@@ -384,7 +424,7 @@ class Backend:
 
     def preview_transaction(
         self,
-        edit_id: EditId,
+        edit_id: EditRef,
         *,
         preview: PreviewOptions = _DEFAULT_PREVIEW,
     ) -> EditResult:
@@ -392,6 +432,7 @@ class Backend:
         preview.validate()
         with self._workspace_lock:
             check_cancellation()
+            edit_id = resolve_edit_ref(self, edit_id)
             tx = self._store.require(edit_id)
             session = self._open_session()
             if isinstance(tx, PendingTransaction):
@@ -426,10 +467,11 @@ class Backend:
             warnings=effects.warnings,
         )
 
-    def apply(self, edit_id: EditId) -> ApplyResult:
+    def apply(self, edit_id: EditRef) -> ApplyResult:
         """Revalidate and publish a pending edit, or verify an already-committed edit without writing."""
         with self._workspace_lock:
             check_cancellation()
+            edit_id = resolve_edit_ref(self, edit_id)
             tx = self._store.require(edit_id)
             session = self._open_session()
             if isinstance(tx, CommittedTransaction):
@@ -452,10 +494,11 @@ class Backend:
                 warnings=(*effects.warnings, *committed.evidence.cleanup_warnings),
             )
 
-    def undo(self, edit_id: EditId) -> ApplyResult:
+    def undo(self, edit_id: EditRef) -> ApplyResult:
         """Reverse a committed edit, discard a pending one, or return NOOP for an absent valid 8-hex ID."""
         with self._workspace_lock:
             check_cancellation()
+            edit_id = resolve_edit_ref(self, edit_id)
             tx = self._store.get_if_present(edit_id)
             if tx is None:
                 return ApplyResult(

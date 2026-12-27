@@ -54,10 +54,8 @@ def test_document_merge_preserves_format_and_reverses_ownership(
         destination=VfsDestination(VfsPath.parse(destination)),
     )
     tx, tx_cand = plan(base, (move,))
-    assert any(
-        "notes.md" in message and "consum" in message.lower()
-        for message in tx_cand.effects.warnings
-    )
+    warning = f"Merge notes.md into {destination} and remove notes.md on apply."
+    assert warning in tx_cand.effects.warnings
     repaired = Snapshot(
         dict(base.files) | {donor: original.replace(b"Last", b"Changed")}
     )

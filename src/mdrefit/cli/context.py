@@ -26,7 +26,7 @@ from datetime import timedelta
 from enum import IntEnum, StrEnum
 from functools import cache
 from io import StringIO
-from itertools import chain
+from itertools import chain, dropwhile, islice
 from pathlib import Path
 from typing import BinaryIO, ClassVar, Literal, TextIO, cast
 
@@ -46,6 +46,7 @@ from ..backend import (
     Backend,
     EditBackend,
     EditResult,
+    PreviewMode,
     WorkspaceRoots,
 )
 from ..domain.paths import VfsEntryKind, VfsPath, VirtualWorkspace
@@ -158,7 +159,7 @@ def _summary_highlighter() -> Highlighter:
             r"(?m)^(?P<action>(?!derived:)(?:[a-z]+(?: [a-z]+)?|Stats|Preview|Applied|Undone|Discarded|Verified|Noop):)",
             r"(?m)^(?P<derived>derived:)$",
             r"(?m)^  - (?P<derived>[a-z]+(?: [a-z]+)?:)",
-            r"(?m)^Edit ID: (?P<edit_id>[0-9a-f]+)$",
+            r"(?m)^(?:(?P<action>Apply|Undo) preview · )?Edit ID: (?P<edit_id>[0-9a-f]+)$",
         )
     )
 
@@ -606,9 +607,9 @@ class CliContext:
         return [parsed]
 
     def parse_from_lines(self, source: str) -> list[str]:
-        """Read non-empty stripped VfsPath lines from file or stdin."""
+        """Read nonempty paths, removing only LF and CRLF line endings."""
         raw = self._read_source_text(source, label="--from-lines")
-        lines = [line.strip() for line in raw.splitlines() if line.strip()]
+        lines = [line for line in raw.replace("\r\n", "\n").split("\n") if line]
         if not lines:
             raise ConflictError(Reason.MISSING, "Empty --from-lines input.")
         return lines
@@ -645,12 +646,15 @@ class CliContext:
         if output_format == "json":
             self.write_stdout_json(result.to_dict())
             return
+        direction = "Undo" if result.mode is PreviewMode.UNDO_PREVIEW else "Apply"
+        label = f"{direction} preview · Edit ID: {result.edit_id}"
         if output_format == "patch":
             self.write_stdout_text(result.diff, raw_uncolored=True)
+            self.write_diagnostic(label)
             self.emit_warnings(result.warnings)
             return
         footer_lines = [f"Stats: {result.diff_stats}"] if result.diff_stats else []
-        footer_lines.append(f"Edit ID: {result.edit_id}")
+        footer_lines.append(label)
         footer = "\n".join(footer_lines)
         if self.use_color():
             self._render_edit_colored(result.summary, result.diff, footer)
@@ -776,7 +780,8 @@ def _section_label(node: Mapping[str, object], *, context_lines: int) -> Text:
     label.append(f"  {span}", style="mdrefit.meta")
     body = node.get("body")
     if context_lines > 0 and isinstance(body, str):
-        for excerpt in body.splitlines()[:context_lines]:
+        lines = dropwhile(lambda line: not line.strip(), body.splitlines())
+        for excerpt in islice(lines, context_lines):
             label.append("\n")
             label.append("│ ", style="tree.line")
             label.append(excerpt)
@@ -873,16 +878,12 @@ def resolve_preview_options(
                 InputErrorCode.INVALID_OPERATION,
                 f"-F patch requires --diff full, got {diff.value!r}.",
             )
-        if max_lines is not None:
+        if files or max_lines is not None:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
-                "-F patch cannot be combined with --max-lines.",
+                "-F patch exports the whole edit. Omit --file and --max-lines.",
             )
-        return PreviewOptions(
-            diff=DiffMode.FULL,
-            files=tuple(VfsPath.parse(item) for item in files),
-            untruncated=True,
-        )
+        return PreviewOptions(diff=DiffMode.FULL, untruncated=True)
     return PreviewOptions(
         diff=DiffMode.FILES if diff is None else diff,
         files=tuple(VfsPath.parse(item) for item in files),

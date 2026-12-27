@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from mdrefit.common import MAX_FILE_BYTES
 from mdrefit.domain.changes import FileDigest, UndoScope
 from mdrefit.domain.documents import Document
 from mdrefit.domain.intents import Insert, Update, UpdateScope
@@ -19,7 +20,7 @@ from mdrefit.domain.paths import (
 from mdrefit.domain.staging import stage_draft
 from mdrefit.domain.vfs import VfsDraft
 from mdrefit.engine import plan
-from mdrefit.errors import MAX_FILE_BYTES, Reason, StorageErrorCode
+from mdrefit.errors import ConflictError, Reason, StorageErrorCode
 from mdrefit.storage.batch import BatchSpec, finalize_batch_evidence
 from mdrefit.storage.filesystem import (
     FileBatch,
@@ -235,6 +236,28 @@ def test_late_physical_replacement_leaves_preview_and_validated_result_replaces_
     assert restored.files == base.files
     # Original PendingTransaction remains unchanged (immutable type-state).
     assert tx_cand is preview
+
+
+def test_update_rejects_missing_targets_and_existing_case_aliases(
+    tmp_path: Path,
+) -> None:
+    updates = tuple(
+        Update(
+            target=VfsPath.parse(name), scope=UpdateScope.PROSE, old="old", new="new"
+        )
+        for name in ("guide.md", "GUIDE.md")
+    )
+    with raises_conflict(Reason.MISSING):
+        plan(FileSystem(tmp_path), updates)
+    assert not list(tmp_path.iterdir())
+
+    guide = tmp_path / "guide.md"
+    guide.write_bytes(b"old\n")
+    with pytest.raises(ConflictError) as error:
+        plan(FileSystem(tmp_path), updates)
+    # Exact-name lookup can reject the alias before identity comparison.
+    assert error.value.reason in (Reason.MISSING, Reason.CONSTRAINT)
+    assert guide.read_bytes() == b"old\n"
 
 
 def test_self_move_is_rejected_with_constraint() -> None:

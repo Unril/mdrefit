@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from ntpath import isreserved
 
 from .._compat import freeze
+from ..common import MAX_UNDO_PAYLOAD_BYTES
 from ..errors import (
-    MAX_UNDO_PAYLOAD_BYTES,
     ConflictError,
     Reason,
     StorageError,
@@ -60,6 +60,17 @@ from .vfs import VfsDraft
 __all__ = [
     "TransferTracker",
 ]
+
+
+def _validate_drop_donor_frontmatter(operation: Move | Insert, kind: MoveKind) -> None:
+    if operation.drop_donor_frontmatter and kind not in (
+        MoveKind.MERGE_DOCUMENT,
+        MoveKind.MERGE_DIRECTORY,
+    ):
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "drop_donor_frontmatter is only valid on document or directory merges",
+        )
 
 
 def _insert_section_at(
@@ -601,21 +612,13 @@ class TransferTracker:
             raise ConflictError(Reason.MISSING, f"{label} missing: {source}")
         if (
             entry.kind == VfsEntryKind.SECTION
-            and slot.before is None
-            and (target_file := self._wrapped_extraction_target(slot.path)) is not None
+            and (target_file := self._wrapped_extraction_target(operation)) is not None
         ):
             self._insert_into_wrapper(operation, target_file)
             return
         target = self._draft.resolve_destination(slot.path)
         kind = classify_transfer(entry, target)
-        if operation.drop_donor_frontmatter and kind not in (
-            MoveKind.MERGE_DOCUMENT,
-            MoveKind.MERGE_DIRECTORY,
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "drop_donor_frontmatter is only valid on document or directory merges",
-            )
+        _validate_drop_donor_frontmatter(operation, kind)
         if kind in (MoveKind.MOVE_SECTION, MoveKind.EXTRACT_SECTION):
             self._copy_section(source, kind, target, slot.before, index)
         elif kind == MoveKind.MOVE_FRONTMATTER:
@@ -783,23 +786,24 @@ class TransferTracker:
                 self._draft, doc, target_file
             )
 
-    def _wrapped_extraction_target(self, destination: VfsPath) -> VfsPath | None:
-        """Return the pre-created wrapper file path if destination names one, else None."""
-        if not self._extraction_wrappers:
+    def _wrapped_extraction_target(self, operation: Move | Insert) -> VfsPath | None:
+        """Validate a grouped extraction and return its wrapper path when present."""
+        if not self._extraction_wrappers or operation.destination.before is not None:
             return None
+        destination = operation.destination.path
         try:
             destination.physical_parts()
         except ConflictError:
             return None
-        return destination if destination in self._extraction_wrappers else None
+        if destination not in self._extraction_wrappers:
+            return None
+        _validate_drop_donor_frontmatter(operation, MoveKind.EXTRACT_SECTION)
+        return destination
 
     def _move_into_extraction_wrapper(
-        self, node: Section, destination: VfsPath
-    ) -> bool:
-        """Append a section to a registered extraction wrapper if destination matches one."""
-        target_file = self._wrapped_extraction_target(destination)
-        if target_file is None:
-            return False
+        self, node: Section, target_file: VfsPath
+    ) -> None:
+        """Append a section to a registered extraction wrapper."""
         wrapper = self._extraction_wrappers[target_file]
         _move_section(
             self._draft,
@@ -812,7 +816,6 @@ class TransferTracker:
             blank_before_setext=True,
             resolved_destination=VfsDestination(target_file),
         )
-        return True
 
     def _dispatch_move(
         self,
@@ -868,13 +871,14 @@ class TransferTracker:
         """Dispatch a physical relocation, extraction, section move or document merge."""
         if bound is not None:
             assert node is not None
+            _validate_drop_donor_frontmatter(operation, MoveKind.MOVE_SECTION)
             self._move_to_bound_destination(node, bound, operation.destination.before)
             return
         if (
             node is not None
-            and operation.destination.before is None
-            and self._move_into_extraction_wrapper(node, operation.destination.path)
+            and (target_file := self._wrapped_extraction_target(operation)) is not None
         ):
+            self._move_into_extraction_wrapper(node, target_file)
             return
         source = (
             self._draft.resolve(operation.source)
@@ -889,14 +893,7 @@ class TransferTracker:
             operation.destination.path, source=source.path
         )
         kind = operation.classify(source=source, destination=destination)
-        if operation.drop_donor_frontmatter and kind not in (
-            MoveKind.MERGE_DOCUMENT,
-            MoveKind.MERGE_DIRECTORY,
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "drop_donor_frontmatter is only valid on document or directory merges",
-            )
+        _validate_drop_donor_frontmatter(operation, kind)
         self._dispatch_move(operation, kind, source, destination, node, original_slug)
 
     def _extract_section(

@@ -8,30 +8,25 @@ __lazy_modules__ = [
 ]
 
 import difflib
-import re
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
 from dataclasses import dataclass
+from functools import partial
 from importlib.metadata import version
 from typing import Annotated, Literal, cast
 
 from cyclopts import App, CycloptsError, Group, Parameter, validators
 from pydantic import ValidationError
 
-from ..backend import DiffMode, EditBackend, TransactionSummary
+from ..backend import DiffMode, TransactionSummary
+from ..common import EditRef, is_valid_edit_ref, parse_edit_ref
 from ..domain.intents import UpdateScope
 from ..domain.paths import VfsEntryKind, VfsPath, VirtualWorkspace
 from ..errors import (
-    ConflictError,
-    EditId,
     InputError,
     InputErrorCode,
     MdrefitError,
-    Reason,
-    TransactionCode,
-    TransactionError,
-    is_valid_edit_id,
 )
 from ..operations import (
     CliCopyOp,
@@ -76,8 +71,6 @@ _EDIT_GROUP = Group("Edit", sort_key=2)
 _TX_GROUP = Group("Transactions", sort_key=3)
 _SERVER_GROUP = Group("Server", sort_key=4)
 
-_STACK_REF_RE = re.compile(r"^-([1-9][0-9]*)$")
-_EDIT_ID_PREFIX_RE = re.compile(r"^[0-9a-f]{3,7}$")
 _GLOBAL_VALUE_OPTIONS = frozenset({"-W", "--workspace", "--error-format", "--color"})
 _PREPARE_SYNONYMS_BY_CMD: dict[str, tuple[str, ...]] = {
     "move": ("mv", "rename"),
@@ -117,10 +110,6 @@ _NoRepairLinksOpt = Annotated[
         help="Opt out of automatic inbound and rebased link repair.",
     ),
 ]
-_ToOpt = Annotated[
-    str | None,
-    Parameter(allow_leading_hyphen=True, help="Destination virtual path."),
-]
 _BeforeOpt = Annotated[
     str | None,
     Parameter(
@@ -134,34 +123,21 @@ _FromJsonOpt = Annotated[
 ]
 _FromLinesOpt = Annotated[
     str | None,
-    Parameter(help="Read one virtual path per non-empty line from file or '-'."),
+    Parameter(
+        help="Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines."
+    ),
 ]
 _RootArg = Annotated[
     str,
     Parameter(help="Workspace-relative path to inspect (default: whole workspace)."),
 ]
-_OptionalEditIdArg = Annotated[
-    str | None,
-    Parameter(
-        help="Existing 8-hex edit ID (or 3+ hex prefix) or recent stack index (e.g. -1) to re-preview."
-    ),
-]
-_EditIdArg = Annotated[
+_EDIT_REF_HELP = "Full ID (8 lowercase hex digits), unique 3-7 digit prefix or position (-1 is most recently updated)."
+_OptionalEditIdArg = Annotated[str | None, Parameter(help=_EDIT_REF_HELP)]
+_EditIdArg = Annotated[str, Parameter(help=_EDIT_REF_HELP)]
+_TransferSourcesArg = Annotated[
     str,
     Parameter(
-        help="8-hex edit ID (or 3+ hex prefix) returned by prepare, or recent stack index (e.g. -1)."
-    ),
-]
-_MoveSourcesArg = Annotated[
-    str,
-    Parameter(
-        help="Source virtual path(s); omit --to to pass a single source and destination pair."
-    ),
-]
-_CopySourcesArg = Annotated[
-    str,
-    Parameter(
-        help="Source virtual path(s); omit --to to pass a single source and destination pair."
+        help="Pass SOURCE DESTINATION for one pair or use --to for multiple sources."
     ),
 ]
 _InsertDestArg = Annotated[
@@ -194,7 +170,7 @@ app.meta.suppress_keyboard_interrupt = False
 
 prepare_app = App(
     name="prepare",
-    help="Prepare an edit preview or re-preview an existing edit ID or stack index (e.g. -1).",
+    help="Preview a new edit or review an existing one by ID, prefix or position.",
     group=_EDIT_GROUP,
     result_action="return_value",
     exit_on_error=False,
@@ -218,21 +194,21 @@ class PreviewFlagOptions:
         Parameter(
             name="--file",
             negative_iterable="",
-            help="Filter preview entries/hunks to path or dir prefix (repeatable).",
+            help="Show only this file or directory (repeatable). Apply and undo affect the whole edit.",
         ),
     ] = ()
     max_lines: Annotated[
         int | None,
         Parameter(
             validator=validators.Number(gte=1, lte=500),
-            help="Override default 40-line cap in trimmed/full diff modes.",
+            help="Limit trimmed or full diffs to 1-500 lines (default 40).",
         ),
     ] = None
     output_format: Annotated[
         _PrepareFormat,
         Parameter(
             name=["--output-format", "-F"],
-            help="Output format (text, json, or patch).",
+            help="Use patch for an uncapped unified diff. Omit --file. Binary content and directory entries are unsupported.",
         ),
     ] = "text"
 
@@ -358,41 +334,27 @@ def _run_node_query(
     )
 
 
-def _validate_query_format(
-    fmt: _QueryFormat,
-    *,
-    template: QueryTemplate | None,
-    slurp: bool,
-    context: int,
-) -> None:
-    """Reject incompatible -F tree and -C/--context combinations."""
-    if fmt == "tree" and (template is not None or slurp):
+def _choose_query_format(ctx: CliContext, opts: QueryFlagOptions) -> _QueryFormat:
+    """Resolve explicit formats and context before applying terminal and pipe defaults."""
+    fmt = opts.output_format
+    if opts.context > 0:
+        if opts.select is not None or fmt not in (None, "tree"):
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "-C/--context requires tree output without --select.",
+            )
+        fmt = "tree"
+    if fmt == "tree" and (opts.template is not None or opts.slurp):
         raise InputError(
             InputErrorCode.INVALID_QUERY,
-            "-F tree cannot be combined with --template or --slurp.",
+            "Tree output cannot be combined with --template or --slurp.",
         )
-    if context > 0 and fmt != "tree":
-        raise InputError(
-            InputErrorCode.INVALID_QUERY,
-            "-C/--context is only valid with -F tree output.",
-        )
-
-
-def _choose_query_format(
-    ctx: CliContext,
-    requested: _QueryFormat | None,
-    *,
-    template: QueryTemplate | None,
-    select: str | None,
-    slurp: bool,
-) -> _QueryFormat:
-    """Select the default output format matching TTY vs pipe and active query options."""
-    if requested is not None:
-        return requested
-    if slurp:
+    if fmt is not None:
+        return fmt
+    if opts.slurp:
         return "json"
     if ctx.stdout_is_tty():
-        return "tree" if template is None and select is None else "json"
+        return "tree" if opts.template is None and opts.select is None else "json"
     return "ndjson"
 
 
@@ -406,14 +368,14 @@ class QueryFlagOptions:
         Parameter(
             name=["--max-depth", "-d"],
             validator=validators.Number(gte=0),
-            help="Max filesystem recursion depth (0 for root only).",
+            help="Limit filesystem traversal (0 stays at the root). Heading depth is separate.",
         ),
     ] = None
     heading_depth: Annotated[
         int | None,
         Parameter(
             validator=validators.Number(gte=0),
-            help="Max heading depth (0 skips heading parsing).",
+            help="Limit heading traversal (0 omits child headings). Selected fields can still require parsing.",
         ),
     ] = None
     no_ignore: Annotated[
@@ -440,7 +402,7 @@ class QueryFlagOptions:
         bool,
         Parameter(
             negative="",
-            help="Scan fully and write execution metadata to stderr.",
+            help="Scan fully and report counts and skipped paths on stderr. Unreadable documents can be skipped.",
         ),
     ] = False
     select: Annotated[
@@ -476,14 +438,14 @@ class QueryFlagOptions:
         _QueryFormat | None,
         Parameter(
             name=["--output-format", "-F"],
-            help="Format: tree, ndjson, json, table, or raw (default: tree/json on TTY, ndjson when piped).",
+            help="Default to tree for terminal outlines, JSON for other terminal queries and --slurp, NDJSON for other pipes.",
         ),
     ] = None
     context: Annotated[
         Literal[0, 1, 2, 3],
         Parameter(
             name=["--context", "-C"],
-            help="Excerpt lines per heading in tree mode (0 to 3).",
+            help="Show 0-3 body lines per heading, skipping leading blanks. Positive values select tree output even on pipes and exclude --select, --slurp and --template.",
         ),
     ] = 0
     limit: Annotated[
@@ -521,16 +483,7 @@ def cmd_query(
     """
     opts = options or QueryFlagOptions()
     ctx = active_context()
-    fmt = _choose_query_format(
-        ctx,
-        opts.output_format,
-        template=opts.template,
-        select=opts.select,
-        slurp=opts.slurp,
-    )
-    _validate_query_format(
-        fmt, template=opts.template, slurp=opts.slurp, context=opts.context
-    )
+    fmt = _choose_query_format(ctx, opts)
     query = VfsQuery(
         root=VfsPath.parse(root),
         max_depth=opts.max_depth,
@@ -556,7 +509,7 @@ def cmd_query(
             implicit_raw=implicit_raw,
             exit_status=opts.exit_status,
         )
-    res = query_vfs(ws, query, force_content=fmt == "tree" and opts.context > 0)
+    res = query_vfs(ws, query)
     if res.meta is not None:
         ctx.emit_query_meta(res.meta)
     if fmt == "tree":
@@ -567,7 +520,7 @@ def cmd_query(
 
 
 def _format_broken_links_text(items: Sequence[object]) -> str:
-    """Format broken ResolvedLink rows per architecture.md check-links text format."""
+    """Include the resolved file when only the fragment is broken."""
     lines: list[str] = []
     for item in items:
         row = cast(dict[str, object], item)
@@ -656,50 +609,16 @@ def _run_prepare_op(
     return ExitCode.SUCCESS
 
 
-def _parse_edit_ref(ref: str, *, include_prepare_hint: bool = False) -> str | int:
-    """Validate an 8-hex edit ID, 3--7 hex prefix, or stack index (-1, -2, ...) without opening storage."""
-    if is_valid_edit_id(ref) or _EDIT_ID_PREFIX_RE.fullmatch(ref):
-        return ref
-    if match := _STACK_REF_RE.fullmatch(ref):
-        return int(match.group(1))
-    if include_prepare_hint:
-        did_you_mean = _suggest_prepare_subcommand(ref)
+def _parse_prepare_ref(ref: str) -> EditRef:
+    """Offer command suggestions when a prepare argument is not an edit reference."""
+    try:
+        return parse_edit_ref(ref)
+    except InputError as err:
+        hint = _suggest_prepare_subcommand(ref)
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {ref!r}{did_you_mean}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
-        )
-    raise InputError(
-        InputErrorCode.INVALID_OPERATION,
-        f"Invalid edit ID {ref!r}. Expected an 8-hex EDIT_ID (or 3+ hex prefix) or recent index (e.g. -1).",
-    )
-
-
-def _resolve_edit_ref(backend: EditBackend, parsed: str | int) -> EditId:
-    """Resolve a pre-validated EditId, hex prefix, or positive stack index against workspace transactions."""
-    if isinstance(parsed, str) and is_valid_edit_id(parsed):
-        return EditId(parsed)
-    summaries = backend.list_records(all_workspaces=False)
-    if isinstance(parsed, int):
-        if parsed > len(summaries):
-            raise TransactionError(
-                TransactionCode.EDIT_EXPIRED,
-                f"No transaction at index -{parsed} (workspace has {len(summaries)} transaction(s)).",
-            )
-        return summaries[parsed - 1].edit_id
-    matches = [row.edit_id for row in summaries if row.edit_id.startswith(parsed)]
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise TransactionError(
-            TransactionCode.EDIT_EXPIRED,
-            f"No active transaction matching prefix '{parsed}'.",
-        )
-    preview = ", ".join(matches[:5])
-    suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
-    raise ConflictError(
-        Reason.AMBIGUOUS,
-        f"Ambiguous edit ID prefix '{parsed}'; matches: {preview}{suffix}. Pass more characters.",
-    )
+            f"Invalid edit ID {ref!r}{hint}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+        ) from err
 
 
 @prepare_app.default
@@ -712,13 +631,13 @@ def cmd_prepare_default(
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Re-preview an edit ID / stack index (-1) or prepare a JSON edit operation (mutually exclusive with subcommands)."""
+    """Review a saved edit or preview one JSON operation."""
     ctx = active_context()
     opts = preview_opts or PreviewFlagOptions()
     if (edit_id is None) == (from_json is None):
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Pass either an 8-hex EDIT_ID, a recent index (e.g. -1), --from-json, or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+            f"Pass either an edit reference (full ID, unique prefix or -1), --from-json, or a subcommand ({_PREPARE_SUBCOMMANDS}).",
         )
     preview = resolve_preview_options(
         diff=opts.diff,
@@ -729,10 +648,10 @@ def cmd_prepare_default(
     if from_json is not None:
         return _run_prepare_op(ctx, ctx.parse_single_operation_json(from_json), opts)
     assert edit_id is not None
-    parsed = _parse_edit_ref(edit_id, include_prepare_hint=True)
-    backend = ctx.deps.open_backend(ctx.workspace)
-    resolved = _resolve_edit_ref(backend, parsed)
-    result = backend.preview_transaction(resolved, preview=preview)
+    ref = _parse_prepare_ref(edit_id)
+    result = ctx.deps.open_backend(ctx.workspace).preview_transaction(
+        ref, preview=preview
+    )
     ctx.emit_edit_result(result, output_format=opts.output_format)
     return ExitCode.SUCCESS
 
@@ -777,16 +696,35 @@ def _items_from_records(records: Sequence[object]) -> list[TransferItem]:
     return items
 
 
+@Parameter(name="*")
+@dataclass(frozen=True)
+class TransferFlagOptions:
+    """Input and destination flags shared by move and copy."""
+
+    to: Annotated[
+        str | None,
+        Parameter(allow_leading_hyphen=True, help="Destination virtual path."),
+    ] = None
+    before: _BeforeOpt = None
+    drop_donor_frontmatter: Annotated[
+        bool,
+        Parameter(negative="", help="Allow dropping donor frontmatter on merge."),
+    ] = False
+    no_repair_links: _NoRepairLinksOpt = False
+    include_ignored: _IgnoreGlobOpt = None
+    from_json: _FromJsonOpt = None
+    from_lines: _FromLinesOpt = None
+
+
 def _resolve_transfer_args(
     ctx: CliContext,
-    *,
     sources: Sequence[str],
-    to: str | None,
-    before: str | None,
-    from_json: str | None,
-    from_lines: str | None,
+    opts: TransferFlagOptions,
 ) -> tuple[str | list[str] | None, list[TransferItem] | None, str | None, str | None]:
     """Resolve positional, --from-json, or --from-lines transfer inputs."""
+    from_json, from_lines = opts.from_json, opts.from_lines
+    to, before = opts.to, opts.before
+    _check_stream_stdin(from_json, from_lines)
     chosen = sum((bool(sources), from_json is not None, from_lines is not None))
     if chosen != 1:
         raise InputError(
@@ -834,113 +772,50 @@ def _check_stream_stdin(from_json: str | None, from_lines: str | None) -> None:
 
 
 def _run_transfer_prepare(
-    op_kind: Literal["move", "copy"],
+    kind: Literal["move", "copy"],
     sources: Sequence[str],
-    *,
-    to: str | None,
-    before: str | None,
-    drop_donor_frontmatter: bool,
-    no_repair_links: bool,
-    include_ignored: str | None,
-    from_json: str | None,
-    from_lines: str | None,
+    options: TransferFlagOptions | None,
     preview_opts: PreviewFlagOptions | None,
 ) -> ExitCode:
-    """Resolve transfer CLI arguments and prepare a move or copy operation."""
+    """Prepare a move or copy using the same input forms and destination rules."""
     ctx = active_context()
-    _check_stream_stdin(from_json, from_lines)
-    src, items, dest, anchor = _resolve_transfer_args(
-        ctx,
-        sources=sources,
-        to=to,
-        before=before,
-        from_json=from_json,
-        from_lines=from_lines,
+    opts = options or TransferFlagOptions()
+    src, items, dest, anchor = _resolve_transfer_args(ctx, sources, opts)
+    transfer = (
+        partial(CliMoveOp, op="move")
+        if kind == "move"
+        else partial(CliCopyOp, op="copy")
     )
-    op: CliMoveOp | CliCopyOp
-    if op_kind == "move":
-        op = CliMoveOp(
-            op="move",
-            source=src,
-            items=items,
-            destination=dest,
-            before=anchor,
-            repair_links=not no_repair_links,
-            drop_donor_frontmatter=drop_donor_frontmatter,
-            include_ignored_glob=include_ignored,
-        )
-    else:
-        op = CliCopyOp(
-            op="copy",
-            source=src,
-            items=items,
-            destination=dest,
-            before=anchor,
-            repair_links=not no_repair_links,
-            drop_donor_frontmatter=drop_donor_frontmatter,
-            include_ignored_glob=include_ignored,
-        )
+    op = transfer(
+        source=src,
+        items=items,
+        destination=dest,
+        before=anchor,
+        repair_links=not opts.no_repair_links,
+        drop_donor_frontmatter=opts.drop_donor_frontmatter,
+        include_ignored_glob=opts.include_ignored,
+    )
     return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
 
 
 @prepare_app.command(name="move", synonym=list(_PREPARE_SYNONYMS_BY_CMD["move"]))
 def cmd_prepare_move(
-    *sources: _MoveSourcesArg,
-    to: _ToOpt = None,
-    before: _BeforeOpt = None,
-    drop_donor_frontmatter: Annotated[
-        bool,
-        Parameter(negative="", help="Allow dropping donor frontmatter on merge."),
-    ] = False,
-    no_repair_links: _NoRepairLinksOpt = False,
-    include_ignored: _IgnoreGlobOpt = None,
-    from_json: _FromJsonOpt = None,
-    from_lines: _FromLinesOpt = None,
+    *sources: _TransferSourcesArg,
+    options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare a move for files, directories, sections, frontmatter, or paired items."""
-    return _run_transfer_prepare(
-        "move",
-        sources,
-        to=to,
-        before=before,
-        drop_donor_frontmatter=drop_donor_frontmatter,
-        no_repair_links=no_repair_links,
-        include_ignored=include_ignored,
-        from_json=from_json,
-        from_lines=from_lines,
-        preview_opts=preview_opts,
-    )
+    """Move or rename entries. Merging into an existing page removes the source on apply."""
+    return _run_transfer_prepare("move", sources, options, preview_opts)
 
 
 @prepare_app.command(name="copy", synonym=list(_PREPARE_SYNONYMS_BY_CMD["copy"]))
 def cmd_prepare_copy(
-    *sources: _CopySourcesArg,
-    to: _ToOpt = None,
-    before: _BeforeOpt = None,
-    drop_donor_frontmatter: Annotated[
-        bool,
-        Parameter(negative="", help="Allow dropping donor frontmatter on merge."),
-    ] = False,
-    no_repair_links: _NoRepairLinksOpt = False,
-    include_ignored: _IgnoreGlobOpt = None,
-    from_json: _FromJsonOpt = None,
-    from_lines: _FromLinesOpt = None,
+    *sources: _TransferSourcesArg,
+    options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare a copy for files, directories, sections, frontmatter, or paired items."""
-    return _run_transfer_prepare(
-        "copy",
-        sources,
-        to=to,
-        before=before,
-        drop_donor_frontmatter=drop_donor_frontmatter,
-        no_repair_links=no_repair_links,
-        include_ignored=include_ignored,
-        from_json=from_json,
-        from_lines=from_lines,
-        preview_opts=preview_opts,
-    )
+    """Copy entries. Merging into an existing page keeps the source."""
+    return _run_transfer_prepare("copy", sources, options, preview_opts)
 
 
 @prepare_app.command(name="insert", synonym=list(_PREPARE_SYNONYMS_BY_CMD["insert"]))
@@ -1111,7 +986,7 @@ def cmd_prepare_patch(
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> ExitCode:
-    """Prepare an atomic V4A patch on a document or section body."""
+    """Apply V4A hunks to a document or section body in one preview. Unified diffs are unsupported as input."""
     ctx = active_context()
     patch_text = ctx.resolve_text_arg(
         patch, patch_file, allow_stdin=True, required=True, label="--patch"
@@ -1132,10 +1007,9 @@ def _run_tx_command(
 ) -> ExitCode:
     """Execute backend apply or undo and emit its compact result."""
     ctx = active_context()
-    parsed = _parse_edit_ref(edit_id)
+    ref = parse_edit_ref(edit_id)
     backend = ctx.deps.open_backend(ctx.workspace)
-    resolved = _resolve_edit_ref(backend, parsed)
-    result = backend.apply(resolved) if action == "apply" else backend.undo(resolved)
+    result = backend.apply(ref) if action == "apply" else backend.undo(ref)
     ctx.emit_apply_result(result, output_format=output_format)
     return ExitCode.SUCCESS
 
@@ -1144,7 +1018,7 @@ def _run_tx_command(
 def cmd_apply(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Apply a pending edit ID or stack index (e.g. -1), or verify if already committed."""
+    """Apply a pending edit or verify a committed one. Retry by full ID."""
     return _run_tx_command(edit_id, "apply", output_format)
 
 
@@ -1152,14 +1026,14 @@ def cmd_apply(
 def cmd_undo(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Undo a committed edit ID or stack index (e.g. -1), discard pending, or no-op if absent ID."""
+    """Reverse a committed edit or discard a pending preview. Both remove the entry. Retry by full ID."""
     return _run_tx_command(edit_id, "undo", output_format)
 
 
 def _select_status_rows(
     summaries: Sequence[TransactionSummary], limit: int
 ) -> tuple[list[tuple[int, TransactionSummary]], int]:
-    """Slice recent summaries while keeping any busy MANUAL_RECOVERY rows visible."""
+    """Slice recent summaries while keeping any busy EDIT_INCOMPLETE rows visible."""
     indexed = list(enumerate(summaries, start=1))
     if limit <= 0 or len(indexed) <= limit:
         return indexed, 0
@@ -1218,7 +1092,7 @@ def cmd_status(
         Parameter(
             name=["-n", "--limit"],
             validator=validators.Number(gte=0),
-            help="Maximum entries to show (default: 5 in table, all in JSON; 0 for all).",
+            help="Show the first N entries plus any other busy entries. Use 0 for all. Defaults are 5 for tables and 0 for JSON.",
         ),
     ] = None,
     all_workspaces: Annotated[
@@ -1235,7 +1109,7 @@ def cmd_status(
         ),
     ] = None,
 ) -> ExitCode:
-    """List recent live and `MANUAL_RECOVERY` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
+    """List recent live and `EDIT_INCOMPLETE` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
     ctx = active_context()
     fmt = output_format or ("table" if ctx.stdout_is_tty() else "json")
     effective_limit = (5 if fmt == "table" else 0) if limit is None else limit
@@ -1280,7 +1154,7 @@ def cmd_gc(
         bool,
         Parameter(
             negative="",
-            help="Also clear busy `MANUAL_RECOVERY` records (single workspace only).",
+            help="Also clear busy records in this workspace. Without --older-than this removes all their diagnostics.",
         ),
     ] = False,
     output_format: Annotated[
@@ -1356,9 +1230,7 @@ def _prepare_typo_message(tokens: Sequence[str]) -> str | None:
     if first.startswith("-") or first in _PREPARE_SUBCOMMAND_NAMES:
         return None
     lower = first.lower()
-    if lower not in _PREPARE_SYNONYMS and (
-        is_valid_edit_id(first) or _EDIT_ID_PREFIX_RE.fullmatch(first)
-    ):
+    if lower not in _PREPARE_SYNONYMS and is_valid_edit_ref(first):
         return None
     did_you_mean = _suggest_prepare_subcommand(first)
     return (

@@ -130,6 +130,33 @@ def test_copy_fresh_into_inferred_parent_and_undo_preserves_empty_file() -> None
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
+def test_insert_before_sibling_and_append_at_eof_undo_independently() -> None:
+    guide = Path("guide.md")
+    setup = b"# Guide\n\n## Setup\n\n"
+    steps = b"### Steps\n\nFollow these.\n\n"
+    tips = "### Tips\n\nStart here.\n\n"
+    appendix = "## Appendix\n\nReferences.\n"
+    base = Snapshot({guide: setup + steps})
+    insert = Insert(
+        destination=VfsDestination(
+            VfsPath.parse("guide.md/# Guide/## Setup"),
+            before=VfsPathPart.heading("Steps", 3),
+        ),
+        content=tips,
+    )
+    append = Insert(destination=VfsDestination(path_to_vfs(guide)), content=appendix)
+    tips_tx, _ = plan(base, (insert,))
+    tips_edit, with_tips = commit(base, tips_tx)
+    appendix_tx, _ = plan(with_tips, (append,))
+    appendix_edit, both = commit(with_tips, appendix_tx)
+    assert both.files[guide] == setup + tips.encode() + steps + appendix.encode()
+
+    only_appendix = publish(both, tips_edit.prepare_undo(both).inverse)
+    assert only_appendix.files[guide] == setup + steps + appendix.encode()
+    restored = publish(only_appendix, appendix_edit.prepare_undo(only_appendix).inverse)
+    assert restored == base
+
+
 def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
     path = Path("guide.md")
     base = Snapshot(

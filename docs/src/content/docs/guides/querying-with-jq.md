@@ -5,63 +5,89 @@ sidebar:
   order: 2
 ---
 
-`mdrefit query` models your workspace -- directories, files, Markdown documents, headings, and frontmatter -- as a stream of structured JSON records filtered by a built-in `jq` engine (embedded via `purejq`, with no external `jq` binary required). Queries are strictly read-only and never write state files.
+Use `mdrefit query` to find the exact path of a document or section before editing. The built-in `jq` engine (`purejq`) needs no separate installation. Queries leave workspace files and edit history untouched.
+
+```sh
+mdrefit query docs/index.md -s '.path' -F ndjson
+```
+
+```text
+"docs/index.md"
+"docs/index.md/# Index"
+"docs/index.md/# Index/## Paths through the collection"
+"docs/index.md/# Index/## Other material"
+"docs/index.md/# Index/## Choosing a starting point"
+"docs/index.md/# Index/## Maintaining this index"
+```
 
 ## How `mdrefit query` streams records
 
-Each visited workspace entry is emitted lazily as one JSON object (`VfsNode`) and passed through your `-s` / `--select` filter (or `--template` preset):
+By default, `-s` / `--select` sees one record at a time. A [template](#built-in-templates) changes which records reach your filter. Without either option you get a summary with `path` and `kind`, plus `size` or a line range where available. Use `-s '.'` for all applicable fields, including Markdown and links.
 
-```sh
-mdrefit query [ROOT] [OPTIONS]
-```
+| Query | Terminal | Pipe or redirected output |
+| - | - | - |
+| Plain outline | `tree` | `ndjson` |
+| Selection or template | `json` | `ndjson` |
+| Any query with `--slurp` | `json` | `json` |
 
-- **Default output format:** `tree` on a terminal when `--template`, `--select`, and `--slurp` are omitted; `json` on a terminal when filtering or slurping; `ndjson` when piped (except `--slurp`, which defaults to `json`). Override anytime with `-F tree|table|ndjson|json|raw`.
-- **Compact summaries vs full records:** Without `-s` or `--template`, `query` emits compact 2--4 key summaries (`path`, `kind`, plus `size` or `line`/`end_line`). Pass `-s '.'` to inspect full node records.
-- **Script exit status:** Add `-e` / `--exit-status` to exit `3` when zero records match.
-- **Scan metadata:** Add `--meta` to write scan counts (`scanned`, `excluded`, `skipped`, `total`) to stderr without polluting stdout JSON.
+Use `mdrefit query -C 1` to see the first nonblank line under each heading. Positive context selects tree output even on a pipe. It works on an ordinary outline. Omit `-C` when selecting fields, using a template or choosing a different format. Longer excerpts retain indentation and interior blank lines.
+
+Add `-e` to exit `3` when the filter emits no results. With `--meta`, the CLI scans the full selection and writes counts and skipped paths to stderr. Results still go to stdout.
+
+If a document cannot be read, an ordinary query that needs its text fails. With `--meta`, the query can succeed with partial results. Check `skipped` before using the output for a bulk edit. The `broken-links` template enables this behavior automatically.
 
 ## The node data model
 
-Every record has a `.kind` (`"directory"`, `"document"`, `"section"`, `"frontmatter"`, or `"file"`). Omitted fields evaluate to `null` in `jq`.
+Every node has a `.kind`. Omitted fields evaluate to `null` in `jq`. The workspace root has an empty `path` and no `parent`. Templates can emit different records.
+
+On a document, `-s '.content | type'` and `--arg field content -s '.[$field] | type'` both return `"string"`. A dynamic lookup can require a full record, including link resolution. For a path list, select `.path` directly.
 
 | Entry `kind` | Available fields |
 | - | - |
 | All entries | `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth` |
 | `file` and `document` | `stem`, `suffix`, `size` (bytes; non-Markdown `file` entries are never opened and omit Markdown fields) |
-| `document` | `frontmatter` (parsed YAML 1.2 / TOML mapping or `null`), `content`, `body` (preamble before first heading), `links`, `line`, `end_line` |
-| `section` | `document`, `title`, `slug`, `level` (1--6), `occurrence`, `line`, `end_line` (1-based inclusive), `body_start`, `body_end`, `content`, `body`, `links` |
-| `frontmatter` | `document`, `frontmatter`, `content`, `line`, `end_line` |
+| `document`, `section` and `frontmatter` | `document` (owning file), `line`, `end_line`, `body_start`, `body_end`, `content` and `body`. Line ranges are one-based and inclusive. An empty body has no body range. |
+| `document` and `section` | `links` for the subtree. A document's `body` is its preamble before the first heading. |
+| `document` and `frontmatter` | `frontmatter` (parsed YAML or TOML mapping when available). On the metadata node, `content` and `body` both contain the raw interior. |
+| `section` | `title`, `slug`, `level` (1–6) and `occurrence` (only for repeated siblings of the same level and title) |
 
-Example `section` record (when `.content`, `.body`, and `.links` are referenced by your query):
+This filter asks for a section's Markdown and links alongside its position in the file.
+
+```sh
+mdrefit query docs/concepts/notes.md -F ndjson \
+  -s 'select(.title == "Relationships")'
+```
+
+The result below is expanded for readability.
 
 ```jsonc
 {
-  "path": "docs/guide.md/# Guide/## Setup",
+  "path": "docs/concepts/notes.md/# Notes/## Relationships",
   "kind": "section",
-  "name": "## Setup",
-  "parent": "docs/guide.md/# Guide",
-  "fs_depth": 1,
+  "name": "## Relationships",
+  "parent": "docs/concepts/notes.md/# Notes",
+  "fs_depth": 0,
   "heading_depth": 2,
-  "document": "docs/guide.md",
-  "title": "Setup",
-  "slug": "setup",
+  "slug": "relationships",
+  "title": "Relationships",
+  "document": "docs/concepts/notes.md",
   "level": 2,
-  "line": 7,
-  "end_line": 12,
-  "body_start": 8,
-  "body_end": 12,
-  "content": "## Setup\n\nSee [Install](./install.md#linux).\n", // [!annotate] Includes the heading line and any child subsections.
-  "body": "See [Install](./install.md#linux).\n", // [!annotate] Direct body text owned by this section before any child subsection.
+  "line": 5,
+  "end_line": 8,
+  "body_start": 6,
+  "body_end": 8,
+  "content": "## Relationships\n\nLinks connect notes to [projects](projects.md).\n\n", // [!annotate] Includes the heading line and any child subsections.
+  "body": "\nLinks connect notes to [projects](projects.md).\n\n", // [!annotate] Direct body text before the first child heading.
   "links": [
     {
-      "source": "docs/guide.md/# Guide/## Setup",
-      "document": "docs/guide.md",
-      "target": "./install.md#linux",
-      "resolved": "docs/install.md",
-      "fragment": "linux",
+      "source": "docs/concepts/notes.md/# Notes/## Relationships",
+      "document": "docs/concepts/notes.md",
+      "target": "projects.md",
+      "resolved": "docs/concepts/projects.md",
+      "fragment": null,
       "kind": "link",
       "status": "ok",
-      "line": 9
+      "line": 7
     }
   ]
 }
@@ -74,7 +100,7 @@ Each entry in `.links[]` (and rows emitted by `--template links`, `--template br
 | `source` | `string` | Owning section or document `VfsPath` |
 | `document` | `string` | Containing document `VfsPath` |
 | `target` | `string` | Raw destination string as written in Markdown |
-| `resolved` | `string` or `null` | Resolved workspace `VfsPath`, or `null` for external/missing/invalid targets |
+| `resolved` | `string` or `null` | Workspace path. Missing files and external URLs give `null`. A broken fragment keeps the file path. |
 | `fragment` | `string` or `null` | Anchor slug without `#`, or `null` when absent |
 | `kind` | `string` | `"link"`, `"image"`, or `"definition"` |
 | `status` | `string` | `"ok"`, `"broken_file"`, `"broken_fragment"`, `"external"`, or `"skipped"` |
@@ -82,22 +108,20 @@ Each entry in `.links[]` (and rows emitted by `--template links`, `--template br
 
 ### Lazy loading and fast scans
 
-`mdrefit` inspects your `jq` expression before walking files and only loads `.content`, `.body`, `.links`, `.frontmatter`, or heading trees when referenced:
-
-- Pass `--heading-depth 0` when you only need file paths, sizes, or frontmatter (skips heading parsing).
-- Pass `--max-depth N` (`-d N`) to bound directory recursion (`-d 0` inspects `ROOT` only).
+- Use `--heading-depth 0 -s '{path, kind, size}'` on a directory to list paths and sizes without opening Markdown files. A section root, line ranges or full records can still require a read.
+- Pass `--max-depth N` (`-d N`) to bound directory recursion. At `-d 0` a document root can still include its headings. Use `--heading-depth 0` to omit them.
 - Pass `-I` / `--no-ignore` to include `.gitignore`d paths (`.git/` is still excluded), or repeatable `-E` / `--exclude GLOB` to skip fixtures or generated folders.
 
 ## Built-in templates
 
-Four templates bundle common traversal defaults and base `jq` filters. You can pipe an extra `-s` filter after any template (`(template) | (select)`). Passing `--heading-depth` alongside a template is rejected.
+Each template chooses its own heading depth. Omit `--heading-depth` with all four, including `frontmatter`.
 
-| Template | What it emits | Equivalent base `jq` | Notes |
-| - | - | - | - |
-| `broken-links` | Broken local files and `#fragment` anchors | `.links[] \| select(.status == "broken_file" or .status == "broken_fragment")` | Enables `--meta` automatically; CLI accepts `broken-links` or `broken_links` |
-| `links` | Every link, image, and reference definition | `.links[]` | Adapts to directory, document, or section `ROOT` |
-| `backlinks` | Inbound links pointing to `ROOT` (file, dir, or exact section anchor) | `.links[] \| select(.resolved == ...)` | Requires non-empty `ROOT`; rejects `--max-depth`; includes self-links |
-| `frontmatter` | Documents with parsed YAML/TOML frontmatter | `select(.frontmatter != null) \| {path, frontmatter}` | Extracts frontmatter without parsing headings |
+| Template | What it emits | How to use it |
+| - | - | - |
+| `broken-links` | Broken local files and `#fragment` anchors | Check the automatic scan metadata for skipped files. The CLI also accepts `broken_links`. |
+| `links` | One row per link, image or reference definition | Supply a directory, document or section to inspect its outgoing links. |
+| `backlinks` | Links to a file, a directory and its contents, or an exact section anchor | Name the target and omit `--max-depth`. The search covers the workspace and includes self-links. |
+| `frontmatter` | `path` and the parsed YAML or TOML mapping | Filter documents by metadata without parsing headings. |
 
 Compose `-s` after a template to narrow results:
 
@@ -124,28 +148,27 @@ releases/v1.md             18    ../notes/decisions.md
 
 ### Discover exact virtual paths before editing
 
-Never hand-type deeply nested heading paths -- print them directly from `query`:
+For paths you can paste into a shell argument, use `-s '.path' -F raw`. JSON doubles backslashes, so send JSON directly to `--from-json`. To distinguish similar headings, include line ranges in the result.
 
 ```sh
-$ mdrefit query docs/index.md -s '.path'
-"docs/index.md"
-"docs/index.md/# Index"
-"docs/index.md/# Index/## Paths through the collection"
-"docs/index.md/# Index/## Other material"
-"docs/index.md/# Index/## Choosing a starting point"
-"docs/index.md/# Index/## Maintaining this index"
+mdrefit query docs/index.md -F ndjson --limit 1 \
+  -s 'select(.level == 2) | {path, line, end_line}'
+```
+
+```json
+{ "path": "docs/index.md/# Index/## Paths through the collection", "line": 5, "end_line": 12 }
 ```
 
 ### Filter sections by level, title, or length
 
-Find H2 headings or long sections (`end_line - line` gives the line span):
+Filter by title and heading level, or count every line from the heading through the end of its subtree.
 
 ```sh
 mdrefit query docs -F table \
-  -s 'select(.kind == "section" and .level == 2) | {path, line, end_line}'
+  -s 'select(.level == 2 and .title == "FAQ") | {path, line, end_line}'
 
 mdrefit query docs -F table \
-  -s 'select(.kind == "section" and (.end_line - .line) >= 40) | {path, lines: (.end_line - .line + 1)}'
+  -s 'select(.kind == "section" and (.end_line - .line + 1) >= 40) | {path, lines: (.end_line - .line + 1)}'
 ```
 
 ### Query YAML and TOML frontmatter safely with `--arg` / `--argjson`
@@ -158,7 +181,7 @@ mdrefit query docs --template frontmatter --arg status draft \
   -s 'select(.frontmatter.status == $status) | .path'
 
 # Match an item inside an optional frontmatter list
-$ mdrefit query docs --template frontmatter --arg o operations \
+$ mdrefit query docs --template frontmatter --arg o operations -F ndjson \
   -s 'select((.frontmatter.owners // []) | index($o)) | .path'
 "docs/operations.md"
 
@@ -188,7 +211,7 @@ By default, `jq` sees one record at a time. Pass `--slurp` to collect all matche
 ```sh
 # Top 3 largest Markdown documents
 $ mdrefit query docs --heading-depth 0 --slurp -F table \
-  -s 'map(select(.kind == "document")) | sort_by(-.size) | .[0:3][] | {path, size}'
+  -s 'map(select(.kind == "document") | {path, size}) | sort_by(-.size) | .[0:3][]'
 path                size
 docs/operations.md  3006
 docs/guide.md       1430
@@ -196,7 +219,7 @@ docs/index.md       1429
 
 # Count sections per document, busiest first
 $ mdrefit query docs --slurp -F table \
-  -s 'map(select(.kind == "section")) | group_by(.document) | map({doc: .[0].document, sections: length}) | sort_by(-.sections) | .[0:4][]'
+  -s 'map(select(.kind == "section") | .document) | group_by(.) | map({doc: .[0], sections: length}) | sort_by(-.sections) | .[0:4][]'
 doc                        sections
 docs/operations.md         11
 docs/guide.md              7
@@ -209,29 +232,16 @@ docs/concepts/notes.md     6
 Emit the raw `.content` string of a section or document (ideal for piping into `bat` or another CLI):
 
 ```sh
-mdrefit query "docs/guide.md/# Guide/## API" -F raw | bat -l md
+mdrefit query "docs/concepts/notes.md/# Notes/## Relationships" -F raw | bat -l md
 ```
 
 ## Pipe query results into `prepare`
 
-Because `mdrefit query` emits `ndjson` automatically when piped, you can feed filtered nodes directly into `prepare move`, `prepare copy`, `prepare remove`, or `prepare update` via `--from-json -`:
-
-```sh
-# Move every draft document into archive/ with link repair
-mdrefit query docs --template frontmatter \
-  -s 'select(.frontmatter.status == "draft") | {source: .path, destination: ("archive/" + (.path | split("/") | last))}' \
-  | mdrefit prepare move --from-json -
-
-# Collect every FAQ section into one document
-mdrefit query docs -s 'select(.kind == "section" and .title == "FAQ")' \
-  | mdrefit prepare move --from-json - --to docs/faq.md
-```
-
-See [CLI Workflows](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) for more bulk edit pipelines.
+With `--from-json -`, `prepare move`, `copy`, `remove` and `update` accept paths or objects containing `path`. The [path and line range example](#discover-exact-virtual-paths-before-editing) selects the whole section. The line numbers help you inspect it and do not limit the edit. See [shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) for complete examples.
 
 ## Using `query` from MCP
 
-The MCP `query` tool runs the exact same `jq` engine and templates with an 8-parameter daily subset (`root`, `max_depth`, `heading_depth`, `template`, `select`, `skip`, `limit`, `workspace`, defaulting to `limit: 100`):
+The MCP `query` tool uses the same filters and templates. It returns up to 100 results per page by default. This request selects the first 50 draft paths.
 
 ```json
 {
@@ -245,12 +255,9 @@ The MCP `query` tool runs the exact same `jq` engine and templates with an 8-par
 }
 ```
 
-CLI-only options (`--slurp`, `--arg`, `--argjson`, `-I`/`--no-ignore`, `-E`/`--exclude`, `--meta`, `-F`, `-C`, `-e`) stay on the CLI to keep MCP schemas compact. See [MCP Tool Reference](/mdrefit/reference/mcp-tools/#query).
+For a complete selection, keep the same workspace and filter. While `truncated` is true, pass `next_skip` as `skip` on the next call. Collect all pages before preparing the edit. If the matching files or headings change between calls, start over. Each call uses an offset into the current results, so an earlier insertion or deletion can repeat or skip a match. See the [MCP tool reference](/mdrefit/reference/mcp-tools/#query).
 
 ## Common pitfalls and tips
 
 - **Quote expressions in single quotes (`'...'`):** Both POSIX shells and PowerShell leave `$var` untouched inside single quotes, preventing your shell from expanding `$status` or `$t` before `mdrefit` sees it.
-- **Use `.links[]?` on mixed streams:** Directories, frontmatter nodes, and non-Markdown files omit `.links`; the `?` suffix silently skips `null` instead of raising a type error.
-- **Guard optional frontmatter arrays with `// []`:** Writing `(.frontmatter.tags // []) | index("api")` avoids errors when a document has frontmatter without a `tags` key.
-- **Combine `--heading-depth 0` with frontmatter or file-size scans:** `mdrefit` reads only the leading frontmatter block (or file `stat` size) without parsing Markdown headings, keeping large-repo queries fast.
-- **Remember `--slurp` wraps all records in one array:** Without `| .[]` at the end, `--slurp` emits a single JSON array value rather than one record per row.
+- **Check what you count.** A link in a child section also appears in each ancestor's `links`. Use `--template links` on a directory to count document links once.

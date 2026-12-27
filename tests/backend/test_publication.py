@@ -177,6 +177,41 @@ def test_publish_creation_falls_back_to_exclusive_open_without_fsync(
     assert not list(root.glob(".mdrefit.tmp-*"))
 
 
+@pytest.mark.parametrize("replaced", [False, True], ids=["owned", "foreign"])
+def test_failed_creation_removes_only_the_owned_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+) -> None:
+    root = tmp_path.resolve()
+    rel = Path("new.md")
+    target = root / rel
+    batch = FileBatch(
+        files=(FileChange(path=rel, before=None, after=b"created"),),
+        guards={rel: None, Path(): _dir_entry(root, Path())},
+    )
+
+    def fail_verification(*_args: object) -> None:
+        assert target.read_bytes() == b"created"
+        if replaced:
+            foreign = root / "foreign.md"
+            foreign.write_bytes(b"independent")
+            foreign.replace(target)
+        raise OSError("verification failed after creation")
+
+    monkeypatch.setattr(
+        "mdrefit.storage.publication.verify_publication", fail_verification
+    )
+    if replaced:
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as error:
+            FileSystem(root).publish(batch)
+        assert rel.as_posix() in error.value.uncertain_paths
+        assert target.read_bytes() == b"independent"
+    else:
+        with pytest.raises(CommitError) as error_owned:
+            FileSystem(root).publish(batch)
+        assert error_owned.value.path == rel.as_posix()
+        assert not target.exists()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows S_IWRITE read-only check")
 def test_publish_windows_readonly_file_compensates_and_attributes(
     tmp_path: Path,

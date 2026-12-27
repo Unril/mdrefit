@@ -410,16 +410,27 @@ def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
         plan(base, moves)
 
 
-def test_physical_case_only_move_preserves_spelling() -> None:
-    old, new = Path("Readme.md"), Path("readme.md")
-    base = Snapshot({old: b"# Docs\n"})
-    tx, _ = plan(base, (move_file(old, new),))
+@pytest.mark.parametrize(
+    ("destination", "repair_links"),
+    [("readme.md", True), ("readme.md", False), ("notes.md", False)],
+)
+def test_single_rename_preserves_spelling_and_reads_only_for_link_repair(
+    destination: str, repair_links: bool
+) -> None:
+    old, new = Path("Readme.md"), Path(destination)
+    base = Snapshot({old: b"# Docs\n", Path("index.md"): b"[Docs](Readme.md)\n"})
+    reader = CountingReader(base)
+    tx, _ = plan(reader, (move_file(old, new),), repair_links=repair_links)
+    if not repair_links:
+        assert reader.read == []
     committed, live = commit(base, tx)
-    assert [path.as_posix() for path in live.files] == ["readme.md"]
-    assert [
-        path.as_posix()
-        for path in publish(live, committed.prepare_undo(live).inverse).files
-    ] == ["Readme.md"]
+    assert {path.as_posix() for path in live.files} == {destination, "index.md"}
+    assert live.files[Path("index.md")] == (
+        b"[Docs](readme.md)\n" if repair_links else b"[Docs](Readme.md)\n"
+    )
+    restored = publish(live, committed.prepare_undo(live).inverse)
+    assert {path.as_posix() for path in restored.files} == {"Readme.md", "index.md"}
+    assert restored.files == base.files
 
 
 def test_same_depth_sibling_directory_move_rebases_redundant_parent_prefixes() -> None:

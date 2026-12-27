@@ -355,7 +355,7 @@ def raise_compensated_or_manual(
     commit_message: str,
     manual_message: str,
 ) -> Never:
-    """Re-raise non-compensable errors, else raise CommitError when recovered or MANUAL_RECOVERY."""
+    """Re-raise non-compensable errors, else raise CommitError when recovered or EDIT_INCOMPLETE."""
     if not is_compensable(error):
         raise error
     posix = rel.as_posix()
@@ -364,7 +364,7 @@ def raise_compensated_or_manual(
             recovered_out[rel.parts] = recovered_revision
         raise CommitError(commit_message, path=posix) from error
     raise TransactionError(
-        TransactionCode.MANUAL_RECOVERY,
+        TransactionCode.EDIT_INCOMPLETE,
         manual_message,
         uncertain_paths=(posix,),
     ) from error

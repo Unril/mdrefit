@@ -79,6 +79,10 @@ _PENDING_MUTATORS: dict[str, Callable[[dict[str, object]], None]] = {
     "bad-span-bounds": lambda o: _first_write_before(o).__setitem__(
         "excluded", [[0, 999999]]
     ),
+    "negative-span-start": lambda o: _first_write_before(o).__setitem__(
+        "excluded", [[-1, 2]]
+    ),
+    "reversed-span": lambda o: _first_write_before(o).__setitem__("excluded", [[3, 2]]),
     "bad-repair-links": lambda o: _tx(o).__setitem__("repair_links", "yes"),
     "bad-src-list": lambda o: o.__setitem__("sources", "not-a-list"),
     "bad-op-tag": lambda o: _tx(o).__setitem__(
@@ -243,6 +247,20 @@ def _encoded_codec_fixtures() -> tuple[
     )
     committed, _ = commit(base, pending)
     return encode_record(pending), encode_record(committed)
+
+
+def test_codec_preserves_span_covering_the_entire_source() -> None:
+    (pending, blobs), _ = _encoded_codec_fixtures()
+    payload = json.loads(pending)
+    before = _first_write_before(payload)
+    index = before["source_idx"]
+    assert isinstance(index, int)
+    source = payload["sources"][index]
+    before["excluded"] = [[0, len(source)]]
+
+    decoded = decode_record(json.dumps(payload), blobs)
+    encoded, _ = encode_record(decoded)
+    assert _first_write_before(json.loads(encoded))["excluded"] == before["excluded"]
 
 
 def _mutate_record_dict(

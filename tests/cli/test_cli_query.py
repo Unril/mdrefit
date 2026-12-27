@@ -49,12 +49,18 @@ def test_query_tree_keeps_long_heading_unwrapped_on_pipe(make_cli: MakeCli) -> N
         ["query", "docs", "--slurp", "-F", "tree"],
         ["query", "docs", "-s", ".path", "-F", "tree"],
         ["query", "docs", "-C", "2", "-F", "json"],
+        ["query", "docs", "-C", "1", "--template", "links"],
+        ["query", "docs", "-C", "1", "--slurp"],
+        ["query", "docs", "-C", "1", "-s", ".", "-F", "tree"],
     ],
     ids=[
         "tree-with-template",
         "tree-with-slurp",
         "tree-with-non-node-select",
         "context-with-json",
+        "context-with-template",
+        "context-with-slurp",
+        "context-with-select",
     ],
 )
 def test_query_rejects_incompatible_format_flags(
@@ -65,10 +71,10 @@ def test_query_rejects_incompatible_format_flags(
     assert cli.run(bad_cmd) == ExitCode.INVALID_INPUT
 
 
-def test_query_tree_accepts_vfs_node_select_and_context_lines(
+def test_query_tree_accepts_vfs_node_select(
     make_cli: MakeCli,
 ) -> None:
-    """-F tree accepts VfsNode --select projections and renders -C N context lines."""
+    """-F tree accepts VfsNode --select projections."""
     cli = make_cli()
     assert (
         cli.run(["query", "docs", "-s", 'select(.kind == "document")', "-F", "tree"])
@@ -76,25 +82,23 @@ def test_query_tree_accepts_vfs_node_select_and_context_lines(
     ), cli.err.getvalue()
     assert "docs/guide.md" in cli.out.getvalue()
 
-    ctx_cli = make_cli()
+
+@pytest.mark.parametrize("is_tty", [False, True], ids=["pipe", "terminal"])
+def test_query_context_starts_at_first_nonblank_body_line(
+    make_cli: MakeCli, is_tty: bool
+) -> None:
+    cli = make_cli(
+        {"guide.md": "# Setup\n\n  \n  **Install** uv.\n\nNext.\nHidden.\n"},
+        is_tty=is_tty,
+    )
     assert (
-        ctx_cli.run(
-            [
-                "query",
-                "docs/guide.md",
-                "-s",
-                'select(.kind == "section")',
-                "-F",
-                "tree",
-                "-C",
-                "2",
-            ]
-        )
+        cli.run(["--color", "never", "query", "guide.md", "-C", "3"])
         == ExitCode.SUCCESS
     )
-    tree_text = ctx_cli.out.getvalue()
-    assert "## Setup" in tree_text
-    assert "Install uv." in tree_text
+    tree = cli.out.getvalue()
+    assert "│   **Install** uv." in tree
+    assert "│ Next." in tree
+    assert "Hidden." not in tree
 
 
 def test_render_vfs_tree_formats_line_spans_without_body() -> None:

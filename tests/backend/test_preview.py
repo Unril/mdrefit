@@ -292,10 +292,11 @@ def test_relocation_and_binary_and_empty_file_diffs() -> None:
     )
     candidate = CommitCandidate(effects=effects, batch=batch)
 
-    full = candidate.render_preview(
-        PreviewOptions(diff=DiffMode.FULL, untruncated=True)
-    )
-    assert "Binary files a/img.png and /dev/null differ" in full.diff
+    patch = PreviewOptions(diff=DiffMode.FULL, untruncated=True)
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        candidate.render_preview(patch)
+    text_only = FileBatch(files=batch.files[1:], relocations=batch.relocations)
+    full = render_preview(effects, text_only.to_preview(), patch)
     assert "(empty file removed)" not in full.diff
     assert "(empty file created)" not in full.diff
     assert "new file mode 100644" in full.diff
@@ -307,12 +308,65 @@ def test_relocation_and_binary_and_empty_file_diffs() -> None:
     bounded_full = candidate.render_preview(
         PreviewOptions(diff=DiffMode.FULL, untruncated=False)
     )
+    assert "Binary files a/img.png and /dev/null differ" in bounded_full.diff
     assert "(empty file removed)" in bounded_full.diff
     assert "(empty file created)" in bounded_full.diff
 
     files_view = candidate.render_preview(PreviewOptions(diff=DiffMode.FILES))
     assert f"img.png (deleted, binary, -{len(binary)} B)" in files_view.summary
     assert "a.md -> docs/a.md (+1 -1, moved)" in files_view.summary
+
+
+@pytest.mark.parametrize(
+    ("endpoints", "shown"),
+    [
+        (("old",), 2),
+        (("new",), 2),
+        (("old/a.md",), 1),
+        (("new/a.md",), 1),
+        (("old/a.md", "new/a.md"), 1),
+    ],
+)
+def test_filter_keeps_repaired_links_with_a_move(
+    endpoints: tuple[str, ...], shown: int
+) -> None:
+    """Either endpoint selects the same move, including any content changes."""
+    batch = FileBatch(
+        files=(
+            FileChange(
+                path=Path("new/a.md"),
+                before=b"[X](x.md)\n",
+                after=b"[X](../x.md)\n",
+            ),
+            FileChange(path=Path("other.md"), before=b"old\n", after=b"new\n"),
+        ),
+        relocations=(
+            FsMove(
+                source=Path("old"),
+                destination=Path("new"),
+                members=(
+                    FsEntry(Path("old"), UNTRACKED, True),
+                    FsEntry(Path("old/b.md"), UNTRACKED, False),
+                    FsEntry(Path("old/a.md"), UNTRACKED, False),
+                ),
+            ),
+        ),
+    )
+    result = render_preview(
+        ChangeSet(write_set=()),
+        batch.to_preview(),
+        PreviewOptions(diff=DiffMode.FULL, files=tuple(map(VfsPath.parse, endpoints))),
+    )
+    expected = ["old/a.md -> new/a.md (+1 -1, moved)", "old/b.md -> new/b.md (moved)"]
+    assert result.summary.splitlines() == expected[:shown]
+    assert result.diff.startswith(
+        "diff --git a/old/a.md b/new/a.md\nrename from old/a.md\nrename to new/a.md\n"
+    )
+    assert result.diff.count("rename from ") == shown
+    assert "+[X](../x.md)" in result.diff
+    assert "other.md" not in result.diff
+    assert result.diff_stats == "+2 -2 lines"
+    assert result.filtered_counts == (shown, 3)
 
 
 def test_file_batch_counts_and_preview_options_validation() -> None:
@@ -352,6 +406,68 @@ def test_file_batch_counts_and_preview_options_validation() -> None:
             batch.to_preview(),
             PreviewOptions(diff=DiffMode.FILES, files=(VfsPath.parse("missing.md"),)),
         )
+
+
+def test_patch_requires_all_files() -> None:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        PreviewOptions(
+            diff=DiffMode.FULL, files=(VfsPath.parse("a.md"),), untruncated=True
+        ).validate()
+
+
+def test_patch_refuses_a_file_and_an_explicit_empty_directory() -> None:
+    batch = FileBatch(
+        files=(FileChange(path=Path("a.md"), before=None, after=b"hi\n"),),
+        directories=(
+            DirectoryChange(path=Path("empty"), action=DirectoryAction.CREATE),
+        ),
+    )
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        render_preview(
+            ChangeSet(write_set=()),
+            batch.to_preview(),
+            PreviewOptions(diff=DiffMode.FULL, untruncated=True),
+        )
+
+
+def test_empty_directory_move_preserves_both_directory_endpoints() -> None:
+    move = FsMove(
+        source=Path("old"),
+        destination=Path("new"),
+        members=(FsEntry(Path("old"), UNTRACKED, True),),
+    )
+    batch = FileBatch(relocations=(move,)).to_preview()
+    effects = ChangeSet(write_set=())
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        render_preview(
+            effects, batch, PreviewOptions(diff=DiffMode.FULL, untruncated=True)
+        )
+
+    result = render_preview(
+        effects,
+        batch,
+        PreviewOptions(diff=DiffMode.FULL, files=(VfsPath.parse("old"),)),
+    )
+    assert result.summary == "old/ -> new/ (moved)"
+    assert result.diff == ""
+
+
+def test_patch_accepts_directory_move_implied_by_nested_files() -> None:
+    move = FsMove(
+        source=Path("old"),
+        destination=Path("new"),
+        members=(
+            FsEntry(Path("old"), UNTRACKED, True),
+            FsEntry(Path("old/sub"), UNTRACKED, True),
+            FsEntry(Path("old/sub/a.md"), UNTRACKED, False),
+        ),
+    )
+    result = render_preview(
+        ChangeSet(write_set=()),
+        FileBatch(relocations=(move,)).to_preview(),
+        PreviewOptions(diff=DiffMode.FULL, untruncated=True),
+    )
+    assert "rename from old/sub/a.md\nrename to new/sub/a.md\n" in result.diff
 
 
 def test_line_limits_and_40000_char_ceiling() -> None:

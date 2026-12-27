@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from .._compat import freeze
+from ..common import MAX_FILE_BYTES, MAX_FILE_SIZE_MESSAGE
 from ..domain.changes import (
     BatchPreview,
     FileDigest,
@@ -18,8 +19,6 @@ from ..domain.changes import (
 )
 from ..domain.paths import VfsPath
 from ..errors import (
-    MAX_FILE_BYTES,
-    MAX_FILE_SIZE_MESSAGE,
     StorageError,
     StorageErrorCode,
 )
@@ -358,29 +357,33 @@ def _decode_preview_side(raw: bytes | None) -> tuple[str | None, int | None]:
     """Decode optional UTF-8 bytes to LF text for diff preview, or return raw byte length."""
     if raw is None:
         return None, None
+    if b"\x00" in raw:
+        return None, len(raw)
     try:
         return raw.decode("utf-8-sig").replace("\r\n", "\n"), None
     except UnicodeDecodeError:
         return None, len(raw)
 
 
+type _PreviewMoves = tuple[tuple[VfsPath, VfsPath], ...]
+
+
 def _preview_relocations(
     moves: tuple[FsMove, ...],
-) -> tuple[tuple[VfsPath, VfsPath], ...]:
-    """Expand physical FsMove objects into per-file or empty-directory preview pairs."""
-    relocations: list[tuple[VfsPath, VfsPath]] = []
+) -> tuple[_PreviewMoves, _PreviewMoves]:
+    """Files imply their parent directories. Only empty leaves need separate rows."""
+    files: list[tuple[VfsPath, VfsPath]] = []
+    directories: list[tuple[VfsPath, VfsPath]] = []
     for move in moves:
-        file_members = [m for m in move.members if not m.is_directory]
-        if file_members:
-            relocations.extend(
-                (path_to_vfs(m.path), path_to_vfs(move.map_path(m.path)))
-                for m in file_members
+        parents = {member.path.parent for member in move.members}
+        for member in move.members:
+            if member.is_directory and member.path in parents:
+                continue
+            pairs = directories if member.is_directory else files
+            pairs.append(
+                (path_to_vfs(member.path), path_to_vfs(move.map_path(member.path)))
             )
-        else:
-            relocations.append(
-                (path_to_vfs(move.source), path_to_vfs(move.destination))
-            )
-    return tuple(relocations)
+    return tuple(files), tuple(directories)
 
 
 def _preview_files(changes: tuple[FileChange, ...]) -> tuple[FilePreview, ...]:
@@ -460,9 +463,11 @@ class FileBatch:
             path_to_vfs(path)
             for path in sorted(self.cleanup, key=methodcaller("as_posix"))
         )
+        relocations, directory_relocations = _preview_relocations(self.relocations)
         return BatchPreview(
             files=_preview_files(self.files),
-            relocations=_preview_relocations(self.relocations),
+            relocations=relocations,
+            directory_relocations=directory_relocations,
             created_directories=created_dirs,
             removed_directories=removed_dirs,
             cleanup_directories=cleanup_dirs,

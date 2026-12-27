@@ -9,10 +9,15 @@ Use the [workflow benchmarks](../tests/benchmarks/workflows.py) to measure the s
 - `just hotspots` reads the complete `profile-*.prof` files to show the five highest self-time functions and five highest cumulative-time mdrefit call paths per case. After a focused run, the default command also includes `.prof` files retained from previous runs; pass individual profile paths to inspect a subset.
 - `just benchmark -k update` or `just profile -k rename` selects a subset. See `just` for available recipes.
 
-Keep separate timing reports when comparing an optimization.
+Record the baseline before changing the code. Note the revision or local changes you measured.
 
 ```sh
 just benchmark --benchmark-json=work/tmp/benchmarks/before.json
+```
+
+Apply the optimization and keep `before.json`. Record the new revision or change, then measure again and compare both reports.
+
+```sh
 just benchmark --benchmark-json=work/tmp/benchmarks/after.json
 just benchmark-compare work/tmp/benchmarks/before.json work/tmp/benchmarks/after.json
 ```
@@ -35,10 +40,41 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Heading move, preview/apply/undo | Extract Authentication from a 100-section guide to a new subdirectory and repair links in both directions |
 | Literal replacement, preview/apply/undo | 20 or 100 files with prose, inline code and a fenced example (`UpdateScope.PROSE` replaces prose while skipping inline code and fences). |
 
-Edit workflows include full diff rendering, real file publication, correctness checks and restoration of the original bytes. Fixture construction is outside the measurement. Each test reuses one `Backend.for_workspace(root)` against the same warmed workspace (successful `undo` deletes its transaction record). The tree-query case measures `query_vfs` / `mdrefit query -F tree` parsing and rendering from a single document in `FileSystem`. These measurements cover the engine locally, including disk I/O, and exclude MCP transport and model latency.
+Edit workflows include full diff rendering, real file publication, correctness checks and restoration of the original bytes. Fixture construction is outside the measurement. Each test reuses one `Backend.for_workspace(root)` against the same warmed workspace. The tree-query case measures `query_vfs` / `mdrefit query -F tree` parsing and rendering from a single document in `FileSystem`. These measurements cover the engine locally, including disk I/O, and exclude MCP transport and model latency.
+
+The baseline measured a version that deleted the transaction after successful undo. Under the [retained history design](./architecture.md#persistence-expiration-and-independent-undo), each new preview adds a record that survives undo until GC. Report the starting history size and any GC during future runs so readers can compare results.
+
+## Windows comparison on 2026-12-26
+
+The table shows selected medians in milliseconds on the same host with Python 3.15.3. The saved baseline predates the repository squash. Both current runs used the same checkout outside the sandbox. The focused run repeated ten slower cases. Five of those medians appear here. A dash means no focused result is shown for that row.
+
+| Workflow | Baseline `c5cde3d` | Full `949ef3b` | Focused `949ef3b` |
+| - | -: | -: | -: |
+| Large ignore scan | 2,062 | 2,075 | — |
+| Rename, 100 referrers | 2,336 | 2,232 | — |
+| Replace, 100 files | 2,713 | 2,779 | — |
+| Titled links | 93 | 165 | 129 |
+| Inner links, 1,600 malformed destinations | 57 | 102 | 72 |
+| Tree query, 500 sections | 234 | 430 | 288 |
+| Update, 500 sections | 1,085 | 1,253 | 1,297 |
+| Copy and move | 3,682 | 4,358 | 4,108 |
+
+The initial sandbox run took 5,410 ms for the large ignore scan and 4,119 ms for rename. Both returned close to baseline outside it. Parsing and tree queries remained slower across repeats, with substantial variation. Profile titled links and tree queries on an idle host before attributing the difference to a code change. These measurements are diagnostic, with no pass/fail threshold.
 
 ## Diagnose hotspots
 
 The profile JSON contains a cumulative-time shortlist. The hotspot command ranks the complete function statistics from the binary profiles, including functions missing from the JSON report. Inspect cumulative time for expensive call paths, self time for expensive function bodies, and call counts for repeated work. Times refer to the additional profiling invocation.
 
 Open a full `.prof` file with `uv run python -m pstats PATH` to inspect callers for more context. Reproduce the timing benchmark after an optimization.
+
+Use the workload that triggers the symptom. Compare call counts before changing cache lifetimes or adding indexes.
+
+| Symptom | What to check in the profile |
+| - | - |
+| Folder rename slows down with many referring pages | Look for repeated parsing and link scans of unchanged documents within one pass. Check that link-free pages skip parsing and that revision reads use the observed file size. |
+| Replacement cost grows rapidly with match count | Check whether each match rebuilds the entire address map or walks every section. Collect offsets in one forward pass and refresh addresses only when headings or paths change. |
+| A shallow listing reads Markdown | Start with a directory root, `--heading-depth 0` and only `path`, `kind` and `size`. Expect zero document reads. A section root or line coordinates require reading and parsing the document. Coordinates alone should not add body text to the result. Check [field loading](./architecture-contracts.md#query-field-loading) before adding a cache. |
+| Directory traversal repeats filesystem work | Look for repeated metadata calls and ignore-rule parsing. Reuse observations within a pass while retaining live checks before each visible write. |
+| A short CLI pipeline spends most of its time starting up | Profile imports separately. Keep MCP startup and optional renderers off the plain data path. |
+
+See the [read contract](./architecture-contracts.md#read-only-vfs-query-layer) and [storage contract](./architecture-contracts.md#physical-storage-and-guarded-publication) for the checks an optimization must preserve.

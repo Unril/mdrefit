@@ -1,4 +1,4 @@
-"""Tests for WriteDependency ordering, reverse-order compensation, and MANUAL_RECOVERY."""
+"""Tests for WriteDependency ordering, reverse-order compensation, and EDIT_INCOMPLETE."""
 
 import os
 from asyncio import CancelledError
@@ -116,7 +116,7 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
             (root / receiver_rel).write_bytes(b"foreign-edit\n")
 
     monkeypatch.setattr(os, "replace", tamper_receiver_after_write)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
     assert receiver_rel.as_posix() in exc_info.value.uncertain_paths
@@ -294,7 +294,7 @@ def test_moved_file_rewrite_failure_reverses_rename_and_referrer(
     assert not (root / "nested").exists()
 
 
-def test_moved_file_foreign_bytes_block_reverse_rename_with_manual_recovery(
+def test_moved_file_foreign_bytes_block_reverse_rename_with_edit_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
@@ -310,7 +310,7 @@ def test_moved_file_foreign_bytes_block_reverse_rename_with_manual_recovery(
             (root / dst_rel).write_bytes(b"foreign\n")
 
     monkeypatch.setattr(os, "replace", corrupt_after_moved_replace)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
     assert dst_rel.as_posix() in exc_info.value.uncertain_paths
@@ -324,7 +324,10 @@ def test_end_to_end_s15_extract_and_f03_cleanup_on_real_disk(
     root = tmp_path.resolve()
     guide = root / "guide.md"
     index = root / "index.md"
-    guide_raw = b"# Guide\n\n## Installation\n\n### Linux\n\nRun uv.\n"
+    guide_raw = (
+        b"# Guide\n\n## Installation\n\n### Linux\n\nRun uv.\n\n![Logo](logo.png)\n"
+    )
+    (root / "logo.png").write_bytes(b"logo")
     index_raw = b"[Linux](guide.md#linux)\n"
     guide.write_bytes(guide_raw)
     index.write_bytes(index_raw)
@@ -364,7 +367,7 @@ def test_end_to_end_s15_extract_and_f03_cleanup_on_real_disk(
     result = FileSystem(root).publish(validated.candidate.batch)
     committed = validated.commit(result)
     assert set(result.created) == {Path("tutorials")}
-    assert (root / "tutorials/setup.md").exists()
+    assert b"![Logo](../logo.png)" in (root / "tutorials/setup.md").read_bytes()
     assert b"tutorials/setup.md#linux" in index.read_bytes()
 
     # Adding a new link to the extracted receiver warns on undo rather than blocking it.
@@ -559,7 +562,7 @@ def test_grouped_relocations_compensate_first_move_when_second_fails(
     assert not (root / "learning").exists()
 
 
-def test_foreign_replacement_before_compensation_raises_manual_recovery(
+def test_foreign_replacement_before_compensation_raises_edit_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
@@ -587,7 +590,7 @@ def test_foreign_replacement_before_compensation_raises_manual_recovery(
         real_replace(source, dest)
 
     monkeypatch.setattr(os, "replace", tamper_first_and_fail_second)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
     assert "first.md" in exc_info.value.uncertain_paths
     assert (root / "first.md").read_bytes() == b"foreign-writer\n"
@@ -652,7 +655,7 @@ def test_s01_transfer_succeeds_when_receiver_edited_after_write(
     assert (root / index_rel).read_bytes() == b"[Install](tutorials/setup.md#install)\n"
 
 
-def test_s01_transfer_donor_manual_recovery_rolls_back_referrer_and_receiver(
+def test_s01_transfer_donor_edit_incomplete_rolls_back_referrer_and_receiver(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
@@ -674,7 +677,7 @@ def test_s01_transfer_donor_manual_recovery_rolls_back_referrer_and_receiver(
         real_replace(source, dest)
 
     monkeypatch.setattr(os, "replace", tamper_donor)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
     assert (root / index_rel).read_bytes() == index_raw
@@ -731,7 +734,7 @@ def test_post_rollback_verification_failure_records_uncertain_path(
 
     monkeypatch.setattr(os, "replace", fail_second)
     monkeypatch.setattr(compensation, "read_optional_current", disrupt_verify)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY) as exc_info:
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
     assert first_rel.as_posix() in exc_info.value.uncertain_paths
 
@@ -778,7 +781,7 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
 
     monkeypatch.setattr(os, "rename", fail_rename)
     monkeypatch.setattr(Path, "lstat", fail_lstat)
-    with raises_transaction(TransactionCode.MANUAL_RECOVERY):
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE):
         FileSystem(root).publish(batch)
     assert (root / a_rel).read_bytes() == b"before-a\n"
 

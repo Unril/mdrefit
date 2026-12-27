@@ -57,12 +57,12 @@ dev = [
   "basedpyright>=1.40.3",
   "complexipy>=9.0.0",
   "deptry>=0.25.1",
-  "pyscn>=1.34.0",
+  "pyscn>=1.35.0",
   "ruff>=0.17.8",
   "vulture>=2.16",
 ]
 fuzz = [
-  "hypothesis-crosshair>=0.0.33",
+  "hypothesis-crosshair>=0.0.34",
   "hypothesis[fuzz]>=6.179.0",
   { include-group = "test" },
 ]
@@ -97,27 +97,25 @@ known_first_party = ["mdrefit"]
 source_paths = ["src/mdrefit"]
 mutants_dir = "work/tmp/mutants"
 # Refresh stale generated sources before mutmut measures covered lines.
-# Tests and pyproject.toml are already copied by default.
-also_copy = [
-  "src/mdrefit",
-  ".github/workflows",
-  ".github/dependabot.yml",
-  "README.md",
-  "server.json",
+also_copy = ["src/mdrefit"]
+# Markdown and imported test helpers can change expectations without changing test IDs.
+cache_invalidation_files = [
+  "tests/fixtures/**/*",
+  "tests/assertions.py",
+  "tests/fakes.py",
+  "tests/op_strategies.py",
+  "tests/backend/support.py",
+  "tests/backend/*_helpers.py",
+  "tests/cli/helpers.py",
+  "tests/mcp/helpers.py",
 ]
-pytest_add_cli_args_test_selection = ["tests"]
-# Only mutate lines actually executed by tests (also honors `# pragma: no cover`)
+pytest_add_cli_args_test_selection = ["tests/domain", "tests/backend", "tests/cli", "tests/mcp"]
+# Only these phases support xdist. Mutmut schedules the individual mutants itself.
+pytest_add_cli_args_clean_run = ["-n", "6", "--maxschedchunk", "8"]
+pytest_add_cli_args_stats_run = ["-n", "6", "--maxschedchunk", "8"]
+# Filter by coverage only. Limiting stack depth slows Windows stats and misses backend calls.
 mutate_only_covered_lines = true
-# Ignore incidental calls from deep integration stacks
-max_stack_depth = 8
-pytest_add_cli_args = [
-  "-o",
-  "addopts=",
-  "-p",
-  "no:cov",
-  "-p",
-  "no:anyio",
-]
+pytest_add_cli_args = ["--hypothesis-profile=mutation", "-p", "no:cov", "-p", "no:anyio"]
 
 [tool.pytest]
 addopts = ["--import-mode=importlib", "-p", "no:benchmark"]

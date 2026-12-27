@@ -194,6 +194,16 @@ def test_update_context_and_changeset_domain_predicates() -> None:
     assert not ChangeSet(write_set=()).edits_heading
 
 
+def test_changeset_snapshots_reviewed_match_counts() -> None:
+    path = VfsPath.parse("guide.md")
+    counts = {path: 2}
+    changes = ChangeSet(write_set=(), target_counts=counts)
+
+    counts[path] = 3
+
+    assert changes.target_counts == {path: 2}
+
+
 def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     """VfsDraft.relocate does not leak pre-move text at the old path."""
     draft = VfsDraft(FileSystem(Snapshot({Path("old.md"): b"# Old\n\nBody.\n"})))

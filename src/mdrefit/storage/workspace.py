@@ -16,10 +16,9 @@ from typing import NamedTuple, NewType
 from igittigitt import IgnoreParser
 from more_itertools import unique_everseen
 
+from ..common import MAX_FILE_BYTES, MAX_FILE_SIZE_MESSAGE
 from ..domain.paths import VfsPath, VfsPathPart
 from ..errors import (
-    MAX_FILE_BYTES,
-    MAX_FILE_SIZE_MESSAGE,
     ConflictError,
     Reason,
     StorageError,
@@ -488,14 +487,6 @@ class IgnoreCache:
         self._parsers[key] = parser
         return parser
 
-    def is_ignored(self, path: Path, *, is_dir: bool) -> bool:
-        """Report whether ancestor or workspace .gitignore rules exclude path."""
-        parser = self._parser_for_parent(path.parent)
-        if parser is None:
-            return True
-        base = self._root if self._root is not None else Path.cwd()
-        return parser.match(base / path, is_dir=is_dir)
-
     def _parser_from(self, root: Path, parent: Path) -> IgnoreParser | None:
         """Build or reuse an IgnoreParser scoped strictly from `root` down through `parent`."""
         key = (root.parts, parent.parts)
@@ -511,9 +502,15 @@ class IgnoreCache:
         self._sub_parsers[key] = parser
         return parser
 
-    def is_ignored_from(self, path: Path, *, root: Path, is_dir: bool) -> bool:
-        """Evaluate `.gitignore` rules starting at `root` downward (ignoring ancestors above `root`)."""
-        parser = self._parser_from(root, path.parent)
+    def is_ignored(
+        self, path: Path, *, is_dir: bool, opt_in: Path | None = None
+    ) -> bool:
+        """Apply inherited ignore rules unless an explicit root limits them to its subtree."""
+        parser = (
+            self._parser_for_parent(path.parent)
+            if opt_in is None
+            else self._parser_from(opt_in, path.parent)
+        )
         if parser is None:
             return True
         base = self._root if self._root is not None else Path.cwd()

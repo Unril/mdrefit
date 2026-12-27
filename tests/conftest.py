@@ -25,6 +25,9 @@ settings.register_profile(
     deadline=None,
 )
 settings.register_profile(
+    "mutation", parent=settings.get_profile("dev"), derandomize=True
+)
+settings.register_profile(
     "ci",
     max_examples=150,
     stateful_step_count=16,

@@ -38,6 +38,35 @@ async def _prepare_body_edit(
     return str(preview["edit_id"])
 
 
+async def test_short_references_select_the_same_edit_and_return_its_full_id(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    guide = workspace / "guide.md"
+    guide.write_bytes(b"# Guide\n\nOriginal body.\n")
+    edit_id = await _prepare_body_edit(mcp_client, "Original", "Revised")
+
+    preview = await call_ok(mcp_client, "prepare_edit", {"edit_id": "-1"})
+    assert preview["edit_id"] == edit_id
+    applied = await call_ok(mcp_client, "apply_edit", {"edit_id": edit_id[:3]})
+    assert applied["edit_id"] == edit_id
+    assert guide.read_bytes() == b"# Guide\n\nRevised body.\n"
+    reverse = await call_ok(mcp_client, "prepare_edit", {"edit_id": edit_id[:7]})
+    assert reverse["mode"] == "undo_preview"
+    undone = await call_ok(mcp_client, "undo_edit", {"edit_id": "-1"})
+    assert undone["edit_id"] == edit_id
+    assert guide.read_bytes() == b"# Guide\n\nOriginal body.\n"
+
+
+@pytest.mark.parametrize("tool", ["prepare_edit", "apply_edit", "undo_edit"])
+async def test_bad_reference_fails_before_workspace_access(
+    mcp_client: Client[FastMCPTransport], tmp_path: Path, tool: str
+) -> None:
+    error = await call_error_payload(
+        mcp_client, tool, {"workspace": str(tmp_path / "missing"), "edit_id": "-01"}
+    )
+    assert error["code"] == "INVALID_OPERATION"
+
+
 async def test_mcp_undo_discards_pending_and_noops_absent_id(
     mcp_client: Client[FastMCPTransport], workspace: Path
 ) -> None:
@@ -119,7 +148,7 @@ async def test_mcp_wrong_workspace_id_fails_fast_with_edit_expired(
     assert wrong["code"] == "EDIT_EXPIRED"
 
 
-async def test_mcp_manual_recovery_persists_busy_in_sqlite(
+async def test_mcp_edit_incomplete_persists_busy_in_sqlite(
     mcp_client: Client[FastMCPTransport],
     workspace: Path,
 ) -> None:
@@ -140,7 +169,7 @@ async def test_mcp_manual_recovery_persists_busy_in_sqlite(
 
     err = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert err["error"] == "TransactionError"
-    assert err["code"] == "MANUAL_RECOVERY"
+    assert err["code"] == "EDIT_INCOMPLETE"
     assert not (workspace / ".mdrefit").exists()
 
     with closing(sqlite3.connect(db_path)) as conn:
@@ -152,10 +181,10 @@ async def test_mcp_manual_recovery_persists_busy_in_sqlite(
     for tool_name in ("apply_edit", "undo_edit"):
         blocked = await call_error_payload(mcp_client, tool_name, {"edit_id": edit_id})
         assert blocked["error"] == "TransactionError"
-        assert blocked["code"] == "MANUAL_RECOVERY"
+        assert blocked["code"] == "EDIT_INCOMPLETE"
 
 
-async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_id(
+async def test_mcp_edit_incomplete_uncertain_paths_workspace_busy_and_malformed_id(
     mcp_client: Client[FastMCPTransport],
     workspace: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -186,7 +215,7 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
 
     def uncertain_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
         raise TransactionError(
-            TransactionCode.MANUAL_RECOVERY,
+            TransactionCode.EDIT_INCOMPLETE,
             "Inspect 'guide.md' manually.",
             uncertain_paths=("guide.md",),
         )
@@ -194,7 +223,7 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
     monkeypatch.setattr(FileSystem, "publish", uncertain_publish)
     err = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert err["error"] == "TransactionError"
-    assert err["code"] == "MANUAL_RECOVERY"
+    assert err["code"] == "EDIT_INCOMPLETE"
     assert err["uncertain_paths"] == ["guide.md"]
 
     db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
@@ -207,5 +236,5 @@ async def test_mcp_manual_recovery_uncertain_paths_workspace_busy_and_malformed_
 
     follow_up = await call_error_payload(mcp_client, "apply_edit", {"edit_id": edit_id})
     assert follow_up["error"] == "TransactionError"
-    assert follow_up["code"] == "MANUAL_RECOVERY"
+    assert follow_up["code"] == "EDIT_INCOMPLETE"
     assert follow_up["uncertain_paths"] == ["guide.md"]

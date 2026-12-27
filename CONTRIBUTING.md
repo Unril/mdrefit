@@ -7,9 +7,12 @@ Thanks for helping improve `mdrefit`.
 - Python `3.15+`
 - Node.js `22.23.4+` (for Starlight docs checks and builds)
 - [`uv`](https://docs.astral.sh/uv/)
-- [`just`](https://github.com/casey/just) (optional but recommended; run `just` to list recipes)
+- [`just`](https://github.com/casey/just) for the recipes below, plus PowerShell (`pwsh`) on Windows
+- `actionlint` and `dprint` on your `PATH` for `just check`, and `markdownlint-cli2` for `just md-check`
 
 ## Local setup
+
+Install the locked Python dependencies. If you only need the Python environment, you can run `uv sync --locked --all-groups` directly.
 
 ```sh
 just setup
@@ -31,7 +34,7 @@ just md-check
 - **Code quality:** Ruff lint/format, `dprint check`, `complexipy`, Vulture, `deptry`, and `pyscn` architecture checks.
 - **Types and tests:** `astro check`, `basedpyright`, `uv check`, and `pytest`.
 
-If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
+`just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone or `just docs-build` for the full site and its links. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 
 ```sh
 just docs
