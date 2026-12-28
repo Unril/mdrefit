@@ -1,15 +1,19 @@
-"""Tests for QueryTemplate presets: broken_links, links, backlinks, and frontmatter."""
+"""Exercise broken links, links, backlinks and frontmatter views."""
 
 from pathlib import Path
 from typing import cast
 
-from mdrefit.domain.link_checks import LinkStatus
+import pytest
+
+from mdrefit.common import ContentView
 from mdrefit.domain.links import LinkKind
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import InputErrorCode, StorageErrorCode
-from mdrefit.query import QueryTemplate, VfsQuery, query_vfs, walk_vfs
-from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.query import LinkStatus, VfsQuery, query_vfs, walk_vfs
+from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from tests.assertions import raises_input, raises_storage
+
+from .support import CountingReader
 
 
 def _backlinks_snapshot() -> Snapshot:
@@ -31,19 +35,34 @@ def _backlinks_snapshot() -> Snapshot:
     )
 
 
-def test_broken_links_template_reports_meta_and_fixed_eight_key_records(
-    query_snapshot: Snapshot,
+@pytest.fixture
+def unreadable_fs(query_snapshot: Snapshot) -> Workspace:
+    return FileSystem(
+        Snapshot(
+            dict(query_snapshot.files) | {Path("docs/bad.md"): b"\xff\xfe"},
+            query_snapshot.directories,
+        )
+    ).workspace
+
+
+def _link_statuses(fs: Workspace, path: str) -> dict[str, str]:
+    links = query_vfs(
+        fs, VfsQuery(view=ContentView.LINKS), roots=(VfsPath.parse(path),)
+    )
+    records = cast(tuple[dict[str, object], ...], links.items)
+    return {str(record["target"]): str(record["status"]) for record in records}
+
+
+def test_broken_links_view_reports_meta_and_fixed_eight_key_records(
+    unreadable_fs: Workspace,
 ) -> None:
     """broken_links reports meta.scanned/excluded/skipped and fixed 8-key ResolvedLink dicts."""
-    snap = Snapshot(
-        dict(query_snapshot.files) | {Path("docs/bad.md"): b"\xff\xfe"},
-        query_snapshot.directories,
-    )
-    fs = FileSystem(snap)
+    fs = unreadable_fs
 
     broken = query_vfs(
         fs,
-        VfsQuery(root=VfsPath.parse("docs"), template=QueryTemplate.BROKEN_LINKS),
+        VfsQuery(view=ContentView.BROKEN_LINKS),
+        roots=(VfsPath.parse("docs"),),
     )
     assert broken.meta is not None
     assert broken.meta.scanned == 3
@@ -64,28 +83,68 @@ def test_broken_links_template_reports_meta_and_fixed_eight_key_records(
 
     file_broken = query_vfs(
         fs,
-        VfsQuery(
-            root=VfsPath.parse("assets/logo.png"), template=QueryTemplate.BROKEN_LINKS
-        ),
+        VfsQuery(view=ContentView.BROKEN_LINKS),
+        roots=(VfsPath.parse("assets/logo.png"),),
     )
     assert file_broken.items == ()
     assert file_broken.meta is not None
     assert file_broken.meta.scanned == 0
 
 
-def test_links_template_chaining_and_unreadable_file_failure(
-    query_snapshot: Snapshot,
-) -> None:
-    """links classifies targets accurately, chains with select, and fails closed without include_meta."""
-    snap = Snapshot(
-        dict(query_snapshot.files) | {Path("docs/bad.md"): b"\xff\xfe"},
-        query_snapshot.directories,
+def test_backward_fragment_uses_the_already_scanned_headings() -> None:
+    reader = CountingReader(
+        Snapshot(
+            {
+                Path("a.md"): b"# *A*\n[other](b.md)",
+                Path("b.md"): b"[back](a.md#a)",
+            }
+        )
     )
-    fs = FileSystem(snap)
+    links = query_vfs(
+        reader.workspace, VfsQuery(view=ContentView.LINKS, select=".status")
+    )
+    assert links.items == ("ok", "ok")
+    assert reader.read == [Path("a.md"), Path("b.md")]
+
+
+def test_broken_link_pages_include_full_audit_metadata() -> None:
+    fs = FileSystem(
+        Snapshot(
+            {
+                Path(
+                    "a.md"
+                ): b"[one](a.txt) [two](b.txt) [three](c.txt) [late](z.md#bad)\n",
+                Path("z.md"): b"\xff",
+            }
+        )
+    ).workspace
+    links = query_vfs(fs, VfsQuery(view=ContentView.LINKS, limit=1, select=".target"))
+    assert links.items == ("a.txt",)
+    assert links.next_skip == 1
+    assert links.meta is None
+
+    audit = query_vfs(
+        fs,
+        VfsQuery(view=ContentView.BROKEN_LINKS, limit=1, skip=1, select=".target"),
+    )
+    assert audit.items == ("b.txt",)
+    assert audit.next_skip == 2
+    assert audit.meta is not None
+    assert audit.meta.total == 3
+    assert len(audit.meta.skipped) == 1
+    assert audit.meta.skipped[0].startswith("z.md:")
+
+
+def test_links_view_chaining_and_unreadable_file_failure(
+    unreadable_fs: Workspace,
+) -> None:
+    """links classifies targets accurately, chains with select, and fails on unreadable documents."""
+    fs = unreadable_fs
 
     all_links = query_vfs(
         fs,
-        VfsQuery(root=VfsPath.parse("docs/toml.md"), template=QueryTemplate.LINKS),
+        VfsQuery(view=ContentView.LINKS),
+        roots=(VfsPath.parse("docs/toml.md"),),
     )
     by_target = {
         str(r["target"]): r
@@ -101,61 +160,73 @@ def test_links_template_chaining_and_unreadable_file_failure(
     images = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("docs/toml.md"),
-            template=QueryTemplate.LINKS,
+            view=ContentView.LINKS,
             select='select(.kind == "image") | .target',
         ),
+        roots=(VfsPath.parse("docs/toml.md"),),
     )
     assert images.items == ("../assets/logo.png",)
 
     with raises_storage(StorageErrorCode.DECODE_ERROR):
         query_vfs(
             fs,
-            VfsQuery(root=VfsPath.parse("docs"), template=QueryTemplate.LINKS),
+            VfsQuery(view=ContentView.LINKS),
+            roots=(VfsPath.parse("docs"),),
         )
 
 
-def test_frontmatter_template_and_heading_depth_guard(
+def test_frontmatter_view_and_heading_depth_guard(
     query_snapshot: Snapshot,
 ) -> None:
     """frontmatter extracts YAML/TOML mappings and rejects explicit heading_depth."""
-    fs = FileSystem(query_snapshot)
+    fs = FileSystem(query_snapshot).workspace
     fm = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("docs"),
-            template=QueryTemplate.FRONTMATTER,
-            include_meta=True,
+            view=ContentView.FRONTMATTER,
         ),
+        roots=(VfsPath.parse("docs"),),
     )
     fm_paths = {str(cast(dict[str, object], item)["path"]) for item in fm.items}
     assert fm_paths == {"docs/guide.md", "docs/toml.md"}
+    assert len(fm.items) == 2
+    for leaf, document in (
+        ("docs/guide.md/@frontmatter.yaml", "docs/guide.md"),
+        ("docs/toml.md/@frontmatter.toml", "docs/toml.md"),
+    ):
+        direct = query_vfs(
+            fs, VfsQuery(view=ContentView.FRONTMATTER), roots=(VfsPath.parse(leaf),)
+        )
+        assert direct.items == tuple(
+            item
+            for item in fm.items
+            if cast(dict[str, object], item)["path"] == document
+        )
 
     with raises_input(InputErrorCode.INVALID_QUERY):
         query_vfs(
             fs,
-            VfsQuery(template=QueryTemplate.FRONTMATTER, heading_depth=1),
+            VfsQuery(view=ContentView.FRONTMATTER, heading_depth=1),
         )
 
 
 def test_backlinks_targets_and_duplicate_slugs() -> None:
     """backlinks matches document, file, directory, and exact duplicate section slugs."""
-    fs = FileSystem(_backlinks_snapshot())
+    fs = FileSystem(_backlinks_snapshot()).workspace
 
     doc_back = query_vfs(
         fs,
-        VfsQuery(
-            root=VfsPath.parse("docs/target.md"), template=QueryTemplate.BACKLINKS
-        ),
+        VfsQuery(view=ContentView.BACKLINKS),
+        roots=(VfsPath.parse("docs/target.md"),),
     )
     assert len(doc_back.items) == 3
 
     n2_back = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("docs/target.md/# Target/## Notes[2]"),
-            template=QueryTemplate.BACKLINKS,
+            view=ContentView.BACKLINKS,
         ),
+        roots=(VfsPath.parse("docs/target.md/# Target/## Notes[2]"),),
     )
     n2_records = cast(list[dict[str, object]], list(n2_back.items))
     assert [(r["document"], r["fragment"]) for r in n2_records] == [
@@ -164,50 +235,51 @@ def test_backlinks_targets_and_duplicate_slugs() -> None:
 
     dir_back = query_vfs(
         fs,
-        VfsQuery(root=VfsPath.parse("docs/sub"), template=QueryTemplate.BACKLINKS),
+        VfsQuery(view=ContentView.BACKLINKS),
+        roots=(VfsPath.parse("docs/sub"),),
     )
     dir_records = cast(list[dict[str, object]], list(dir_back.items))
     assert [r["document"] for r in dir_records] == ["docs/index.md"]
 
     file_back = query_vfs(
         fs,
-        VfsQuery(
-            root=VfsPath.parse("assets/logo.png"), template=QueryTemplate.BACKLINKS
-        ),
+        VfsQuery(view=ContentView.BACKLINKS),
+        roots=(VfsPath.parse("assets/logo.png"),),
     )
     assert len(file_back.items) == 1
 
 
 def test_backlinks_self_filter_and_invalid_args() -> None:
     """backlinks includes self-links by default and rejects missing root or max_depth."""
-    fs = FileSystem(_backlinks_snapshot())
+    fs = FileSystem(_backlinks_snapshot()).workspace
 
     self_back = query_vfs(
         fs,
-        VfsQuery(root=VfsPath.parse("docs/ref.md"), template=QueryTemplate.BACKLINKS),
+        VfsQuery(view=ContentView.BACKLINKS),
+        roots=(VfsPath.parse("docs/ref.md"),),
     )
     assert len(self_back.items) == 1
     no_self = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("docs/ref.md"),
-            template=QueryTemplate.BACKLINKS,
+            view=ContentView.BACKLINKS,
             select="select(.document != .resolved)",
         ),
+        roots=(VfsPath.parse("docs/ref.md"),),
     )
     assert no_self.items == ()
 
     with raises_input(InputErrorCode.INVALID_QUERY):
-        query_vfs(fs, VfsQuery(template=QueryTemplate.BACKLINKS))
+        query_vfs(fs, VfsQuery(view=ContentView.BACKLINKS))
 
     with raises_input(InputErrorCode.INVALID_QUERY):
         query_vfs(
             fs,
             VfsQuery(
-                root=VfsPath.parse("docs/target.md"),
-                template=QueryTemplate.BACKLINKS,
+                view=ContentView.BACKLINKS,
                 max_depth=1,
             ),
+            roots=(VfsPath.parse("docs/target.md"),),
         )
 
 
@@ -229,9 +301,9 @@ def test_skipped_referenced_target_and_badge_link() -> None:
         },
         frozenset({Path("sub")}),
     )
-    fs = FileSystem(snap)
+    fs = FileSystem(snap).workspace
     broken = query_vfs(
-        fs, VfsQuery(root=VfsPath.parse("sub"), template=QueryTemplate.BROKEN_LINKS)
+        fs, VfsQuery(view=ContentView.BROKEN_LINKS), roots=(VfsPath.parse("sub"),)
     )
     assert broken.meta is not None
     assert broken.meta.scanned == 2
@@ -241,27 +313,20 @@ def test_skipped_referenced_target_and_badge_link() -> None:
         ("#nope", LinkStatus.BROKEN_FRAGMENT.value)
     ]
 
-    all_sub = query_vfs(
-        fs,
-        VfsQuery(
-            root=VfsPath.parse("sub"),
-            template=QueryTemplate.LINKS,
-            include_meta=True,
-        ),
-    )
-    bad_link = next(
-        r
-        for r in cast(list[dict[str, object]], list(all_sub.items))
-        if r["target"] == "../bad.md#sec"
-    )
-    assert bad_link["status"] == LinkStatus.SKIPPED.value
+    with raises_storage(StorageErrorCode.DECODE_ERROR, match=r"bad\.md.*byte 0"):
+        query_vfs(
+            fs,
+            VfsQuery(view=ContentView.LINKS),
+            roots=(VfsPath.parse("sub"),),
+        )
 
     nodes = {n.path: n for n in walk_vfs(fs, VfsQuery(heading_depth=0))}
     assert nodes[VfsPath.parse(".hidden.md")].stem == ".hidden"
 
     readme_broken = query_vfs(
         fs,
-        VfsQuery(root=VfsPath.parse("README.md"), template=QueryTemplate.BROKEN_LINKS),
+        VfsQuery(view=ContentView.BROKEN_LINKS),
+        roots=(VfsPath.parse("README.md"),),
     )
     assert [
         (r["target"], r["status"])
@@ -280,22 +345,16 @@ def test_backslash_reserved_links_and_indexed_heading_root() -> None:
             Path("ref.md"): b"[Second](dup.md#notes-1)\n",
         }
     )
-    fs = FileSystem(snap)
+    fs = FileSystem(snap).workspace
 
-    link_res = query_vfs(
-        fs, VfsQuery(root=VfsPath.parse("links.md"), template=QueryTemplate.LINKS)
-    )
-    statuses = {
-        str(cast(dict[str, object], item)["target"]): str(
-            cast(dict[str, object], item)["status"]
-        )
-        for item in link_res.items
-    }
+    statuses = _link_statuses(fs, "links.md")
     assert statuses["dir\\file.md"] == LinkStatus.BROKEN_FILE.value
     assert statuses["CON"] == LinkStatus.BROKEN_FILE.value
     assert statuses["../../outside.md"] == LinkStatus.EXTERNAL.value
 
-    idx_res = query_vfs(fs, VfsQuery(root=VfsPath.parse("dup.md/# Top/## Notes[2]")))
+    idx_res = query_vfs(
+        fs, VfsQuery(), roots=(VfsPath.parse("dup.md/# Top/## Notes[2]"),)
+    )
     assert len(idx_res.items) == 1
     assert (
         str(cast(dict[str, object], idx_res.items[0])["path"])
@@ -304,21 +363,19 @@ def test_backslash_reserved_links_and_indexed_heading_root() -> None:
     bl_res = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("dup.md/# Top/## Notes[2]"),
-            template=QueryTemplate.BACKLINKS,
-            include_meta=True,
+            view=ContentView.BACKLINKS,
         ),
+        roots=(VfsPath.parse("dup.md/# Top/## Notes[2]"),),
     )
     assert len(bl_res.items) == 1
-    assert bl_res.meta is not None
-    assert bl_res.meta.scanned == 3
+    assert bl_res.meta is None
 
     sec_broken = query_vfs(
         fs,
         VfsQuery(
-            root=VfsPath.parse("dup.md/# Top"),
-            template=QueryTemplate.BROKEN_LINKS,
+            view=ContentView.BROKEN_LINKS,
         ),
+        roots=(VfsPath.parse("dup.md/# Top"),),
     )
     assert sec_broken.meta is not None
     assert sec_broken.meta.scanned == 1
@@ -336,11 +393,11 @@ def test_section_root_broken_links_does_not_leak_sibling_skipped() -> None:
         }
     )
     res = query_vfs(
-        FileSystem(base),
+        FileSystem(base).workspace,
         VfsQuery(
-            root=VfsPath.parse("doc.md/# Doc/## Good"),
-            template=QueryTemplate.BROKEN_LINKS,
+            view=ContentView.BROKEN_LINKS,
         ),
+        roots=(VfsPath.parse("doc.md/# Doc/## Good"),),
     )
     assert res.items == ()
     assert res.meta is not None
@@ -351,7 +408,7 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
     """R01: malformed/virtual link targets are reported cleanly in query_vfs and plan()."""
     from mdrefit.domain.intents import Move
     from mdrefit.domain.paths import VfsDestination
-    from mdrefit.engine import plan
+    from tests.backend.support import plan
 
     base = Snapshot(
         {
@@ -368,16 +425,8 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
             Path("other.md"): b"# Other\n",
         }
     )
-    fs = FileSystem(base)
-    links = query_vfs(
-        fs, VfsQuery(root=VfsPath.parse("doc.md"), template=QueryTemplate.LINKS)
-    )
-    statuses = {
-        str(cast(dict[str, object], item)["target"]): str(
-            cast(dict[str, object], item)["status"]
-        )
-        for item in links.items
-    }
+    fs = FileSystem(base).workspace
+    statuses = _link_statuses(fs, "doc.md")
     assert statuses["dir\\file.md"] == LinkStatus.BROKEN_FILE.value
     assert statuses["./C:foo.md"] == LinkStatus.EXTERNAL.value
     assert statuses["a%0Ab.md"] == LinkStatus.EXTERNAL.value

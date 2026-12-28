@@ -1,9 +1,9 @@
 """Reverse-order publication compensation, rollback verification, and EDIT_INCOMPLETE reporting."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import replace
 from pathlib import Path
-from typing import Never, Protocol
+from typing import Never
 
 from more_itertools import unique_everseen
 
@@ -14,187 +14,142 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .batch import FsMove
-from .fs_staging import DirectoryTracker, cleanup_directories, remap_move_keys
+from .batch import FileBatch, FsEntry, FsMove, PhysicalEvidence
+from .fs_staging import cleanup_directories, remap_move_keys
+from .publication_session import (
+    CompletedDirCreate,
+    CompletedDirRemove,
+    CompletedFileWrite,
+    CompletedStep,
+    PublicationSession,
+    RecoveryLog,
+)
 from .workspace import (
     FileIdentity,
-    FilePermissions,
     FileRevision,
     read_optional_current,
     resolve_rename_path,
 )
 
-__all__ = [
-    "BatchCompensator",
-    "CompensationHost",
-    "CompletedDirCreate",
-    "CompletedDirRemove",
-    "CompletedFileWrite",
-    "CompletedRelocation",
-    "CompletedStep",
-]
 
+class RestoredPublicationError(CommitError):
+    """Verified rollback recreated guarded entries with fresh physical identities."""
 
-@dataclass(frozen=True, slots=True)
-class CompletedFileWrite:
-    """Record a completed file mutation for reverse-order compensation."""
-
-    path: Path
-    before: FileRevision | None
-    after: FileRevision | None
-    moved: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class CompletedRelocation:
-    """Record a completed physical rename for reverse-order compensation."""
-
-    move: FsMove
-
-
-@dataclass(frozen=True, slots=True)
-class CompletedDirCreate:
-    """Record an explicitly created directory for reverse-order compensation."""
-
-    path: Path
-    identity: FileIdentity
-
-
-@dataclass(frozen=True, slots=True)
-class CompletedDirRemove:
-    """Record an explicitly removed directory for reverse-order compensation."""
-
-    path: Path
-    identity: FileIdentity
-
-
-type CompletedStep = (
-    CompletedFileWrite | CompletedRelocation | CompletedDirCreate | CompletedDirRemove
-)
-
-
-class CompensationHost(Protocol):
-    """Contract exposing BatchPublisher state and file primitives to BatchCompensator."""
-
-    root: Path
-    completed: list[CompletedStep]
-    failed_path: Path | None
-    attempted_move: FsMove | None
-    move_identities: dict[tuple[str, ...], tuple[FileIdentity, bool]]
-    recovered_files: dict[tuple[str, ...], FileRevision | None]
-    cleanup_warnings: list[str]
-    tracker: DirectoryTracker
-
-    def apply_file_transition(
+    def __init__(
         self,
-        rel: Path,
+        message: str,
         *,
-        before: FileRevision | None,
-        after_bytes: bytes | None,
-        create_mode: FilePermissions | None,
-        recovered_out: dict[tuple[str, ...], FileRevision | None] | None = None,
-    ) -> FileRevision | None:
-        """Run create, replace, or unlink for one file transition."""
-        ...
-
-    def verify_move_ready(self, move: FsMove) -> None:
-        """Confirm source subtree membership and destination vacancy before os.rename."""
-        ...
-
-    def move_completed(self, move: FsMove) -> bool:
-        """Distinguish a completed rename from an unchanged source or lost ownership."""
-        ...
-
-    def perform_rename(
-        self,
-        move: FsMove,
-        *,
-        failure_message: str,
-        track_attempt: bool = False,
+        path: str | None,
+        cleanup_warnings: tuple[str, ...],
+        entries: Mapping[tuple[str, ...], FsEntry],
     ) -> None:
-        """Execute a verified os.rename and remap tracked move identities."""
-        ...
+        super().__init__(message, path=path, cleanup_warnings=cleanup_warnings)
+        self._entries = entries
+
+    def refresh_evidence(self, evidence: PhysicalEvidence) -> PhysicalEvidence:
+        """Retain the committed digests, permissions and ownership boundaries for retry."""
+        revisions = dict(evidence.revisions)
+        created = dict(evidence.created)
+        for restored in self._entries.values():
+            path = restored.path
+            if (entry := revisions.get(path)) is not None:
+                revisions[path] = replace(entry, identity=restored.identity)
+            if path in created:
+                created[path] = restored.identity
+        written = set(self._entries)
+        relocations = tuple(
+            move.refresh_identities(written, self._entries)
+            for move in evidence.relocations
+        )
+        return replace(
+            evidence, revisions=revisions, created=created, relocations=relocations
+        )
 
 
 class BatchCompensator:
     """Reverse completed publication steps and report EDIT_INCOMPLETE on uncertainty."""
 
-    def __init__(self, host: CompensationHost) -> None:
-        """Bind the compensator to its owning publisher host."""
-        self._host = host
-
-    def _resolve_attempted_move(self) -> None:
-        """Detect if an interrupted os.rename completed on disk before failing."""
-        move = self._host.attempted_move
-        self._host.attempted_move = None
-        if move is None:
-            return
-        if move.source.parts not in self._host.move_identities:
-            raise StorageError(
-                StorageErrorCode.INVALID_WORKSPACE,
-                f"Missing expected identity for attempted relocation: '{move.source.as_posix()}'.",
-            )
-        if self._host.move_completed(move):
-            self._host.move_identities = remap_move_keys(
-                self._host.move_identities, move
-            )
-            self._host.completed.append(CompletedRelocation(move))
+    def __init__(self, session: PublicationSession, batch: FileBatch) -> None:
+        """Use the same session that recorded the forward operations."""
+        self._session = session
+        self._batch = batch
 
     def _rollback_file(
         self,
         step: CompletedFileWrite,
-        restored: dict[tuple[str, ...], FileRevision | None],
+        restored: RecoveryLog,
     ) -> None:
         """Reverse one completed file write, verifying file identity and updating move identity."""
-        restored_rev = self._host.apply_file_transition(
+        restored_rev = self._session.apply_file_transition(
             step.path,
             before=step.after,
             after_bytes=step.before.raw if step.before is not None else None,
             create_mode=step.before.mode if step.before is not None else None,
         )
         restored[step.path.parts] = restored_rev
-        if step.moved and restored_rev is not None:
-            self._host.move_identities[step.path.parts] = (restored_rev.identity, False)
+        if restored_rev is not None:
+            self._session.refresh_restored_member(
+                step.path.parts, restored_rev.identity
+            )
+
+    def _cleanup_below(self, parent: Path) -> None:
+        session = self._session
+        session.cleanup_warnings.extend(
+            session.tracker.cleanup_below(session.root, parent)
+        )
 
     def _rollback_relocation(
         self,
-        step: CompletedRelocation,
-        restored: dict[tuple[str, ...], FileRevision | None],
+        step: FsMove,
+        restored: RecoveryLog,
     ) -> None:
         """Reverse one completed os.rename after verifying current tree ownership."""
-        inverse = step.move.inverse()
-        self._host.verify_move_ready(inverse)
-        self._host.perform_rename(
+        inverse = step.inverse()
+        self._cleanup_below(inverse.source)
+        self._cleanup_below(inverse.destination)
+        self._session.perform_rename(
             inverse,
             failure_message=f"Reverse relocation did not complete: '{inverse.source.as_posix()}'.",
         )
-        remapped = remap_move_keys(restored, inverse)
+        # A rolled-back replacement is now covered by the original tree.
+        remapped = remap_move_keys(
+            {
+                parts: rev
+                for parts, rev in restored.items()
+                if parts[: len(inverse.destination.parts)] != inverse.destination.parts
+            },
+            inverse,
+        )
         restored.clear()
         restored.update(remapped)
 
     def _rollback_step(
         self,
         step: CompletedStep,
-        restored: dict[tuple[str, ...], FileRevision | None],
+        restored: RecoveryLog,
     ) -> None:
         """Dispatch reverse compensation for one completed publication step."""
         match step:
             case CompletedFileWrite():
                 self._rollback_file(step, restored)
-            case CompletedRelocation():
+            case FsMove():
                 self._rollback_relocation(step, restored)
             case CompletedDirCreate():
-                target = resolve_rename_path(self._host.root, str(step.path))
+                target = resolve_rename_path(self._session.root, str(step.path))
                 info = target.lstat()
                 if FileIdentity.from_stat(info) != step.identity:
                     raise StorageError(
                         StorageErrorCode.INVALID_WORKSPACE,
                         f"Created directory '{step.path.as_posix()}' identity changed.",
                     )
+                self._cleanup_below(step.path)
                 target.rmdir()
             case CompletedDirRemove():
-                target = resolve_rename_path(self._host.root, str(step.path))
+                target = resolve_rename_path(self._session.root, str(step.path))
                 target.mkdir()
+                identity = FileIdentity.from_stat(target.lstat())
+                self._session.refresh_restored_member(step.path.parts, identity)
+                restored[step.path.parts] = FsEntry(step.path, identity, True)
 
     def _record_rollback_error(
         self,
@@ -209,8 +164,8 @@ class BatchCompensator:
             if isinstance(error, TransactionError) and error.uncertain_paths
             else (
                 (
-                    step.move.destination.as_posix()
-                    if isinstance(step, CompletedRelocation)
+                    step.destination.as_posix()
+                    if isinstance(step, FsMove)
                     else step.path.as_posix()
                 ),
             )
@@ -221,17 +176,17 @@ class BatchCompensator:
 
     def _rollback_completed(
         self,
-        restored: dict[tuple[str, ...], FileRevision | None],
+        restored: RecoveryLog,
         uncertain: list[str],
     ) -> list[str]:
         """Reverse all completed steps in exact reverse order, halting moves if moved writes fail."""
         problems: list[str] = []
         moved_failed = False
-        for step in reversed(self._host.completed):
-            if isinstance(step, CompletedRelocation) and moved_failed:
-                uncertain.append(step.move.destination.as_posix())
+        for step in reversed(self._session.completed):
+            if isinstance(step, FsMove) and moved_failed:
+                uncertain.append(step.destination.as_posix())
                 problems.append(
-                    f"Blocked reverse move of '{step.move.destination.as_posix()}' after moved-file failure."
+                    f"Blocked reverse move of '{step.destination.as_posix()}' after moved-file failure."
                 )
                 continue
             try:
@@ -242,13 +197,17 @@ class BatchCompensator:
         return problems
 
     def _verify_one_restored(
-        self, rel: Path, expected: FileRevision | None
+        self, rel: Path, expected: FileRevision | FsEntry | None
     ) -> str | None:
         """Verify one rolled-back path against its expected revision or return a diagnostic."""
         try:
-            target = resolve_rename_path(self._host.root, str(rel))
+            target = resolve_rename_path(self._session.root, str(rel))
+            if isinstance(expected, FsEntry):
+                if FileIdentity.from_stat(target.lstat()) != expected.identity:
+                    return f"Restored directory changed at '{rel.as_posix()}'."
+                return None
             actual = read_optional_current(
-                self._host.root, target, check_casing=expected is not None
+                self._session.root, target, check_casing=expected is not None
             )
         except (OSError, StorageError) as error:
             return f"Could not verify recovery state at '{rel.as_posix()}': {error}"
@@ -259,12 +218,12 @@ class BatchCompensator:
         )
         return None if matched else f"Recovery state changed at '{rel.as_posix()}'."
 
-    def _verify_restored_files(
+    def _verify_restored_entries(
         self,
-        restored: Mapping[tuple[str, ...], FileRevision | None],
+        restored: RecoveryLog,
         uncertain: list[str],
     ) -> list[str]:
-        """Confirm every rolled-back file still matches its verified post-rollback revision."""
+        """Check rolled-back entries against identities captured during restoration."""
         problems: list[str] = []
         for parts, expected in restored.items():
             rel = Path(*parts)
@@ -301,23 +260,15 @@ class BatchCompensator:
     ) -> None:
         """Resolve any attempted move, recording rollback errors without skipping earlier rollbacks."""
         try:
-            self._resolve_attempted_move()
+            self._session.resolve_attempted_move()
         except (OSError, StorageError, TransactionError) as rollback_error:
             if failed is not None:
                 uncertain.append(failed.as_posix())
             problems.append(str(rollback_error))
 
-    def _sync_recovered_files(self) -> dict[tuple[str, ...], FileRevision | None]:
-        """Copy recovered revisions and sync move_identities before reverse rollback."""
-        restored = dict(self._host.recovered_files)
-        for parts, rev in self._host.recovered_files.items():
-            if parts in self._host.move_identities and rev is not None:
-                self._host.move_identities[parts] = (rev.identity, False)
-        return restored
-
     def compensate(self, error: BaseException) -> Never:
         """Compensate completed steps in reverse order and raise CommitError or EDIT_INCOMPLETE."""
-        failed = self._host.failed_path
+        failed = self._session.failed_path
         root_cause = (
             error.__cause__
             if isinstance(error, CommitError) and error.__cause__ is not None
@@ -329,25 +280,40 @@ class BatchCompensator:
         self._resolve_attempted_move_safely(failed, uncertain, problems)
         if (
             not problems
-            and not self._host.completed
+            and not self._session.completed
             and isinstance(error, TransactionError)
             and error.code is TransactionCode.FILE_CHANGED
         ):
-            cleanup_directories(self._host.root, self._host.tracker.snapshot())
+            cleanup_directories(self._session.root, self._session.tracker.snapshot())
             raise error
-        restored = self._sync_recovered_files()
+        restored = self._session.begin_rollback()
         problems.extend(self._rollback_completed(restored, uncertain))
-        problems.extend(self._verify_restored_files(restored, uncertain))
+        problems.extend(self._verify_restored_entries(restored, uncertain))
         if problems:
             self._raise_edit_incomplete(uncertain, problems, root_cause)
         dir_warnings = cleanup_directories(
-            self._host.root, self._host.tracker.snapshot()
+            self._session.root, self._session.tracker.snapshot()
         )
-        all_warnings = tuple(self._host.cleanup_warnings) + dir_warnings
+        all_warnings = tuple(self._session.cleanup_warnings) + dir_warnings
         failed_posix = failed.as_posix() if failed is not None else None
         label = failed_posix if failed_posix is not None else "batch"
+        message = f"Writing '{label}' failed; verified rollback."
+        entries = {
+            parts: FsEntry(Path(*parts), entry.identity, isinstance(entry, FsEntry))
+            for parts, entry in restored.items()
+            if entry is not None
+            and (before := self._batch.guards.get(Path(*parts))) is not None
+            and entry.identity != before.identity
+        }
+        if entries:
+            raise RestoredPublicationError(
+                message,
+                path=failed_posix,
+                cleanup_warnings=all_warnings,
+                entries=entries,
+            ) from root_cause
         raise CommitError(
-            f"Writing '{label}' failed; verified rollback.",
+            message,
             path=failed_posix,
             cleanup_warnings=all_warnings,
         ) from root_cause
@@ -360,13 +326,8 @@ class BatchCompensator:
     ) -> Never:
         """Raise EDIT_INCOMPLETE naming every unique uncertain workspace-relative POSIX path."""
         unique = tuple(unique_everseen(uncertain))
-        names = ", ".join(f"'{p}'" for p in unique)
         detail = "; ".join(problems)
-        prefix = (
-            f"Inspect {names} manually; " if names else "Inspect workspace manually; "
-        )
-        raise TransactionError(
-            TransactionCode.EDIT_INCOMPLETE,
-            f"{prefix}publication or recovery could not be verified. {detail}",
+        raise TransactionError.incomplete(
+            f"publication or recovery could not be verified. {detail}",
             uncertain_paths=unique,
         ) from cause

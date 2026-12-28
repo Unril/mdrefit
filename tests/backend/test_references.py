@@ -13,12 +13,12 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
+from mdrefit.engine import PendingTransaction
 from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 from tests.assertions import raises_conflict, raises_input
 
-from .support import CountingReader, commit, move_file, publish, snapshot_evidence
+from .support import CountingReader, commit, move_file, plan, publish
 
 
 def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots() -> (
@@ -41,11 +41,11 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
         tx.revalidate(late)
     committed, applied = commit(base, tx)
     assert applied.files[receiver].endswith(
-        b"## guide\n\nPreamble [asset](docs/icon.png).\n\n### Example\n\nOne.\n\n### Example\n\nTwo.\n"
+        b"Preamble [asset](docs/icon.png).\n\n## Example\n\nOne.\n\n## Example\n\nTwo.\n"
     )
     assert (
         applied.files[index]
-        == b"[Guide](handbook.md#guide-1) [One](handbook.md#example-1) [Two](handbook.md#example-2).\n"
+        == b"[Guide](handbook.md) [One](handbook.md#example-1) [Two](handbook.md#example-2).\n"
     )
     assert applied.files[asset] == base.files[asset]
     committed.verify_applied(applied)
@@ -79,7 +79,7 @@ def test_document_merge_refuses_conflicting_effective_definitions(
     before = VfsPathPart.heading("Existing", 2) if donor_first else None
     move = Move(
         source=path_to_vfs(donor),
-        destination=VfsDestination(path_to_vfs(receiver), before),
+        destination=VfsDestination(path_to_vfs(receiver).child("# Handbook"), before),
     )
     with raises_conflict(
         Reason.CONSTRAINT, match="Conflicting merge reference definition: ASSET LABEL"
@@ -98,13 +98,20 @@ def test_document_merge_refuses_conflicting_effective_definitions(
     assert publish(applied, committed.prepare_undo(applied).inverse) == distinct
 
 
-def test_document_merge_accepts_shared_definition_with_the_same_effective_asset() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "definition",
+    [
+        pytest.param(b"[asset]: ../icon.png\n[ASSET]: shadowed.png\n", id="shadowed"),
+        pytest.param(b"[asset]:\n  ../icon.png\n", id="multiline"),
+    ],
+)
+def test_merge_before_section_keeps_receiver_definition_for_same_asset(
+    definition: bytes,
+) -> None:
     donor, receiver = Path("notes/donor.md"), Path("handbook.md")
     base = Snapshot(
         {
-            donor: b"# Donor\n\n[Donor][asset].\n\n[asset]: ../icon.png\n[ASSET]: shadowed.png\n",
+            donor: b"# Donor\n\n[Donor][asset].\n\n" + definition,
             receiver: b"# Handbook\n\n## Existing\n\n[Existing][asset].\n\n[asset]: icon.png\n",
             Path("icon.png"): b"shared",
         }
@@ -112,47 +119,20 @@ def test_document_merge_accepts_shared_definition_with_the_same_effective_asset(
     move = Move(
         source=path_to_vfs(donor),
         destination=VfsDestination(
-            path_to_vfs(receiver), VfsPathPart.heading("Existing", 2)
+            path_to_vfs(receiver).child("# Handbook"),
+            VfsPathPart.heading("Existing", 2),
         ),
     )
     tx, _ = plan(base, (move,), repair_links=True)
     committed, applied = commit(base, tx)
-    assert (
-        b"[asset]: icon.png\n[ASSET]: notes/shadowed.png\n" in applied.files[receiver]
-    )
+    assert applied.files[receiver].endswith(b"[asset]: icon.png\n")
+    assert b"shadowed.png" not in applied.files[receiver]
+    assert applied.files[receiver].count(b"[asset]:") == 1
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_document_merge_refuses_equal_definitions_if_the_new_winner_cannot_rebase() -> (
-    None
-):
-    donor, receiver = Path("notes/donor.md"), Path("handbook.md")
-    base = Snapshot(
-        {
-            donor: b"# Donor\n\n[Donor][asset].\n\n[asset]:\n  ../icon.png\n",
-            receiver: b"# Handbook\n\n## Existing\n\n[Existing][asset].\n\n[asset]: icon.png\n",
-            Path("icon.png"): b"shared",
-        }
-    )
-    move = Move(
-        source=path_to_vfs(donor),
-        destination=VfsDestination(
-            path_to_vfs(receiver), VfsPathPart.heading("Existing", 2)
-        ),
-    )
-    with raises_conflict(
-        Reason.CONSTRAINT, match="Conflicting merge reference definition: ASSET"
-    ):
-        plan(base, (move,))
-    # Appending keeps the receiver's proven definition effective.
-    tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
-    committed, applied = commit(base, tx)
-    committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-def test_document_merge_uses_the_covering_heading_after_blank_lines() -> None:
+def test_document_merge_preserves_the_heading_after_blank_lines() -> None:
     donor, receiver, index = Path("notes.md"), Path("handbook.md"), Path("index.md")
     original = b"\xef\xbb\xbf\r\n \t\r\n# Chosen\r\n\r\nContent."
     base = Snapshot(
@@ -165,20 +145,20 @@ def test_document_merge_uses_the_covering_heading_after_blank_lines() -> None:
     tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
     committed, applied = commit(base, tx)
     assert (
-        applied.files[receiver] == b"# Handbook\n\nKept.\n\n \t\n## Chosen\n\nContent."
+        applied.files[receiver] == b"# Handbook\n\nKept.\n\n \t\n# Chosen\n\nContent."
     )
-    assert applied.files[index] == b"[Notes](handbook.md#chosen)\n"
+    assert applied.files[index] == b"[Notes](handbook.md)\n"
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_document_merge_refuses_a_plain_link_to_an_unlinkable_root() -> None:
+def test_document_merge_maps_a_plain_link_even_without_a_slug() -> None:
     donor, receiver, index = map(Path, ("notes.md", "handbook.md", "index.md"))
     base = Snapshot(
         {donor: b"# !!!\n", receiver: b"# Handbook\n", index: b"[Notes](notes.md)\n"}
     )
-    with raises_conflict(Reason.AMBIGUOUS, match="no linkable slug"):
-        plan(base, (move_file(donor, receiver),), repair_links=True)
+    _, candidate = plan(base, (move_file(donor, receiver),))
+    assert publish(base, candidate).files[index] == b"[Notes](handbook.md)\n"
 
 
 def test_repair_links_in_heading_and_its_descendants() -> None:
@@ -310,39 +290,47 @@ def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
     committed, live = commit(base, tx)
     assert live.files[index] == b"[Guide](guide.md#details)\n"
     assert not any(
-        "Unresolved reference" in warning for warning in committed.effects.warnings
+        "Unresolved reference" in warning for warning in committed.summary.warnings
     )
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-@pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
-@pytest.mark.parametrize(
-    "present", [True, False], ids=["backlink-present", "backlink-absent"]
-)
-def test_definition_change_reconciles_existing_and_absent_backlinks(
-    scope: UpdateScope, present: bool
-) -> None:
-    guide, index, other = map(Path, ("guide.md", "index.md", "other.md"))
-    original = b"# [Shown][ref]\n\n[ref]: other.md\n"
-    backlink = b"[Guide](guide.md#shown)\n"
-    base = Snapshot(
-        {
-            guide: original,
-            other: b"# Other\n",
-            **({index: backlink} if present else {}),
-        }
-    )
+def _plan_definition_removal(
+    scope: UpdateScope, *, backlink: bytes | None = None
+) -> tuple[Snapshot, PendingTransaction]:
+    guide = Path("guide.md")
+    files = {
+        guide: b"# [Shown][ref]\n\n[ref]: other.md\n",
+        Path("other.md"): b"# Other\n",
+    }
+    if backlink is not None:
+        files[Path("index.md")] = backlink
+    base = Snapshot(files)
     operation = Update(
-        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
+        target=path_to_vfs(guide).child("@references"),
         scope=scope,
         old="[ref]: other.md\n",
         new="",
     )
     tx, _ = plan(base, (operation,), repair_links=True)
+    return base, tx
+
+
+@pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
+@pytest.mark.parametrize(
+    "backlink",
+    [b"[Guide](guide.md#shown)\n", None],
+    ids=["backlink-present", "backlink-absent"],
+)
+def test_definition_change_reconciles_existing_and_absent_backlinks(
+    scope: UpdateScope, backlink: bytes | None
+) -> None:
+    guide, index = Path("guide.md"), Path("index.md")
+    base, tx = _plan_definition_removal(scope, backlink=backlink)
     committed, live = commit(base, tx)
     assert live.files[guide] == b"# [Shown][ref]\n\n"
-    if present:
+    if backlink is not None:
         assert live.files[index] == b"[Guide](guide.md#shownref)\n"
     else:
         assert index not in live.files
@@ -367,39 +355,62 @@ def test_definition_change_reconciles_existing_and_absent_backlinks(
 def test_definition_change_rejects_late_backlink_on_revalidate(
     scope: UpdateScope,
 ) -> None:
-    guide, index, other = map(Path, ("guide.md", "index.md", "other.md"))
-    base = Snapshot(
-        {guide: b"# [Shown][ref]\n\n[ref]: other.md\n", other: b"# Other\n"}
+    base, tx = _plan_definition_removal(scope)
+    changed = Snapshot(
+        dict(base.files) | {Path("index.md"): b"[Guide](guide.md#shown)\n"}
     )
-    operation = Update(
-        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
-        scope=scope,
-        old="[ref]: other.md\n",
-        new="",
-    )
-    tx, _ = plan(base, (operation,), repair_links=True)
-    changed = Snapshot(dict(base.files) | {index: b"[Guide](guide.md#shown)\n"})
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(changed)
 
 
-@pytest.mark.parametrize(
-    "drift", ["unchanged", "shifted"], ids=["unchanged", "shifted"]
-)
-def test_structural_revalidation_proves_the_reviewed_backlink(drift: str) -> None:
+def test_anchor_retry_retains_earlier_edits_and_reverses_both_steps() -> None:
+    guide, index = Path("guide.md"), Path("index.md")
+    base = Snapshot(
+        {
+            guide: b"# [Shown][ref]\n\nFirst.\n\n[ref]: other.md\n",
+            index: b"[Reviewed](guide.md#shown)\n",
+        }
+    )
+    prose = Update(
+        target=path_to_vfs(guide), scope=UpdateScope.PROSE, old="First.", new="Second."
+    )
+    remove_definition = Update(
+        target=path_to_vfs(guide).child("@references"),
+        scope=UpdateScope.BODY,
+        old="[ref]: other.md\n",
+        new="",
+    )
+    tx, _ = plan(base, (prose, remove_definition))
+    committed, applied = commit(base, tx)
+    assert applied.files[guide] == b"# [Shown][ref]\n\nSecond.\n\n"
+    assert applied.files[index] == b"[Reviewed](guide.md#shownref)\n"
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def _review_anchor_change() -> tuple[Snapshot, PendingTransaction]:
+    """Removing the definition changes the slug of the linked heading."""
     guide, index = Path("guide.md"), Path("index.md")
     backlink = b"[Reviewed](guide.md#shown)\n"
     source = b"Intro.\n\n" + backlink + b"\nOutro.\n"
     base = Snapshot({guide: b"# [Shown][ref]\n\n[ref]: other.md\n", index: source})
     op = Update(
-        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
+        target=path_to_vfs(guide).child("@references"),
         scope=UpdateScope.BODY,
         old="[ref]: other.md\n",
         new="",
     )
     tx, _ = plan(base, (op,), repair_links=True)
-    if drift == "shifted":
-        source = b"Independent paragraph.\n\n" + source
+    return base, tx
+
+
+@pytest.mark.parametrize(
+    "prefix", [b"", b"Independent paragraph.\n\n"], ids=["unchanged", "shifted"]
+)
+def test_structural_revalidation_proves_the_reviewed_backlink(prefix: bytes) -> None:
+    base, tx = _review_anchor_change()
+    index = Path("index.md")
+    source = prefix + base.files[index]
     live = Snapshot(dict(base.files) | {index: source})
     validated = tx.revalidate(live)
     assert publish(live, validated.candidate).files[index] == source.replace(
@@ -408,18 +419,9 @@ def test_structural_revalidation_proves_the_reviewed_backlink(drift: str) -> Non
 
 
 def test_structural_revalidation_rejects_substituted_backlink() -> None:
-    guide, index = Path("guide.md"), Path("index.md")
-    source = b"Intro.\n\n[Reviewed](guide.md#shown)\n\nOutro.\n"
-    base = Snapshot({guide: b"# [Shown][ref]\n\n[ref]: other.md\n", index: source})
-    op = Update(
-        target=path_to_vfs(guide).child(VfsPathPart.heading("[Shown][ref]", 1)),
-        scope=UpdateScope.BODY,
-        old="[ref]: other.md\n",
-        new="",
-    )
-    tx, _ = plan(base, (op,), repair_links=True)
+    base, tx = _review_anchor_change()
     replacement = b"Intro.\n\nOutro.\n\n[Later](guide.md#shown)\n"
-    live = Snapshot(dict(base.files) | {index: replacement})
+    live = Snapshot(dict(base.files) | {Path("index.md"): replacement})
     with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(live)
 
@@ -489,6 +491,41 @@ def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
         )
 
 
+def test_file_link_chains_a_document_update_and_a_closing_definition_update() -> None:
+    path = Path("index.md")
+    base = Snapshot({path: b"[one](a.md)\n\n[ref]: a.md\n"})
+    first = Update(
+        target=path_to_vfs(path), scope=UpdateScope.FILE_LINK, old="a.md", new="b.md"
+    )
+    second = Update(
+        target=path_to_vfs(path).child("@references"),
+        scope=UpdateScope.FILE_LINK,
+        old="b.md",
+        new="c.md",
+    )
+    tx, _ = plan(base, (first, second))
+    committed, applied = commit(base, tx)
+    assert applied.files[path] == b"[one](b.md)\n\n[ref]: c.md\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_file_link_update_stays_inside_each_inline_block() -> None:
+    path = Path("index.md")
+    literal = (
+        b"[x\n# Heading](a.md)\n\n"
+        b"[y\n```\nexample\n```\n](a.md)\n\n"
+        b'[z](a.md\n# Heading)\n\n[title](a.md "open\n# Heading")\n\n'
+    )
+    base = Snapshot({path: literal + b"[multi\nline](a.md)\n"})
+    update = Update(
+        target=path_to_vfs(path), scope=UpdateScope.FILE_LINK, old="a.md", new="b.md"
+    )
+    tx, _ = plan(base, (update,))
+    committed, applied = commit(base, tx)
+    assert applied.files[path] == literal + b"[multi\nline](b.md)\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
 def test_file_link_update_resolves_relative_spellings_and_preserves_query() -> None:
     path = Path("docs/index.md")
     source = b"[One](foo.md) [Two](./foo.md?x=1) [Three](../docs/foo.md#setup) [Other](../foo.md)\n\n`[Code](foo.md)`\n"
@@ -515,7 +552,7 @@ def test_copied_links_rebase_and_follow_original_internal_targets() -> None:
     _tx, tx_cand = plan(base, (copy,), repair_links=True)
     assert (
         publish(base, tx_cand).files[receiver]
-        == b"# Setup\n\n[Image](../../assets/icon.png) [Other](../guide.md#usage)\n\n"
+        == b"## Setup\n\n[Image](../../assets/icon.png) [Other](../guide.md#usage)\n\n"
     )
 
 
@@ -544,7 +581,7 @@ def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> Non
     committed, applied = commit(base, tx)
     assert (
         applied.files[directory / "notes-1.md"]
-        == b"# [Notes](../asset.md)\n\nSecond.\n"
+        == b"### [Notes](../asset.md)\n\nSecond.\n"
     )
     assert applied.files[index] == b"[Second](docs/notes-1.md#notes)\n"
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
@@ -595,10 +632,30 @@ def test_file_link_update_only_touches_markdown_after_metadata(
         new="new.md",
     )
     tx, _ = plan(base, (op,))
-    validated = tx.revalidate(base)
-    live = publish(base, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed, live = commit(base, tx)
     assert live.files[path] == metadata + b"[Intro](new.md)" + eol + b"# Visible" + eol
+    committed.verify_applied(live)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+@pytest.mark.parametrize("relocate", [False, True], ids=["explicit", "repair"])
+def test_link_updates_retry_after_headings_become_duplicates(*, relocate: bool) -> None:
+    page, old, new = map(Path, ("page.md", "old.md", "new.md"))
+    text = b"# [Topic](old.md)\n\n[More](old.md)\n\n" * 2
+    base = Snapshot({page: text, old: b"# Target\n"})
+    op = (
+        move_file(old, new)
+        if relocate
+        else Update(
+            target=path_to_vfs(page),
+            scope=UpdateScope.FILE_LINK,
+            old="old.md",
+            new="new.md",
+        )
+    )
+    tx, _ = plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live.files[page] == text.replace(b"old.md", b"new.md")
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
@@ -613,9 +670,8 @@ def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
         new="new.md",
     )
     tx, _ = plan(base, (op,))
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert publish(base, validated.candidate).files[path] == b"Prior\n[Use](new.md)\n"
+    committed, live = commit(base, tx)
+    assert live.files[path] == b"Prior\n[Use](new.md)\n"
     shifted = Snapshot({path: b"Intro.\n\nPrior\n[Use](new.md)\n"})
     committed.verify_applied(shifted)
     assert publish(shifted, committed.prepare_undo(shifted).inverse).files[path] == (
@@ -650,6 +706,21 @@ def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
+def test_heading_repair_uses_the_previously_relocated_link_source() -> None:
+    guide, original, relocated = Path("guide.md"), Path("a.md"), Path("b.md")
+    base = Snapshot({guide: b"# Guide\n", original: b"[Read](guide.md#guide)\n"})
+    rename = Update(
+        target=VfsPath.parse("guide.md/# Guide"),
+        scope=UpdateScope.HEADING,
+        old="Guide",
+        new="Notes",
+    )
+    tx, _ = plan(base, (move_file(original, relocated), rename))
+    committed, applied = commit(base, tx)
+    assert applied.files[relocated] == b"[Read](guide.md#notes)\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
 def test_document_splice_skips_reference_index_per_contract() -> None:
     path = Path("guide.md")
     other = Path("other.md")
@@ -678,16 +749,7 @@ def test_case_only_directory_rename_repairs_descendant_links() -> None:
             Path("index.md"): b"See [Guide](docs/guide.md).\n",
         }
     )
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("docs"),
-                destination=VfsDestination(VfsPath.parse("Docs")),
-            ),
-        ),
-        repair_links=True,
-    )
+    tx, _ = plan(base, (move_file(Path("docs"), Path("Docs")),), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[Path("index.md")] == b"See [Guide](Docs/guide.md).\n"
     committed.verify_applied(live)
@@ -696,8 +758,16 @@ def test_case_only_directory_rename_repairs_descendant_links() -> None:
 
 @pytest.mark.parametrize(
     ("section", "expect_warning"),
-    [("## Code", False), ("## Ref", True), ("## Img", True)],
-    ids=["code", "ref", "img"],
+    [
+        ("## Code", False),
+        ("## Ref", True),
+        ("## Img", True),
+        ("## Inline", False),
+        ("## Local", False),
+        ("## Parent/### Mixed", True),
+        (r"## \[shortcut\]", True),
+    ],
+    ids=["code", "ref", "img", "inline", "local-definition", "nested-mixed", "heading"],
 )
 def test_split_reference_warning_tracks_parsed_reference_links_only(
     section: str, expect_warning: bool
@@ -708,6 +778,10 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
                 b"# A\n\n## Code\n\n`matrix[i][j]`\n\n"
                 b"## Ref\n\nSee [shortcut].\n\n"
                 b"## Img\n\n![pic][shortcut]\n\n"
+                b"## Inline\n\n[link](b.md) ![pic](b.md)\n\n"
+                b"## Local\n\n[local]\n\n[local]: b.md\n\nEnd of local notes.\n\n"
+                b"## Parent\n\n### Mixed\n\n[link](b.md) and [shortcut].\n\n"
+                b"## [shortcut]\n\n"
                 b"## Footer\n\n[shortcut]: b.md\n"
             ),
             Path("b.md"): b"# B\n",
@@ -726,7 +800,14 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
     assert has_warning is expect_warning
 
 
-def test_file_link_with_context_raises_invalid_operation() -> None:
+@pytest.mark.parametrize(
+    "context",
+    [UpdateContext(), UpdateContext(before="NOPE")],
+    ids=["empty", "nonempty"],
+)
+def test_file_link_with_context_raises_invalid_operation(
+    context: UpdateContext,
+) -> None:
     base = Snapshot({Path("a.md"): b"See [B](b.md).\n", Path("b.md"): b"# B\n"})
     with raises_input(InputErrorCode.INVALID_OPERATION):
         plan(
@@ -737,7 +818,7 @@ def test_file_link_with_context_raises_invalid_operation() -> None:
                     scope=UpdateScope.FILE_LINK,
                     old="b.md",
                     new="c.md",
-                    context=UpdateContext(before="NOPE"),
+                    context=context,
                 ),
             ),
         )
@@ -755,17 +836,12 @@ def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> Non
     )
     _tx, tx_cand = plan(
         base,
-        (
-            Move(
-                source=VfsPath.parse("donor.md"),
-                destination=VfsDestination(VfsPath.parse("recv.md")),
-            ),
-        ),
+        (move_file(Path("donor.md"), Path("recv.md")),),
         repair_links=True,
     )
     assert (
         publish(base, tx_cand).files[Path("index.md")]
-        == "See [Cafe](recv.md#café) and [Ref](recv.md#café).\n".encode()
+        == "See [Cafe](recv.md) and [Ref](recv.md#café).\n".encode()
     )
 
 
@@ -810,15 +886,7 @@ def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
             ),
         }
     )
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(old_doc),
-                destination=VfsDestination(VfsPath.parse("my guide.md")),
-            ),
-        ),
-    )
+    tx, _ = plan(base, (move_file(old_doc, Path("my guide.md")),))
     committed, live = commit(base, tx)
     assert live.files[index] == (
         b'[Inline](<my guide.md> "My Title")\n'
@@ -827,13 +895,7 @@ def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
         b'[r]: <my guide.md> "Ref Title"\n'
     )
     undone = publish(live, committed.prepare_undo(live).inverse)
-    assert undone.files[old_doc] == base.files[old_doc]
-    assert undone.files[index] == (
-        b'[Inline](<old.md> "My Title")\n'
-        b"[Angle](<old.md>)\n"
-        b"[Ref][r]\n\n"
-        b'[r]: <old.md> "Ref Title"\n'
-    )
+    assert undone.files == base.files
 
 
 def test_moving_file_repairs_outer_linked_image_badge() -> None:
@@ -848,15 +910,7 @@ def test_moving_file_repairs_outer_linked_image_badge() -> None:
             readme: b"[![Badge](img.png)](docs/guide.md)\n",
         }
     )
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(old_doc),
-                destination=VfsDestination(path_to_vfs(new_doc)),
-            ),
-        ),
-    )
+    tx, _ = plan(base, (move_file(old_doc, new_doc),))
     committed, live = commit(base, tx)
     assert live.files[readme] == b"[![Badge](img.png)](guides/guide.md)\n"
     undone = publish(live, committed.prepare_undo(live).inverse)

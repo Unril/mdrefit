@@ -1,23 +1,39 @@
 """Immutable YAML and TOML frontmatter value type with safe structured parsers."""
 
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
-__lazy_modules__ = ["ruamel.yaml"]
+__lazy_modules__ = [
+    "ruamel.yaml",
+    "ruamel.yaml.nodes",
+    "tomlkit",
+    "tomlkit.items",
+    "tomlkit.exceptions",
+]
 
 import tomllib
-from collections.abc import Mapping
-from dataclasses import dataclass
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Iterator, Mapping, MutableMapping
+from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import assert_never, cast
+from io import StringIO
+from math import isnan
+from typing import cast
 
-from ruamel.yaml import YAML, YAMLError  # pyright: ignore[reportMissingTypeStubs]
+import tomlkit
+from more_itertools import collapse
+from ruamel.yaml import YAML, YAMLError
+from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+from tomlkit.exceptions import TOMLKitError
+from tomlkit.items import AbstractTable, AoT, Array, Item, Table, Whitespace
 
 from .._compat import freeze
 from ..errors import ConflictError, Reason
-from .text import split_lines_keepends
+from .edits import CharOffset, Edit, compose
 
 __all__ = [
     "Frontmatter",
     "FrontmatterFormat",
+    "FrontmatterMerge",
 ]
 
 
@@ -46,7 +62,7 @@ class FrontmatterFormat(StrEnum):
 
 def _freeze_value(value: object, active: set[int] | None = None) -> object:
     """Recursively freeze parsed mappings, lists, and sets while requiring string mapping keys."""
-    if not isinstance(value, (Mapping, list, set)):
+    if not isinstance(value, (Mapping, list, tuple, set)):
         return value
     seen: set[int] = set() if active is None else active
     obj_id = id(cast(object, value))
@@ -64,8 +80,8 @@ def _freeze_value(value: object, active: set[int] | None = None) -> object:
                     )
                 frozen[key] = _freeze_value(item, seen)
             return freeze(frozen)
-        if isinstance(value, list):
-            items = cast(list[object], value)
+        if isinstance(value, (list, tuple)):
+            items = cast(list[object] | tuple[object, ...], value)
             return tuple(_freeze_value(item, seen) for item in items)
         items = cast(set[object], value)
         return frozenset(_freeze_value(item, seen) for item in items)
@@ -73,48 +89,27 @@ def _freeze_value(value: object, active: set[int] | None = None) -> object:
         seen.remove(obj_id)
 
 
-def _require_mapping(raw: object, label: str) -> frozendict[str, object]:
-    """Ensure parsed frontmatter produces a top-level mapping and freeze its contents."""
-    if raw is None:
-        return freeze({})
-    if isinstance(raw, Mapping):
-        mapping = cast(Mapping[object, object], raw)
-        return cast(frozendict[str, object], _freeze_value(mapping))
-    raise TypeError(f"{label} frontmatter must decode to a mapping")
+def _typed_value(value: object) -> object:
+    """Compare frozen metadata without Python equating True, 1 and 1.0."""
+    if isinstance(value, Mapping):
+        items = cast(Mapping[str, object], value)
+        return {key: _typed_value(item) for key, item in items.items()}
+    if isinstance(value, tuple):
+        return tuple(_typed_value(item) for item in cast(tuple[object, ...], value))
+    if isinstance(value, frozenset):
+        return frozenset(_typed_value(item) for item in cast(frozenset[object], value))
+    if isinstance(value, float) and isnan(value):
+        return float, "nan"
+    return type(value), value
 
 
-def _parse_yaml_frontmatter(interior: str) -> frozendict[str, object]:
-    """Decode YAML 1.2 interior text safely via ruamel.yaml into a deeply frozen mapping."""
-    loader = YAML(typ="safe", pure=True)
-    try:
-        loaded: object = loader.load(interior)  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType]
-    except YAMLError as error:
-        raise ValueError(f"Invalid YAML frontmatter: {error}") from error
-    return _require_mapping(loaded, "YAML")
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FrontmatterMerge:
+    """The block and the donor keys needed for undo and overwrite warnings."""
 
-
-def _parse_toml_frontmatter(interior: str) -> frozendict[str, object]:
-    """Decode TOML interior text via stdlib tomllib into a deeply frozen mapping."""
-    try:
-        loaded = tomllib.loads(interior)
-    except tomllib.TOMLDecodeError as error:
-        raise ValueError(f"Invalid TOML frontmatter: {error}") from error
-    return _require_mapping(loaded, "TOML")
-
-
-def _parse_frontmatter(
-    fmt: FrontmatterFormat, interior: str
-) -> frozendict[str, object]:
-    """Dispatch exhaustively on FrontmatterFormat to parse frontmatter interior."""
-    if not interior.strip():
-        return freeze({})
-    match fmt:
-        case FrontmatterFormat.YAML:
-            return _parse_yaml_frontmatter(interior)
-        case FrontmatterFormat.TOML:
-            return _parse_toml_frontmatter(interior)
-        case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
-            assert_never(unreachable)
+    block: Frontmatter
+    keys: tuple[str, ...]
+    overwritten: tuple[str, ...]
 
 
 def _normalize_interior(interior: str) -> str:
@@ -169,26 +164,45 @@ class Frontmatter:
     @classmethod
     def extract(cls, source: str) -> tuple[Frontmatter | None, str]:
         """Split optional leading YAML or TOML frontmatter from Markdown body text."""
-        if not source.startswith(("---", "+++")):
+        block = cls.leading(source)
+        if block is None:
             return None, source
-        lines = split_lines_keepends(source)
-        opening = lines[0].rstrip("\n \t")
+        return block, source[block.end :]
+
+    @property
+    def end(self) -> int:
+        """Return the first character offset after the closing fence."""
+        return len(self.opening) + len(self.interior) + len(self.closing)
+
+    @classmethod
+    def leading(cls, source: str) -> Frontmatter | None:
+        """Read the leading block without decoding metadata or copying the body."""
+        if not source.startswith(("---", "+++")):
+            return None
+        start = source.find("\n") + 1
+        if not start:
+            return None
+        opening = source[:start].rstrip("\n \t")
         if opening == "+++":
             fmt = FrontmatterFormat.TOML
         elif not opening.strip("-"):
             fmt = FrontmatterFormat.YAML
         else:
-            return None, source
-        for index in range(1, len(lines)):
-            if fmt.closes(lines[index].rstrip("\n \t"), len(opening)):
-                block = cls(
+            return None
+        pos = start
+        while pos < len(source):
+            newline = source.find("\n", pos)
+            end = len(source) if newline == -1 else newline + 1
+            line = source[pos:end]
+            if fmt.closes(line.rstrip("\n \t"), len(opening)):
+                return cls(
                     format=fmt,
-                    opening=lines[0],
-                    interior="".join(lines[1:index]),
-                    closing=lines[index],
+                    opening=source[:start],
+                    interior=source[start:pos],
+                    closing=line,
                 )
-                return block, "".join(lines[index + 1 :])
-        return None, source
+            pos = end
+        return None
 
     def _verify_boundary(self) -> None:
         """Reparse rendered frontmatter to reject interiors that prematurely close the fence."""
@@ -201,22 +215,420 @@ class Frontmatter:
 
     def with_interior(self, interior: str) -> Frontmatter:
         """Return a new Frontmatter preserving delimiters while validating closure boundaries."""
-        candidate = Frontmatter(
-            format=self.format,
-            opening=self.opening,
-            interior=_normalize_interior(interior),
-            closing=self.closing,
-        )
+        candidate = replace(self, interior=_normalize_interior(interior))
         candidate._verify_boundary()
         return candidate
+
+    def _parse_edit(
+        self,
+    ) -> tuple[frozendict[str, object], _YamlSource | tomlkit.TOMLDocument]:
+        """Keep editable source local to one operation, alongside its frozen values."""
+        try:
+            if self.format == FrontmatterFormat.TOML:
+                document = tomlkit.parse(self.interior)
+                return _mapping(document.unwrap()), document
+            return _parse_yaml(self.interior)
+        except (TypeError, ValueError, YAMLError, TOMLKitError) as exc:
+            raise ConflictError(
+                Reason.CONSTRAINT, f"Expected a valid {self.format} frontmatter mapping"
+            ) from exc
+
+    def merge_into(self, receiver: Frontmatter | None) -> FrontmatterMerge:
+        """Shallow-merge once and report overwritten keys in donor order."""
+        donor, source = self._parse_edit()
+        keys = tuple(donor)
+        if receiver is None:
+            return FrontmatterMerge(block=self, keys=keys, overwritten=())
+        if self.format != receiver.format:
+            raise ConflictError(Reason.CONSTRAINT, "Frontmatter formats must match")
+        current, target = receiver._parse_edit()
+        block = receiver.with_interior(_replace_keys(target, source, keys))
+        _verify_values(block.data(), {**current, **donor})
+        return FrontmatterMerge(
+            block=block,
+            keys=keys,
+            overwritten=tuple(key for key in keys if key in current),
+        )
+
+    def restore_keys(
+        self, reviewed: Frontmatter, original: Frontmatter | None, keys: tuple[str, ...]
+    ) -> Frontmatter:
+        """Restore owned keys only if their reviewed values and types still match."""
+        current, target = self._parse_edit()
+        expected, before = reviewed._parse_edit()
+        prior, source = (
+            original._parse_edit() if original else (dict[str, object](), None)
+        )
+        live = dict(current)
+        missing = object()
+        for key in keys:
+            if _typed_value(live.get(key, missing)) != _typed_value(
+                expected.get(key, missing)
+            ):
+                raise ConflictError(Reason.MODIFIED, f"Frontmatter key changed: {key}")
+            if key in prior:
+                live[key] = prior[key]
+            else:
+                live.pop(key, None)
+        annotations = _annotations(target, keys)
+        added = annotations and annotations - _annotations(before, keys)
+        result = self.with_interior(_replace_keys(target, source, keys))
+        # TOML edits mutate the parsed target. YAML edits splice text into a new source.
+        values, target = (
+            result._parse_edit()
+            if isinstance(target, _YamlSource)
+            else (result.data(), target)
+        )
+        _verify_values(values, live)
+        lost = added and annotations - _annotations(target, keys)
+        if discarded := added & lost:
+            key, _ = next(iter(discarded))
+            raise ConflictError(
+                Reason.MODIFIED,
+                f"Restoring {key or ', '.join(keys)} would discard a comment or array formatting",
+            )
+        return result
 
     def render(self) -> str:
         """Reconstruct the verbatim frontmatter block including both delimiter lines."""
         return self.opening + self.interior + self.closing
 
     def data(self) -> frozendict[str, object] | None:
-        """Parse and return a deeply immutable mapping, or None if invalid or not a string-keyed mapping."""
+        """Read a frozen mapping. Invalid metadata remains available as source text."""
         try:
-            return _parse_frontmatter(self.format, self.interior)
-        except TypeError, ValueError:
+            if self.format == FrontmatterFormat.TOML:
+                return _mapping(tomllib.loads(self.interior))
+            return _read_yaml(self.interior)[0]
+        except TypeError, ValueError, YAMLError:
             return None
+
+
+def _mapping(raw: object) -> frozendict[str, object]:
+    if not isinstance(raw, Mapping):
+        raise TypeError("Expected a mapping")
+    return cast(frozendict[str, object], _freeze_value(cast(Mapping[str, object], raw)))
+
+
+def _verify_values(actual: object, expected: Mapping[str, object]) -> None:
+    if _typed_value(actual) != _typed_value(expected):
+        raise ConflictError(
+            Reason.CONSTRAINT, "Cannot preserve merged frontmatter values"
+        )
+
+
+# A lazy alias keeps dataclass annotation inspection from importing ruamel at startup.
+type _YamlRoot = MappingNode | None
+
+
+@dataclass(frozen=True, slots=True)
+class _YamlSource:
+    text: str
+    root: _YamlRoot
+
+
+def _parse_yaml(text: str) -> tuple[frozendict[str, object], _YamlSource]:
+    """Validate values before walking source spans, since aliases can form cycles."""
+    values, root = _read_yaml(text)
+    # Construction can expand << at any depth, changing source ranges even in nested tables.
+    if "<<" in text:
+        root = _yaml_root(text)
+    return values, _YamlSource(text, root)
+
+
+def _read_yaml(text: str) -> tuple[frozendict[str, object], _YamlRoot]:
+    parser = YAML(typ="safe", pure=True)
+    root = _yaml_root(text, parser)
+    raw: object = {} if root is None else parser.constructor.construct_document(root)
+    return _mapping(raw), root
+
+
+def _annotations(
+    source: _YamlSource | tomlkit.TOMLDocument, keys: tuple[str, ...]
+) -> Counter[tuple[str | None, str]]:
+    """Compare comments and TOML array spelling only within the keys being restored."""
+    owned = set(keys)
+    if isinstance(source, _YamlSource):
+        return Counter(
+            pair
+            for pair in _yaml_comments(source)
+            if pair[0] is None or pair[0] in owned
+        )
+    return Counter(
+        (key.key, text)
+        for key, item in source.body
+        if key is not None and key.key in owned
+        for text in _toml_annotations(item)
+    )
+
+
+def _yaml_comment_tokens(text: str) -> Iterator[tuple[int | None, str]]:
+    """Standalone comments have no key and can survive the removal of a neighbor."""
+    tokens = YAML(typ="rt").scan(text)
+    parts = (
+        (token, part)
+        for token in tokens
+        for part in collapse(token.comment or ())
+        if part is not None
+    )
+    for token, part in parts:
+        if isinstance(part, str):  # Block scalar header.
+            yield token.start_mark.index, part.strip()
+            continue
+        mark = part.start_mark
+        first, *following = part.value.split("\n")
+        if first.strip():
+            yield mark.index if mark.column else None, first.strip()
+        yield from ((None, line.strip()) for line in following if line.strip())
+
+
+def _yaml_comments(source: _YamlSource) -> Iterator[tuple[str | None, str]]:
+    """Associate inline comments with their top-level keys, excluding flow suffixes."""
+    if "#" not in source.text:
+        return
+    root = source.root
+    pairs = root.value if root else []
+    starts = [_start(key) for key, _ in pairs]
+    for offset, text in _yaml_comment_tokens(source.text):
+        owner = None
+        if offset is not None and root and offset < _end(root):
+            index = bisect_right(starts, offset) - 1
+            if index >= 0:
+                owner = str(pairs[index][0].value)
+        yield owner, text
+
+
+def _toml_annotations(item: Item) -> Iterator[str]:
+    if isinstance(item, Whitespace):
+        return
+    if item.trivia.comment:
+        yield item.trivia.comment.rstrip()
+    if isinstance(item, Array):
+        yield item.as_string()
+    elif isinstance(item, AoT):
+        for table in item.body:
+            yield table.trivia.comment + table.as_string()
+    elif isinstance(item, AbstractTable):
+        for _, child in item.value.body:
+            yield from _toml_annotations(child)
+
+
+def _replace_keys(
+    target: _YamlSource | tomlkit.TOMLDocument,
+    donor: _YamlSource | tomlkit.TOMLDocument | None,
+    keys: tuple[str, ...],
+) -> str:
+    if isinstance(target, _YamlSource):
+        assert donor is None or isinstance(donor, _YamlSource)
+        return _replace_yaml(
+            target, donor if donor is not None else _YamlSource("", None), keys
+        )
+    assert donor is None or isinstance(donor, tomlkit.TOMLDocument)
+    return _replace_toml(target, donor, keys)
+
+
+def _replace_toml(
+    target: tomlkit.TOMLDocument,
+    donor: tomlkit.TOMLDocument | None,
+    keys: tuple[str, ...],
+) -> str:
+    # tomlkit inserts an extra blank line before a table when a new scalar precedes it.
+    indents = {
+        key: table.trivia.indent
+        for key in target
+        if isinstance(table := target.item(key), Table)
+    }
+    for key in keys:
+        if donor is not None and key in donor:
+            target[key] = donor.item(key)
+        elif key in target:
+            del target[key]
+    for key, indent in indents.items():
+        if key in target and isinstance(item := target.item(key), Table):
+            item.trivia.indent = indent
+    return target.as_string()
+
+
+@dataclass(frozen=True, slots=True)
+class _YamlEntry:
+    """Source range of a key and value, excluding its final line separator."""
+
+    start: int
+    colon: int
+    end: int
+    block: bool
+
+    def value_parts(self, source: str) -> tuple[str, str, str]:
+        """Split at the comment site, on the header for a block value."""
+        value = source[self.colon + 1 : self.end]
+        if not self.block:
+            return value, source[self.end : source.index("\n", self.end)], ""
+        header, newline, body = value.partition("\n")
+        prefix = header.partition("#")[0].rstrip()
+        return prefix, header[len(prefix) :], newline + body
+
+    def replacement(self, base: str, new: _YamlEntry | None, incoming: str) -> Edit:
+        """Replace the value in place or remove the entire entry during undo."""
+        end = base.index("\n", self.end)
+        if new is None:
+            return Edit(start=CharOffset(self.start), end=CharOffset(end + 1), text="")
+        _, comment, _ = self.value_parts(base)
+        head, donor_comment, body = new.value_parts(incoming)
+        return Edit(
+            start=CharOffset(self.colon + 1),
+            end=CharOffset(end),
+            text=head + (comment or donor_comment) + body,
+        )
+
+
+def _start(node: Node) -> int:
+    """Composed nodes always have source marks, unlike synthesized nodes."""
+    assert node.start_mark is not None
+    return node.start_mark.index
+
+
+def _end(node: Node) -> int:
+    assert node.end_mark is not None
+    return node.end_mark.index
+
+
+def _last_value_end(node: Node) -> int:
+    """Follow nested block collections to the last scalar or flow value."""
+    while isinstance(node, (MappingNode, SequenceNode)) and not node.flow_style:
+        child = node.value[-1][1] if isinstance(node, MappingNode) else node.value[-1]
+        if _start(child) <= _start(node):
+            break  # An alias points back to its anchor.
+        node = child
+    return _end(node)
+
+
+def _collection_end(source: str, node: Node) -> int:
+    """Trim the next key's comments without trimming the last nested value."""
+    end = _end(node)
+    last_value_end = _last_value_end(node)
+    while end > last_value_end and source[end - 1] == "\n":
+        line = source.rfind("\n", 0, end - 1) + 1
+        if line < last_value_end or (
+            source[line:end].strip() and not source[line:end].startswith("#")
+        ):
+            break
+        end = line
+    return end
+
+
+def _yaml_root(source: str, parser: YAML | None = None) -> _YamlRoot:
+    """Read source spans without constructing YAML values."""
+    root = (parser or YAML(typ="safe", pure=True)).compose(source)
+    if root is not None and not isinstance(root, MappingNode):
+        raise TypeError("Expected a mapping")
+    return root
+
+
+def _yaml_entry(source: str, start: int, colon: int, value: Node) -> _YamlEntry:
+    """Use scalar marks verbatim, including blank lines retained by |+ and >+."""
+    value_start = _start(value)
+    end = _end(value)
+    if isinstance(value, ScalarNode):
+        if value_start == end:
+            end = colon + 1  # An implicit null can point at the following key.
+        block = value.style in ("|", ">")
+    else:
+        end = _collection_end(source, value)
+        block = "\n" in source[colon + 1 : value_start]
+    return _YamlEntry(start, colon, end - int(source[end - 1] == "\n"), block)
+
+
+def _yaml_entries(source: str, root: _YamlRoot) -> dict[str, _YamlEntry] | None:
+    """Locate mapping entries without including the next key's leading comments."""
+    if root is None:
+        return {}
+    assert root.start_mark is not None
+    if not root.flow_style and root.start_mark.column:
+        return None
+    entries: dict[str, _YamlEntry] = {}
+    for key, value in root.value:
+        assert key.start_mark is not None
+        start = key.start_mark.index
+        if not root.flow_style:
+            start -= key.start_mark.column  # Include the explicit "? " key indicator.
+        colon = source.find(":", _end(key), _end(value) + 1)
+        if colon < 0 or _start(value) < start:
+            return None
+        entries[str(key.value)] = _yaml_entry(source, start, colon, value)
+    return entries
+
+
+def _replace_flow_yaml(
+    target: _YamlSource, root: MappingNode, incoming: str, keys: tuple[str, ...]
+) -> str:
+    """Let YAML handle flow punctuation, retaining untouched pairs and surrounding comments."""
+    base = target.text
+    start, end = _start(root), _end(root)
+    updated = _roundtrip_yaml(base[start:end], incoming, keys).removesuffix("\n")
+    original = _yaml_entries(base, root)
+    rendered = _yaml_entries(updated, _yaml_root(updated))
+    if original is not None and rendered is not None:
+        edits = [
+            Edit(
+                start=CharOffset(entry.start),
+                end=CharOffset(entry.end),
+                text=base[old.start : old.end],
+            )
+            for key, entry in rendered.items()
+            if key not in keys and (old := original.get(key)) is not None
+        ]
+        updated = compose(edits, updated)
+    return base[:start] + updated + base[end:]
+
+
+def _replace_yaml(
+    target: _YamlSource, source: _YamlSource, keys: tuple[str, ...]
+) -> str:
+    """Splice only incoming values into block mappings, leaving untouched source verbatim."""
+    base = target.text
+    incoming = source.text
+    if target.root and target.root.flow_style:
+        return _replace_flow_yaml(target, target.root, incoming, keys)
+    receiver = _yaml_entries(base, target.root)
+    if source.root and source.root.flow_style:
+        # A JSON-style flow pair can omit the space required after a block key.
+        incoming = _roundtrip_yaml("", incoming, keys)
+        donor = _yaml_entries(incoming, _yaml_root(incoming))
+    else:
+        donor = _yaml_entries(incoming, source.root)
+    if receiver is None or donor is None:
+        return _roundtrip_yaml(base, incoming, keys)
+    edits: list[Edit] = []
+    additions: list[str] = []
+    for key in keys:
+        old = receiver.get(key)
+        new = donor.get(key)
+        if old is not None:
+            edits.append(old.replacement(base, new, incoming))
+        elif new is not None:
+            end = incoming.index("\n", new.end)
+            additions.append(incoming[new.start : end + 1])
+    return compose(edits, base) + "".join(additions)
+
+
+def _roundtrip_yaml(base: str, incoming: str, keys: tuple[str, ...]) -> str:
+    """Keep scalar spelling, key order and receiver comments during shallow replacement."""
+    yaml = YAML(typ="rt")
+    yaml.preserve_quotes = True
+    yaml.representer.add_representer(
+        type(None),
+        lambda emitter, _: emitter.represent_scalar("tag:yaml.org,2002:null", "null"),
+    )
+    target: MutableMapping[str, object] | None = yaml.load(base)
+    donor: Mapping[str, object] = yaml.load(incoming) or {}
+    if target is None:
+        target = dict[str, object]()
+    for key in keys:
+        if key in donor:
+            target[key] = donor[key]
+        else:
+            target.pop(key, None)
+    if not target:
+        return ""
+    output = StringIO()
+    yaml.dump(target, output)
+    return output.getvalue()

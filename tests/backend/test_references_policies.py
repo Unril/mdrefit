@@ -13,7 +13,6 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
 from mdrefit.errors import (
     Reason,
 )
@@ -23,7 +22,7 @@ from mdrefit.storage.filesystem import (
 )
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import commit, commit_validated, move_file, plan, publish
 
 
 def test_c04_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly() -> (
@@ -43,12 +42,11 @@ def test_c04_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly()
         destination=VfsDestination(VfsPath.parse("manual.md/# Manual")),
     )
     tx, tx_cand = plan(base, (move,), repair_links=False)
-    assert tx.repair_links is False
+    assert tx.steps[0].step.repair_links is False
     assert any("Unresolved reference" in w for w in tx_cand.effects.warnings)
     validated = tx.revalidate(base)
     assert all(change.path != index for change in validated.candidate.batch.files)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    live = publish(base, validated.candidate)
+    committed, live = commit_validated(base, validated)
     # Neither inbound link nor outgoing relative link was modified.
     assert live.files[index] == base.files[index]
     assert b"[Asset](../img.png)" in live.files[dest]
@@ -81,8 +79,7 @@ def test_c04_heading_rename_repair_links_false_warns_and_allows_late_backlinks()
     )
     validated = tx.revalidate(with_late)
     assert [f.path for f in validated.candidate.batch.files] == [guide]
-    committed = validated.commit(snapshot_evidence(with_late, validated.candidate))
-    live = publish(with_late, validated.candidate)
+    committed, live = commit_validated(with_late, validated)
     assert live.files[guide] == b"## Setup\n\nBody.\n"
     assert live.files[index] == base.files[index]
     # Undo also succeeds without refusing on late links.
@@ -111,9 +108,7 @@ def test_c04_extraction_repair_links_false_warns_without_blocking_undo() -> None
     )
 
 
-def test_c04_copy_cancellation_and_explicit_file_link_work_with_repair_links_false() -> (
-    None
-):
+def test_copy_keeps_both_sections_and_relative_links_without_repair() -> None:
     donor, receiver = Path("docs/a.md"), Path("b.md")
     section = b"## FAQ\n\nSee [Guide](guide.md).\n"
     base = Snapshot(
@@ -127,18 +122,20 @@ def test_c04_copy_cancellation_and_explicit_file_link_work_with_repair_links_fal
         content=VfsPath.parse("docs/a.md/## FAQ"),
         destination=VfsDestination(path_to_vfs(receiver)),
     )
-    _tx, tx_cand = plan(base, (copy,), repair_links=False)
-    assert len(tx_cand.batch.files) == 1
-    assert b"## FAQ" in (tx_cand.batch.files[0].after or b"")
-    fl_base = Snapshot({Path("index.md"): b"[Old](old.md)\n"})
-    fl_op = Update(
+    _, candidate = plan(base, (copy,), repair_links=False)
+    assert publish(base, candidate).files == dict(base.files) | {receiver: section * 2}
+
+
+def test_explicit_file_link_update_works_without_automatic_repair() -> None:
+    base = Snapshot({Path("index.md"): b"[Old](old.md)\n"})
+    op = Update(
         target=VfsPath.parse("index.md"),
         scope=UpdateScope.FILE_LINK,
         old="old.md",
         new="new.md",
     )
-    _fl_tx, fl_tx_cand = plan(fl_base, (fl_op,), repair_links=False)
-    assert publish(fl_base, fl_tx_cand).files[Path("index.md")] == b"[Old](new.md)\n"
+    _, candidate = plan(base, (op,), repair_links=False)
+    assert publish(base, candidate).files[Path("index.md")] == b"[Old](new.md)\n"
 
 
 def test_c04_silent_target_switch_refused_with_repair_links_false() -> None:
@@ -197,9 +194,7 @@ def test_c04_undo_of_unrebased_self_link_in_extracted_section_succeeds() -> None
     assert any("Unresolved reference" in w for w in ext_inv.effects.warnings)
 
 
-def test_c04_cancelled_copy_with_repair_links_false_emits_no_split_def_warning() -> (
-    None
-):
+def test_c04_copy_preserves_duplicate_content_and_warns_on_split_definition() -> None:
     base = Snapshot(
         {
             Path(
@@ -215,10 +210,11 @@ def test_c04_cancelled_copy_with_repair_links_false_emits_no_split_def_warning()
     )
     _tx, tx_cand = plan(base, (copy,), repair_links=False)
     assert len(tx_cand.batch.files) == 1
-    assert not any("reference definition" in w for w in tx_cand.effects.warnings)
+    assert any("reference definition" in w for w in tx_cand.effects.warnings)
+    assert publish(base, tx_cand).files[Path("b.md")].count(b"## FAQ") == 2
 
 
-def test_repair_links_warns_when_touching_ignored_operand_or_dir() -> None:
+def test_repair_links_warns_for_each_step_touching_ignored_content() -> None:
     ign_base = Snapshot(
         {
             Path(".gitignore"): b"secret.md\nsub/ignored.md\n",
@@ -227,7 +223,7 @@ def test_repair_links_warns_when_touching_ignored_operand_or_dir() -> None:
             Path("sub/pub.md"): b"# Pub\n",
         }
     )
-    _, ign_cand = plan(
+    _, candidate = plan(
         ign_base,
         (
             Update(
@@ -236,13 +232,6 @@ def test_repair_links_warns_when_touching_ignored_operand_or_dir() -> None:
                 old="old",
                 new="new",
             ),
-        ),
-        repair_links=True,
-    )
-    assert any(".gitignore-excluded" in w for w in ign_cand.effects.warnings)
-    _, dir_cand = plan(
-        ign_base,
-        (
             Move(
                 source=VfsPath.parse("sub"),
                 destination=VfsDestination(VfsPath.parse("moved")),
@@ -250,7 +239,46 @@ def test_repair_links_warns_when_touching_ignored_operand_or_dir() -> None:
         ),
         repair_links=True,
     )
-    assert any(".gitignore-excluded" in w for w in dir_cand.effects.warnings)
+    first, second = candidate.effects.warnings
+    assert ".gitignore-excluded" in first
+    assert second == first
+
+
+@pytest.mark.parametrize(
+    ("ignored", "include"),
+    [("hidden/", None), ("docs/", "docs/r.md")],
+)
+def test_directory_move_rebases_selected_sources_before_changing_scope(
+    ignored: str, include: str | None
+) -> None:
+    base = Snapshot(
+        {
+            Path(".gitignore"): f"{ignored}\n".encode(),
+            Path("docs/r.md"): b"[Guide](../guide.md)\n",
+            Path("guide.md"): b"# Guide\n",
+        }
+    )
+    move = move_file(Path("docs"), Path("hidden/manual"))
+    review, _ = plan(base, (move,), include_ignored_glob=include)
+
+    committed, applied = commit(base, review)
+    assert applied.files[Path("hidden/manual/r.md")] == b"[Guide](../../guide.md)\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+
+def test_directory_undo_cannot_rebase_a_link_excluded_from_review() -> None:
+    base = Snapshot(
+        {
+            Path(".gitignore"): b"docs/\n",
+            Path("docs/r.md"): b"[Guide](../guide.md)\n",
+            Path("guide.md"): b"# Guide\n",
+        }
+    )
+    review, _ = plan(base, (move_file(Path("docs"), Path("shown/manual")),))
+    committed, applied = commit(base, review)
+    assert applied.files[Path("shown/manual/r.md")] == base.files[Path("docs/r.md")]
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(applied)
 
 
 def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -> None:
@@ -275,33 +303,35 @@ def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -
         committed.prepare_undo(late_file)
 
 
-def test_undo_created_receiver_warns_on_late_plain_file_link() -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
-    base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: b"Index.\n"})
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
-                destination=VfsDestination(path_to_vfs(target)),
-            ),
-        ),
+def _setup_extraction(reference: bytes) -> tuple[Snapshot, Move]:
+    """Move the Setup section to the file addressed by the README link."""
+    donor, target = Path("guide.md"), Path("setup.md")
+    base = Snapshot(
+        {donor: b"## Setup\n\nInstructions.\n", Path("README.md"): reference}
     )
-    committed, live = commit(base, tx)
-    edited = Snapshot(dict(live.files) | {readme: b"[Late](setup.md)\n"})
-    inverse = committed.prepare_undo(edited).inverse
-    assert any("Unresolved reference" in w for w in inverse.effects.warnings)
-    assert publish(edited, inverse).files[readme] == b"[Late](setup.md)\n"
-
-
-def test_undo_warns_on_prior_dangling_file_reference_to_created_receiver() -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
-    reference = b"[Prior](setup.md)\n"
-    base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: reference})
     move = Move(
         source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
         destination=VfsDestination(path_to_vfs(target)),
     )
+    return base, move
+
+
+def test_undo_created_receiver_warns_on_late_plain_file_link() -> None:
+    readme = Path("README.md")
+    base, move = _setup_extraction(b"Index.\n")
+    tx, _ = plan(base, (move,))
+    committed, live = commit(base, tx)
+    late = {readme: b"[Late](setup.md)\n"}
+    edited = Snapshot(dict(live.files) | late)
+    inverse = committed.prepare_undo(edited).inverse
+    assert any("Unresolved reference" in w for w in inverse.effects.warnings)
+    assert publish(edited, inverse).files == dict(base.files) | late
+
+
+def test_undo_warns_on_prior_dangling_file_reference_to_created_receiver() -> None:
+    readme = Path("README.md")
+    reference = b"[Prior](setup.md)\n"
+    base, move = _setup_extraction(reference)
     tx, _ = plan(base, (move,), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[readme] == reference
@@ -311,13 +341,9 @@ def test_undo_warns_on_prior_dangling_file_reference_to_created_receiver() -> No
 
 
 def test_undo_refuses_prior_fragment_reference_that_now_resolves() -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
+    readme = Path("README.md")
     reference = b"[Prior](setup.md#setup)\n"
-    base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: reference})
-    move = Move(
-        source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
-        destination=VfsDestination(path_to_vfs(target)),
-    )
+    base, move = _setup_extraction(reference)
     tx, _ = plan(base, (move,), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[readme] == reference
@@ -325,41 +351,113 @@ def test_undo_refuses_prior_fragment_reference_that_now_resolves() -> None:
         committed.prepare_undo(live)
 
 
-def test_physical_case_change_repairs_link_spelling() -> None:
-    old, new, index = Path("Readme.md"), Path("readme.md"), Path("index.md")
-    base = Snapshot(
-        {old: b"# Docs\n", index: b"[Docs](Readme.md#docs)\n[Other](readme.md)\n"}
-    )
-    tx, _ = plan(base, (move_file(old, new),), repair_links=True)
-    committed, live = commit(base, tx)
-    assert live.files[index] == b"[Docs](readme.md#docs)\n[Other](readme.md)\n"
-    # Strict reviewed-only rule: case-only undo rejects rewriting unreviewed [Other](readme.md).
-    with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(live)
-
-
-def test_physical_undo_refuses_previously_dangling_links() -> None:
+def test_physical_undo_leaves_previously_dangling_links_alone() -> None:
     old, new, index = Path("a.md"), Path("docs/a.md"), Path("index.md")
     base = Snapshot({old: b"[Prior](docs/a.md)\n", index: b"[Prior](docs/a.md)\n"})
     tx, _ = plan(base, (move_file(old, new),), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[new] == b"[Prior](a.md)\n"
     assert live.files[index] == base.files[index]
-    # Strict reviewed-only rule: undo refuses to rewrite previously dangling links it did not repair.
+    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    extra = Snapshot(dict(live.files) | {index: live.files[index] * 2})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(live)
+        committed.prepare_undo(extra)
 
 
-def test_physical_undo_rebases_to_canonical_spellings_and_refuses_late_link() -> None:
+def test_physical_undo_restores_exact_spellings_and_refuses_late_link() -> None:
     old, new, index = Path("docs/a.md"), Path("moved/a.md"), Path("index.md")
     original = b"[One](./docs/a.md) [Two](docs/./a.md)\n"
     base = Snapshot({old: b"# Docs\n", index: original})
     tx, _ = plan(base, (move_file(old, new),), repair_links=True)
     committed, live = commit(base, tx)
-    canonical = b"[One](docs/a.md) [Two](docs/a.md)\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files[index] == canonical
+    assert publish(live, committed.prepare_undo(live).inverse).files[index] == original
     edited = Snapshot(
         dict(live.files) | {index: live.files[index] + b"[Late](moved/a.md)\n"}
+    )
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(edited)
+
+
+def test_relocation_undo_preserves_changed_label_and_original_destination() -> None:
+    old, new, index = Path("a.md"), Path("sub/a.md"), Path("index.md")
+    base = Snapshot({old: b"# Docs\n", index: b'[Old](./a.md#docs "Title")\n'})
+    tx, _ = plan(base, (move_file(old, new),))
+    committed, live = commit(base, tx)
+    edited = Snapshot(
+        dict(live.files) | {index: b'[New label](sub/a.md#docs "Title")\n'}
+    )
+    committed.verify_applied(edited)
+    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    assert restored.files[index] == b'[New label](./a.md#docs "Title")\n'
+    assert (
+        publish(restored, committed.as_pending().replay(restored)).files == edited.files
+    )
+
+
+def test_relabeling_a_heading_link_changes_its_owner_address() -> None:
+    old, new, index = Path("a.md"), Path("b.md"), Path("index.md")
+    base = Snapshot({old: b"# Docs\n", index: b"# [Old](a.md)\n"})
+    tx, _ = plan(base, (move_file(old, new),))
+    committed, live = commit(base, tx)
+    edited = Snapshot(dict(live.files) | {index: b"# [New](b.md)\n"})
+    with raises_conflict(Reason.MISSING):
+        committed.verify_applied(edited)
+    with raises_conflict(Reason.MISSING):
+        committed.prepare_undo(edited)
+    renamed = Snapshot(dict(base.files) | {index: b"# [New](a.md)\n"})
+    with raises_conflict(Reason.MODIFIED):
+        committed.as_pending().replay(renamed)
+
+
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        pytest.param(
+            b"[Placeholder](b.md) [Guide](a.md)\n",
+            b"[Guide](b.md) [Placeholder](b.md)\n",
+            id="relabel-indistinguishable-destinations",
+        ),
+        pytest.param(
+            b"# A\n[Guide](a.md)\n\n# B\nText\n",
+            b"# A\nText\n\n# B\n[Guide](b.md)\n",
+            id="substitute-link-in-another-section",
+        ),
+    ],
+)
+def test_relocation_undo_rejects_ambiguous_link_substitution(
+    original: bytes, replacement: bytes
+) -> None:
+    old, new, index = Path("a.md"), Path("b.md"), Path("index.md")
+    base = Snapshot({old: b"# Docs\n", index: original})
+    tx, _ = plan(base, (move_file(old, new),))
+    committed, live = commit(base, tx)
+    edited = Snapshot(dict(live.files) | {index: replacement})
+    with raises_conflict(Reason.AMBIGUOUS):
+        committed.prepare_undo(edited)
+
+
+@pytest.mark.parametrize(
+    ("source", "destination", "member", "target"),
+    [
+        ("a.md", "sub/a.md", "", "../other.md"),
+        ("docs", "shown/manual", "r.md", "../../other.md"),
+    ],
+)
+def test_relocation_undo_refuses_new_outbound_link_needing_rebase(
+    source: str, destination: str, member: str, target: str
+) -> None:
+    old, new = Path(source), Path(destination)
+    base = Snapshot(
+        {
+            Path(".gitignore"): b"docs/\n",
+            old / member: b"# Docs\n",
+            Path("other.md"): b"Text\n",
+        }
+    )
+    tx, _ = plan(base, (move_file(old, new),))
+    committed, live = commit(base, tx)
+    edited = Snapshot(
+        dict(live.files) | {new / member: f"# Docs\n[Late]({target})\n".encode()}
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)

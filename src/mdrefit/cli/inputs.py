@@ -1,0 +1,131 @@
+"""Parse CLI flag values and decoded input without opening files or streams."""
+
+__lazy_modules__ = ["mdrefit.cli.operations", "pydantic"]
+
+import json
+import re
+from collections.abc import Sequence
+from datetime import timedelta
+from functools import cache
+from typing import cast
+
+from pydantic import ConfigDict, TypeAdapter, ValidationError
+
+from ..errors import ConflictError, InputError, InputErrorCode, Reason
+from .operations import CliEditOperation
+
+_DURATION_RE = re.compile(r"^(-?\d+)([smhd])$")
+_DURATION_SECONDS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+@cache
+def _cli_edit_op_adapter() -> TypeAdapter[list[CliEditOperation]]:
+    """Construct the CLI list schema once on first use."""
+    return TypeAdapter(list[CliEditOperation], config=ConfigDict(defer_build=True))
+
+
+def parse_operations(raw: str) -> list[CliEditOperation]:
+    """Validate an ordered JSON request without accepting path-stream syntax."""
+    try:
+        return _cli_edit_op_adapter().validate_json(raw)
+    except ValidationError as err:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Expected a nonempty JSON array of operations: {err}",
+        ) from err
+
+
+def parse_paths_json(raw: str) -> list[str]:
+    """Decode path strings from a JSON value, array or NDJSON stream."""
+    if not raw.strip():
+        raise ConflictError(Reason.MISSING, "Empty --from-json input.")
+    try:
+        parsed: object = json.loads(raw)
+    except json.JSONDecodeError as whole_err:
+        records = _parse_ndjson_lines(raw, fallback_error=whole_err)
+    else:
+        records = cast(list[object], parsed) if isinstance(parsed, list) else [parsed]
+    if not records:
+        raise InputError(InputErrorCode.INVALID_OPERATION, "Empty --from-json array.")
+    if not all(isinstance(record, str) for record in records):
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "Expected path strings in --from-json. Select .path or use a top-level operation array.",
+        )
+    return cast(list[str], records)
+
+
+def parse_from_lines(raw: str) -> list[str]:
+    """Split nonempty paths, removing only LF and CRLF line endings."""
+    lines = [line for line in raw.replace("\r\n", "\n").split("\n") if line]
+    if not lines:
+        raise ConflictError(Reason.MISSING, "Empty --from-lines input.")
+    return lines
+
+
+def parse_duration(raw: str) -> timedelta:
+    """Parse `<N>s`, `<N>m`, `<N>h`, or `<N>d` into a non-negative timedelta."""
+    match = _DURATION_RE.match(raw.strip())
+    if match is None:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Invalid duration {raw!r}. Use <N>s, <N>m, <N>h, or <N>d (e.g. 1d, 12h, 30m, 0s).",
+        )
+    amount = int(match.group(1))
+    if amount < 0:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Duration must be non-negative, got {raw!r}.",
+        )
+    unit = match.group(2)
+    try:
+        return timedelta(seconds=amount * _DURATION_SECONDS[unit])
+    except OverflowError as exc:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Duration out of range: {raw!r}.",
+        ) from exc
+
+
+def parse_jq_vars(
+    args: Sequence[tuple[str, str]],
+    argjsons: Sequence[tuple[str, str]],
+) -> dict[str, object] | None:
+    """Combine repeatable `--arg` and `--argjson` pairs into a jq variable map."""
+    if not args and not argjsons:
+        return None
+    result: dict[str, object] = dict(args)
+    for key, raw_json in argjsons:
+        try:
+            result[key] = json.loads(raw_json)
+        except json.JSONDecodeError as err:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                f"Invalid JSON for --argjson {key!r}: {err}",
+            ) from err
+    return result
+
+
+def _parse_ndjson_lines(
+    raw: str, *, fallback_error: json.JSONDecodeError
+) -> list[object]:
+    """Decode non-blank NDJSON lines into a list of JSON values."""
+    records: list[object] = []
+    multiline = "\n" in raw.strip()
+    for line_no, line in enumerate(raw.split("\n"), 1):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            records.append(cast(object, json.loads(stripped)))
+        except json.JSONDecodeError as err:
+            if not records and multiline and stripped[:1] in ("[", "{"):
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    f"Invalid JSON in --from-json input: {fallback_error}",
+                ) from fallback_error
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                f"Invalid JSON on line {line_no} of --from-json input: {err}",
+            ) from err
+    return records

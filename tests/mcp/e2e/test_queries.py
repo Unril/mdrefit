@@ -1,0 +1,345 @@
+"""Read a workspace through MCP, from compact outlines to paginated link audits."""
+
+from pathlib import Path
+
+import pytest
+from fastmcp import Client
+from fastmcp.client.transports import FastMCPTransport
+from inline_snapshot import snapshot
+
+from tests.mcp.helpers import call_error_payload, call_ok
+
+
+@pytest.mark.parametrize(
+    ("tool", "request_args"),
+    [
+        pytest.param("query", {"root": "large.md", "view": "raw"}, id="query"),
+        pytest.param(
+            "prepare_edit",
+            {
+                "operations": [
+                    {"op": "move", "paths": ["large.md"], "destination": "new.md"}
+                ],
+                "view": "raw",
+            },
+            id="prepare",
+        ),
+    ],
+)
+async def test_oversized_raw_item_fails_without_saving_an_edit(
+    mcp_client: Client[FastMCPTransport],
+    workspace: Path,
+    tool: str,
+    request_args: dict[str, object],
+) -> None:
+    source = workspace / "large.md"
+    source.write_bytes(b"x" * (32 * 1024))
+
+    error = await call_error_payload(mcp_client, tool, request_args)
+    assert error["code"] == "INVALID_QUERY"
+    assert "32 KiB" in error["message"]
+
+    missing = await call_error_payload(mcp_client, "query", {"root": "-1"})
+    assert missing["code"] == "EDIT_EXPIRED"
+    assert source.exists()
+    assert not (workspace / "new.md").exists()
+
+
+async def test_default_outline_returns_compact_directory_and_document_records(
+    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+) -> None:
+    summary_page = await call_ok(
+        mcp_client,
+        "query",
+        {"root": "docs", "max_depth": 1, "heading_depth": 0, "limit": 4},
+    )
+    assert summary_page == snapshot(
+        {
+            "items": [
+                {"path": "docs", "kind": "directory"},
+                {"path": "docs/archive", "kind": "directory"},
+                {"path": "docs/concepts", "kind": "directory"},
+                {
+                    "path": "docs/guide.md",
+                    "kind": "document",
+                    "size": (atlas_workspace / "docs/guide.md").stat().st_size,
+                },
+            ],
+            "truncated": True,
+            "next_skip": 4,
+            "meta": None,
+        }
+    )
+
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_document_paths_resume_at_the_returned_cursor(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    query: dict[str, object] = {
+        "root": "docs",
+        "heading_depth": 0,
+        "select": 'select(.kind == "document") | .path',
+        "limit": 3,
+    }
+    first_page = await call_ok(mcp_client, "query", query)
+    assert first_page == snapshot(
+        {
+            "items": [
+                "docs/archive/old-guide.md",
+                "docs/concepts/index.md",
+                "docs/concepts/notes.md",
+            ],
+            "truncated": True,
+            "next_skip": 3,
+            "meta": None,
+        }
+    )
+
+    second_page = await call_ok(
+        mcp_client, "query", {**query, "skip": first_page["next_skip"]}
+    )
+    assert second_page == snapshot(
+        {
+            "items": ["docs/concepts/projects.md", "docs/guide.md", "docs/index.md"],
+            "truncated": True,
+            "next_skip": 6,
+            "meta": None,
+        }
+    )
+
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_setup_headings_resume_at_the_next_projected_record(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    query: dict[str, object] = {
+        "root": "docs/setup.md",
+        "select": 'select(.kind == "section" and .level == 2) | {path, line}',
+        "limit": 1,
+    }
+    first = await call_ok(mcp_client, "query", query)
+    assert first == snapshot(
+        {
+            "items": [{"path": "docs/setup.md/# Setup/## Requirements", "line": 5}],
+            "truncated": True,
+            "next_skip": 1,
+            "meta": None,
+        }
+    )
+
+    last = await call_ok(mcp_client, "query", {**query, "skip": first["next_skip"]})
+    assert last == snapshot(
+        {
+            "items": [{"path": "docs/setup.md/# Setup/## Install", "line": 28}],
+            "truncated": False,
+            "next_skip": None,
+            "meta": None,
+        }
+    )
+
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_full_document_record_omits_inapplicable_fields(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    """select='.' returns non-null document node fields at heading_depth=0."""
+    full = await call_ok(
+        mcp_client,
+        "query",
+        {"root": "docs/setup.md", "heading_depth": 0, "select": "."},
+    )
+    (record,) = full["items"]
+    assert set(record) == {
+        "path",
+        "kind",
+        "name",
+        "parent",
+        "fs_depth",
+        "heading_depth",
+        "stem",
+        "suffix",
+        "size",
+        "document",
+        "line",
+        "end_line",
+        "body",
+        "content",
+        "links",
+        "resolved_links",
+    }
+    assert record["content"].startswith("# Setup\n")
+    assert record["end_line"] == 34
+    assert record["path"] == "docs/setup.md"
+    assert record["document"] == "docs/setup.md"
+    assert record["suffix"] == ".md"
+    assert record["kind"] == "document"
+
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_select_can_search_section_bodies(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    section_filter = (
+        'select(.kind == "section" and ((.body // "") | contains("uv sync"))) | .path'
+    )
+    matches = await call_ok(
+        mcp_client, "query", {"root": "docs", "select": section_filter}
+    )
+    assert matches["items"] == ["docs/setup.md/# Setup/## Install"]
+
+
+@pytest.fixture
+def linked_documents(workspace: Path) -> None:
+    """One source links to missing files, an image and the second Notes heading."""
+    (workspace / ".gitignore").write_text("hidden.md\n", encoding="utf-8")
+    (workspace / "hidden.md").write_text("# Hidden\n", encoding="utf-8")
+    (workspace / "a.md").write_text(
+        "---\ntitle: Alpha\nstatus: draft\n---\n\n# A\n\n"
+        "[One](missing-1.md) [Two](missing-2.md) [Three](missing-3.md) "
+        "[Ext](https://example.com) ![Pic](assets/pic.png) [B](b.md#notes-1)\n",
+        encoding="utf-8",
+    )
+    (workspace / "b.md").write_text(
+        "# B\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n",
+        encoding="utf-8",
+    )
+    (workspace / "assets").mkdir()
+    (workspace / "assets" / "pic.png").write_bytes(b"\x89PNG\xff")
+
+
+async def test_links_query_reports_the_unreadable_document(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    (workspace / "bad.md").write_bytes(b"\xff\xfe")
+    error = await call_error_payload(
+        mcp_client, "query", {"root": "bad.md", "view": "links"}
+    )
+    assert error["code"] == "DECODE_ERROR"
+    assert error["message"].count("bad.md") == 1
+    assert "UTF-8 decode error at byte 0: invalid start byte." in error["message"]
+
+
+@pytest.mark.usefixtures("linked_documents")
+async def test_broken_link_pages_share_the_same_scan_diagnostics(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    (workspace / "bad.md").write_bytes(b"\xff\xfe")
+    query: dict[str, object] = {"view": "broken_links", "limit": 2}
+
+    first = await call_ok(mcp_client, "query", {**query, "skip": 0})
+    first_targets = [row["target"] for row in first["items"]]
+    assert {**first, "items": first_targets} == snapshot(
+        {
+            "items": ["missing-1.md", "missing-2.md"],
+            "truncated": True,
+            "next_skip": 2,
+            "meta": {
+                "scanned": 2,
+                "total": 3,
+                "excluded": ["hidden.md"],
+                "skipped": [
+                    "bad.md: DECODE_ERROR: UTF-8 decode error at byte 0: invalid start byte."
+                ],
+            },
+        }
+    )
+
+    last = await call_ok(mcp_client, "query", {**query, "skip": first["next_skip"]})
+    last_targets = [row["target"] for row in last["items"]]
+    assert {**last, "items": last_targets} == snapshot(
+        {
+            "items": ["missing-3.md"],
+            "truncated": False,
+            "next_skip": None,
+            "meta": first["meta"],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("query", "items"),
+    [
+        pytest.param(
+            {
+                "root": "a.md",
+                "view": "links",
+                "select": 'select(.status == "external") | .target',
+            },
+            snapshot(["https://example.com"]),
+            id="external-link",
+        ),
+        pytest.param(
+            {
+                "root": "a.md",
+                "view": "links",
+                "select": 'select(.kind == "image") | .target',
+            },
+            snapshot(["assets/pic.png"]),
+            id="image",
+        ),
+        pytest.param(
+            {"root": "a.md", "view": "frontmatter"},
+            snapshot(
+                [{"path": "a.md", "frontmatter": {"title": "Alpha", "status": "draft"}}]
+            ),
+            id="frontmatter",
+        ),
+        pytest.param(
+            {"root": "hidden.md", "heading_depth": 0, "select": ".path"},
+            snapshot(["hidden.md"]),
+            id="explicit-ignored-root",
+        ),
+    ],
+)
+@pytest.mark.usefixtures("linked_documents")
+async def test_single_page_has_no_continuation(
+    mcp_client: Client[FastMCPTransport],
+    query: dict[str, object],
+    items: list[object],
+) -> None:
+    page = await call_ok(mcp_client, "query", query)
+    assert page == {"items": items, "truncated": False, "next_skip": None, "meta": None}
+
+
+@pytest.mark.usefixtures("linked_documents")
+async def test_backlinks_to_second_same_named_heading(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    page = await call_ok(
+        mcp_client,
+        "query",
+        {"root": "b.md/# B/## Notes[2]", "view": "backlinks"},
+    )
+    assert [(item["document"], item["fragment"]) for item in page["items"]] == [
+        ("a.md", "notes-1")
+    ]
+
+
+@pytest.mark.usefixtures("linked_documents")
+async def test_query_past_last_link_returns_empty_page(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    past_end = await call_ok(
+        mcp_client, "query", {"root": "a.md", "view": "links", "skip": 50}
+    )
+    assert past_end == snapshot(
+        {
+            "items": [],
+            "truncated": False,
+            "next_skip": None,
+            "meta": None,
+        }
+    )
+
+
+@pytest.mark.usefixtures("linked_documents")
+async def test_missing_heading_suggests_nearby_name(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    missing = await call_error_payload(
+        mcp_client, "query", {"root": "b.md/# B/## Notess"}
+    )
+    assert missing["error"] == "ConflictError"
+    assert missing["code"] == "missing"
+    assert "Notes" in missing["message"]

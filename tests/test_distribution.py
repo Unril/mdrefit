@@ -11,6 +11,7 @@ from typing import cast
 
 import pytest
 
+from tests.smoke.cli import run_cli
 from tests.smoke.installed_mcp import exercise_installed_mcp
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -91,21 +92,6 @@ def installed_executable(
     return executable
 
 
-def run_cli(
-    executable: Path, cwd: Path, env: dict[str, str], *args: str, expected: int = 0
-) -> subprocess.CompletedProcess[bytes]:
-    result = subprocess.run(
-        [str(executable), *args],
-        cwd=cwd,
-        env=env,
-        capture_output=True,
-        timeout=30,
-        check=False,
-    )
-    assert result.returncode == expected, (args, result.stdout, result.stderr)
-    return result
-
-
 def test_installed_entry_points(
     installed_executable: Path, tmp_path: Path, subprocess_env: dict[str, str]
 ) -> None:
@@ -153,7 +139,7 @@ def test_installed_query_tree_and_utf8_pipe(
         "query",
         guide.name,
         "-F",
-        "tree",
+        "text",
     )
     text = output.stdout.decode("utf-8")
     assert "my guide.md (4 lines)" in text
@@ -185,14 +171,15 @@ def test_installed_move_apply_undo_and_json(
         "move",
         "old.md",
         "new.md",
-        "--diff",
-        "full",
+        "--view",
+        "diff",
         "-F",
         "json",
     )
     payload = cast(dict[str, object], json.loads(preview.stdout.decode("utf-8")))
     edit_id = cast(str, payload["edit_id"])
-    diff = cast(str, payload["diff"])
+    items = cast(list[dict[str, str]], payload["items"])
+    diff = "".join(item["diff"] for item in items)
     assert edit_id
     assert "+[🌱](../new.md)" in diff
     assert old_file.read_bytes() == old_bytes
@@ -207,27 +194,6 @@ def test_installed_move_apply_undo_and_json(
     assert old_file.read_bytes() == old_bytes
     assert not new_file.exists()
     assert ref_file.read_bytes() == ref_bytes
-
-    # Exercise CLI-only prepare patch -> apply -> undo.
-    patch_preview = run_cli(
-        installed_executable,
-        tmp_path,
-        subprocess_env,
-        "-W",
-        str(tmp_path),
-        "prepare",
-        "patch",
-        "old.md",
-        "--patch",
-        "@@\n-Body.\n+Patched.\n",
-        "-F",
-        "json",
-    )
-    patch_id = cast(str, json.loads(patch_preview.stdout.decode("utf-8"))["edit_id"])
-    run_cli(installed_executable, tmp_path, subprocess_env, "apply", patch_id)
-    assert old_file.read_bytes() == b"# Old\n\nPatched.\n"
-    run_cli(installed_executable, tmp_path, subprocess_env, "undo", patch_id)
-    assert old_file.read_bytes() == old_bytes
 
 
 def test_installed_conflict_preserves_files(
@@ -399,8 +365,8 @@ def test_installed_interactive_preview(
                     "heading",
                     "--new",
                     "Renamed [bold] :star:",
-                    "--diff",
-                    "full",
+                    "--view",
+                    "diff",
                 ],
                 cwd=tmp_path,
                 env=subprocess_env | {"TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "80"},

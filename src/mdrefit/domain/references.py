@@ -4,53 +4,62 @@
 __lazy_modules__ = ["markdown_it.token"]
 
 import posixpath
-from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from bisect import bisect_right
+from collections import Counter, defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
-from urllib.parse import quote
+from operator import attrgetter
 
 from markdown_it.token import Token
 from more_itertools import unique_everseen
 
-from .._compat import freeze
+from ..common import UNRESOLVED_REFERENCE_PREFIX
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
-from .changes import AnchorChange, AnchorTarget
+from .changes import AnchorChange, AnchorTarget, Relocation
 from .documents import (
     Document,
     Fragment,
     Owner,
     Section,
     TextSplice,
-    markdown_input,
+    collect_addresses,
     walk,
 )
-from .edits import CharOffset, Edit, Edits
+from .edits import CharOffset, Edit, Edits, shift_offset
 from .intents import Update
 from .link_checks import (
     DefinitionTarget,
     Occurrence,
     ReferenceDocuments,
+    anchor_fragment,
     anchor_slug,
-    collect_addresses,
     collect_anchors,
+    document_anchors,
+    document_occurrences,
     link_occurrences,
-    offset_in_fragment,
     project_definition_target,
 )
-from .links import Link, posix_parent, rebase_spelling, target_path
-from .markdown import parse_blocks
-from .paths import VfsEntryKind, VfsPath, VfsView
+from .links import Link, inline_link_tokens, posix_parent, rebase_spelling, target_path
+from .markdown import parse_reference_uses
+from .paths import VfsPath
+from .workspace import VfsEntry, VfsEntryKind
+
+type PhysicalLookup = Callable[[VfsPath], VfsEntry | None]
 
 __all__ = [
-    "FragmentOffsets",
+    "FragmentAppends",
     "LinkRepairs",
-    "ReferenceEdit",
     "ReferenceIndex",
     "RepairPlan",
+    "lost_reference_warnings",
+    "reference_uses",
 ]
 
 
-type FragmentOffsets = dict[tuple[Owner, Fragment], tuple[Document, int]]
+type _Fragments = dict[tuple[Owner, Fragment], tuple[Document, str, CharOffset]]
+type FragmentAppends = Mapping[
+    tuple[VfsPath, Fragment], tuple[Owner, Fragment, CharOffset, Edits]
+]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -58,32 +67,67 @@ class RepairPlan:
     """Immutable input bundle for reference safety checks and link repairs."""
 
     documents: ReferenceDocuments
-    path_mapping: Mapping[VfsPath, VfsPath] = field(default_factory=lambda: freeze({}))
+    path_mapping: Mapping[VfsPath, VfsPath] = field(default_factory=frozendict)
     copy_mappings: Mapping[Owner, Mapping[VfsPath, VfsPath]] = field(
-        default_factory=lambda: freeze({})
+        default_factory=frozendict
     )
     splices: Sequence[TextSplice] = ()
-    clones: Mapping[Owner, Owner] = field(default_factory=lambda: freeze({}))
-    merged: Mapping[VfsPath, Section] = field(default_factory=lambda: freeze({}))
+    clones: Mapping[Owner, Owner] = field(default_factory=frozendict)
+    merged: Mapping[VfsPath, tuple[VfsPath, Owner]] = field(default_factory=frozendict)
+    appends: FragmentAppends = field(default_factory=frozendict)
     retired_sections: tuple[Section, ...] = ()
     inverse: bool = False
 
+    @classmethod
+    def relocated(
+        cls,
+        sources: ReferenceDocuments,
+        mapping: Mapping[VfsPath, VfsPath],
+        *,
+        splices: Sequence[TextSplice] = (),
+        inverse: bool = False,
+    ) -> RepairPlan:
+        """Keep the original writable selection until the next step rechecks visibility."""
+        return cls(
+            documents={path.relocated(mapping): doc for path, doc in sources.items()},
+            path_mapping=mapping,
+            splices=splices,
+            inverse=inverse,
+        )
 
-@dataclass(frozen=True, slots=True)
-class ReferenceEdit:
-    """Planned coordinate replacement bound to one owning node fragment."""
 
-    owner: Owner
-    fragment: Fragment
-    edit: Edit
+def _splices(
+    grouped: Mapping[tuple[Owner, Fragment], list[Edit]],
+) -> tuple[TextSplice, ...]:
+    return tuple(
+        TextSplice(owner, fragment, tuple(edits))
+        for (owner, fragment), edits in grouped.items()
+    )
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class LinkRepairs:
-    """Proposed derived reference edits and deduplicated warnings."""
+    """Proposed link edits, warnings and their post-edit expectations."""
 
-    edits: tuple[ReferenceEdit, ...] = ()
+    edits: tuple[TextSplice, ...] = ()
     warnings: tuple[str, ...] = ()
+    expected: tuple[_Expected, ...] = ()
+
+    def verify(self, documents: ReferenceDocuments) -> None:
+        """Check the links that survived this proposal, accounting for offset shifts."""
+        if not self.expected:
+            return
+        edits = {(owner, fragment): group for owner, fragment, group in self.edits}
+        owners = {owner for doc in documents.values() for owner in walk(doc)}
+        actual = {link.key: link for link in link_occurrences(documents)}
+        anchors = collect_anchors(documents)
+        for expected in self.expected:
+            old = expected.occurrence
+            if old.owner in owners:
+                start = shift_offset(
+                    edits.get((old.owner, old.fragment), ()), old.link.start
+                )
+                expected.verify(actual.get((old.owner, old.fragment, start)), anchors)
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,31 +139,28 @@ class Reference:
     path_present: bool
 
 
-def _sources(documents: ReferenceDocuments) -> dict[tuple[Owner, Fragment], str]:
-    """Collect raw source text for every owner fragment across documents."""
-    return {
-        (owner, fragment): text
-        for doc in documents.values()
-        for owner, fragment, text in doc.fragments()
-    }
+def _snapshot_links(
+    documents: ReferenceDocuments,
+) -> tuple[dict[Section, tuple[VfsPath, str]], _Fragments, list[Occurrence]]:
+    """Bind slugs, links and fragment coordinates to one revision of each document."""
+    anchors: dict[Section, tuple[VfsPath, str]] = {}
+    fragments: _Fragments = {}
+    occurrences: list[Occurrence] = []
+    for path, doc in documents.items():
+        scan = doc.analysis()
+        anchors.update(document_anchors(path, doc, scan.source.slugs))
+        spans = tuple(doc.fragment_offsets())
+        for owner, fragment, source, offset in spans:
+            fragments[owner, fragment] = (doc, source, offset)
+        occurrences.extend(document_occurrences(path, iter(spans), scan.links))
+    return anchors, fragments, occurrences
 
 
-def _fragment_offsets(documents: ReferenceDocuments) -> FragmentOffsets:
-    """Record each fragment's owning document and zero-based character start inside it."""
-    result: FragmentOffsets = {}
-    for doc in documents.values():
-        offset = 0
-        for owner, fragment, source in doc.fragments():
-            result[owner, fragment] = (doc, offset)
-            offset += len(source)
-    return result
-
-
-def _path_present(view: VfsView, path: VfsPath | None, spelling: str) -> bool:
+def _path_present(lookup: PhysicalLookup, path: VfsPath | None, spelling: str) -> bool:
     """Check that physical path exists and trailing-slash spellings resolve only to directories."""
     if path is None:
         return False
-    entry = view.resolve_physical(path)
+    entry = lookup(path)
     return entry is not None and (
         entry.kind == VfsEntryKind.DIRECTORY or not spelling.endswith("/")
     )
@@ -137,7 +178,7 @@ def _file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
             InputErrorCode.INVALID_OPERATION,
             "FILE_LINK requires non-empty old path text",
         )
-    old, new = VfsPath.parse(update.old), VfsPath.parse(update.new)
+    old, new = VfsPath.parse(update.old), VfsPath.parse(update.replacement)
     if not old.parts or not new.parts:
         raise ConflictError(
             Reason.CONSTRAINT, "FILE_LINK needs workspace-relative file paths"
@@ -147,44 +188,63 @@ def _file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
     return old, new
 
 
-def _count_inline_links(
-    tokens: Sequence[Token], *, line_range: tuple[int, int] | None = None
-) -> int:
-    """Count inline link_open and image tokens, optionally limited to a half-open line range."""
-    return sum(
-        1
-        for token in tokens
-        if token.type == "inline"
-        and token.children
-        and (
-            line_range is None
-            or (token.map is not None and line_range[0] <= token.map[0] < line_range[1])
-        )
-        for child in token.children
-        if child.type in ("link_open", "image")
-    )
+def _use_labels(token: Token) -> Iterator[str]:
+    """Only resolved reference links and images carry a normalized CommonMark label."""
+    for child in inline_link_tokens(token):
+        if label := child.meta.get("label"):
+            yield label
 
 
-def _reference_use_owners(documents: ReferenceDocuments) -> set[Section]:
-    """Identify sections whose heading or direct body resolves a document reference definition."""
-    owners: set[Section] = set()
+def _inline_owners(doc: Document) -> Iterator[tuple[Owner, Token]]:
+    """Associate each parsed inline block with its direct heading or preamble."""
+    parsed = doc.analysis().source
+    sections = tuple(doc.children.walk())
+    for token in parsed.tokens:
+        if token.type == "inline":
+            line = token.require_map()[0]
+            index = bisect_right(parsed.headings, line, key=attrgetter("start")) - 1
+            yield (sections[index] if index >= 0 else doc), token
+
+
+def reference_uses(documents: ReferenceDocuments) -> dict[Owner, set[str]]:
+    """Bind resolved reference labels to the preamble or direct section owning each use."""
+    uses: defaultdict[Owner, set[str]] = defaultdict(set)
     for doc in documents.values():
-        tokens = parse_blocks(markdown_input(doc.markdown()))
-        if not any(token.type == "definition" for token in tokens):
+        if not doc.analysis().source.definition_labels:
             continue
-        parsed = doc.parsed_markdown()
-        for node, heading in zip(doc.children.walk(), parsed.headings, strict=True):
-            standalone = _count_inline_links(
-                parse_blocks(markdown_input(node.heading.source + node.body.source))
-            )
-            if (
-                _count_inline_links(
-                    tokens, line_range=(heading.start, heading.body_end)
-                )
-                > standalone
-            ):
-                owners.add(node)
-    return owners
+        for owner, token in _inline_owners(doc):
+            for label in _use_labels(token):
+                uses[owner].add(label)
+    return dict(uses)
+
+
+def lost_reference_warnings(
+    uses: Mapping[Owner, set[str]],
+    documents: ReferenceDocuments,
+    clones: Mapping[Owner, Owner],
+) -> Iterator[str]:
+    """Check a surviving or copied use against the definitions in its final document."""
+    if not uses:
+        return
+    for path, doc in documents.items():
+        labels = doc.analysis().source.definition_labels
+        missing = {
+            owner: prior - labels
+            for owner in walk(doc)
+            if (prior := uses.get(clones.get(owner, owner)))
+            and not prior.issubset(labels)
+        }
+        if missing and _unresolved_in_owner(doc, missing):
+            yield f"Missing reference definitions leave unresolved uses in {path}"
+
+
+def _unresolved_in_owner(doc: Document, missing: Mapping[Owner, set[str]]) -> bool:
+    """Only warn when an affected use still appears as Markdown in the surviving owner."""
+    return any(
+        any(_use_labels(parse_reference_uses(token.content, missing[owner])))
+        for owner, token in _inline_owners(doc)
+        if owner in missing and "[" in token.content
+    )
 
 
 def _same_dir_rename_spelling(
@@ -266,7 +326,7 @@ def _shift(link: Link, edits: Edits) -> Link | None:
         elif edit.start < link.end:
             # A direct edit of a destination authors a new reference.
             return None
-    return offset_in_fragment(link, delta)
+    return link.shifted(delta)
 
 
 def _shift_all(link: Link, splices: Sequence[Edits]) -> Link | None:
@@ -282,8 +342,8 @@ def _shift_all(link: Link, splices: Sequence[Edits]) -> Link | None:
 def _merged_target(
     reference: Reference,
     anchors: Mapping[Section, tuple[VfsPath, str]],
-    merged: Mapping[VfsPath, Section] | None,
-) -> tuple[VfsPath, str, Section] | None:
+    merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
+) -> tuple[VfsPath, str, Section | None] | None:
     """Redirect a fragmentless link targeting a merged document to its root heading slug."""
     original = reference.occurrence
     if (
@@ -296,12 +356,15 @@ def _merged_target(
     root = merged.get(original.target)
     if root is None:
         return None
-    target, slug = anchors[root]
+    file, parent = root
+    if isinstance(parent, Document):
+        return file, "", None
+    target, slug = anchors[parent]
     if not slug:
         raise ConflictError(
             Reason.AMBIGUOUS, "Merged document root has no linkable slug"
         )
-    return target, "#" + slug, root
+    return target, anchor_fragment("", slug), parent
 
 
 def _apply_copy_mapping(
@@ -324,44 +387,6 @@ def _apply_copy_mapping(
     return target, fragment, section
 
 
-def _final_target(
-    reference: Reference,
-    mapping: Mapping[VfsPath, VfsPath],
-    anchors: Mapping[Section, tuple[VfsPath, str]],
-    by_anchor: Mapping[tuple[VfsPath, str], Section],
-    merged: Mapping[VfsPath, Section] | None,
-    retired: frozenset[Section],
-    copy_mapping: Mapping[VfsPath, VfsPath] | None = None,
-) -> tuple[VfsPath | None, str, Section | None]:
-    """Resolve a reference's target path, fragment, and section while guarding retired or colliding anchors."""
-    original = reference.occurrence
-    target = (
-        original.target.relocated(mapping)
-        if reference.path_present and original.target is not None
-        else original.target
-    )
-    fragment = original.link.fragment
-    section = reference.section
-    if section in retired:
-        raise ConflictError(
-            Reason.MODIFIED, "Undo would remove a newly referenced merge heading"
-        )
-    if (resolved := _merged_target(reference, anchors, merged)) is not None:
-        return resolved
-    if section is None:
-        return _apply_copy_mapping(target, fragment, None, copy_mapping, by_anchor)
-    if section in anchors:
-        target, slug = anchors[section]
-        if slug != anchor_slug(fragment):
-            fragment = "#" + (quote(slug) if "%" in fragment else slug)
-        return _apply_copy_mapping(target, fragment, section, copy_mapping, by_anchor)
-    if target is not None and (target, anchor_slug(fragment)) in by_anchor:
-        raise ConflictError(
-            Reason.AMBIGUOUS, "Removed heading reference would switch targets"
-        )
-    return _apply_copy_mapping(target, fragment, None, copy_mapping, by_anchor)
-
-
 def _require_same_spelling(
     found: Occurrence | None, original: Occurrence, link: Link
 ) -> Occurrence:
@@ -376,29 +401,6 @@ def _require_same_spelling(
     return found
 
 
-def _reference_destinations(
-    original: Occurrence,
-    clones: Mapping[Owner, list[Owner]],
-    merged: Mapping[VfsPath, Section] | None,
-) -> list[tuple[Owner, Fragment]]:
-    """Route an occurrence to its merged root body or to its original owner and clones."""
-    if (
-        merged
-        and original.fragment == Fragment.PREAMBLE
-        and (root := merged.get(original.document)) is not None
-    ):
-        return [(root, Fragment.BODY)]
-    return [
-        (
-            node,
-            Fragment.BODY
-            if isinstance(node, Section) and original.fragment == Fragment.PREAMBLE
-            else original.fragment,
-        )
-        for node in (original.owner, *clones.get(original.owner, ()))
-    ]
-
-
 @dataclass(frozen=True, slots=True)
 class _Expected:
     """Post-edit link identity expected when verifying a proposed repair."""
@@ -408,76 +410,144 @@ class _Expected:
     section: Section | None
     spelling: str
 
-
-@dataclass(frozen=True, slots=True)
-class _ProposeContext:
-    """Immutable per-pass state shared across reference proposal calls."""
-
-    view: VfsView
-    documents: ReferenceDocuments
-    mapping: Mapping[VfsPath, VfsPath]
-    copy_mappings: Mapping[Owner, Mapping[VfsPath, VfsPath]]
-    anchors: Mapping[Section, tuple[VfsPath, str]]
-    by_anchor: Mapping[tuple[VfsPath, str], Section]
-    merged: Mapping[VfsPath, Section] | None
-    retired: frozenset[Section]
-    repair_links: bool
-
-
-def _unresolved_fragment(
-    fragment: str,
-    target: VfsPath | None,
-    documents: ReferenceDocuments,
-    anchors: Mapping[tuple[VfsPath, str], Section],
-) -> bool:
-    """Report whether a non-empty fragment targets a loaded document lacking that heading slug."""
-    return (
-        bool(fragment)
-        and target is not None
-        and target in documents
-        and (target, anchor_slug(fragment)) not in anchors
-    )
+    def verify(
+        self, found: Occurrence | None, anchors: Mapping[Section, tuple[VfsPath, str]]
+    ) -> None:
+        if found is None or (found.spelling, found.target) != (
+            self.spelling,
+            self.target,
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "Repaired reference changed its supported destination",
+            )
+        if self.section is not None and anchors.get(self.section) != (
+            found.target,
+            anchor_slug(found.link.fragment),
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT, "Repaired heading reference changed identity"
+            )
 
 
-def _unresolved_warning(
-    sig: str,
-    doc: VfsPath,
-    missing_path: bool,
-    fragment: str,
-    target: VfsPath | None,
-    ctx: _ProposeContext,
-) -> str | None:
-    """Return a dangling-link warning if path or fragment target is unresolved."""
-    if missing_path or _unresolved_fragment(
-        fragment, target, ctx.documents, ctx.by_anchor
-    ):
-        return f"Unresolved reference {sig} in {doc}"
-    return None
+class _ReferenceTargets:
+    """Resolve and check destinations against one projected document tree."""
+
+    def __init__(self, lookup: PhysicalLookup, plan: RepairPlan) -> None:
+        self.lookup = lookup
+        self.plan = plan
+        self.anchors, self.fragments, occurrences = _snapshot_links(plan.documents)
+        self.occurrences = {link.key: link for link in occurrences}
+        self.by_anchor = {key: node for node, key in self.anchors.items()}
+        self.retired = frozenset(plan.retired_sections)
+
+    def resolve(
+        self, reference: Reference, owner: Owner
+    ) -> tuple[VfsPath | None, str, Section | None]:
+        """Preserve section identity even when the caller disabled rewriting."""
+        original = reference.occurrence
+        fragment = original.link.fragment
+        section = reference.section
+        if section in self.retired:
+            raise ConflictError(
+                Reason.MODIFIED, "Undo would remove a newly referenced merge heading"
+            )
+        merged = _merged_target(reference, self.anchors, self.plan.merged)
+        if merged is not None:
+            return merged
+        if section is not None and section in self.anchors:
+            target, slug = self.anchors[section]
+            fragment = anchor_fragment(fragment, slug)
+        else:
+            target = original.target
+            if reference.path_present:
+                assert target is not None
+                target = target.relocated(self.plan.path_mapping)
+            if (
+                section is not None
+                and target is not None
+                and (target, anchor_slug(fragment)) in self.by_anchor
+            ):
+                raise ConflictError(
+                    Reason.AMBIGUOUS, "Removed heading reference would switch targets"
+                )
+            section = None
+        return _apply_copy_mapping(
+            target,
+            fragment,
+            section,
+            self.plan.copy_mappings.get(owner),
+            self.by_anchor,
+        )
+
+    def warning(
+        self,
+        reference: Reference,
+        found: Occurrence,
+        target: VfsPath | None,
+        fragment: str,
+    ) -> str | None:
+        """Check the actual destination when no rewrite is requested."""
+        if not _path_present(self.lookup, target, found.link.spelling) or (
+            fragment
+            and target is not None
+            and target in self.plan.documents
+            and (target, anchor_slug(fragment)) not in self.by_anchor
+        ):
+            return f"{UNRESOLVED_REFERENCE_PREFIX}{reference.occurrence.link.signature} in {found.document}"
+        return None
+
+
+def _project_append(
+    original: Occurrence,
+    appends: FragmentAppends,
+    actual: Mapping[tuple[Owner, Fragment, CharOffset], Occurrence],
+) -> Occurrence | None:
+    """Locate a donor preamble or closing definition at its appended offset."""
+    placement = appends.get((original.document, original.fragment))
+    if placement is None:
+        return None
+    previous, fragment, offset, omissions = placement
+    retained = _shift(original.link, omissions)
+    if retained is None:
+        return None
+    shifted = retained.shifted(offset)
+    found = actual.get((previous, fragment, shifted.start))
+    return _require_same_spelling(found, original, shifted)
 
 
 class ReferenceIndex:
     """Keep exact reference bindings through a draft's structural mutations."""
 
-    def __init__(self, view: VfsView, documents: ReferenceDocuments) -> None:
+    def __init__(self, lookup: PhysicalLookup, documents: ReferenceDocuments) -> None:
         """Snapshot initial anchors, source coordinates, and bindings for one draft."""
-        self.anchors = collect_anchors(documents)
+        self.anchors, self.fragments, occurrences = _snapshot_links(documents)
+        # A link may target a later document, so bind only after indexing all anchors.
         anchors = {key: node for node, key in self.anchors.items()}
         self.references: list[Reference] = []
         self.addresses = collect_addresses(documents)
-        self.fragment_offsets = _fragment_offsets(documents)
-        self.sources = _sources(documents)
-        for occurrence in link_occurrences(documents):
+        for occurrence in occurrences:
             link = occurrence.link
             section = (
                 anchors.get((occurrence.target, anchor_slug(link.fragment)))
                 if link.fragment and occurrence.target is not None
                 else None
             )
-            present = _path_present(view, occurrence.target, link.spelling)
+            present = _path_present(lookup, occurrence.target, link.spelling)
             self.references.append(Reference(occurrence, section, present))
-        self._reference_uses = _reference_use_owners(documents)
-        self._expected: list[_Expected] = []
-        self._edits: tuple[ReferenceEdit, ...] = ()
+
+    def prior_links(
+        self, moves: tuple[Relocation, ...]
+    ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
+        """Remember dangling links into a vacant destination at their pre-move addresses."""
+        return tuple(
+            (self.addresses[link.owner], link.fragment, link.link.signature)
+            for move in moves
+            for ref in self.references
+            if not ref.path_present
+            and (link := ref.occurrence).target is not None
+            and link.target.has_prefix(move.destination)
+        )
 
     def original_slug(self, section: Section) -> str:
         """Return the bind-time anchor slug recorded for section, raising if unknown."""
@@ -485,15 +555,14 @@ class ReferenceIndex:
 
     def project_merge_definitions(
         self,
-        documents: ReferenceDocuments,
-        merged: Mapping[VfsPath, Section],
+        post_anchors: Mapping[Section, tuple[VfsPath, str]],
+        merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
         shared: Mapping[str, DefinitionTarget],
     ) -> dict[str, DefinitionTarget]:
         """Project shared pre-merge definition targets pointing at consumed donors to post-merge anchors."""
         if not shared or not merged:
             return dict(shared)
         pre_by_anchor = {key: node for node, key in self.anchors.items()}
-        post_anchors = collect_anchors(documents)
         return {
             label: project_definition_target(
                 target, merged, pre_by_anchor, post_anchors
@@ -502,44 +571,52 @@ class ReferenceIndex:
         }
 
     def merge_anchors(
-        self, documents: ReferenceDocuments, merged: Mapping[VfsPath, Section]
-    ) -> tuple[AnchorTarget, ...]:
-        """Return address-slug pairs for sections inside merged subtrees or with changed document or slug."""
-        addresses = collect_addresses(documents)
-        moved = {section for root in merged.values() for section in root.walk()}
-        return tuple(
-            AnchorTarget(path=addresses[section], slug=anchor[1])
-            for section, anchor in collect_anchors(documents).items()
-            if section in moved or self.anchors.get(section) != anchor
-        )
+        self,
+        donors: Set[VfsPath],
+        current: Mapping[Section, tuple[VfsPath, str]],
+        addresses: Mapping[Owner, VfsPath],
+    ) -> dict[VfsPath, tuple[AnchorChange, ...]]:
+        """Group surviving headings in original donor order after link repair."""
+        grouped: dict[VfsPath, list[AnchorChange]] = {path: [] for path in donors}
+        for owner, (path, prior) in self.anchors.items():
+            if path in grouped and owner in current:
+                grouped[path].append(
+                    AnchorChange(
+                        before=AnchorTarget(path=self.addresses[owner], slug=prior),
+                        after=AnchorTarget(
+                            path=addresses[owner], slug=current[owner][1]
+                        ),
+                    )
+                )
+        return {path: tuple(changes) for path, changes in grouped.items()}
 
-    def anchor_changes(self, documents: ReferenceDocuments) -> tuple[AnchorChange, ...]:
-        """Project changed slugs for the same sections to their before and after addresses."""
+    def has_anchor_changes(self, documents: ReferenceDocuments) -> bool:
+        """Check inverse text edits without constructing merge or retry evidence."""
         current = collect_anchors(documents)
         if current.keys() != self.anchors.keys():
             raise ConflictError(
                 Reason.CONSTRAINT, "Text edit changed heading identities"
             )
-        if current == self.anchors:
-            return ()
-        addresses = collect_addresses(documents)
-        return tuple(
-            AnchorChange(
-                before=AnchorTarget(path=self.addresses[owner], slug=prior),
-                after=AnchorTarget(path=addresses[owner], slug=current[owner][1]),
-            )
-            for owner, (_, prior) in self.anchors.items()
-            if current[owner][1] != prior
+        return any(
+            current[owner][1] != prior for owner, (_, prior) in self.anchors.items()
         )
 
     def explicit(
         self, documents: ReferenceDocuments, owner: Owner, update: Update
-    ) -> tuple[ReferenceEdit, ...]:
+    ) -> tuple[TextSplice, ...]:
         """Resolve FILE_LINK selectors against workspace paths, preserving URL syntax."""
         owners = set(walk(owner))
         old, new = _file_link_endpoints(update)
-        results: list[ReferenceEdit] = []
-        for occurrence in link_occurrences(documents):
+        grouped: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(list)
+        for reference in self.references:
+            occurrence = reference.occurrence
+            if occurrence.document not in documents:
+                continue
+            if (
+                update.target.is_references
+                and occurrence.fragment != Fragment.REFERENCES
+            ):
+                continue
             if occurrence.owner not in owners or occurrence.target != old:
                 continue
             link = occurrence.link
@@ -549,48 +626,38 @@ class ReferenceIndex:
                 new,
                 link.fragment,
             )
-            results.append(
-                ReferenceEdit(
-                    occurrence.owner,
-                    occurrence.fragment,
-                    Edit(start=link.start, end=link.end, text=replacement),
-                )
+            grouped[occurrence.owner, occurrence.fragment].append(
+                Edit(start=link.start, end=link.end, text=replacement)
             )
-        return tuple(results)
+        return _splices(grouped)
 
     def _project(
         self,
-        documents: ReferenceDocuments,
-        *,
-        text_splices: Sequence[TextSplice],
-        source_nodes: Mapping[Owner, Owner],
-        merged: Mapping[VfsPath, Section] | None,
-        inverse: bool,
+        targets: _ReferenceTargets,
     ) -> Iterator[tuple[Reference, Occurrence]]:
         """Project bound references across text splices, clones, and merges to post-edit link occurrences."""
-        sources = _sources(documents)
-        final_offsets = _fragment_offsets(documents)
+        plan = targets.plan
         splices: defaultdict[tuple[Owner, Fragment], list[Edits]] = defaultdict(list)
-        for owner, fragment, edits in text_splices:
+        for owner, fragment, edits in plan.splices:
             splices[owner, fragment].append(edits)
         clones: defaultdict[Owner, list[Owner]] = defaultdict(list)
-        for clone, source in source_nodes.items():
+        for clone, source in plan.clones.items():
             clones[source].append(clone)
-        actual = {
-            occurrence.key: occurrence for occurrence in link_occurrences(documents)
-        }
+        actual = targets.occurrences
         for reference in self.references:
             original = reference.occurrence
-            for destination in _reference_destinations(original, clones, merged):
-                if (source := sources.get(destination)) is None:
-                    continue
+            if (
+                appended := _project_append(original, plan.appends, actual)
+            ) is not None:
+                yield reference, appended
+            for node in (original.owner, *clones.get(original.owner, ())):
+                destination = (node, original.fragment)
                 link = self._project_link(
                     original,
                     destination,
-                    source,
+                    targets.fragments,
                     splices,
-                    final_offsets,
-                    inverse=inverse,
+                    inverse=plan.inverse or bool(plan.retired_sections),
                 )
                 if link is None:
                     continue
@@ -601,24 +668,22 @@ class ReferenceIndex:
         self,
         original: Occurrence,
         destination: tuple[Owner, Fragment],
-        source: str,
+        fragments: _Fragments,
         splices: Mapping[tuple[Owner, Fragment], Sequence[Edits]],
-        final_offsets: FragmentOffsets,
         *,
         inverse: bool,
     ) -> Link | None:
         """Shift one link across fragment or document splices, rejecting ambiguous mixed projections."""
+        if destination not in fragments:
+            return None
+        _, source, final_offset = fragments[destination]
         own_splices = splices.get(destination, ())
-        document, original_offset = self.fragment_offsets[
+        document, before, original_offset = self.fragments[
             original.owner, original.fragment
         ]
         document_splices = splices.get((document, Fragment.DOCUMENT), ())
         if not document_splices:
-            if (
-                inverse
-                and not own_splices
-                and source != self.sources[original.owner, original.fragment]
-            ):
+            if inverse and not own_splices and source != before:
                 # The engine proved and restored the complete owned subtree.
                 return None
             return _shift_all(original.link, own_splices)
@@ -627,191 +692,63 @@ class ReferenceIndex:
                 Reason.CONSTRAINT,
                 "Mixed document and fragment link projection is ambiguous",
             )
-        _, final_offset = final_offsets[destination]
-        shifted = _shift_all(
-            offset_in_fragment(original.link, original_offset), document_splices
-        )
-        return (
-            offset_in_fragment(shifted, -final_offset) if shifted is not None else None
-        )
+        shifted = _shift_all(original.link.shifted(original_offset), document_splices)
+        return shifted.shifted(-final_offset) if shifted is not None else None
 
-    def _split_reference_warnings(
-        self, documents: ReferenceDocuments, clones: Mapping[Owner, Owner]
-    ) -> Iterator[str]:
-        """Warn for each reference-using section that moved to a different document."""
-        current_docs = {
-            owner: doc_path
-            for doc_path, doc in documents.items()
-            for owner in walk(doc)
-        }
-        for owner, current_doc in current_docs.items():
-            original = clones.get(owner, owner) if isinstance(owner, Section) else owner
-            if (
-                not isinstance(original, Section)
-                or original not in self._reference_uses
-            ):
-                continue
-            before_doc = self.addresses[
-                self.fragment_offsets[original, Fragment.BODY][0]
-            ]
-            if before_doc != current_doc:
-                yield "Moving sections may separate reference definitions from their uses"
-
-    def _unrepaired_reference(
-        self, ctx: _ProposeContext, reference: Reference, found: Occurrence
-    ) -> str | None:
-        """Record an unchanged link expectation and return any dangling warning without splicing."""
-        actual_missing = not _path_present(ctx.view, found.target, found.link.spelling)
-        self._expected.append(_Expected(found, found.target, None, found.spelling))
-        return _unresolved_warning(
-            reference.occurrence.link.signature,
-            found.document,
-            actual_missing,
-            found.link.fragment,
-            found.target,
-            ctx,
-        )
-
-    def _propose_reference(
-        self, ctx: _ProposeContext, reference: Reference, found: Occurrence
-    ) -> tuple[ReferenceEdit | None, str | None]:
-        """Compute the repair edit, warning, and expected post-edit binding for one projected reference."""
-        old = reference.occurrence.link
-        target, fragment, section = _final_target(
-            reference,
-            ctx.mapping,
-            ctx.anchors,
-            ctx.by_anchor,
-            ctx.merged,
-            ctx.retired,
-            ctx.copy_mappings.get(found.owner),
-        )
-        missing_path = not _path_present(ctx.view, target, old.spelling)
-        if not ctx.repair_links:
-            return None, self._unrepaired_reference(ctx, reference, found)
-        warning = _unresolved_warning(
-            old.signature, found.document, missing_path, fragment, target, ctx
-        )
-        replacement = _destination(
-            reference.occurrence,
-            found.document,
-            target,
-            fragment,
-        )
-        self._expected.append(_Expected(found, target, section, replacement))
-        edit = (
-            ReferenceEdit(
-                found.owner,
-                found.fragment,
-                Edit(start=found.link.start, end=found.link.end, text=replacement),
-            )
-            if replacement != found.spelling
-            else None
-        )
-        return edit, warning
-
-    def _build_context(
-        self, view: VfsView, plan: RepairPlan, *, repair_links: bool
-    ) -> _ProposeContext:
-        """Construct an immutable per-pass reference evaluation context from RepairPlan."""
-        anchors = collect_anchors(plan.documents)
-        return _ProposeContext(
-            view=view,
-            documents=plan.documents,
-            mapping=plan.path_mapping,
-            copy_mappings=plan.copy_mappings,
-            anchors=anchors,
-            by_anchor={key: node for node, key in anchors.items()},
-            merged=plan.merged or None,
-            retired=frozenset(plan.retired_sections),
-            repair_links=repair_links,
-        )
-
-    def _run_plan(
-        self, view: VfsView, plan: RepairPlan, *, repair_links: bool
+    def evaluate(
+        self, lookup: PhysicalLookup, plan: RepairPlan, *, repair_links: bool
     ) -> LinkRepairs:
         """Evaluate projected references for safety checks or link repair edits."""
-        ctx = self._build_context(view, plan, repair_links=repair_links)
-        edits: list[ReferenceEdit] = []
+        targets = _ReferenceTargets(lookup, plan)
+        grouped: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(list)
         warnings: list[str] = []
-        self._expected = []
-        for reference, found in self._project(
-            plan.documents,
-            text_splices=plan.splices,
-            source_nodes=plan.clones,
-            merged=ctx.merged,
-            inverse=plan.inverse or bool(plan.retired_sections),
-        ):
-            edit, warning = self._propose_reference(ctx, reference, found)
-            if warning is not None:
+        expected: list[_Expected] = []
+        for reference, found in self._project(targets):
+            target, fragment, section = targets.resolve(reference, found.owner)
+            if repair_links:
+                spelling = _destination(
+                    reference.occurrence, found.document, target, fragment
+                )
+                expected.append(_Expected(found, target, section, spelling))
+                if spelling != found.spelling:
+                    grouped[found.owner, found.fragment].append(
+                        Edit(start=found.link.start, end=found.link.end, text=spelling)
+                    )
+            else:
+                target, fragment = found.target, found.link.fragment
+            if warning := targets.warning(reference, found, target, fragment):
                 warnings.append(warning)
-            if edit is not None:
-                edits.append(edit)
-        warnings.extend(self._split_reference_warnings(plan.documents, plan.clones))
-        self._edits = tuple(edits)
-        return LinkRepairs(self._edits, tuple(unique_everseen(warnings)))
-
-    def check_safety(self, view: VfsView, plan: RepairPlan) -> tuple[str, ...]:
-        """Check target-switch and retired-heading invariants and collect warnings without editing links."""
-        return self._run_plan(view, plan, repair_links=False).warnings
-
-    def propose_repairs(self, view: VfsView, plan: RepairPlan) -> LinkRepairs:
-        """Plan link repair edits and deduplicated warnings, caching expectations for verify()."""
-        return self._run_plan(view, plan, repair_links=True)
-
-    def verify(self, documents: ReferenceDocuments) -> tuple[Occurrence, ...]:
-        """Confirm repaired identities and return newly authored or changed links."""
-        addresses = collect_addresses(documents)
-        actual = {
-            occurrence.key: occurrence for occurrence in link_occurrences(documents)
-        }
-        anchors = collect_anchors(documents)
-        edits_by_key: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(
-            list
+        return LinkRepairs(
+            edits=_splices(grouped),
+            warnings=tuple(unique_everseen(warnings)),
+            expected=tuple(expected),
         )
-        for item in self._edits:
-            edits_by_key[(item.owner, item.fragment)].append(item.edit)
-        unchanged: set[tuple[Owner, Fragment, CharOffset]] = set()
-        for expected in self._expected:
-            old = expected.occurrence
-            if old.owner not in addresses:
-                continue
-            found = self._verify_repair(
-                expected,
-                actual,
-                anchors,
-                edits_by_key.get((old.owner, old.fragment), ()),
-            )
-            if old.spelling == found.spelling and old.owner in self.addresses:
-                unchanged.add(found.key)
-        return tuple(found for key, found in actual.items() if key not in unchanged)
 
-    def _verify_repair(
+    def check_relocation_undo(
         self,
-        expected: _Expected,
-        actual: Mapping[tuple[Owner, Fragment, CharOffset], Occurrence],
-        anchors: Mapping[Section, tuple[VfsPath, str]],
-        owner_edits: Sequence[Edit],
-    ) -> Occurrence:
-        """Verify one expected link survived edit application with matching target, spelling, and heading identity."""
-        old = expected.occurrence
-        start = old.link.start + sum(
-            edit.delta for edit in owner_edits if edit.end <= old.link.start
-        )
-        found = actual.get((old.owner, old.fragment, CharOffset(start)))
-        if found is None or (found.spelling, found.target) != (
-            expected.spelling,
-            expected.target,
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "Repaired reference changed its supported destination",
-            )
-        if expected.section is not None and anchors.get(expected.section) != (
-            found.target,
-            anchor_slug(found.link.fragment),
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT, "Repaired heading reference changed identity"
-            )
-        return found
+        lookup: PhysicalLookup,
+        plan: RepairPlan,
+        prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
+    ) -> tuple[str, ...]:
+        """Check untouched links after saved repairs have been reversed, without planning edits."""
+        targets = _ReferenceTargets(lookup, plan)
+        prior = Counter(prior_links)
+        addresses = collect_addresses(plan.documents)
+        warnings: list[str] = []
+        for ref, found in self._project(targets):
+            original = ref.occurrence
+            expected = original.resolved_posix
+            if ref.path_present and original.target is not None:
+                expected = original.target.relocated(plan.path_mapping).as_posix()
+            if found.resolved_posix != expected:
+                key = (addresses[found.owner], found.fragment, found.link.signature)
+                if not prior[key]:
+                    raise ConflictError(
+                        Reason.MODIFIED, "Undo requires unreviewed link repairs"
+                    )
+                prior[key] -= 1
+            if warning := targets.warning(
+                ref, found, found.target, found.link.fragment
+            ):
+                warnings.append(warning)
+        return tuple(unique_everseen(warnings))

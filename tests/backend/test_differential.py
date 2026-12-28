@@ -11,9 +11,8 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
 from mdrefit.storage.filesystem import Snapshot
-from tests.backend.support import commit
+from tests.backend.support import commit, plan, publish
 
 _NOTES_CYCLE = ("notes.md", "sub/notes.md", "a/b/notes.md")
 
@@ -151,21 +150,12 @@ class _SimpleWorkspace:
         dst_path: str,
         before_idx: int | None,
     ) -> None:
-        src_sections = self.docs[src_path].sections
-        dst_sections = self.docs[dst_path].sections
-        if src_path == dst_path:
-            if before_idx is None or before_idx == idx or before_idx == idx + 1:
-                return
-            sec = src_sections.pop(idx)
-            insert_at = before_idx - 1 if before_idx > idx else before_idx
-            src_sections.insert(insert_at, sec)
-            return
-        sec = src_sections.pop(idx)
-        if before_idx is None:
-            dst_sections.append(sec)
-        else:
-            dst_sections.insert(before_idx, sec)
-        self._rewrite_links((src_path, sec.title), (dst_path, sec.title))
+        sec = self.docs[src_path].sections.pop(idx)
+        if src_path == dst_path and before_idx is not None and before_idx > idx:
+            before_idx -= 1
+        self.insert_section(dst_path, before_idx, sec)
+        if src_path != dst_path:
+            self._rewrite_links((src_path, sec.title), (dst_path, sec.title))
 
     def remove_section(self, doc_path: str, idx: int) -> None:
         self.docs[doc_path].sections.pop(idx)
@@ -198,6 +188,33 @@ def _section_vfs_path(doc: _SimpleDoc, title: str) -> VfsPath:
 
 def _root_vfs_path(doc: _SimpleDoc) -> VfsPath:
     return VfsPath.parse(doc.path).child(VfsPathPart.heading(doc.root_title, 1))
+
+
+def _assert_matches_oracle(live: Snapshot, oracle: _SimpleWorkspace) -> None:
+    expected = oracle.render_files()
+    assert set(live.files) == set(expected)
+    for path, exp_raw in expected.items():
+        actual_raw = live.files[path]
+        assert b"\r" not in actual_raw
+        assert actual_raw.endswith(b"\n")
+        assert b"\n\n\n" not in actual_raw
+        assert _normalize_section_gaps(actual_raw) == _normalize_section_gaps(exp_raw)
+
+
+def test_append_first_sibling_preserves_reciprocal_links_and_undo() -> None:
+    oracle = _SimpleWorkspace()
+    base = Snapshot(oracle.render_files())
+    guide = oracle.docs["guide.md"]
+    operation = Move(
+        source=_section_vfs_path(guide, "Setup"),
+        destination=VfsDestination(_root_vfs_path(guide)),
+    )
+    pending, _ = plan(base, (operation,), repair_links=True)
+    committed, applied = commit(base, pending)
+    oracle.move_section("guide.md", 0, "guide.md", None)
+    assert [section.title for section in guide.sections] == ["Usage", "Setup"]
+    _assert_matches_oracle(applied, oracle)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 class DifferentialWorkspaceMachine(RuleBasedStateMachine):
@@ -312,9 +329,8 @@ class DifferentialWorkspaceMachine(RuleBasedStateMachine):
             if use_before and dst_doc.sections
             else None
         )
-        if src_path == dst_path and (
-            before_idx is None or before_idx == src_idx or before_idx == src_idx + 1
-        ):
+        slot = len(dst_doc.sections) if before_idx is None else before_idx
+        if src_path == dst_path and slot in (src_idx, src_idx + 1):
             return
         anchor = (
             VfsPathPart.heading(dst_doc.sections[before_idx].title, 2)
@@ -368,16 +384,7 @@ class DifferentialWorkspaceMachine(RuleBasedStateMachine):
 
     @invariant()
     def mdrefit_matches_string_oracle(self) -> None:
-        expected = self.oracle.render_files()
-        assert set(self.live.files) == set(expected)
-        for path, exp_raw in expected.items():
-            actual_raw = self.live.files[path]
-            assert b"\r" not in actual_raw
-            assert actual_raw.endswith(b"\n")
-            assert b"\n\n\n" not in actual_raw
-            assert _normalize_section_gaps(actual_raw) == _normalize_section_gaps(
-                exp_raw
-            )
+        _assert_matches_oracle(self.live, self.oracle)
 
 
 TestDifferentialWorkspaceMachine = DifferentialWorkspaceMachine.TestCase

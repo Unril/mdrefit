@@ -6,18 +6,18 @@ from pathlib import Path
 import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
-from mdrefit.backend import Backend, DiffMode
-from mdrefit.cli.context import render_vfs_tree
+from mdrefit.backend import Backend
+from mdrefit.cli.rendering import render_vfs_tree
+from mdrefit.common import ChangeView
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.link_checks import resolve_local_path
 from mdrefit.domain.links import scan_links
-from mdrefit.domain.paths import VfsDestination, VfsEntryKind, VfsPath
-from mdrefit.domain.preview import PreviewOptions
+from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
-from mdrefit.query import VfsQuery, walk_vfs
+from mdrefit.domain.workspace import VfsEntryKind
+from mdrefit.query import VfsQuery, query_vfs, walk_vfs
 from mdrefit.storage.filesystem import FileSystem
-
-_FULL_PREVIEW = PreviewOptions(diff=DiffMode.FULL)
+from tests.backend.support import prepare
 
 
 def _document(prefix: str, sections: int) -> bytes:
@@ -60,7 +60,7 @@ def test_ignore_scan(
     query = VfsQuery(heading_depth=0)
 
     def scan() -> None:
-        fs = FileSystem(tmp_path)
+        fs = FileSystem(tmp_path).workspace
         paths = {
             node.path
             for node in walk_vfs(fs, query, kinds=frozenset({VfsEntryKind.DOCUMENT}))
@@ -117,12 +117,12 @@ def test_titled_links(benchmark: BenchmarkFixture) -> None:
 def test_outline(benchmark: BenchmarkFixture, tmp_path: Path, sections: int) -> None:
     root = tmp_path.resolve()
     (root / "guide.md").write_bytes(_document("Section", sections))
-    query = VfsQuery(root=VfsPath.parse("guide.md"))
+    query = VfsQuery(outline_fields=frozenset())
 
     def workflow() -> None:
-        fs = FileSystem(root)
-        nodes = list(walk_vfs(fs, query))
-        result = render_vfs_tree(nodes)
+        fs = FileSystem(root).workspace
+        page = query_vfs(fs, query, roots=(VfsPath.parse("guide.md"),))
+        result = render_vfs_tree(page.items)
         assert f":## Section {sections - 1}  L" in result
         assert result.count(":### Details  L") == sections
 
@@ -153,8 +153,8 @@ def test_update_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = backend.prepare(op, preview=_FULL_PREVIEW)
-        assert "Updated description." in preview.diff
+        preview = prepare(backend, op, view=ChangeView.DIFF)
+        assert "Updated description." in str(preview.items)
         backend.apply(preview.edit_id)
         assert path.read_bytes() == expected
         backend.undo(preview.edit_id)
@@ -181,14 +181,14 @@ def test_copy_and_move_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        copied = backend.prepare(copy_op, preview=_FULL_PREVIEW)
+        copied = prepare(backend, copy_op, view=ChangeView.DIFF)
         backend.apply(copied.edit_id)
         assert source.read_bytes() == src_original
         assert b"## Source 150\n" in destination.read_bytes()
         backend.undo(copied.edit_id)
         assert destination.read_bytes() == dst_original
 
-        moved = backend.prepare(move_op, preview=_FULL_PREVIEW)
+        moved = prepare(backend, move_op, view=ChangeView.DIFF)
         backend.apply(moved.edit_id)
         assert b"## Source 150\n" not in source.read_bytes()
         assert b"## Source 150\n" in destination.read_bytes()
@@ -220,7 +220,7 @@ def test_directory_rename_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = backend.prepare(op, preview=_FULL_PREVIEW)
+        preview = prepare(backend, op, view=ChangeView.DIFF)
         backend.apply(preview.edit_id)
         assert not source_dir.exists()
         assert (dest_dir / "topic.md").read_bytes() == topic
@@ -251,7 +251,7 @@ def test_group_archive_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = backend.prepare(*moves, preview=_FULL_PREVIEW)
+        preview = prepare(backend, *moves, view=ChangeView.DIFF)
         backend.apply(preview.edit_id)
         assert index.read_bytes() == links.replace(b"](", b"](archive/")
         assert all(
@@ -283,7 +283,7 @@ def test_v4a_patch_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -> No
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = backend.prepare(*updates, preview=_FULL_PREVIEW)
+        preview = prepare(backend, *updates, view=ChangeView.DIFF)
         backend.apply(preview.edit_id)
         assert path.read_bytes() == expected
         backend.undo(preview.edit_id)
@@ -308,10 +308,10 @@ def test_heading_move_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) ->
     )
     backend = Backend.for_workspace(root)
 
-    expected_dest = b"# Authentication\n\n[Home](../index.md)\n"
+    expected_dest = b"## Authentication\n\n[Home](../index.md)\n"
 
     def workflow() -> None:
-        preview = backend.prepare(op, preview=_FULL_PREVIEW)
+        preview = prepare(backend, op, view=ChangeView.DIFF)
         backend.apply(preview.edit_id)
         assert index.read_bytes() == b"[Auth](security/auth.md#authentication)\n"
         assert destination.read_bytes() == expected_dest
@@ -348,7 +348,7 @@ def test_replace_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = backend.prepare(*ops, preview=_FULL_PREVIEW)
+        preview = prepare(backend, *ops, view=ChangeView.DIFF)
         backend.apply(preview.edit_id)
         assert all(path.read_bytes() == expected for path in paths)
         backend.undo(preview.edit_id)

@@ -12,7 +12,7 @@ from mdrefit.domain.changes import (
 )
 from mdrefit.domain.intents import Move, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import CommittedTransaction, PendingTransaction, plan
+from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     Reason,
     StorageErrorCode,
@@ -29,7 +29,7 @@ from mdrefit.storage.filesystem import (
 from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevision
 from tests.assertions import raises_conflict, raises_storage
 
-from .support import commit, publish
+from .support import commit, plan, publish
 
 
 def _commit_extraction_with_dir(
@@ -69,7 +69,8 @@ def _commit_extraction_with_dir(
     return committed, applied
 
 
-def test_s30_remove_document_and_opaque_file_warn_and_restore_verbatim() -> None:
+@pytest.mark.parametrize("target", [Path("docs/obsolete.md"), Path("docs/logo.png")])
+def test_s30_remove_file_warns_and_restores_verbatim(target: Path) -> None:
     doc = Path("docs/obsolete.md")
     asset = Path("docs/logo.png")
     index = Path("index.md")
@@ -82,26 +83,18 @@ def test_s30_remove_document_and_opaque_file_warn_and_restore_verbatim() -> None
             index: b"[Old](docs/obsolete.md) and ![Logo](docs/logo.png)\n",
         }
     )
-    # Remove Markdown document.
-    doc_tx, doc_tx_cand = plan(base, (Remove(target=path_to_vfs(doc)),))
-    assert any("obsolete.md" in w for w in doc_tx_cand.effects.warnings)
-    doc_committed, after_doc = commit(base, doc_tx)
-    assert doc not in after_doc.files
-    doc_committed.verify_applied(after_doc)
-    assert publish(after_doc, doc_committed.prepare_undo(after_doc).inverse) == base
+    tx, candidate = plan(base, (Remove(target=path_to_vfs(target)),))
+    assert any(target.name in warning for warning in candidate.effects.warnings)
+    committed, applied = commit(base, tx)
+    assert target not in applied.files
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
     # Recreated file blocks retry and undo.
-    recreated = Snapshot(dict(after_doc.files) | {doc: b"# New\n"})
-    for check in (doc_committed.verify_applied, doc_committed.prepare_undo):
+    recreated = Snapshot(dict(applied.files) | {target: b"# New\n"})
+    for check in (committed.verify_applied, committed.prepare_undo):
         with raises_conflict(Reason.OCCUPIED):
             check(recreated)
-
-    # Remove opaque binary file.
-    bin_tx, bin_tx_cand = plan(base, (Remove(target=path_to_vfs(asset)),))
-    assert any("logo.png" in w for w in bin_tx_cand.effects.warnings)
-    bin_committed, after_bin = commit(base, bin_tx)
-    assert asset not in after_bin.files
-    bin_committed.verify_applied(after_bin)
-    assert publish(after_bin, bin_committed.prepare_undo(after_bin).inverse) == base
 
 
 def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> None:
@@ -223,16 +216,15 @@ def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
     ],
     ids=["dup-file", "dir-and-child", "file-and-section", "parent-and-child-section"],
 )
-def test_s30_grouped_remove_rejects_overlaps(first: str, second: str) -> None:
-    overlap_base = Snapshot({Path("docs/a.md"): b"# Guide\n\n## Sub\n"})
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            overlap_base,
-            (
-                Remove(target=VfsPath.parse(first)),
-                Remove(target=VfsPath.parse(second)),
-            ),
-        )
+def test_s30_second_removal_skips_a_path_deleted_by_the_first(
+    first: str, second: str
+) -> None:
+    base = Snapshot({Path("docs/a.md"): b"# Guide\n\n## Sub\n"})
+    first_remove = Remove(target=VfsPath.parse(first))
+    tx, _ = plan(base, (first_remove, Remove(target=VfsPath.parse(second))))
+    assert tuple(item.step.operation for item in tx.steps) == (first_remove,)
+    committed, applied = commit(base, tx)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
 
 def test_file_batch_is_empty_accounts_for_cleanup_and_directories() -> None:
@@ -289,9 +281,9 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
     )
     tx, _ = plan(base, (op,))
     assert isinstance(tx, PendingTransaction)
-    attr = "repair_links"
+    attr = "steps"
     with pytest.raises(FrozenInstanceError):
-        setattr(tx, attr, True)
+        setattr(tx, attr, ())
 
     # Failed revalidation leaves PendingTransaction untouched.
     drifted = Snapshot({path: b"## Notes\n\nChanged.\n\n## Notes\n\nSecond.\n"})
@@ -318,7 +310,7 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
     committed = validated.commit(evidence)
     assert isinstance(committed, CommittedTransaction)
     with pytest.raises(FrozenInstanceError):
-        setattr(committed, attr, True)
+        setattr(committed, attr, ())
 
     committed.verify_applied(applied)
     undo_token = committed.prepare_undo(applied)
@@ -335,17 +327,20 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
     ],
     ids=["unindexed-and-indexed", "parent-and-child", "child-and-parent"],
 )
-def test_s30_grouped_remove_rejects_indexed_and_unindexed_same_or_nested_section(
+def test_s30_ordered_section_removal_resolves_the_remaining_tree(
     first: str, second: str
 ) -> None:
     base = Snapshot(
         {Path("guide.md"): b"# Guide\n\n## Notes\n\nBody.\n\n### Child\n\nSub.\n"}
     )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (Remove(target=VfsPath.parse(first)), Remove(target=VfsPath.parse(second))),
-        )
+    tx, _ = plan(
+        base,
+        (Remove(target=VfsPath.parse(first)), Remove(target=VfsPath.parse(second))),
+    )
+    assert len(tx.steps) == (2 if first.endswith("Child") else 1)
+    committed, applied = commit(base, tx)
+    assert applied.files == {Path("guide.md"): b"# Guide\n\n"}
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
 
 def test_s30_grouped_remove_allows_distinct_case_differing_sibling_headings() -> None:

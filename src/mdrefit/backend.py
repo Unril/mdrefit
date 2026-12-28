@@ -1,21 +1,36 @@
 """Coordinate locked preview, apply, retry, and undo flows behind EditId handles."""
 
-from collections.abc import Callable, Sequence
-from contextlib import AbstractContextManager, nullcontext
-from dataclasses import dataclass, field
+__lazy_modules__ = [
+    "mdrefit.engine",
+    "mdrefit.jq.records",
+    "mdrefit.persistence.store",
+    "mdrefit.storage.compensation",
+    "mdrefit.storage.fs_staging",
+    "mdrefit.storage.locks",
+    "mdrefit.storage.projection",
+]
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
+from functools import partial
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, TypedDict
 
-from .common import EditId, EditRef, parse_edit_ref
-from .domain.intents import Operation
-from .domain.paths import VirtualWorkspace
-from .domain.preview import Diff, DiffMode, PreviewOptions
+from .common import ChangeView, ContentView, EditId, EditRef, View
+from .domain.changes import FileChangeStats
+from .domain.intents import Step
+from .domain.paths import VfsPath
+from .domain.preview import Review, diff_stats
+from .domain.workspace import VirtualWorkspace
 from .engine import (
     CommitCandidate,
     CommittedTransaction,
+    NoopResult,
     PendingTransaction,
+    ValidatedUndo,
     plan,
 )
 from .errors import (
@@ -26,61 +41,53 @@ from .errors import (
     TransactionCode,
     TransactionError,
 )
+from .jq.records import LazyRecord
+from .persistence import DEFAULT_TRANSACTION_TTL
 from .persistence.store import (
-    DEFAULT_TRANSACTION_TTL,
+    PublicationGuard,
     SqliteTransactionStore,
     TransactionStatus,
     TransactionStore,
     TransactionSummary,
 )
-from .storage.batch import FileBatch
-from .storage.filesystem import FileSystem, StorageSession
+from .query import QueryMeta, QueryPage, QueryRoot, VfsQuery, query_vfs
+from .storage.compensation import RestoredPublicationError
+from .storage.filesystem import FileSystem
 from .storage.fs_staging import defer_sigint
-from .storage.locks import WorkspaceLock, check_cancellation
-from .storage.workspace import resolve_workspace_detail
+from .storage.locks import WorkspaceLock, check_cancellation, try_workspace_lock
+from .storage.projection import ProjectedWorkspace, affected_files
+from .storage.workspace import McpWorkspace, WorkspaceInfo, resolve_cli_workspace
 
 __all__ = [
     "ApplyResult",
     "ApplyStatus",
     "Backend",
-    "DiffMode",
     "EditBackend",
     "EditId",
     "EditResult",
     "FileChangeStats",
+    "McpWorkspace",
+    "NoopResult",
+    "PreparedEdit",
     "PreviewMode",
-    "PreviewOptions",
     "TransactionStatus",
     "TransactionStore",
     "TransactionSummary",
     "WorkspaceInfo",
-    "WorkspaceRoots",
+    "dispatch_query",
+    "open_live_workspace",
+    "resolve_cli_workspace",
     "resolve_edit_ref",
 ]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WorkspaceRoots:
-    """Candidate workspace roots passed to Backend resolution factories."""
-
-    explicit: str | None = None
-    explicit_source: str = "argument"
-    client: str | Sequence[str] | None = None
-    client_source: str = "client"
-    cwd: str | Path | None = None
-    require_absolute: bool = False
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WorkspaceInfo:
-    """Resolved canonical workspace root path paired with its selection source."""
-
-    root: str
-    source: str
+def open_live_workspace(info: WorkspaceInfo) -> VirtualWorkspace:
+    """Read the selected directory without opening history or creating state."""
+    return FileSystem(info.root).workspace
 
 
 class PreviewMode(StrEnum):
-    """Result mode returned by prepare and preview_transaction."""
+    """Result mode returned by prepare and edit queries."""
 
     PREVIEW = "preview"
     UNDO_PREVIEW = "undo_preview"
@@ -92,56 +99,40 @@ class ApplyStatus(StrEnum):
     APPLIED = "applied"
     VERIFIED = "verified"
     UNDONE = "undone"
-    DISCARDED = "discarded"
     NOOP = "noop"
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class FileChangeStats:
-    """Files-only counts (single bucket per file; moved overrides modified)."""
-
-    modified: int = 0
-    added: int = 0
-    deleted: int = 0
-    moved: int = 0
-
-    @classmethod
-    def from_batch(cls, batch: FileBatch) -> FileChangeStats:
-        """Compute single-bucket files-only stats from a compiled FileBatch."""
-        modified, added, deleted, moved = batch.file_change_counts()
-        return cls(modified=modified, added=added, deleted=deleted, moved=moved)
-
-    def to_dict(self) -> dict[str, int]:
-        """Return the wire dictionary representation of file change counts."""
-        return {
-            "modified": self.modified,
-            "added": self.added,
-            "deleted": self.deleted,
-            "moved": self.moved,
-        }
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class EditResult:
-    """Public preview response exposing summary, diff, warnings, stats, and counts."""
+class EditResult(QueryPage[object]):
+    """A query page with edit identity, direction and review diagnostics."""
 
     edit_id: EditId
     mode: PreviewMode = PreviewMode.PREVIEW
-    summary: str
-    diff: str = ""
+    patch_error: str | None = None
     warnings: tuple[str, ...]
-    stats: FileChangeStats = field(default_factory=FileChangeStats)
-    replacements: int | None = None
-    diff_stats: str = ""
 
     def to_dict(self) -> dict[str, object]:
         """Return the public wire dictionary shared by CLI JSON and MCP responses."""
         return {
             "edit_id": str(self.edit_id),
             "mode": self.mode.value,
-            "summary": self.summary,
-            "diff": self.diff,
+            **QueryPage[object].to_dict(self),
             "warnings": list(self.warnings),
+        }
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class PreparedEdit(EditResult):
+    """Preparation adds whole-edit totals even on a partial first page."""
+
+    stats: FileChangeStats
+    replacements: int | None
+    diff_stats: str
+
+    def to_dict(self) -> dict[str, object]:
+        """Include totals for the whole edit even when the item page is limited."""
+        return {
+            **EditResult.to_dict(self),
             "stats": self.stats.to_dict(),
             "replacements": self.replacements,
             "diff_stats": self.diff_stats,
@@ -154,7 +145,7 @@ class ApplyResult:
 
     edit_id: EditId
     status: ApplyStatus
-    stats: FileChangeStats
+    stats: FileChangeStats = field(default_factory=FileChangeStats)
     replacements: int | None = None
     warnings: tuple[str, ...] = ()
 
@@ -169,24 +160,19 @@ class ApplyResult:
         }
 
 
-_DEFAULT_ROOTS = WorkspaceRoots()
-_DEFAULT_PREVIEW = PreviewOptions()
-
-
 class EditBackend(Protocol):
     """Edit and history operations shared by the CLI and MCP adapters."""
 
     def list_records(
         self, *, all_workspaces: bool = False
     ) -> tuple[TransactionSummary, ...]:
-        """Return non-expired (plus busy=1) transaction summaries ordered newest-first (`updated_at DESC, rowid DESC`)."""
+        """List retained edits in reverse creation order with status diagnostics."""
         ...
 
     def sweep_expired(
         self,
         *,
         older_than: timedelta | None = None,
-        include_busy: bool = False,
         all_workspaces: bool = False,
         compact: bool = False,
     ) -> int:
@@ -195,21 +181,21 @@ class EditBackend(Protocol):
 
     def prepare(
         self,
-        *operations: Operation,
-        include_ignored_glob: str | None = None,
-        repair_links: bool = True,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
-    ) -> EditResult:
-        """Plan operations without writing, register a pending EditId, and return preview details."""
+        steps: tuple[Step, ...],
+        *,
+        view: View = ChangeView.FILES,
+        max_lines: int | None = None,
+        limit: int | None = None,
+        max_page_bytes: int | None = None,
+        max_noop_examples: int | None = None,
+    ) -> PreparedEdit | NoopResult:
+        """Review steps in order. Only a nonempty result enters history."""
         ...
 
-    def preview_transaction(
-        self,
-        edit_id: EditRef,
-        *,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
+    def query(
+        self, ref: EditRef, *, path: VfsPath | None = None, query: VfsQuery
     ) -> EditResult:
-        """Re-preview a pending edit or preview a committed edit's reversed undo diff without updating TTL."""
+        """Inspect the retained edit, optionally restricted to a path in its workspace."""
         ...
 
     def apply(self, edit_id: EditRef) -> ApplyResult:
@@ -217,17 +203,35 @@ class EditBackend(Protocol):
         ...
 
     def undo(self, edit_id: EditRef) -> ApplyResult:
-        """Reverse a committed edit, discard a pending one, or return NOOP for an absent valid 8-hex ID."""
+        """Mark pending edits undone or reverse committed effects under the original ID."""
         ...
 
 
-def resolve_edit_ref(backend: EditBackend, ref: EditRef) -> EditId:
+def dispatch_query[Root](
+    address: QueryRoot,
+    query: VfsQuery,
+    *,
+    workspace: Root,
+    open_workspace: Callable[[Root], VirtualWorkspace],
+    open_backend: Callable[[Root], EditBackend],
+) -> QueryPage[object]:
+    """Open history only when the address names a saved edit."""
+    if address.ref is None:
+        return query_vfs(
+            open_workspace(workspace), query, roots=(address.path or VfsPath(),)
+        )
+    return open_backend(workspace).query(address.ref, path=address.path, query=query)
+
+
+def resolve_edit_ref(
+    ref: EditRef, list_records: Callable[[], tuple[TransactionSummary, ...]]
+) -> EditId:
     """Resolve under the workspace lock, including references from direct callers."""
     if not isinstance(ref, EditId):
-        ref = parse_edit_ref(ref)
+        ref = EditRef.parse(ref)
     if isinstance(ref, EditId):
         return ref
-    summaries = backend.list_records()
+    summaries = list_records()
     if ref.startswith("-"):
         count = len(summaries)
         digits = ref[1:]
@@ -243,7 +247,7 @@ def resolve_edit_ref(backend: EditBackend, ref: EditRef) -> EditId:
     if not matches:
         raise TransactionError(
             TransactionCode.EDIT_EXPIRED,
-            f"No active transaction matching prefix '{ref}'.",
+            f"No retained edit matching prefix '{ref}'.",
         )
     preview = ", ".join(matches[:5])
     suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
@@ -253,54 +257,142 @@ def resolve_edit_ref(backend: EditBackend, ref: EditRef) -> EditId:
     )
 
 
-def _translate_conflict[T](code: TransactionCode, action: Callable[[], T]) -> T:
-    """Run action and translate ConflictError to TransactionError preserving reason and cause."""
+def _validate[T](
+    action: Callable[[FileSystem], T],
+    session: FileSystem,
+    code: TransactionCode = TransactionCode.FILE_CHANGED,
+) -> T:
+    """Translate a stale review at the backend boundary, preserving reason and cause."""
     try:
-        return action()
+        return action(session)
     except ConflictError as err:
         raise TransactionError(code, str(err), reason=err.reason) from err
 
 
-def _resolve_detail(roots: WorkspaceRoots) -> tuple[Path, str]:
-    """Resolve a WorkspaceRoots specification into `(canonical_path, source_label)`."""
-    return resolve_workspace_detail(
-        explicit=roots.explicit,
-        explicit_source=roots.explicit_source,
-        client=roots.client,
-        client_source=roots.client_source,
-        cwd=roots.cwd,
-        require_absolute=roots.require_absolute,
+def _publish_inverse(
+    session: FileSystem, validated: ValidatedUndo, guard: PublicationGuard
+) -> tuple[str, ...]:
+    """Record the inverse or refresh the committed identities after verified recovery."""
+    tx, inverse = validated.committed, validated.inverse
+    try:
+        warnings = (
+            session.publish(inverse.batch).cleanup_warnings
+            if inverse.has_writes
+            else ()
+        )
+    except RestoredPublicationError as error:
+        guard.mark_published()
+        guard.complete_commit(replace(tx, evidence=error.refresh_evidence(tx.evidence)))
+        raise
+    except TransactionError as err:
+        if err.code is not TransactionCode.FILE_CHANGED:
+            raise
+        raise TransactionError(
+            TransactionCode.UNDO_FILE_CHANGED,
+            err.detail,
+            reason=err.reason,
+            uncertain_paths=err.uncertain_paths,
+        ) from err
+    guard.mark_published()
+    guard.complete_undo(tx.as_pending())
+    return warnings
+
+
+def _content_page(
+    workspace: VirtualWorkspace,
+    query: VfsQuery,
+    path: VfsPath | None,
+    affected: Callable[[], tuple[VfsPath, ...]],
+) -> QueryPage[object]:
+    roots: tuple[VfsPath, ...]
+    if path is not None:
+        roots = (path,)
+    elif query.view == ContentView.BROKEN_LINKS:
+        roots = (VfsPath(),)
+    else:
+        roots = affected()
+    return query_vfs(workspace, query, roots=roots)
+
+
+def _noop_warnings(skipped: tuple[str, ...], limit: int | None) -> tuple[str, ...]:
+    """Sample skipped steps before merging them with safety and review warnings."""
+    if limit is None or len(skipped) <= limit:
+        return skipped
+    return (*skipped[:limit], f"Showing {limit} of {len(skipped)} no-op steps.")
+
+
+def _review_page(
+    session: FileSystem,
+    candidate: CommitCandidate,
+    query: VfsQuery,
+    path: VfsPath | None,
+    mode: PreviewMode,
+) -> tuple[QueryPage[object], tuple[str, ...], Review | None]:
+    warnings = candidate.effects.warnings
+    if isinstance(query.view, ContentView):
+        workspace = ProjectedWorkspace(session.workspace, candidate.batch)
+        return (
+            _content_page(workspace, query, path, workspace.affected_files),
+            warnings,
+            None,
+        )
+    review = Review.select(
+        candidate.batch_preview(), candidate.effects, session.workspace, path
+    )
+    records = partial(
+        review.records,
+        view=query.view,
+        max_lines=query.max_lines,
+        defer=LazyRecord if query.select is not None else None,
+    )
+    page = query_vfs(session.workspace, query, changes=records)
+    if query.select is not None or query.slurp:
+        shown = None
+    elif query.view == ChangeView.STATS and page.items:
+        shown = review.selected_count
+    else:
+        shown = len(page.items)
+    total = review.total
+    if shown == total:
+        return page, warnings, review
+    action = "Applying" if mode == PreviewMode.PREVIEW else "Undoing"
+    if shown is None:
+        warning = f"{action} this edit changes {total} {review.unit}."
+    else:
+        warning = f"Showing {shown} of {total} {review.unit}. {action} this edit changes all {total}."
+    return page, (*warnings, warning), review
+
+
+class _PageFields(TypedDict):
+    items: tuple[object, ...]
+    truncated: bool
+    next_skip: int | None
+    meta: QueryMeta | None
+    patch_error: str | None
+
+
+def _page_fields(page: QueryPage[object], review: Review | None) -> _PageFields:
+    return _PageFields(
+        items=page.items,
+        truncated=page.truncated,
+        next_skip=page.next_skip,
+        meta=page.meta,
+        patch_error=review.patch_error if review else None,
     )
 
 
-def _resolve_root(roots: WorkspaceRoots) -> Path:
-    """Resolve a WorkspaceRoots specification into a canonical Path."""
-    return _resolve_detail(roots)[0]
-
-
-def _edit_result(
-    edit_id: EditId, mode: PreviewMode, candidate: CommitCandidate, rendered: Diff
+def _result(
+    page: QueryPage[object],
+    edit_id: EditId,
+    mode: PreviewMode,
+    warnings: tuple[str, ...],
+    review: Review | None = None,
 ) -> EditResult:
-    """Construct a public EditResult from a planned/revalidated CommitCandidate and rendered Diff."""
-    stats = FileChangeStats.from_batch(candidate.batch)
-    warnings = candidate.effects.warnings
-    if rendered.filtered_counts is not None:
-        shown, total = rendered.filtered_counts
-        unit = "files" if total == sum(stats.to_dict().values()) else "entries"
-        action = "Applying" if mode is PreviewMode.PREVIEW else "Undoing"
-        warnings = (
-            *warnings,
-            f"Showing {shown} of {total} {unit}. {action} this edit changes all {total}.",
-        )
     return EditResult(
         edit_id=edit_id,
         mode=mode,
-        summary=rendered.summary,
-        diff=rendered.diff,
         warnings=warnings,
-        stats=stats,
-        replacements=candidate.effects.replacements,
-        diff_stats=rendered.diff_stats,
+        **_page_fields(page, review),
     )
 
 
@@ -309,7 +401,7 @@ class Backend:
 
     def __init__(
         self,
-        open_session: Callable[[], StorageSession],
+        open_session: Callable[[], FileSystem],
         store: TransactionStore,
         workspace_lock: AbstractContextManager[object],
     ) -> None:
@@ -324,226 +416,213 @@ class Backend:
     ) -> Backend:
         """Construct a unified Backend backed by SqliteTransactionStore and WorkspaceLock."""
         canonical = root.resolve()
+        lock = WorkspaceLock(canonical)
         return cls(
             lambda: FileSystem(canonical),
-            SqliteTransactionStore(canonical, ttl=ttl),
-            WorkspaceLock(canonical),
+            SqliteTransactionStore(canonical, ttl=ttl, held_lock=lock),
+            lock,
         )
-
-    @classmethod
-    def for_roots(
-        cls,
-        roots: WorkspaceRoots = _DEFAULT_ROOTS,
-        *,
-        ttl: timedelta | None = DEFAULT_TRANSACTION_TTL,
-    ) -> Backend:
-        """Resolve a workspace root by precedence and wire Backend with global SQLite state."""
-        return cls.for_workspace(_resolve_root(roots), ttl=ttl)
-
-    @classmethod
-    def open_workspace_for_roots(
-        cls,
-        roots: WorkspaceRoots = _DEFAULT_ROOTS,
-    ) -> VirtualWorkspace:
-        """Open a read-only VirtualWorkspace without instantiating SqliteTransactionStore."""
-        return FileSystem(_resolve_root(roots))
-
-    @classmethod
-    def resolve_workspace_info(
-        cls,
-        roots: WorkspaceRoots = _DEFAULT_ROOTS,
-    ) -> WorkspaceInfo:
-        """Resolve a workspace root and return WorkspaceInfo without creating state."""
-        resolved, source = _resolve_detail(roots)
-        return WorkspaceInfo(root=str(resolved), source=source)
 
     def open_workspace(self) -> VirtualWorkspace:
         """Open a fresh read-only VirtualWorkspace view without exposing storage types."""
-        return self._open_session()
+        return self._open_session().workspace
+
+    def _workspace_records(self) -> tuple[TransactionSummary, ...]:
+        return self._store.list_records(workspace_root=self._store.workspace_root)
 
     def list_records(
         self, *, all_workspaces: bool = False
     ) -> tuple[TransactionSummary, ...]:
-        """Return non-expired (plus busy=1) summaries ordered newest-first (`updated_at DESC, rowid DESC`)."""
-        scope = None if all_workspaces else self._store.workspace_root
-        return self._store.list_records(workspace_root=scope)
+        """Distinguish interrupted publications from active writers for status only."""
+        rows = (
+            self._store.list_records() if all_workspaces else self._workspace_records()
+        )
+        incomplete = self._incomplete_edits(
+            {row.workspace_root for row in rows if row.busy}
+        )
+        if not incomplete:
+            return rows
+        return tuple(
+            replace(row, incomplete=True)
+            if row.busy and row.edit_id in incomplete
+            else row
+            for row in rows
+        )
+
+    def _incomplete_edits(self, flagged: set[str]) -> set[EditId]:
+        """Recheck flags under each available lock after the initial status snapshot."""
+        incomplete: set[EditId] = set()
+        for root in flagged:
+            with try_workspace_lock(Path(root)) as acquired:
+                if acquired:
+                    current = self._store.list_records(workspace_root=root)
+                    incomplete.update(row.edit_id for row in current if row.busy)
+        return incomplete
 
     def sweep_expired(
         self,
         *,
         older_than: timedelta | None = None,
-        include_busy: bool = False,
         all_workspaces: bool = False,
         compact: bool = False,
     ) -> int:
-        """Sweep expired transaction records, locking strictly for single-workspace busy cleanup."""
+        """Collect eligible history without changing workspace files."""
         if older_than is not None and older_than < timedelta(0):
             raise InputError(
                 InputErrorCode.INVALID_OPERATION, "older_than cannot be negative."
             )
-        if include_busy and all_workspaces:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION,
-                "Cannot combine include_busy=True with all_workspaces=True; target one workspace with -W PATH.",
-            )
-        ws_root = None if all_workspaces else self._store.workspace_root
-        guard: AbstractContextManager[object] = (
-            self._workspace_lock if include_busy else nullcontext()
+        return self._store.sweep_expired(
+            workspace_root=None if all_workspaces else self._store.workspace_root,
+            older_than=older_than,
+            compact=compact,
         )
-        with guard:
-            if include_busy:
-                check_cancellation()
-            return self._store.sweep_expired(
-                workspace_root=ws_root,
-                older_than=older_than,
-                include_busy=include_busy,
-                compact=compact,
-            )
 
     def prepare(
         self,
-        *operations: Operation,
-        include_ignored_glob: str | None = None,
-        repair_links: bool = True,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
-    ) -> EditResult:
-        """Plan operations once under the workspace lock, validate preview options, and register a pending EditId."""
-        preview.validate()
+        steps: tuple[Step, ...],
+        *,
+        view: View = ChangeView.FILES,
+        max_lines: int | None = None,
+        limit: int | None = None,
+        max_page_bytes: int | None = None,
+        max_noop_examples: int | None = None,
+    ) -> PreparedEdit | NoopResult:
+        """Review one ordered request before registering it under a single ID."""
+        query = VfsQuery(
+            view=view, max_lines=max_lines, limit=limit, max_page_bytes=max_page_bytes
+        )
+        query.validate()
         with self._workspace_lock:
             check_cancellation()
             session = self._open_session()
-            pending, candidate = plan(
-                session,
-                operations,
-                repair_links=repair_links,
-                include_ignored_glob=include_ignored_glob,
+            planned = plan(session, steps)
+            if isinstance(planned, NoopResult):
+                return NoopResult(
+                    warnings=_noop_warnings(planned.warnings, max_noop_examples)
+                )
+            pending, candidate, skipped = planned
+            page, warnings, review = _review_page(
+                session, candidate, query, None, PreviewMode.PREVIEW
             )
-            rendered = candidate.render_preview(preview)
-            edit_id = self._store.register(pending, diff_stats=rendered.compact_stats)
-            return _edit_result(edit_id, PreviewMode.PREVIEW, candidate, rendered)
+            lines = (
+                review.line_totals()
+                if review
+                else diff_stats(candidate.batch_preview())
+            )
+            edit_id, collection = self._store.register(pending, diff_stats=lines)
+            return PreparedEdit(
+                edit_id=edit_id,
+                warnings=warnings
+                + _noop_warnings(skipped, max_noop_examples)
+                + collection,
+                stats=candidate.batch.file_change_counts(),
+                replacements=candidate.effects.replacements,
+                diff_stats=lines,
+                **_page_fields(page, review),
+            )
 
-    def preview_transaction(
-        self,
-        edit_id: EditRef,
-        *,
-        preview: PreviewOptions = _DEFAULT_PREVIEW,
+    def query(
+        self, ref: EditRef, *, path: VfsPath | None = None, query: VfsQuery
     ) -> EditResult:
-        """Re-preview a pending edit or preview a committed edit's undo diff without resetting updated_at."""
-        preview.validate()
+        """Inspect a retained edit without refreshing history.
+
+        For a committed edit, change views preview undo and content views
+        verify the applied workspace before reading it.
+        """
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(self, edit_id)
+            edit_id = resolve_edit_ref(ref, self._workspace_records)
             tx = self._store.require(edit_id)
             session = self._open_session()
+            mode = PreviewMode.PREVIEW
             if isinstance(tx, PendingTransaction):
-                validated = _translate_conflict(
-                    TransactionCode.FILE_CHANGED, lambda: tx.revalidate(session)
-                )
-                candidate = validated.candidate
-                mode = PreviewMode.PREVIEW
-            else:
-                validated_undo = _translate_conflict(
-                    TransactionCode.UNDO_FILE_CHANGED,
-                    lambda: tx.prepare_undo(session),
-                )
-                candidate = validated_undo.inverse
+                candidate = _validate(tx.replay, session)
+            elif isinstance(query.view, ChangeView):
+                candidate = _validate(
+                    tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
+                ).inverse
                 mode = PreviewMode.UNDO_PREVIEW
-            rendered = candidate.render_preview(preview)
-            return _edit_result(edit_id, mode, candidate, rendered)
-
-    def _verify_committed(
-        self, edit_id: EditId, tx: CommittedTransaction, session: StorageSession
-    ) -> ApplyResult:
-        """Verify an already-committed edit without publishing, returning zeroed stats."""
-        _translate_conflict(
-            TransactionCode.FILE_CHANGED, lambda: tx.verify_applied(session)
-        )
-        effects = tx.effects
-        return ApplyResult(
-            edit_id=edit_id,
-            status=ApplyStatus.VERIFIED,
-            stats=FileChangeStats(),
-            replacements=effects.replacements,
-            warnings=effects.warnings,
-        )
+            else:
+                _validate(tx.verify_applied, session)
+                page = _content_page(
+                    session.workspace, query, path, partial(affected_files, tx.evidence)
+                )
+                return _result(page, edit_id, mode, tx.summary.warnings)
+            page, warnings, review = _review_page(session, candidate, query, path, mode)
+            return _result(page, edit_id, mode, warnings, review)
 
     def apply(self, edit_id: EditRef) -> ApplyResult:
         """Revalidate and publish a pending edit, or verify an already-committed edit without writing."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(self, edit_id)
+            edit_id = resolve_edit_ref(edit_id, self._workspace_records)
             tx = self._store.require(edit_id)
             session = self._open_session()
             if isinstance(tx, CommittedTransaction):
-                return self._verify_committed(edit_id, tx, session)
-            validated = _translate_conflict(
-                TransactionCode.FILE_CHANGED, lambda: tx.revalidate(session)
-            )
+                _validate(tx.verify_applied, session)
+                effects = tx.summary
+                return ApplyResult(
+                    edit_id=edit_id,
+                    status=ApplyStatus.VERIFIED,
+                    replacements=effects.replacements,
+                    warnings=effects.warnings,
+                )
+            validated = _validate(tx.revalidate, session)
             check_cancellation()
             with self._store.publication(edit_id) as guard, defer_sigint():
                 evidence = session.publish(validated.candidate.batch)
                 guard.mark_published()
                 committed = validated.commit(evidence)
                 guard.complete_commit(committed)
-            effects = committed.effects
+            effects = validated.candidate.effects
             return ApplyResult(
                 edit_id=edit_id,
                 status=ApplyStatus.APPLIED,
-                stats=FileChangeStats.from_batch(validated.candidate.batch),
+                stats=committed.stats,
                 replacements=effects.replacements,
                 warnings=(*effects.warnings, *committed.evidence.cleanup_warnings),
             )
 
     def undo(self, edit_id: EditRef) -> ApplyResult:
-        """Reverse a committed edit, discard a pending one, or return NOOP for an absent valid 8-hex ID."""
+        """Retain the review under its original ID, even after repeated undo."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(self, edit_id)
+            edit_id = resolve_edit_ref(edit_id, self._workspace_records)
+            prior = self._store.begin_undo(edit_id)
+            if prior is not TransactionStatus.COMMITTED:
+                return ApplyResult(
+                    edit_id=edit_id,
+                    status=ApplyStatus.UNDONE
+                    if prior is TransactionStatus.PENDING
+                    else ApplyStatus.NOOP,
+                )
             tx = self._store.get_if_present(edit_id)
             if tx is None:
-                return ApplyResult(
-                    edit_id=edit_id,
-                    status=ApplyStatus.NOOP,
-                    stats=FileChangeStats(),
-                    warnings=(),
-                )
-            if isinstance(tx, PendingTransaction):
-                self._store.discard(edit_id)
-                return ApplyResult(
-                    edit_id=edit_id,
-                    status=ApplyStatus.DISCARDED,
-                    stats=FileChangeStats(),
-                    warnings=(),
-                )
+                return ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP)
+            assert isinstance(tx, CommittedTransaction)
             session = self._open_session()
-            validated_undo = _translate_conflict(
-                TransactionCode.UNDO_FILE_CHANGED, lambda: tx.prepare_undo(session)
+            validated = _validate(
+                tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
             )
             check_cancellation()
-            with self._store.publication(edit_id) as guard, defer_sigint():
+            with ExitStack() as stack:
                 try:
-                    evidence = (
-                        session.publish(validated_undo.inverse.batch)
-                        if validated_undo.inverse.has_writes
-                        else None
-                    )
+                    guard = stack.enter_context(self._store.publication(edit_id))
                 except TransactionError as err:
-                    if err.code is TransactionCode.FILE_CHANGED:
-                        raise TransactionError(
-                            TransactionCode.UNDO_FILE_CHANGED,
-                            str(err).removeprefix("FILE_CHANGED: "),
-                            reason=err.reason,
-                            uncertain_paths=err.uncertain_paths,
-                        ) from err
-                    raise
-                guard.mark_published()
-                guard.complete_undo()
-            effects = validated_undo.inverse.effects
-            cleanup_warnings = evidence.cleanup_warnings if evidence is not None else ()
+                    # GC can collect the row between inverse validation and guard entry.
+                    if (
+                        err.code is not TransactionCode.EDIT_EXPIRED
+                        or self._store.get_if_present(edit_id) is not None
+                    ):
+                        raise
+                    return ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP)
+                stack.enter_context(defer_sigint())
+                cleanup_warnings = _publish_inverse(session, validated, guard)
+            inverse = validated.inverse
             return ApplyResult(
                 edit_id=edit_id,
                 status=ApplyStatus.UNDONE,
-                stats=FileChangeStats.from_batch(validated_undo.inverse.batch),
-                replacements=effects.replacements,
-                warnings=(*effects.warnings, *cleanup_warnings),
+                stats=inverse.batch.file_change_counts(),
+                replacements=inverse.effects.replacements,
+                warnings=(*inverse.effects.warnings, *cleanup_warnings),
             )

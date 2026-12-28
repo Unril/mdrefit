@@ -9,12 +9,14 @@ import pytest
 
 from mdrefit.domain.intents import Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import plan
+from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.workspace import FileRevision, read_revision
 from tests.assertions import raises_conflict, raises_transaction
 
+from .pub_helpers import fail_replace_once
+from .support import move_file, plan
 from .support import section_update as _update
 
 _FILE = Path("guide.md")
@@ -30,6 +32,29 @@ def _seed(tmp_path: Path) -> tuple[Path, Path, FileRevision]:
     path = root / _FILE
     path.write_bytes(_BASE)
     return root, path, read_revision(path)
+
+
+def _commit_on_disk(root: Path, tx: PendingTransaction) -> CommittedTransaction:
+    """Open a fresh filesystem at each phase, as separate commands do."""
+    validated = tx.revalidate(FileSystem(root))
+    return validated.commit(FileSystem(root).publish(validated.candidate.batch))
+
+
+def _move_linked_page(root: Path) -> CommittedTransaction:
+    (root / "old.md").write_bytes(b"[img](asset.png)\n")
+    (root / "ref.md").write_bytes(b"[doc](old.md)\n")
+    tx, _ = plan(FileSystem(root), (move_file(Path("old.md"), Path("nested/new.md")),))
+    return _commit_on_disk(root, tx)
+
+
+def _plan_extraction(root: Path) -> PendingTransaction:
+    (root / "guide.md").write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
+    move = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Setup"),
+        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
+    )
+    tx, _ = plan(FileSystem(root), (move,))
+    return tx
 
 
 def _atomic_external_replace(path: Path, raw: bytes) -> FileRevision:
@@ -61,15 +86,11 @@ def test_independent_edits_survive_real_publication_without_guard_refresh(
     second, _ = plan(FileSystem(root), (_update("SQLite", "PostgreSQL"),))
     assert read_revision(path) == initial
 
-    c1 = first.revalidate(FileSystem(root))
-    r1 = FileSystem(root).publish(c1.candidate.batch)
-    committed1 = c1.commit(r1)
+    committed1 = _commit_on_disk(root, first)
     assert path.read_bytes() == _FIRST
 
     # Second transaction applies cleanly despite os.replace changing guide.md's inode (D2).
-    c2 = second.revalidate(FileSystem(root))
-    r2 = FileSystem(root).publish(c2.candidate.batch)
-    committed2 = c2.commit(r2)
+    committed2 = _commit_on_disk(root, second)
     assert path.read_bytes() == _BOTH
 
     with monkeypatch.context() as patch:
@@ -92,9 +113,7 @@ def test_verify_applied_accepts_external_atomic_save(
 ) -> None:
     root, path, _ = _seed(tmp_path)
     tx, _ = plan(FileSystem(root), (_update("Python", "Rust"),))
-    validated = tx.revalidate(FileSystem(root))
-    result = FileSystem(root).publish(validated.candidate.batch)
-    committed = validated.commit(result)
+    committed = _commit_on_disk(root, tx)
     assert path.read_bytes() == _FIRST
 
     external = _atomic_external_replace(path, path.read_bytes())
@@ -112,9 +131,7 @@ def test_surviving_text_accepts_external_atomic_save_while_publish_enforces_toct
     tx, _ = plan(FileSystem(root), (_update("Python", "Rust"),))
     committed = None
     if phase == "undo":
-        validated = tx.revalidate(FileSystem(root))
-        result = FileSystem(root).publish(validated.candidate.batch)
-        committed = validated.commit(result)
+        committed = _commit_on_disk(root, tx)
         assert path.read_bytes() == _FIRST
 
     # External atomic same-byte save (new inode) does not invalidate logical validation.
@@ -150,29 +167,18 @@ def test_compensated_undo_failure_retains_commit_and_retries_cleanly(
 ) -> None:
     root, path, _ = _seed(tmp_path)
     tx, _ = plan(FileSystem(root), (_update("Python", "Rust"),))
-    validated = tx.revalidate(FileSystem(root))
-    result = FileSystem(root).publish(validated.candidate.batch)
-    committed = validated.commit(result)
+    committed = _commit_on_disk(root, tx)
     assert path.read_bytes() == _FIRST
 
     inverse = committed.prepare_undo(FileSystem(root))
-    real_replace = os.replace
-    armed = True
-
-    def fail_after_undo_replace(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        nonlocal armed
-        if Path(dest) == path and armed:
-            armed = False
-            real_replace(source, dest)
-            raise OSError("injected failure after undo write")
-        real_replace(source, dest)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "replace", fail_after_undo_replace)
-        with pytest.raises(CommitError) as exc_info:
-            FileSystem(root).publish(inverse.inverse.batch)
+    fail_replace_once(
+        monkeypatch,
+        path,
+        lambda: OSError("injected failure after undo write"),
+        after_replace=True,
+    )
+    with pytest.raises(CommitError) as exc_info:
+        FileSystem(root).publish(inverse.inverse.batch)
     assert exc_info.value.path == _FILE.as_posix()
     assert path.read_bytes() == _FIRST
 
@@ -188,50 +194,30 @@ def test_relocation_refreshes_rewritten_member_identity_for_undo(
     tmp_path: Path,
 ) -> None:
     root = tmp_path.resolve()
+    committed = _move_linked_page(root)
+    dst = root / "nested/new.md"
     src = root / "old.md"
     ref = root / "ref.md"
-    src_raw = b"[img](asset.png)\n"
-    ref_raw = b"[doc](old.md)\n"
-    src.write_bytes(src_raw)
-    ref.write_bytes(ref_raw)
-
-    move = Move(
-        source=VfsPath.parse("old.md"),
-        destination=VfsDestination(VfsPath.parse("nested/new.md")),
-    )
-    tx, _ = plan(FileSystem(root), (move,), repair_links=True)
-    validated = tx.revalidate(FileSystem(root))
-    result = FileSystem(root).publish(validated.candidate.batch)
-    committed = validated.commit(result)
-
-    dst = root / "nested/new.md"
     assert dst.read_bytes() == b"[img](../asset.png)\n"
     assert ref.read_bytes() == b"[doc](nested/new.md)\n"
-    assert set(result.created) == {Path("nested")}
+    assert set(committed.evidence.created) == {Path("nested")}
 
     inverse = committed.prepare_undo(FileSystem(root))
     FileSystem(root).publish(inverse.inverse.batch)
-    assert src.read_bytes() == src_raw
-    assert ref.read_bytes() == ref_raw
+    assert src.read_bytes() == b"[img](asset.png)\n"
+    assert ref.read_bytes() == b"[doc](old.md)\n"
     assert not (root / "nested").exists()
+
+    fresh = _commit_on_disk(root, committed.as_pending())
+    assert dst.read_bytes() == b"[img](../asset.png)\n"
+    FileSystem(root).publish(fresh.prepare_undo(FileSystem(root)).inverse.batch)
+    assert src.read_bytes() == b"[img](asset.png)\n"
+    assert ref.read_bytes() == b"[doc](old.md)\n"
 
 
 def test_relocation_undo_rejects_externally_replaced_member(tmp_path: Path) -> None:
     root = tmp_path.resolve()
-    src = root / "old.md"
-    ref = root / "ref.md"
-    src.write_bytes(b"[img](asset.png)\n")
-    ref.write_bytes(b"[doc](old.md)\n")
-
-    move = Move(
-        source=VfsPath.parse("old.md"),
-        destination=VfsDestination(VfsPath.parse("nested/new.md")),
-    )
-    tx, _ = plan(FileSystem(root), (move,), repair_links=True)
-    validated = tx.revalidate(FileSystem(root))
-    result = FileSystem(root).publish(validated.candidate.batch)
-    committed = validated.commit(result)
-
+    committed = _move_linked_page(root)
     dst = root / "nested/new.md"
     _atomic_external_replace(dst, dst.read_bytes())
     with raises_conflict(Reason.MODIFIED):
@@ -240,13 +226,7 @@ def test_relocation_undo_rejects_externally_replaced_member(tmp_path: Path) -> N
 
 def test_absent_destination_claimed_externally_is_rejected(tmp_path: Path) -> None:
     root = tmp_path.resolve()
-    guide = root / "guide.md"
-    guide.write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
-    move = Move(
-        source=VfsPath.parse("guide.md/# Guide/## Setup"),
-        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
-    )
-    tx, _ = plan(FileSystem(root), (move,))
+    tx = _plan_extraction(root)
 
     tutorials = root / "tutorials"
     tutorials.mkdir()
@@ -259,17 +239,9 @@ def test_created_directory_identity_guard_blocks_undo_after_replace(
     tmp_path: Path,
 ) -> None:
     root = tmp_path.resolve()
-    guide = root / "guide.md"
-    guide.write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
-    move = Move(
-        source=VfsPath.parse("guide.md/# Guide/## Setup"),
-        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
-    )
-    tx, _ = plan(FileSystem(root), (move,))
-    validated = tx.revalidate(FileSystem(root))
-    result = FileSystem(root).publish(validated.candidate.batch)
-    committed = validated.commit(result)
-    assert set(result.created) == {Path("tutorials")}
+    tx = _plan_extraction(root)
+    committed = _commit_on_disk(root, tx)
+    assert set(committed.evidence.created) == {Path("tutorials")}
 
     tutorials = root / "tutorials"
     extracted_bytes = (tutorials / "setup.md").read_bytes()

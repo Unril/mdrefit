@@ -1,11 +1,20 @@
 import pytest
 
 from mdrefit.domain.documents import Document
-from mdrefit.domain.links import LinkKind, rebase_spelling, scan_links, target_path
-from mdrefit.domain.paths import VfsPath, VfsView
+from mdrefit.domain.draft import VfsDraft
+from mdrefit.domain.link_checks import effective_definitions
+from mdrefit.domain.links import (
+    LinkKind,
+    rebase_spelling,
+    scan_links,
+    target_path,
+)
+from mdrefit.domain.markdown import ParsedSource
+from mdrefit.domain.paths import VfsPath
 from mdrefit.domain.references import ReferenceIndex, RepairPlan
-from mdrefit.domain.vfs import VfsDraft
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
+from tests.assertions import raises_conflict
 
 
 @pytest.mark.parametrize(
@@ -17,6 +26,10 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
         ("a%0Ab.md", None),
         ("%2e%2e/C:/a.md", None),
         ("a%20b.md", "docs/a b.md"),
+        ("../sibling.md", "sibling.md"),
+        ("../../outside.md", "../outside.md"),
+        ("%43%3A/file.md", None),
+        ("../%43%3A/file.md", None),
     ],
 )
 def test_local_target_decoding(url: str, expected: str | None) -> None:
@@ -129,11 +142,79 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
     ) == ("../guide.md", False)
 
 
+def test_commonmark_uses_store_normalized_reference_labels_for_links_and_images() -> (
+    None
+):
+    parsed = ParsedSource(
+        "[Text][ mixed  case ] ![alt][MIXED Case] [inline](p)\n\n[Mixed Case]: page.md\n"
+    )
+    labels = [
+        child.meta.get("label")
+        for token in parsed.tokens
+        for child in token.children or ()
+        if child.type in ("link_open", "image")
+    ]
+    assert labels == ["MIXED CASE", "MIXED CASE", None]
+
+
+def test_quoted_definition_keeps_the_container_prefix_out_of_the_destination() -> None:
+    source = '> [ref]:\n>   images/dog.png "title"\n'
+    (link,) = scan_links(source)
+    assert link.spelling == "images/dog.png"
+    assert source[link.start : link.end] == "images/dog.png"
+
+
+def test_empty_definition_still_protects_its_literal_title() -> None:
+    source = '[key]: <> "[fake](phantom.md)"\n\n[real](<a b.md?q#part>)\n'
+    (link,) = scan_links(source)
+    assert (link.spelling, link.query, link.fragment) == ("a b.md", "?q", "#part")
+    assert source[link.start : link.end] == "<a b.md?q#part>"
+    assert link.raw_token == source[link.start : link.end]
+
+
 def test_scan_links_keeps_query_only_inline_link() -> None:
     """scan_links preserves query-only links such as [x](?a=1)."""
     links = scan_links("[Filter](?a=1)\n")
     assert len(links) == 1
     assert links[0].query == "?a=1"
+
+
+def test_link_free_source_keeps_line_coordinates() -> None:
+    text = "intro\nplain text"
+    scan = ParsedSource(text)
+    assert scan.line_at(0) == 1
+    assert scan.line_at(6) == 2
+    assert scan.line_at(len(text)) == 2
+    assert ParsedSource(text + "\n").line_at(len(text) + 1) == 3
+
+
+def test_body_thematic_breaks_preserve_links_and_exclusions_after_frontmatter() -> None:
+    body = "---\n\n[Guide](guide.md) and `code`\n\n---\n"
+    document = Document.parse("---\ntitle: T\n---\n" + body)
+    scan = document.analysis()
+    (link,) = scan.links
+    assert link.line == 3
+    assert body[link.start : link.end] == "guide.md"
+    assert [body[start:end] for start, end in scan.prose_exclusions] == [
+        "guide.md",
+        "`code`",
+    ]
+    assert document.markdown() == body
+
+
+def test_link_exclusions_and_definitions_follow_document_edits() -> None:
+    path = VfsPath.parse("guide.md")
+    body = "[Guide](guide.md)\n\n[asset]: icon.png\n"
+    document = Document.parse(f"# Topic\n\n```\n{body}```\n")
+    assert document.analysis().links == ()
+    assert effective_definitions(path, document) == {}
+
+    document.children[0].body = body
+    assert [link.spelling for link in document.analysis().links] == [
+        "guide.md",
+        "icon.png",
+    ]
+    assert effective_definitions(path, document) == {"ASSET": ("icon.png", "", False)}
 
 
 def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
@@ -149,7 +230,7 @@ def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
                     vfs_to_path(hidden): b"[Hidden](guide.md#topic)\n",
                 }
             )
-        )
+        ).workspace
     )
     owner = draft.resolve_owner(guide)
     referrer = draft.resolve_owner(index)
@@ -157,11 +238,17 @@ def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
     assert isinstance(owner, Document)
     assert isinstance(referrer, Document)
     documents = {guide: owner, index: referrer}
-    view: VfsView = draft
-    bindings = ReferenceIndex(view, documents)
+    bindings = ReferenceIndex(draft.resolve_physical, documents)
     section = owner.children[0]
-    owner.set_heading(section, section.heading.with_source("# Details\n"))
-    repairs = bindings.propose_repairs(view, RepairPlan(documents=documents))
+    section.set_heading(section.heading.with_source("# Details\n"))
+    plan = RepairPlan(documents=documents)
+    repairs = bindings.evaluate(draft.resolve_physical, plan, repair_links=True)
     assert len(repairs.edits) == 1
     assert repairs.edits[0].owner is referrer
     assert referrer.render() == "[Guide](guide.md#topic)\n"
+    # A safety-only pass cannot make the unapplied repair look verified.
+    assert not bindings.evaluate(draft.resolve_physical, plan, repair_links=False).edits
+    with raises_conflict(Reason.CONSTRAINT):
+        repairs.verify(documents)
+    draft.splice_links(repairs.edits)
+    repairs.verify(documents)

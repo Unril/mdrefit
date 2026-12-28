@@ -1,73 +1,72 @@
 <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
   width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
-  <title id="title">mdrefit — Move Markdown files. Keep links intact.</title>
-  <desc id="description">A CLI and MCP server. Preview moving the tutorials folder from docs to guides.</desc>
+  <title id="title">mdrefit — Markdown as a filesystem. Query with jq. Refactor. Preview.</title>
+  <desc id="description">A CLI and MCP server for Markdown. A jq filter selects the Requirements and Install sections
+    in docs/setup.md. Preview diffs and group edits into multi-file transactions with rollback on write failure.</desc>
   <defs>
     <style>
       text { font-family: "Segoe UI", Arial, "Liberation Sans", sans-serif; fill: #faf7f7; }
-      .wordmark { font-size: 112px; font-weight: 700; letter-spacing: -5px; }
-      .headline { font-size: 65px; font-weight: 700; letter-spacing: -2px; }
+      .wordmark { font-size: 108px; font-weight: 700; letter-spacing: -5px; }
+      .headline { font-size: 56px; font-weight: 700; letter-spacing: -2px; }
+      .actions { font-size: 47px; }
       .mono { font-family: Consolas, "Liberation Mono", monospace; font-size: 34px; }
-      .caption { fill: #c9b9b9; font-size: 33px; }
-      .source { color: #eabc72; fill: #f8e2b6; }
-      .target { color: #5aba92; fill: #b1ddc8; }
+      .caption { fill: #c9b9b9; font-size: 32px; }
+      .feature { font-size: 32px; font-weight: 600; }
+      .amber { fill: #f8e2b6; }
+      .pale { fill: #b1ddc8; }
       .mint { fill: #6bd6a9; }
+      .branch { fill: none; stroke: #51836e; stroke-width: 3; }
     </style>
-    <linearGradient id="brand" x1="5" y1="5" x2="27" y2="27" gradientUnits="userSpaceOnUse">
-      <stop stop-color="#c8f4de"/>
-      <stop offset=".55" stop-color="#6bd6a9"/>
-      <stop offset="1" stop-color="#04ac7b"/>
-    </linearGradient>
-    <g id="mark" fill="none" stroke="url(#brand)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-      <path d="M6.2 13.8V6.2L10 10.6L13.8 6.2V13.8"/>
-      <path d="M17.4 7.8H19.6A2.8 2.8 0 0 1 22.4 10.6V15.2M19.9 12.7L22.4 15.2L24.9 12.7"/>
-      <path d="M7.8 17.4V19.6A2.8 2.8 0 0 0 10.6 22.4H15.2M12.7 19.9L15.2 22.4L12.7 24.9"/>
-      <circle cx="22.4" cy="22.4" r="3.4"/>
-    </g>
     <radialGradient id="glow">
       <stop stop-color="#245540" stop-opacity=".48"/>
       <stop offset="1" stop-color="#245540" stop-opacity="0"/>
     </radialGradient>
     <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1.6" fill="#b1ddc8" opacity=".18"/>
+      <circle cx="2" cy="2" r="1.6" fill="#b1ddc8" opacity=".16"/>
     </pattern>
-    <linearGradient id="sheen" x2="0" y2="1">
-      <stop stop-color="white" stop-opacity=".45"/>
-      <stop offset="1" stop-color="white" stop-opacity="0"/>
-    </linearGradient>
-    <path id="flap" d="M14 54H170Q184 54 182 68L173 125Q171 139 157 139H18Q3 139 2 124L0 68Q-1 54 14 54Z"/>
-    <g id="folder" fill="currentColor">
-      <path d="M2 122V16Q2 0 18 0H63Q70 0 75 5L88 18H154Q170 18 170 34V122Z" fill-opacity=".76"/>
-      <rect x="17" y="34" width="139" height="65" rx="8" fill="#faf7f7"/>
-      <use xlink:href="#flap"/>
-      <use xlink:href="#flap" fill="url(#sheen)"/>
-    </g>
   </defs>
 
   <rect width="1280" height="640" fill="#121111"/>
-  <ellipse cx="1040" cy="220" rx="470" ry="460" fill="url(#glow)"/>
-  <rect x="718" width="562" height="475" fill="url(#dots)"/>
+  <ellipse cx="1030" cy="177" rx="480" ry="420" fill="url(#glow)"/>
+  <rect x="718" width="562" height="390" fill="url(#dots)"/>
 
-  <use xlink:href="#mark" transform="translate(45 46) scale(4.3)"/>
-  <text x="188" y="153" class="wordmark">mdrefit</text>
-  <text x="66" y="273" class="headline">Move Markdown files.</text>
-  <text x="66" y="350" class="headline target">Keep links intact.</text>
-  <text x="70" y="425" class="caption">CLI + MCP server</text>
+  <image xlink:href="logo.svg" x="48" y="32" width="130" height="130"/>
+  <text x="190" y="136" class="wordmark">mdrefit</text>
+  <text x="65" y="227" class="headline">Markdown as a filesystem.</text>
+  <text x="65" y="298" class="headline pale actions">Query with jq. Refactor. Preview.</text>
+  <text x="69" y="361" class="caption">CLI + MCP server with automatic link repair</text>
 
-  <use xlink:href="#folder" x="748" y="76" class="source"/>
-  <text x="838" y="266" class="mono source" text-anchor="middle">docs/</text>
-  <g fill="none" stroke="#6bd6a9" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M962 137H1064Q1104 137 1104 177V209" stroke-dasharray="10 14"/>
-    <path d="M1085 194L1104 213L1123 194"/>
+  <g fill="none" stroke="#f8e2b6" stroke-width="3.5" stroke-linejoin="round" stroke-linecap="round">
+    <path transform="translate(766 52)" d="M4 0H18L26 8H44Q48 8 48 12V36Q48 40 44 40H4Q0 40 0 36V4Q0 0 4 0ZM0 17H48"/>
+    <g transform="translate(841 120)">
+      <path d="M4 1H21L33 13V38Q33 41 30 41H4Q1 41 1 38V4Q1 1 4 1ZM20 2V14H32"/>
+      <path d="M9 29V20L16.5 26L24 20V29"/>
+    </g>
   </g>
-  <use xlink:href="#folder" x="1014" y="241" class="target"/>
-  <text x="1104" y="431" class="mono target" text-anchor="middle">guides/</text>
-  <g transform="translate(1170 357) rotate(-45)">
-    <circle r="39" fill="#121111" stroke="#6bd6a9" stroke-width="4"/>
-    <path d="M-5-10H-12A10 10 0 0 0-12 10H-5M5-10H12A10 10 0 0 1 12 10H5M-10 0H10"
-      fill="none" stroke="#c8f4de" stroke-width="5" stroke-linecap="round"/>
+  <text x="837" y="84" class="mono amber">docs/</text>
+  <path class="branch" d="M790 108V125Q790 142 807 142H829M858 173V190Q858 207 875 207H895"/>
+  <text x="897" y="152" class="mono amber">setup.md</text>
+  <text x="909" y="218" class="mono"># Setup</text>
+  <path class="branch" d="M920 235V318Q920 335 937 335H952M920 255Q920 272 937 272H952"/>
+  <g fill="#244d3d" stroke="#438865" stroke-width="1.5">
+    <rect x="959" y="246" width="263" height="53" rx="12"/>
+    <rect x="959" y="309" width="179" height="53" rx="12"/>
+  </g>
+  <g font-size="30" font-weight="600">
+    <text x="976" y="282" class="pale"><tspan class="mint">##</tspan> Requirements</text>
+    <text x="976" y="345" class="pale"><tspan class="mint">##</tspan> Install</text>
   </g>
 
-  <rect x="66" y="485" width="1148" height="94" rx="18" fill="#1f1c1c" stroke="#413c3c" stroke-width="2"/>
-  <text x="640" y="543" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> prepare move <tspan class="source">docs/tutorials</tspan> <tspan class="target">guides/tutorials</tspan></text>
+  <rect x="65" y="406" width="1150" height="92" rx="18" fill="#1f1c1c" stroke="#413c3c" stroke-width="2"/>
+  <text x="640" y="463" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> query <tspan class="amber">docs/setup.md</tspan> -s <tspan class="mint">'select(.level == 2)'</tspan></text>
+
+  <g fill="none" stroke="#6bd6a9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M67 565Q90 531 113 565Q90 599 67 565Z"/>
+    <circle cx="90" cy="565" r="7"/>
+    <path d="M391 555L412 545L433 555L412 565ZM391 565L412 575L433 565M391 575L412 585L433 575"/>
+    <path d="M883 554H901A14 14 0 0 1 901 582H888M894 543L883 554L894 565"/>
+  </g>
+  <text x="131" y="576" class="feature">Diff previews</text>
+  <text x="452" y="576" class="feature">Multi-file transactions</text>
+  <text x="935" y="576" class="feature">Rollback on failure</text>
 </svg>

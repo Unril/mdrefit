@@ -3,12 +3,21 @@
   "indentWidth": 2,
   "newLineKind": "lf",
   "json": {
+    "associations": ["**/*.mdjson"],
+    "overrides": {
+      "files": "**/*.mdjson",
+      "preferSingleLine": true
+    },
     "trailingCommas": "never"
   },
   "toml": {
     "lineWidth": 100
   },
   "markdown": {
+    "tags": {
+      "json": "mdjson",
+      "jsonc": "mdjson"
+    },
     "textWrap": "never",
     "emphasisKind": "underscores",
     "strongKind": "asterisks",

@@ -7,11 +7,13 @@ import starlightGitHubAlerts from "starlight-github-alerts";
 import starlightLinksValidator from "starlight-links-validator";
 import starlightLlmsTxt from "starlight-llms-txt";
 import starlightMdTxt from "starlight-md-txt";
+import starlightThemeRapide from "starlight-theme-rapide";
 
 const siteUrl = "https://unril.github.io";
 const basePath = "/mdrefit";
+const imageAlt = "mdrefit uses jq to select the Requirements and Install headings inside docs/setup.md.";
 const description =
-  "CLI and MCP server for inspecting Markdown, refactoring sections/files/folders, and repairing local links.";
+  "Move sections, split Markdown files and repair local links. Preview, apply and undo edits with the CLI or MCP server.";
 
 const softwareSchema = {
   "@context": "https://schema.org",
@@ -44,26 +46,26 @@ export default defineConfig({
       },
       customCss: ["./src/styles/custom.css"],
       lastUpdated: true,
-      expressiveCode: {
-        styleOverrides: {
-          borderRadius: "0.5rem",
-        },
-      },
       plugins: [
         starlightGitHubAlerts(),
-        starlightCodeblocks(),
+        starlightCodeblocks({ placeholders: { storage: "none" } }),
+        starlightThemeRapide(),
         starlightLinksValidator({ exclude: linksValidatorExclude }),
         starlightLlmsTxt({
-          promote: ["index*", "guides/**", "concepts/**"],
+          // Keep headings, lists and tables intact in the compact and per-topic exports.
+          minify: { whitespace: false },
+          customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".scb-shell-copy"] },
+          promote: ["index*", "guides/**", "concepts/**", "reference/query-fields"],
           customSets: [
             {
               label: "Guides",
-              description: "Installation, CLI workflows, and MCP client setup guides for mdrefit",
-              paths: ["guides/**"],
+              description: "Installation, CLI workflows, jq queries and fields, and MCP setup",
+              paths: ["guides/**", "reference/query-fields"],
             },
             {
               label: "Concepts",
-              description: "Preview-first transactions, conflict checks, link repair, and recovery in mdrefit",
+              description:
+                "Virtual paths, preview-first transactions, conflict checks, link repair, and recovery in mdrefit",
               paths: ["concepts/**"],
             },
             {
@@ -132,15 +134,19 @@ export default defineConfig({
             content: `${siteUrl}${basePath}/og-image.png`,
           },
         },
+        { tag: "meta", attrs: { property: "og:image:alt", content: imageAlt } },
+        { tag: "meta", attrs: { name: "twitter:image:alt", content: imageAlt } },
         {
           tag: "link",
-          attrs: { rel: "apple-touch-icon", href: `${basePath}/icon.png` },
+          attrs: { rel: "apple-touch-icon", sizes: "180x180", href: `${basePath}/icon.png` },
         },
       ],
       sidebar: [
+        { slug: "index", label: "Home" },
+        { slug: "guides/getting-started" },
         {
           label: "Guides",
-          items: [{ autogenerate: { directory: "guides" } }],
+          items: [{ slug: "guides/cli-workflows" }, { slug: "guides/querying-with-jq" }, { slug: "guides/mcp-setup" }],
         },
         {
           label: "Concepts",

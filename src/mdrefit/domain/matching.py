@@ -1,40 +1,35 @@
 """Scope-aware text matching and contextual location over pure text slices."""
 
 import re
-from dataclasses import replace
-from itertools import groupby
 
 from ..errors import ConflictError, Reason
 from .changes import (
+    DerivedKind,
+    ReplayMode,
     TextChange,
     TextSlice,
 )
 from .documents import (
     Fragment,
-    MarkdownText,
-    occurrences,
 )
-from .edits import CharOffset, Edit, Edits
+from .edits import CharOffset, Edit, Edits, inverse
 from .intents import (
     Update,
     UpdateContext,
     UpdateScope,
 )
+from .links import relabeled_destinations
 from .markdown import ParsedSource
-from .paths import VfsPath
-from .text import Span
+from .text import Span, occurrences
 
 __all__ = [
-    "change_groups",
     "context_position",
-    "drifted_edits",
     "exact_position",
     "is_heading_level_edit",
-    "merge_insertions",
     "replacement_starts",
+    "resolve_inverse",
     "scoped_position",
     "substitution_edits",
-    "verify_postimage",
 ]
 
 
@@ -44,7 +39,9 @@ def substitution_edits(operation: Update, starts: list[int]) -> Edits:
     old_len = len(operation.old)
     return tuple(
         Edit(
-            start=CharOffset(start), end=CharOffset(start + old_len), text=operation.new
+            start=CharOffset(start),
+            end=CharOffset(start + old_len),
+            text=operation.replacement,
         )
         for start in starts
     )
@@ -53,7 +50,7 @@ def substitution_edits(operation: Update, starts: list[int]) -> Edits:
 def _heading_regions(text: str) -> tuple[tuple[int, int], tuple[int, int]]:
     """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
     stripped = text.rstrip("\n")
-    heading = ParsedSource.fragment(text).headings[0]
+    heading = ParsedSource(text).headings[0]
     if "\n" in stripped:
         first_line = heading.title.splitlines()[0] if heading.title else ""
         title_start = text.find(first_line)
@@ -74,13 +71,28 @@ def is_heading_level_edit(text: str, edits: Edits) -> bool:
     return any(edit.start < level_end and edit.end > level_start for edit in edits)
 
 
+def _matches(text: str, value: str, excluded: tuple[Span, ...]) -> list[int]:
+    """Walk non-overlapping matches and sorted, merged exclusions in source order."""
+    starts = occurrences(text, value)
+    if not excluded:
+        return starts
+    eligible: list[int] = []
+    index = 0
+    for start in starts:
+        while index < len(excluded) and excluded[index][1] <= start:
+            index += 1
+        if index == len(excluded) or start + len(value) <= excluded[index][0]:
+            eligible.append(start)
+    return eligible
+
+
 def replacement_starts(
     text: str, operation: Update, *, excluded: tuple[Span, ...] = ()
 ) -> list[int]:
     """Return non-overlapping offsets outside excluded, clipped to the heading for HEADING and context."""
     assert operation.old is not None
     old_len = len(operation.old)
-    matches = MarkdownText(text).matches(operation.old, excluded=excluded)
+    matches = _matches(text, operation.old, excluded)
     if operation.context is not None:
         context = operation.context
         matches = [
@@ -105,19 +117,6 @@ def replacement_starts(
             and start + old_len > level_start
         ]
     return matches
-
-
-def change_groups(
-    changes: tuple[TextChange, ...], *, inverse: bool = False
-) -> list[tuple[TextChange, ...]]:
-    """Partition consecutive changes sharing owner, fragment and source, using after when inverse."""
-
-    def key(change: TextChange) -> tuple[VfsPath, Fragment, str]:
-        """Select the owner, fragment and source key from after on inverse replay or before otherwise."""
-        endpoint = change.after if inverse else change.before
-        return endpoint.owner, endpoint.fragment, endpoint.source
-
-    return [tuple(group) for _, group in groupby(changes, key)]
 
 
 def _matches_context_boundary(
@@ -180,11 +179,17 @@ def context_position(
 
 
 def exact_position(
-    text: str, endpoint: TextSlice, required: UpdateContext | None = None
+    text: str,
+    endpoint: TextSlice,
+    required: UpdateContext | None = None,
+    *,
+    relabeled: dict[CharOffset, CharOffset] | None = None,
 ) -> CharOffset:
-    """Return endpoint.start for identical text, else prove both source and live offsets via context."""
+    """Use identical text or a proven label-only shift, otherwise verify both contexts."""
     if text == endpoint.source:
         return endpoint.start
+    if relabeled and endpoint.start in relabeled:
+        return relabeled[endpoint.start]
     # A unique survivor need not be the reviewed occurrence.
     if context_position(endpoint.source, endpoint, required) != endpoint.start:
         raise ConflictError(
@@ -193,7 +198,7 @@ def exact_position(
     return context_position(text, endpoint, required)
 
 
-def verify_postimage(
+def _verify_postimage(
     change: TextChange,
     endpoint: TextSlice,
     text: str,
@@ -251,15 +256,13 @@ def scoped_position(
     text: str, before: TextSlice, new: str, excluded: tuple[Span, ...]
 ) -> CharOffset:
     """Follow a unique match when counts and local context hold, else require exact line context."""
-    live = MarkdownText(text)
-    reviewed = MarkdownText(before.source)
-    matches = live.matches(before.value, excluded=excluded) if before.value else []
+    matches = _matches(text, before.value, excluded) if before.value else []
     if before.value and len(matches) != len(
-        reviewed.matches(before.value, excluded=before.excluded)
+        _matches(before.source, before.value, before.excluded)
     ):
         raise ConflictError(Reason.MODIFIED, "Scoped match set changed")
-    if new and len(live.matches(new, excluded=excluded)) != len(
-        reviewed.matches(new, excluded=before.excluded)
+    if new and len(_matches(text, new, excluded)) != len(
+        _matches(before.source, new, before.excluded)
     ):
         raise ConflictError(Reason.MODIFIED, "Scoped collision set changed")
     if len(matches) == 1 and new:
@@ -273,45 +276,31 @@ def scoped_position(
     return exact_position(text, before)
 
 
-def drifted_edits(
+def resolve_inverse(
+    change: TextChange,
     text: str,
-    pairs: list[tuple[TextSlice, TextSlice]],
+    excluded: tuple[Span, ...] = (),
     *,
-    contextual: bool,
-    context: UpdateContext | None,
-    excluded: tuple[Span, ...],
-) -> Edits:
-    """Locate drifted pairs via exact context when contextual or scoped rules otherwise."""
-    edits: list[Edit] = []
-    for before, after in pairs:
-        start = (
-            exact_position(text, before, context)
-            if contextual
-            else scoped_position(text, before, after.value, excluded)
+    retry: bool = False,
+) -> tuple[Edits, list[tuple[TextSlice, CharOffset]]]:
+    """Rebind a whole splice against one live revision for retry or undo."""
+    if change.fragment == Fragment.REFERENCES and text and not change.result:
+        raise ConflictError(
+            Reason.MODIFIED, "Removed closing definitions were replaced"
         )
-        edits.append(
-            Edit(
-                start=start,
-                end=CharOffset(start + len(before.value)),
-                text=after.value,
-            )
-        )
-    return tuple(edits)
-
-
-def merge_insertions(edits: Edits, pairs: list[tuple[TextSlice, TextSlice]]) -> Edits:
-    """Collapse zero-width insertions from one original offset; raise AMBIGUOUS if distinct gaps collide."""
-    # Adjacent deletions collapse to one insertion point in the inverse.
-    merged: list[Edit] = []
-    previous_start = None
-    for edit, (before, _) in zip(edits, pairs, strict=True):
-        if merged and merged[-1].start == merged[-1].end == edit.start == edit.end:
-            if previous_start != before.start:
-                raise ConflictError(
-                    Reason.AMBIGUOUS, "Distinct gaps now resolve to one position"
-                )
-            merged[-1] = replace(edit, text=merged[-1].text + edit.text)
+    positions: list[CharOffset] = []
+    links: list[tuple[TextSlice, CharOffset]] = []
+    relabeled: dict[CharOffset, CharOffset] = {}
+    for edit, after in change.after_slices(retry=retry):
+        if not positions and change.derived_kind == DerivedKind.LINK_REPAIR:
+            relabeled = relabeled_destinations(after.source, text)
+        if text == after.source or change.replay_mode is ReplayMode.EXACT:
+            start = exact_position(text, after, change.context, relabeled=relabeled)
         else:
-            merged.append(edit)
-        previous_start = before.start
-    return tuple(merged)
+            original = change.source[edit.start : edit.end]
+            start = scoped_position(text, after, original, excluded)
+        _verify_postimage(change, after, text, start, excluded)
+        if change.scope == UpdateScope.FILE_LINK:
+            links.append((after, start))
+        positions.append(start)
+    return inverse(change.edits, change.source, positions=positions), links

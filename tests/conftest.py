@@ -14,8 +14,6 @@ pytest.register_assert_rewrite(
     "tests.smoke.installed_mcp",
 )
 
-ATLAS_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "workspace"
-
 os.environ.setdefault("HYPOTHESIS_CROSSHAIR_MAX_UNINTERESTING_ITERATIONS", "20")
 
 settings.register_profile(
@@ -71,11 +69,17 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     )
 
 
+@pytest.fixture(scope="session")
+def atlas_source() -> Path:
+    """Read-only Atlas workspace shared by snapshots and disk copies."""
+    return Path(__file__).resolve().parent / "fixtures" / "workspace"
+
+
 @pytest.fixture
-def atlas_dir(tmp_path: Path) -> Path:
+def atlas_dir(tmp_path: Path, atlas_source: Path) -> Path:
     """Copy the shared Atlas fixture workspace into a fresh temporary directory."""
     root = tmp_path / "atlas"
-    shutil.copytree(ATLAS_FIXTURE, root)
+    shutil.copytree(atlas_source, root)
     return root
 
 

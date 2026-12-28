@@ -13,7 +13,6 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import (
     CommitCandidate,
-    plan,
 )
 from mdrefit.errors import (
     Reason,
@@ -23,9 +22,10 @@ from mdrefit.storage.filesystem import (
     WriteDependency,
     path_to_vfs,
 )
+from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import commit, commit_validated, move_file, plan, publish
 
 
 def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
@@ -41,9 +41,7 @@ def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
 
     independent = b"Introduction.\n\n"
     current = Snapshot({donor: independent + base.files[donor]})
-    validated = tx.revalidate(current)
-    committed = validated.commit(snapshot_evidence(current, validated.candidate))
-    live = publish(current, validated.candidate)
+    committed, live = commit(current, tx)
     result = committed.prepare_undo(live).inverse
     assert result.batch.dependencies == (
         WriteDependency(donor=receiver, receiver=donor),
@@ -70,19 +68,28 @@ def test_reviewed_vacant_rename_never_becomes_another_move(directory: bool) -> N
 
 
 @pytest.mark.parametrize(
+    "with_identities", [False, True], ids=["content", "identities"]
+)
+@pytest.mark.parametrize(
     "receiver_after",
     [None, b"## FAQ\n\nAltered.\n"],
     ids=["missing", "replaced"],
 )
 def test_copy_inserts_duplicate_section_without_cancelling(
     receiver_after: bytes | None,
+    with_identities: bool,
 ) -> None:
     donor = Path("guide.md")
     receiver = Path("faq.md")
     source = path_to_vfs(donor).child(VfsPathPart.heading("FAQ", 2))
     raw = b"## FAQ\n\nAnswers.\n"
-    base = Snapshot({donor: raw, receiver: raw})
-    tx, _ = plan(
+    identities = (
+        {donor: FileIdentity(1, 1), receiver: FileIdentity(1, 2)}
+        if with_identities
+        else {}
+    )
+    base = Snapshot({donor: raw, receiver: raw}, identities=identities)
+    tx, candidate = plan(
         base,
         (
             Insert(
@@ -91,8 +98,11 @@ def test_copy_inserts_duplicate_section_without_cancelling(
             ),
         ),
     )
+    assert len(candidate.batch.files) == 1
+    assert candidate.batch.files[0].after == raw + raw
     committed, live = commit(base, tx)
     assert live.files[receiver] == raw + raw
+    committed.verify_applied(live)
     drifted_files = {donor: raw}
     if receiver_after is not None:
         drifted_files[receiver] = receiver_after
@@ -189,15 +199,37 @@ def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
         committed.prepare_undo(occupied)
 
 
-def test_move_refuses_repeated_sibling_destination_reordered_after_preview() -> None:
+@pytest.mark.parametrize(
+    ("destination", "prefix", "heading", "expected_order"),
+    [
+        pytest.param(
+            VfsDestination(
+                VfsPath.parse("guide.md/# Guide"),
+                VfsPathPart.heading("Notes", 2, occurrence=2),
+            ),
+            b"# Guide\n\n",
+            b"## Notes\n\n",
+            (b"First.", b"Configure.", b"Second."),
+            id="before-second-sibling",
+        ),
+        pytest.param(
+            VfsDestination(VfsPath.parse("guide.md/# Guide[2]")),
+            b"",
+            b"# Guide\n\n",
+            (b"First.", b"Second.", b"Configure."),
+            id="inside-second-parent",
+        ),
+    ],
+)
+def test_move_refuses_repeated_destination_reordered_after_preview(
+    destination: VfsDestination,
+    prefix: bytes,
+    heading: bytes,
+    expected_order: tuple[bytes, bytes, bytes],
+) -> None:
     donor, receiver = Path("donor.md"), Path("guide.md")
     subtree = b"## Setup\n\nConfigure.\n"
-    prefix = b"# Guide\n\n"
-    first, second = b"## Notes\n\nFirst.\n\n", b"## Notes\n\nSecond.\n\n"
-    destination = VfsDestination(
-        VfsPath.parse("guide.md/# Guide"),
-        VfsPathPart.heading("Notes", 2, occurrence=2),
-    )
+    first, second = heading + b"First.\n\n", heading + b"Second.\n\n"
     base = Snapshot({donor: subtree, receiver: prefix + first + second})
     move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
     tx, _ = plan(base, (move,))
@@ -206,25 +238,8 @@ def test_move_refuses_repeated_sibling_destination_reordered_after_preview() -> 
 
     committed, applied = commit(base, tx)
     text = applied.files[receiver]
-    assert text.index(b"First.") < text.index(b"Configure.") < text.index(b"Second.")
-    committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-def test_move_refuses_repeated_parent_destination_reordered_after_preview() -> None:
-    donor, receiver = Path("donor.md"), Path("guide.md")
-    subtree = b"## Setup\n\nConfigure.\n"
-    first, second = b"# Guide\n\nFirst.\n\n", b"# Guide\n\nSecond.\n\n"
-    destination = VfsDestination(VfsPath.parse("guide.md/# Guide[2]"))
-    base = Snapshot({donor: subtree, receiver: first + second})
-    move = Move(source=VfsPath.parse("donor.md/## Setup"), destination=destination)
-    tx, _ = plan(base, (move,))
-    with raises_conflict(Reason.AMBIGUOUS):
-        tx.revalidate(Snapshot({donor: subtree, receiver: second + first}))
-
-    committed, applied = commit(base, tx)
-    text = applied.files[receiver]
-    assert text.index(b"First.") < text.index(b"Second.") < text.index(b"Configure.")
+    left, middle, right = expected_order
+    assert text.index(left) < text.index(middle) < text.index(right)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -267,7 +282,7 @@ def test_transfer_preserves_independent_edits_and_rejects_modified_subtree() -> 
     )
     committed, live = commit(newer, tx)
     assert live.files[source] == b"Another introduction.\n\n"
-    assert live.files[receiver] == b"# Setup\n\nInstructions.\n\n## Child\n\nMore.\n"
+    assert live.files[receiver] == b"## Setup\n\nInstructions.\n\n### Child\n\nMore.\n"
     assert publish(live, committed.prepare_undo(live).inverse).files == newer.files
     modified = Snapshot(
         dict(live.files)
@@ -291,8 +306,6 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
             destination=VfsDestination(path_to_vfs(target)),
         ),
     )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(base, (move_file(source, source),))
 
     guide = path_to_vfs(source).child(VfsPathPart.heading("Guide", 1))
     setup, use = (
@@ -312,7 +325,10 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
             original_anchor=guide.child(end),
         ),
         ResolvedMove(
-            kind=MoveKind.MOVE_SECTION, source=use, destination=VfsDestination(guide)
+            kind=MoveKind.MOVE_SECTION,
+            source=use,
+            destination=VfsDestination(guide),
+            original_anchor=guide,
         ),
     )
     assert (
@@ -321,6 +337,20 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
     )
     with raises_conflict(Reason.MISSING):
         plan(Snapshot({source: b"# Guide\n"}), moves)
+
+
+def test_review_warns_about_automatic_subtree_releveling() -> None:
+    base = Snapshot(
+        {Path("a.md"): b"# Setup\n\n### Child\n", Path("b.md"): b"# Guide\n"}
+    )
+    move = Move(
+        source=VfsPath.parse("a.md/# Setup"),
+        destination=VfsDestination(VfsPath.parse("b.md/# Guide")),
+    )
+    _, candidate = plan(base, (move,))
+    assert candidate.effects.warnings == (
+        "Shift heading 'Setup' and its subtree from H1 to H2 in b.md.",
+    )
 
 
 def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
@@ -348,9 +378,8 @@ def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
     validated = tx.revalidate(base)
     assert tx_cand.effects.warnings == ()
     assert validated.candidate.effects.warnings == ()
-    live = publish(base, validated.candidate)
+    committed, live = commit_validated(base, validated)
     assert live.files[receiver] == b"# Receiver\n\n## One\n\n###### Child\n\n## Two\n"
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
@@ -464,7 +493,7 @@ def test_donor_tail_cleanup_uses_the_surviving_section_address(
         committed.prepare_undo(drifted)
 
 
-def test_donor_tail_cleanup_leaves_a_new_interior_separator_intact() -> None:
+def test_extraction_cleans_the_tail_before_the_next_reorder() -> None:
     guide = Path("guide.md")
     alpha = b"## Alpha\n\nFirst.\n\n"
     bravo = b"## Bravo\n\nSecond.\n\n"
@@ -481,7 +510,7 @@ def test_donor_tail_cleanup_leaves_a_new_interior_separator_intact() -> None:
     )
     tx, _ = plan(base, moves)
     committed, applied = commit(base, tx)
-    assert applied.files[guide] == bravo + alpha
+    assert applied.files[guide] == bravo.removesuffix(b"\n") + alpha
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -521,8 +550,7 @@ def test_receiver_separator_retry_uses_its_final_range(
     tx, tx_cand = plan(base, moves, repair_links=True)
     validated = tx.revalidate(base)
     assert validated.candidate.batch == tx_cand.batch
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    committed, applied = commit_validated(base, validated)
     repaired = tail.replace(b"donor.md#charlie", b"receiver.md#charlie")
     assert applied.files[receiver] == (
         b"## Notes\n\nInserted.\n\n## Notes\n\nFirst.\n\n## Notes\n\n"
@@ -591,12 +619,11 @@ def test_grouped_split_and_merge_one_final_change_per_path() -> None:
         (donor, first),
         (donor, second),
     ]
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    split = publish(base, validated.candidate)
+    committed, split = commit_validated(base, validated)
     assert split.files == {
         donor: b"Intro.\n\n",
-        first: b"# One\n\nFirst.\n\n",
-        second: b"# Two\n\nSecond.\n",
+        first: b"## One\n\nFirst.\n\n",
+        second: b"## Two\n\nSecond.\n",
     }
     edited = Snapshot(
         dict(split.files) | {first: split.files[first] + b"# Independent\n\nOther.\n"}
@@ -706,7 +733,7 @@ def test_retry_ignores_ambiguity_in_inverse_only_donor_gap() -> None:
     ],
     ids=["unique-heading", "ambiguous-sibling"],
 )
-def test_same_slot_section_move_in_group_is_rejected(
+def test_same_slot_section_move_in_group_is_skipped(
     original: bytes, keep_part: VfsPathPart
 ) -> None:
     donor, receiver = Path("guide.md"), Path("out.md")
@@ -720,8 +747,9 @@ def test_same_slot_section_move_in_group_is_rejected(
             destination=VfsDestination(path_to_vfs(receiver)),
         ),
     )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(Snapshot({donor: original}), operations)
+    _, candidate = plan(Snapshot({donor: original}), operations)
+    assert len(candidate.step_effects) == 1
+    assert candidate.effects.resolved_moves[0].source == operations[1].source
 
 
 @pytest.mark.parametrize(

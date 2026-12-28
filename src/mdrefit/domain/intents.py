@@ -3,16 +3,11 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import TypeGuard
 
 from ..errors import ConflictError, Reason
-from .paths import (
-    ResolvedDestination,
-    VacantDestination,
-    VfsDestination,
-    VfsEntry,
-    VfsEntryKind,
-    VfsPath,
-)
+from .paths import VfsDestination, VfsPath, validate_glob
+from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
 __all__ = [
     "HunkConstraints",
@@ -20,12 +15,13 @@ __all__ = [
     "Move",
     "MoveKind",
     "Operation",
+    "QuerySource",
     "Remove",
     "ResolvedMove",
+    "Step",
     "Update",
     "UpdateContext",
     "UpdateScope",
-    "classify_transfer",
     "is_hunk_group",
     "needs_backlinks",
     "operation_targets",
@@ -41,6 +37,38 @@ class MoveKind(StrEnum):
     MERGE_DOCUMENT = "merge_document"
     MERGE_DIRECTORY = "merge_directory"
     MOVE_FRONTMATTER = "move_frontmatter"
+    MOVE_REFERENCES = "move_references"
+
+    @classmethod
+    def for_endpoints(
+        cls, source: VfsEntry, destination: ResolvedDestination
+    ) -> MoveKind:
+        """Classify a uniform move or copy transfer from its resolved endpoints."""
+        if source.kind == VfsEntryKind.REFERENCES and destination.kind in (
+            VfsEntryKind.DOCUMENT,
+            VfsEntryKind.REFERENCES,
+        ):
+            return cls.MOVE_REFERENCES
+        if VfsEntryKind.REFERENCES in (source.kind, destination.kind):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "Transfer @references to a document or its @references block",
+            )
+        if source.kind == VfsEntryKind.FRONTMATTER:
+            if destination.kind == VfsEntryKind.FRONTMATTER:
+                return cls.MOVE_FRONTMATTER
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "Frontmatter transfer requires a frontmatter destination",
+            )
+        if destination.kind == VfsEntryKind.FRONTMATTER:
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "Only frontmatter can target a frontmatter destination",
+            )
+        if source.kind == VfsEntryKind.SECTION:
+            return _classify_section_move(destination)
+        return _classify_physical_move(source, destination)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -100,47 +128,28 @@ def _classify_physical_move(
     raise ConflictError(Reason.CONSTRAINT, "Unsupported move endpoints")
 
 
-def classify_transfer(source: VfsEntry, destination: ResolvedDestination) -> MoveKind:
-    """Classify a uniform move or copy transfer from its resolved endpoints."""
-    if source.kind == VfsEntryKind.FRONTMATTER:
-        if destination.kind == VfsEntryKind.FRONTMATTER:
-            return MoveKind.MOVE_FRONTMATTER
-        raise ConflictError(
-            Reason.CONSTRAINT,
-            "Frontmatter transfer requires a frontmatter destination",
-        )
-    if destination.kind == VfsEntryKind.FRONTMATTER:
-        raise ConflictError(
-            Reason.CONSTRAINT,
-            "Only frontmatter can target a frontmatter destination",
-        )
-    if source.kind == VfsEntryKind.SECTION:
-        return _classify_section_move(destination)
-    return _classify_physical_move(source, destination)
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Move:
     """Relocate, reorder, extract, or merge an addressed entry into a destination."""
 
     source: VfsPath
     destination: VfsDestination
-    drop_donor_frontmatter: bool = False
 
-    def classify(
-        self, *, source: VfsEntry, destination: ResolvedDestination
-    ) -> MoveKind:
-        """Infer the move kind from endpoints, rejecting unsupported pairings."""
-        return classify_transfer(source, destination)
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class QuerySource:
+    """Select text from the staged workspace immediately before a step."""
+
+    root: VfsPath
+    select: str
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Insert:
     """Insert inline Markdown text or uniformly copy a staged source entry at a destination."""
 
-    content: str | VfsPath
+    content: str | VfsPath | QuerySource
     destination: VfsDestination
-    drop_donor_frontmatter: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -158,6 +167,12 @@ class UpdateScope(StrEnum):
     BODY = "body"
     HEADING = "heading"
     FILE_LINK = "file_link"
+
+    @classmethod
+    def for_patch(cls, target: VfsPath) -> UpdateScope:
+        """Address the whole document or only the selected virtual fragment."""
+        _, tail = target.split_virtual()
+        return cls.BODY if tail else cls.ALL
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,8 +208,27 @@ class Update:
     target: VfsPath
     scope: UpdateScope
     old: str | None = None
-    new: str = ""
+    new: str | QuerySource = ""
     context: UpdateContext | None = None
+
+    def validate_hunk(self, scope: UpdateScope) -> None:
+        """A V4A hunk replaces whole lines with literal text, including insertions and deletions."""
+        if self.scope != scope or self.old is None or not isinstance(self.new, str):
+            raise ConflictError(
+                Reason.CONSTRAINT, "Expected a literal V4A hunk for this target"
+            )
+        if not self.old and not self.new:
+            raise ConflictError(Reason.CONSTRAINT, "Empty V4A hunk")
+        if any(value and not value.endswith("\n") for value in (self.old, self.new)):
+            raise ConflictError(
+                Reason.CONSTRAINT, "V4A hunk must contain complete lines"
+            )
+
+    @property
+    def replacement(self) -> str:
+        """Staging and replay receive the reviewed Markdown for a generated update."""
+        assert isinstance(self.new, str)
+        return self.new
 
     @property
     def is_trackable(self) -> bool:
@@ -202,6 +236,7 @@ class Update:
         return (
             self.old is not None
             and not self.target.is_metadata
+            and not self.target.is_references
             and self.scope not in (UpdateScope.HEADING, UpdateScope.FILE_LINK)
             and (self.context is None or self.context.hunk is None)
         )
@@ -210,7 +245,34 @@ class Update:
 type Operation = Move | Insert | Remove | Update
 
 
-def is_hunk_group(operations: tuple[Operation, ...]) -> bool:
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Step:
+    """Pair a single operation or a parsed V4A hunk sequence with its options."""
+
+    operation: Operation | tuple[Update, ...]
+    include_ignored_glob: str | None = None
+    repair_links: bool = True
+
+    def __post_init__(self) -> None:
+        """Validate requests and restored history before either can reach staging."""
+        validate_glob(self.include_ignored_glob)
+        if isinstance(self.operation, tuple):
+            _validate_patch(self.operation)
+        for target in operation_targets(self.operations, writes_only=True):
+            if target.is_external:
+                raise ConflictError(
+                    Reason.CONSTRAINT, f"Write outside workspace: {target}"
+                )
+
+    @property
+    def operations(self) -> tuple[Operation, ...]:
+        """Expose the operations in execution order without splitting a patch step."""
+        return (
+            self.operation if isinstance(self.operation, tuple) else (self.operation,)
+        )
+
+
+def is_hunk_group(operations: tuple[Operation, ...]) -> TypeGuard[tuple[Update, ...]]:
     """Report whether operations is a non-empty sequence of V4A patch hunks."""
     return bool(operations) and all(
         isinstance(op, Update)
@@ -218,6 +280,23 @@ def is_hunk_group(operations: tuple[Operation, ...]) -> bool:
         and op.context.hunk is not None
         for op in operations
     )
+
+
+def _validate_patch(updates: tuple[Update, ...]) -> None:
+    if not is_hunk_group(updates):
+        raise ConflictError(
+            Reason.CONSTRAINT, "A patch requires a nonempty sequence of hunks"
+        )
+    target = updates[0].target
+    scope = UpdateScope.for_patch(target)
+    for index, update in enumerate(updates):
+        if update.target != target:
+            raise ConflictError(Reason.CONSTRAINT, "Patch hunks must share one target")
+        update.validate_hunk(scope)
+        assert update.context is not None
+        assert update.context.hunk is not None
+        if update.context.hunk.eof and index != len(updates) - 1:
+            raise ConflictError(Reason.CONSTRAINT, "V4A hunk follows EOF")
 
 
 def needs_backlinks(operations: tuple[Operation, ...]) -> bool:
@@ -229,14 +308,16 @@ def needs_backlinks(operations: tuple[Operation, ...]) -> bool:
     )
 
 
-def operation_targets(operations: tuple[Operation, ...]) -> Iterator[VfsPath]:
-    """Yield every virtual target path referenced by an operation group."""
+def operation_targets(
+    operations: tuple[Operation, ...], *, writes_only: bool = False
+) -> Iterator[VfsPath]:
+    """Yield operation addresses in order, optionally omitting read-only donors."""
     for op in operations:
         match op:
             case Update(target=target) | Remove(target=target):
                 yield target
             case Insert(content=content, destination=slot):
-                if isinstance(content, VfsPath):
+                if not writes_only and isinstance(content, VfsPath):
                     yield content
                 yield slot.path
             case Move(source=source, destination=destination):

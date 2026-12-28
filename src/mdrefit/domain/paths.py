@@ -1,37 +1,32 @@
-"""Pure virtual workspace addressing, virtual tails, glob matching, and workspace read views."""
+"""Virtual address syntax, destinations and glob matching."""
 
 import glob
 import posixpath
 import re
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections import Counter, defaultdict
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from enum import StrEnum
+from difflib import get_close_matches
 from functools import lru_cache
-from typing import Protocol, overload
 
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .frontmatter import FrontmatterFormat
 
 __all__ = [
-    "EditWorkspace",
-    "ResolvedDestination",
-    "VacantDestination",
     "VfsDestination",
-    "VfsEntry",
-    "VfsEntryKind",
     "VfsPath",
     "VfsPathPart",
-    "VfsView",
     "VirtualTail",
-    "VirtualWorkspace",
     "address_parts",
+    "addressed_headings",
     "escape_part",
     "glob_matches_parts",
     "glob_may_match_under_parts",
     "has_drive_prefix",
+    "heading_key",
+    "missing_heading_error",
     "valid_disk_part",
     "validate_glob",
-    "walk_filtered_tree",
 ]
 
 _ADDRESS_PART = re.compile(
@@ -39,6 +34,36 @@ _ADDRESS_PART = re.compile(
 )
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _METADATA_NAMES = {fmt.name_in_document: fmt for fmt in FrontmatterFormat}
+
+
+def heading_key(title: str, level: int) -> tuple[str, int]:
+    """Keep multiline Setext titles on one virtual path component."""
+    if "\n" in title or "\r" in title:
+        lines = title.splitlines()
+        for index, line in enumerate(lines[:-1]):
+            # A final unescaped backslash or trailing spaces mark a hard break.
+            escaped_break = (len(line) - len(line.rstrip("\\"))) % 2
+            lines[index] = line[:-1] if escaped_break else line.rstrip(" ")
+        title = " ".join(lines)
+    return title, level
+
+
+def addressed_headings(
+    keys: Sequence[tuple[str, int]],
+) -> Iterator[tuple[VfsPathPart, int]]:
+    """Pair named siblings with original positions, keeping duplicate numbering local."""
+    totals = Counter(keys)
+    seen: Counter[tuple[str, int]] = Counter()
+    for index, key in enumerate(keys):
+        if not key[0]:
+            continue
+        seen[key] += 1
+        yield (
+            VfsPathPart.heading(
+                *key, occurrence=seen[key] if totals[key] > 1 else None
+            ),
+            index,
+        )
 
 
 def has_drive_prefix(text: str) -> bool:
@@ -69,11 +94,18 @@ def address_parts(text: str) -> Iterator[tuple[str, int | None]]:
     while start < len(text):
         match = _ADDRESS_PART.match(text, start)
         if match is None:
-            raise InputError(
-                InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
-            )
+            detail = f"Invalid virtual address: {text}"
+            if "\\" in text:
+                detail += ". Use '/' between path segments, even on Windows."
+            raise InputError(InputErrorCode.INVALID_PATH, detail)
         name, occurrence = match.groups()
-        yield _unescape_part(name), int(occurrence) if occurrence else None
+        try:
+            index = int(occurrence) if occurrence else None
+        except ValueError as exc:
+            raise InputError(
+                InputErrorCode.INVALID_PATH, f"Invalid occurrence in {match.group()!r}"
+            ) from exc
+        yield _unescape_part(name), index
         if match.end() == len(text):
             return
         start = match.end() + 1
@@ -103,7 +135,7 @@ def validate_glob(pattern: str | None) -> str | None:
     if not pattern.strip():
         raise InputError(InputErrorCode.INVALID_GLOB, "Glob pattern cannot be blank")
     if (
-        pattern.startswith(("/", "\\"))
+        pattern.startswith("/")
         or "\\" in pattern
         or "\x00" in pattern
         or has_drive_prefix(pattern)
@@ -114,7 +146,7 @@ def validate_glob(pattern: str | None) -> str | None:
             f"Glob must be workspace-relative with POSIX '/' separators: {pattern}",
         )
     try:
-        glob.translate(pattern, recursive=True, include_hidden=True, seps="/")
+        _compile_glob(pattern, case_insensitive=False)
     except re.error as exc:
         raise InputError(
             InputErrorCode.INVALID_GLOB, f"Malformed glob pattern {pattern!r}: {exc}"
@@ -188,16 +220,6 @@ def glob_may_match_under_parts(
     )
 
 
-class VfsEntryKind(StrEnum):
-    """Concrete entry category exposed by the virtual workspace view."""
-
-    DIRECTORY = "directory"
-    DOCUMENT = "document"
-    SECTION = "section"
-    FRONTMATTER = "frontmatter"
-    FILE = "file"
-
-
 @dataclass(frozen=True, slots=True)
 class VfsPathPart:
     """Select a child by name and disambiguate repeated sibling headings."""
@@ -241,6 +263,11 @@ class VfsPathPart:
             return title, len(markers)
         return None
 
+    def matching_indices(self, keys: Iterable[tuple[str, int]]) -> list[int]:
+        """Locate all siblings with this heading's normalized title and level."""
+        target = self.heading_key
+        return [i for i, key in enumerate(keys) if key == target]
+
     @property
     def metadata_format(self) -> FrontmatterFormat | None:
         """Return the frontmatter format for an unindexed metadata selector, or None."""
@@ -255,12 +282,24 @@ class VfsPathPart:
             self.occurrence is not None
             or self.heading_key is not None
             or self.metadata_format is not None
+            or self.name == "@references"
         )
 
     @property
     def is_physical(self) -> bool:
-        """Report whether this segment is a legal unindexed filesystem component."""
-        return self.occurrence is None and valid_disk_part(self.name)
+        """Include read prefixes, whose placement the full path validates."""
+        return self.occurrence is None and (
+            valid_disk_part(self.name) or self.name == ".." or self.is_anchor
+        )
+
+    @property
+    def is_anchor(self) -> bool:
+        """Recognize a filesystem root or a drive root in forward-slash form."""
+        return self.name == "/" or (
+            len(self.name) == 3
+            and has_drive_prefix(self.name)
+            and self.name.endswith("/")
+        )
 
     def __str__(self) -> str:
         """Format the segment with path escapes and any occurrence suffix."""
@@ -287,51 +326,13 @@ class VirtualTail:
         return self.metadata_format is not None
 
     @property
-    def is_valid(self) -> bool:
-        """Report whether this tail is empty, a single metadata block, or a pure heading chain."""
-        return (
-            not self.parts
-            or self.is_metadata
-            or all(part.heading_key is not None for part in self.parts)
-        )
-
-    def has_prefix(self, prefix: VirtualTail) -> bool:
-        """Report whether this tail starts with all segments of `prefix`."""
-        return self.parts[: len(prefix.parts)] == prefix.parts
-
-    def overlaps(self, other: VirtualTail) -> bool:
-        """Report whether either tail is equal to or a prefix of the other."""
-        return self.has_prefix(other) or other.has_prefix(self)
+    def is_references(self) -> bool:
+        """Select exactly the unindexed document-level definitions block."""
+        return self.parts == (VfsPathPart("@references"),)
 
     def __bool__(self) -> bool:
         """Return True when the tail contains at least one virtual segment."""
         return bool(self.parts)
-
-    def __len__(self) -> int:
-        """Return the number of virtual segments in this tail."""
-        return len(self.parts)
-
-    def __iter__(self) -> Iterator[VfsPathPart]:
-        """Yield each virtual segment in order."""
-        return iter(self.parts)
-
-    @overload
-    def __getitem__(self, index: int) -> VfsPathPart:
-        """Return one virtual segment by integer position."""
-
-    @overload
-    def __getitem__(self, index: slice) -> VirtualTail:
-        """Return a sliced sub-tail of virtual segments."""
-
-    def __getitem__(self, index: int | slice) -> VfsPathPart | VirtualTail:
-        """Index one segment or slice into a sub-tail."""
-        if isinstance(index, slice):
-            return VirtualTail(self.parts[index])
-        return self.parts[index]
-
-    def __str__(self) -> str:
-        """Format the virtual tail segments separated by `/`."""
-        return "/".join(str(part) for part in self.parts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,16 +359,27 @@ class VfsPath:
             tuple(VfsPathPart(part) for part in raw_parts if part and part != ".")
         )
 
+    @property
+    def is_external(self) -> bool:
+        """Distinguish rooted and parent-relative addresses from workspace paths."""
+        return bool(self.parts) and (
+            self.parts[0].name == ".." or self.parts[0].is_anchor
+        )
+
     def physical_parts(self) -> tuple[str, ...]:
-        """Validate every segment as a physical disk name and return raw path components."""
-        for part in self.parts:
-            if not part.is_physical:
+        """Allow one absolute anchor or leading parents before ordinary names."""
+        parents_allowed = True
+        for index, part in enumerate(self.parts):
+            if not part.is_physical or (index and part.is_anchor):
                 raise ConflictError(Reason.CONSTRAINT, f"Not a physical path: {self}")
+            if part.name == ".." and not parents_allowed:
+                raise ConflictError(Reason.CONSTRAINT, f"Not a physical path: {self}")
+            parents_allowed = part.name == ".."
         return tuple(part.name for part in self.parts)
 
     def as_posix(self) -> str:
-        """Return an unescaped relative POSIX path string, rejecting indexed or unsafe segments."""
-        return "/".join(self.physical_parts())
+        """Return the physical address with unescaped filenames and POSIX separators."""
+        return posixpath.join(*self.physical_parts()) if self.parts else ""
 
     @property
     def name(self) -> str:
@@ -389,11 +401,6 @@ class VfsPath:
         """Report whether the final segment has a Markdown `.md` suffix."""
         return self.suffix.lower() == ".md"
 
-    @property
-    def file_kind(self) -> VfsEntryKind:
-        """Classify a non-directory file path as DOCUMENT for Markdown or opaque FILE."""
-        return VfsEntryKind.DOCUMENT if self.is_markdown else VfsEntryKind.FILE
-
     def child(self, part: VfsPathPart | str) -> VfsPath:
         """Return a new address with one segment appended."""
         return VfsPath(
@@ -409,6 +416,11 @@ class VfsPath:
     def is_metadata(self) -> bool:
         """Report whether the final segment selects document frontmatter."""
         return bool(self.parts) and self.parts[-1].metadata_format is not None
+
+    @property
+    def is_references(self) -> bool:
+        """Report whether the final component selects closing definitions."""
+        return self.name == "@references" and self.parts[-1].occurrence is None
 
     @property
     def has_occurrence(self) -> bool:
@@ -437,6 +449,13 @@ class VfsPath:
             if part.is_virtual:
                 return VfsPath(self.parts[:index])
         return self
+
+    def owning_file(self, known: frozenset[VfsPath]) -> VfsPath:
+        """Prefer the longest known file prefix, even inside selector-shaped directories."""
+        for prefix in self.prefixes():
+            if prefix in known:
+                return prefix
+        return self.physical_prefix
 
     def prefixes(self) -> Iterator[VfsPath]:
         """Yield non-empty prefixes from longest (self) to shortest."""
@@ -481,8 +500,10 @@ class VfsPath:
                 InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
             )
         for part in parts:
-            if part.name in (".", "..") or (
-                not part.is_virtual and has_drive_prefix(part.name)
+            if (
+                part.is_anchor
+                or part.name in (".", "..")
+                or (not part.is_virtual and has_drive_prefix(part.name))
             ):
                 raise InputError(
                     InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
@@ -493,9 +514,48 @@ class VfsPath:
             )
         return cls(parts)
 
+    @classmethod
+    def parse_read(cls, text: str) -> VfsPath:
+        """Allow an absolute anchor or leading parents before a read address."""
+        prefix: list[VfsPathPart] = []
+        if text.startswith("/"):
+            prefix.append(VfsPathPart("/"))
+            text = text[1:]
+        elif has_drive_prefix(text) and text[2:3] == "/":
+            prefix.append(VfsPathPart(text[:3]))
+            text = text[3:]
+        else:
+            while text == ".." or text.startswith("../"):
+                prefix.append(VfsPathPart(".."))
+                text = text[3:]
+        path = cls.parse(text)
+        if any(not part.is_physical and not part.is_virtual for part in path.parts):
+            raise InputError(
+                InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
+            )
+        return cls((*prefix, *path.parts)) if prefix else path
+
     def __str__(self) -> str:
         """Join escaped segments with `/` to produce a parseable virtual address."""
+        if self.parts and self.parts[0].is_anchor:
+            return self.parts[0].name + "/".join(str(part) for part in self.parts[1:])
         return "/".join(str(part) for part in self.parts)
+
+
+def missing_heading_error(
+    detail: str, part: VfsPathPart, candidates: Iterable[VfsPath]
+) -> ConflictError:
+    """Rank titles independently of ancestors and preserve indexed sibling paths."""
+    title = (part.heading_key or (part.name, 0))[0].casefold()
+    by_title: defaultdict[str, list[VfsPath]] = defaultdict(list)
+    for path in candidates:
+        if key := path.parts[-1].heading_key:
+            by_title[key[0].casefold()].append(path)
+    matches = [title] if title in by_title else get_close_matches(title, by_title, n=5)
+    close = [path for name in matches for path in by_title[name]][:5]
+    if close:
+        detail += f". Did you mean: {', '.join(map(str, close))}?"
+    return ConflictError(Reason.MISSING, detail)
 
 
 @dataclass(frozen=True, slots=True)
@@ -505,137 +565,16 @@ class VfsDestination:
     path: VfsPath
     before: VfsPathPart | None = None
 
-
-@dataclass(frozen=True, slots=True)
-class VfsEntry:
-    """Existing virtual workspace entry paired with its resolved kind and optional byte size."""
-
-    path: VfsPath
-    kind: VfsEntryKind
-    size: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class VacantDestination:
-    """Not-yet-existing destination paired with its deepest live ancestor and kind."""
-
-    path: VfsPath
-    ancestor: VfsEntry
-    kind: VfsEntryKind
-
-
-type ResolvedDestination = VfsEntry | VacantDestination
-
-
-class VirtualWorkspace(Protocol):
-    """Read-only physical-entry seam (DIRECTORY/DOCUMENT/FILE only; zero Markdown parsing)."""
-
-    def resolve(
-        self,
-        path: VfsPath,
-        *,
-        on_skipped: Callable[[VfsPath, str], None] | None = None,
-    ) -> VfsEntry | None:
-        """Resolve a physical entry, returning None when absent or skipped."""
-        ...
-
-    def list_children(
-        self,
-        path: VfsPath,
-        *,
-        include_ignored: bool = False,
-        include_ignored_glob: str | None = None,
-        exclude_globs: tuple[str, ...] = (),
-        on_skipped: Callable[[VfsPath, str], None] | None = None,
-        on_excluded: Callable[[VfsPath], None] | None = None,
-    ) -> tuple[VfsEntry, ...]:
-        """List direct physical children of a directory, respecting ignore, exclude, and bypass rules."""
-        ...
-
-    def is_ignored(self, path: VfsPath) -> bool:
-        """Report whether repository ignore rules exclude the path."""
-        ...
-
-    def read_text(self, path: VfsPath) -> str:
-        """Read LF-normalized UTF-8 text for a regular document file."""
-        ...
-
-    def read_bytes(self, path: VfsPath) -> bytes:
-        """Read raw bytes for a regular file within MAX_FILE_BYTES."""
-        ...
-
-
-class EditWorkspace(VirtualWorkspace, Protocol):
-    """Staging predicate seam extending VirtualWorkspace for mutation checks."""
-
-    @property
-    def case_insensitive(self) -> bool:
-        """Report whether workspace path and glob matching folds ASCII case."""
-        ...
-
-    def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
-        """Report whether two existing physical paths refer to the same tracked entry."""
-        ...
-
-    def occupied_entry(self, path: VfsPath) -> VfsEntry | None:
-        """Return any existing entry occupying path, including case aliases on case-insensitive hosts."""
-        ...
-
-    def paths_overlap(self, first: VfsPath, second: VfsPath) -> bool:
-        """Report whether two physical paths are identical, nested, or case-folded aliases."""
-        ...
-
-    def validate_relocations(self, pairs: tuple[tuple[VfsPath, VfsPath], ...]) -> None:
-        """Validate grouped relocations for overlaps, chains, cycles, aliases, and missing/blocked endpoints."""
-        ...
-
-
-class VfsView(Protocol):
-    """Read-only full virtual tree (including FRONTMATTER and SECTION nodes) implemented by VfsDraft."""
-
-    def resolve(self, path: VfsPath) -> VfsEntry | None:
-        """Resolve an entry, returning None when absent or raising on missing parents or ambiguity."""
-        ...
-
-    def resolve_physical(self, path: VfsPath) -> VfsEntry | None:
-        """Resolve a physical file or directory without traversing virtual nodes; None on invalid/absent."""
-        ...
-
-    def list_children(
-        self, path: VfsPath, *, include_ignored: bool = False
-    ) -> tuple[VfsEntry, ...]:
-        """List direct children of a directory, document, or section, raising if absent or leaf."""
-        ...
-
-    def read_text(self, path: VfsPath) -> str:
-        """Read document text, rendered section Markdown, or frontmatter body without fences."""
-        ...
-
-
-def walk_filtered_tree[E, P](
-    root: P,
-    *,
-    resolve: Callable[[P], E | None],
-    path_of: Callable[[E], P],
-    is_dir: Callable[[E], bool],
-    children: Callable[[P], Sequence[E]],
-    is_ignored: Callable[[P], bool],
-    include_ignored: bool = True,
-    match_ignored: Callable[[P], bool] | None = None,
-    descend_ignored: Callable[[P], bool] | None = None,
-) -> Iterator[E]:
-    """Walk tree entries under root in depth-first order with ignore-bypass filtering, preserving children order."""
-    if (entry := resolve(root)) is None:
-        return
-    pending = [entry]
-    while pending:
-        current = pending.pop()
-        current_path = path_of(current)
-        ignored = not include_ignored and is_ignored(current_path)
-        if not ignored or (match_ignored is not None and match_ignored(current_path)):
-            yield current
-        if is_dir(current) and (
-            not ignored
-            or (descend_ignored is not None and descend_ignored(current_path))
-        ):
-            pending.extend(reversed(children(current_path)))
+    @classmethod
+    def parse(cls, path: str, *, before: str | None = None) -> VfsDestination:
+        """Parse a writable target and an optional sibling name relative to it."""
+        target = VfsPath.parse(path)
+        if before is None:
+            return cls(target)
+        anchor = VfsPath.parse(before)
+        if len(anchor.parts) != 1:
+            raise InputError(
+                InputErrorCode.INVALID_PATH,
+                f"before anchor must be a single path segment, got {before!r}",
+            )
+        return cls(target, anchor.parts[0])

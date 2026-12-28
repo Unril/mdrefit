@@ -20,7 +20,7 @@ mdrefit --version
 From a local checkout, prefix commands with `uv run --locked`. Try these read-only checks from the repository root.
 
 ```sh
-uv run --locked mdrefit query README.md -F tree
+uv run --locked mdrefit query README.md -F text
 uv run --locked mdrefit check-links dev-docs
 ```
 
@@ -46,51 +46,50 @@ docs/concepts/notes.md (+1 -1, derived)
 docs/index.md (+2 -2, derived)
 docs/operations.md (+1 -1, derived)
 docs/reference/index.md (+1 -1, derived)
-docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved, derived)
-docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved, derived)
-docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved, derived)
+docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
+docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
+docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
 notes/glossary.md (+1 -1, derived)
 README.md (+1 -1, derived)
-Stats: +16 -16 lines
-Apply preview · Edit ID: 2e50d8e9
+Prepared 2e50d8e9 · 10 files · +16 -16
 ```
 
-Substitute your ID for `2e50d8e9`. The default preview lists files. Inspect the diff before applying. For a longer text diff, use `-F patch` to remove the line cap. It rejects binary content changes and moves that include empty directories.
+Substitute your ID for `2e50d8e9`. Preparation lists affected files. Inspect the complete diff before applying. Use `-F patch` to export it. Patch export rejects binary content changes and moves that include empty directories.
 
 ```sh
 mdrefit status
-mdrefit prepare 2e50d8e9 --diff full
+mdrefit query 2e50d8e9 --view diff
 ```
 
 Apply only after reviewing all affected files.
 
 ```sh
 mdrefit apply 2e50d8e9
-# Applied: 7 modified, 3 moved
-# Edit ID: 2e50d8e9
+# Applied 2e50d8e9 · 10 files
 ```
 
 To reverse the move, preview the same ID again and review the inverse before running `undo`.
 
 ```sh
-mdrefit prepare 2e50d8e9 --diff full
+mdrefit query 2e50d8e9 --view diff
 ```
 
 If the inverse is correct, undo the move.
 
 ```sh
 mdrefit undo 2e50d8e9
-# Undone: 7 modified, 3 moved
-# Edit ID: 2e50d8e9
+# Undone 2e50d8e9 · 10 files
 ```
 
-Both CLI and MCP accept a full ID, a unique 3–7 character lowercase hex prefix or a position. `-1` selects the most recently updated edit. **Retry with the full ID.** Undo removes the entry, so repeating `undo -1` can undo another edit. Before upgrading, read the compatibility notice in [Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/).
+Both CLI and MCP accept a full ID, a unique 3-7 character lowercase hex prefix or a position. `-1` selects the newest preview. Apply and undo keep its position. You can apply an undone edit again after mdrefit rechecks it. **Retry with the full ID** because new previews and garbage collection can shift positions.
+
+**Before upgrading**, finish any edits you need to apply or undo. Opening older history with this version [clears saved edits across all workspaces](https://unril.github.io/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history).
 
 For a separate read-only example, run this query from the checkout root. It lists H2 sections that link to `notes/decisions.md` in the sample workspace.
 
 ```sh
 uv run --locked mdrefit -W tests/fixtures/workspace query docs --arg t notes/decisions.md -F table \
-  -s 'select(.level == 2 and .links[]?.resolved == $t) | {section: .path, line}'
+  -s 'select(.level == 2 and .resolved_links[]?.resolved == $t) | {section: .path, line}'
 ```
 
 ```text
@@ -106,13 +105,13 @@ docs/index.md/# Index/## Other material                       13
 | Group | Commands |
 | - | - |
 | Inspect | `query`, `check-links` |
-| Edit | `prepare` (`EDIT_ID`, `--from-json`, or `move`, `copy`, `insert`, `remove`, `update`, `patch`) |
+| Edit | `prepare` with `move`, `copy`, `insert`, `remove` or `update`. Join steps with `+` or pass an array with `--from-json`. |
 | Transactions | `apply`, `undo`, `status`, `gc` |
 | Server | `mcp` |
 
 ## CLI results
 
-Use `mdrefit query` with a built-in template (`links`, `backlinks`, `broken-links` or `frontmatter`) or a `jq` filter. No separate `jq` installation is needed. Choose `tree`, `table`, `ndjson`, `json` or `raw` with `-F`. Results go to stdout. Scan metadata and errors go to stderr. JSON edit results include a `warnings` field.
+Use `mdrefit query` to inspect live files or a saved edit. Choose a view with `--view` and filter it with `-s` using built-in `jq`. Use `--view raw` for literal Markdown or `-s '.path' -F plain` for a path per line. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
 
 | Exit | Meaning |
 | - | - |

@@ -6,7 +6,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
-from contextlib import closing
+from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import TracebackType
@@ -19,16 +19,16 @@ from mdrefit.backend import (
     Backend,
     EditId,
     FileChangeStats,
+    McpWorkspace,
     PreviewMode,
-    PreviewOptions,
     TransactionStatus,
-    WorkspaceRoots,
+    resolve_cli_workspace,
 )
-from mdrefit.common import EditRef, parse_edit_ref
-from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
+from mdrefit.common import ChangeView, EditRef
+from mdrefit.domain.intents import Insert, Move, Remove, Step, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.domain.preview import DiffMode
 from mdrefit.domain.v4a import parse_v4a
+from mdrefit.domain.workspace import ListingOptions
 from mdrefit.engine import (
     CommitCandidate,
     PendingTransaction,
@@ -36,16 +36,16 @@ from mdrefit.engine import (
 from mdrefit.errors import (
     InputErrorCode,
     Reason,
-    StorageError,
     StorageErrorCode,
     TransactionCode,
+    TransactionError,
 )
+from mdrefit.persistence.store import PublicationGuard
 from mdrefit.storage.filesystem import (
     FileBatch,
     FileSystem,
     PhysicalEvidence,
     Snapshot,
-    StorageSession,
 )
 from mdrefit.storage.fs_staging import defer_sigint
 from mdrefit.storage.locks import WorkspaceLock
@@ -55,12 +55,12 @@ from tests.assertions import (
     raises_storage,
     raises_transaction,
 )
+from tests.backend.support import inspect_edit, prepare
 
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
 from .store_helpers import build_backend as _make_backend
 from .store_helpers import build_store as _make_store
-from .store_helpers import row_count as _row_count
 from .store_helpers import write_text as _write_text
 from .support import move_file
 
@@ -71,7 +71,7 @@ from .support import move_file
     ids=["empty", "short", "four-hex", "uppercase", "non-hex", "path-traversal"],
 )
 def test_malformed_ids_raise_invalid_operation(tmp_path: Path, bad_id: str) -> None:
-    """Malformed edit IDs raise INVALID_OPERATION across apply, undo, and preview_transaction."""
+    """Malformed edit IDs raise INVALID_OPERATION across apply, undo, and query."""
     ws_a = tmp_path / "a"
     _write_text(ws_a / "doc.md", "# Guide\n\nalpha\n")
     backend_a = _make_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
@@ -80,10 +80,10 @@ def test_malformed_ids_raise_invalid_operation(tmp_path: Path, bad_id: str) -> N
     with raises_input(InputErrorCode.INVALID_OPERATION):
         backend_a.undo(EditId(bad_id))
     with raises_input(InputErrorCode.INVALID_OPERATION):
-        backend_a.preview_transaction(EditId(bad_id))
+        inspect_edit(backend_a, EditId(bad_id))
 
 
-@pytest.mark.parametrize("method", ["apply", "undo", "preview_transaction"])
+@pytest.mark.parametrize("method", ["apply", "undo", "query"])
 def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> None:
     """Valid 8-hex IDs from another workspace raise EDIT_EXPIRED."""
     ws_a = tmp_path / "a"
@@ -92,22 +92,35 @@ def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> 
     _write_text(ws_b / "doc.md", "# Guide\n\nalpha\n")
     backend_a = _make_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
     backend_b = _make_backend(ws_b, _make_store(ws_b))
-    created = backend_a.prepare(_body_update())
+    created = prepare(backend_a, _body_update())
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
-        getattr(backend_b, method)(created.edit_id)
+        if method == "query":
+            backend_b.query(
+                created.edit_id, query=backend_mod.VfsQuery(view=ChangeView.FILES)
+            )
+        else:
+            getattr(backend_b, method)(created.edit_id)
 
 
-@pytest.mark.parametrize("text", ["", "a", "-01", "-x"])
-def test_invalid_reference_cannot_discard_the_only_edit(
-    tmp_path: Path, text: str
-) -> None:
+@pytest.mark.parametrize("text", ["", "a", "-01", "-x", "abc\n", "-1\n", "abc11111\n"])
+def test_invalid_reference_cannot_undo_the_only_edit(tmp_path: Path, text: str) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     backend = _make_backend(ws, _make_store(ws, ids=["abc11111"]))
-    edit = backend.prepare(_body_update())
+    edit = prepare(backend, _body_update())
     with raises_input(InputErrorCode.INVALID_OPERATION):
         backend.undo(EditRef(text))
-    assert backend.preview_transaction(edit.edit_id).edit_id == edit.edit_id
+    assert backend.list_records()[0].status is TransactionStatus.PENDING
+    assert inspect_edit(backend, edit.edit_id).edit_id == edit.edit_id
+
+
+def test_only_full_references_bypass_history_lookup() -> None:
+    assert isinstance(EditRef.parse("abc11111"), EditId)
+    for short in ("abc", "-1"):
+        assert not isinstance(EditRef.parse(short), EditId)
+        assert not EditId.is_valid(short)
+        with raises_input(InputErrorCode.INVALID_OPERATION):
+            EditId.parse(short)
 
 
 def test_short_reference_is_resolved_inside_the_workspace_lock(
@@ -117,8 +130,8 @@ def test_short_reference_is_resolved_inside_the_workspace_lock(
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(ws, ids=["abc11111", "abc22222"])
     backend = _make_backend(ws, store)
-    first = backend.prepare(_body_update())
-    second = backend.prepare(_body_update())
+    first = prepare(backend, _body_update())
+    second = prepare(backend, _body_update())
 
     original_list = store.list_records
     list_calls: list[str | None] = []
@@ -137,18 +150,192 @@ def test_short_reference_is_resolved_inside_the_workspace_lock(
     monkeypatch.setattr(store, "list_records", list_while_locked)
     assert backend.undo(EditRef("deadbeef")).status is ApplyStatus.NOOP
     assert list_calls == []
-    assert backend.preview_transaction(parse_edit_ref("-2")).edit_id == first.edit_id
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
+        backend.undo(EditRef.parse("-" + "9" * 5_000))
     assert list_calls == [store.workspace_root]
-    with raises_conflict(Reason.AMBIGUOUS):
-        backend.apply(parse_edit_ref("abc"))
-    assert backend.undo(parse_edit_ref("abc2")).edit_id == second.edit_id
+    list_calls.clear()
+    assert inspect_edit(backend, EditRef.parse("-2")).edit_id == first.edit_id
+    assert list_calls == [store.workspace_root]
+    with raises_conflict(Reason.AMBIGUOUS, match=r"abc22222.*abc11111"):
+        backend.apply(EditRef.parse("abc"))
+    assert backend.undo(EditRef.parse("abc2")).edit_id == second.edit_id
     assert (ws / "doc.md").read_bytes() == b"# Guide\n\nalpha\n"
 
 
-def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pending(
+@pytest.mark.parametrize("ref", ["-1", "-5", "fff"])
+@pytest.mark.parametrize("action", ["query", "apply", "undo"])
+def test_missing_short_reference_expires(tmp_path: Path, ref: str, action: str) -> None:
+    backend = _make_backend(tmp_path, _make_store(tmp_path, ids=["abc11111"]))
+    if ref != "-1":
+        _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+        prepare(backend, _body_update())
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
+        if action == "query":
+            inspect_edit(backend, EditRef.parse(ref))
+        elif action == "apply":
+            backend.apply(EditRef.parse(ref))
+        else:
+            backend.undo(EditRef.parse(ref))
+
+
+def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
+    doc = tmp_path / "doc.md"
+    _write_text(doc, "# Guide\n\nalpha\n")
+    store = _make_store(tmp_path)
+    backend = _make_backend(tmp_path, store)
+    edit_id = prepare(backend, _body_update()).edit_id
+    db = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "CREATE TRIGGER fail_commit_update BEFORE UPDATE OF status ON transactions "
+            "WHEN NEW.status = 'committed' "
+            "BEGIN SELECT RAISE(ABORT, 'Simulated post-publish SQLite failure.'); END;"
+        )
+        conn.commit()
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE):
+        backend.apply(edit_id)
+    assert doc.read_bytes() == b"# Guide\n\nbeta\n"
+    assert not (tmp_path / ".mdrefit").exists()
+    reopened = _make_backend(tmp_path, _make_store(tmp_path))
+    (row,) = reopened.list_records()
+    assert row.edit_id == edit_id
+    assert row.busy
+    assert row.status is TransactionStatus.PENDING
+    for action in (reopened.apply, reopened.undo):
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE):
+            action(edit_id)
+
+
+def test_reoccupied_directory_after_removal_blocks_replay(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """prepare locks one plan pass, validates PreviewOptions before register, and undo discards pending rows."""
+    directory = tmp_path / "archive"
+    directory.mkdir()
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit_id = prepare(backend, Remove(target=VfsPath.parse("archive"))).edit_id
+    rmdir = Path.rmdir
+
+    def reoccupy(path: Path) -> None:
+        rmdir(path)
+        if path == directory:
+            path.mkdir()
+            (path / "foreign.md").write_bytes(b"external")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rmdir", reoccupy)
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+            backend.apply(edit_id)
+    assert failed.value.uncertain_paths == ("archive",)
+    assert (directory / "foreign.md").read_bytes() == b"external"
+    (row,) = _make_store(tmp_path).list_records()
+    assert row.busy
+    assert row.status is TransactionStatus.PENDING
+    assert row.uncertain_paths == ("archive",)
+
+
+@pytest.mark.parametrize(
+    "target", ["archive", "archive/doc.md"], ids=["explicit", "implicit"]
+)
+def test_unverified_directory_creation_during_undo_blocks_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    directory = tmp_path / "archive"
+    directory.mkdir()
+    if target == "archive/doc.md":
+        (directory / "doc.md").write_bytes(b"restore")
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit_id = prepare(backend, Remove(target=VfsPath.parse(target))).edit_id
+    backend.apply(edit_id)
+    if target == "archive/doc.md":
+        directory.rmdir()
+    lstat = Path.lstat
+
+    def fail_identity(path: Path) -> os.stat_result:
+        if path == directory and path.exists():
+            monkeypatch.setattr(Path, "lstat", lstat)
+            raise PermissionError("cannot read created directory identity")
+        return lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", fail_identity)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+        backend.undo(edit_id)
+    assert failed.value.uncertain_paths == ("archive",)
+    assert directory.is_dir()
+    (row,) = _make_store(tmp_path).list_records()
+    assert row.busy
+    assert row.status is TransactionStatus.COMMITTED
+    assert row.uncertain_paths == ("archive",)
+
+
+def test_created_directory_replaced_by_file_requires_inspection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = tmp_path / "archive"
+    directory.mkdir()
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit_id = prepare(backend, Remove(target=VfsPath.parse("archive"))).edit_id
+    backend.apply(edit_id)
+    mkdir = Path.mkdir
+
+    def replace_created(
+        path: Path, mode: int = 0o777, *, parents: bool = False, exist_ok: bool = False
+    ) -> None:
+        mkdir(path, mode, parents=parents, exist_ok=exist_ok)
+        if path == directory:
+            path.rmdir()
+            path.write_bytes(b"external")
+
+    monkeypatch.setattr(Path, "mkdir", replace_created)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+        backend.undo(edit_id)
+    assert failed.value.uncertain_paths == ("archive",)
+    assert directory.read_bytes() == b"external"
+
+
+def test_uncertain_publication_paths_survive_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit_id = prepare(backend, _body_update()).edit_id
+
+    def uncertain_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
+        raise TransactionError(
+            TransactionCode.EDIT_INCOMPLETE,
+            "Inspect doc.md.",
+            uncertain_paths=("doc.md",),
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FileSystem, "publish", uncertain_publish)
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+            backend.apply(edit_id)
+    assert failed.value.uncertain_paths == ("doc.md",)
+    reopened = _make_backend(tmp_path, _make_store(tmp_path))
+    (row,) = reopened.list_records()
+    assert row.busy
+    assert row.uncertain_paths == ("doc.md",)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as blocked:
+        reopened.apply(edit_id)
+    assert blocked.value.uncertain_paths == ("doc.md",)
+
+
+def test_preview_budget_is_independent_of_paging(tmp_path: Path) -> None:
+    _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(tmp_path)
+    backend = _make_backend(tmp_path, store)
+    steps = (Step(operation=_body_update()),)
+    with raises_input(InputErrorCode.INVALID_QUERY):
+        backend.prepare(steps, max_page_bytes=8)
+    assert not store.list_records()
+    backend.prepare(steps, limit=1)
+    assert len(store.list_records()) == 1
+
+
+def test_prepare_validates_before_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preparation plans once under the lock and saves only a valid preview."""
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(ws)
@@ -175,92 +362,191 @@ def test_prepare_single_plan_pass_validates_before_register_and_undo_discards_pe
     plan_calls = 0
 
     def tracked_plan(
-        base: Snapshot | StorageSession,
-        operations: tuple[Operation, ...],
-        *,
-        repair_links: bool = True,
-        include_ignored_glob: str | None = None,
-    ) -> tuple[PendingTransaction, CommitCandidate]:
+        base: Snapshot | FileSystem,
+        steps: tuple[Step, ...],
+    ) -> (
+        tuple[PendingTransaction, CommitCandidate, tuple[str, ...]]
+        | backend_mod.NoopResult
+    ):
         nonlocal plan_calls
         plan_calls += 1
         events.append("plan")
-        return orig_plan(
-            base,
-            operations,
-            repair_links=repair_links,
-            include_ignored_glob=include_ignored_glob,
-        )
+        return orig_plan(base, steps)
 
     monkeypatch.setattr(WorkspaceLock, "__enter__", tracked_enter)
     monkeypatch.setattr(WorkspaceLock, "__exit__", tracked_exit)
     monkeypatch.setattr(backend_mod, "plan", tracked_plan)
 
     backend = Backend(lambda: FileSystem(ws), store, lock)
-    res = backend.prepare(_body_update(), preview=PreviewOptions(diff=DiffMode.FULL))
+    res = prepare(backend, _body_update(), view=ChangeView.DIFF)
     assert plan_calls == 1
     assert events == ["lock_enter", "plan", "lock_exit"]
     assert res.replacements == 1
-    assert res.diff_stats == "+1 -1 lines"
+    assert res.diff_stats == "+1 -1"
     assert not (ws / ".mdrefit").exists()
 
-    # Zero-hit files filter rejects BEFORE registering a pending transaction.
     with raises_input(InputErrorCode.INVALID_OPERATION):
-        backend.prepare(
-            _body_update(),
-            preview=PreviewOptions(
-                diff=DiffMode.FILES, files=(VfsPath.parse("missing.md"),)
-            ),
+        backend.query(
+            res.edit_id,
+            path=VfsPath.parse("missing.md"),
+            query=backend_mod.VfsQuery(view=ChangeView.FILES),
         )
     assert len(backend.list_records()) == 1
 
-    # Undo on pending ID deletes row immediately with DISCARDED status and zero writes.
-    discarded = backend.undo(res.edit_id)
-    assert discarded.status is ApplyStatus.DISCARDED
-    assert discarded.stats == FileChangeStats()
-    assert _row_count(store.db_path, res.edit_id) == 0
-    assert backend.undo(res.edit_id).status is ApplyStatus.NOOP
-    with raises_transaction(TransactionCode.EDIT_EXPIRED):
-        backend.apply(res.edit_id)
-    assert (ws / "doc.md").read_text(encoding="utf-8") == "# Guide\n\nalpha\n"
-
-    # Failed prepare registers nothing.
     with raises_conflict(Reason.MISSING):
-        backend.prepare(_body_update("nonexistent", "gamma"))
-    assert backend.list_records() == ()
+        prepare(backend, _body_update("nonexistent", "gamma"))
+    assert [row.edit_id for row in backend.list_records()] == [res.edit_id]
 
 
-def test_preview_transaction_never_resets_updated_at_and_renders_undo_preview(
+@pytest.mark.parametrize("committed", [False, True])
+def test_undo_retry_and_reapply_after_restart(tmp_path: Path, committed: bool) -> None:
+    doc = tmp_path / "doc.md"
+    _write_text(doc, "# Guide\n\nalpha\n")
+    backend = Backend.for_workspace(tmp_path)
+    first = prepare(backend, _body_update())
+    backend.apply(first.edit_id)
+    second = prepare(backend, _body_update("beta", "gamma"))
+    latest = EditRef.parse("-1")
+    if committed:
+        backend.apply(latest)
+    undone = backend.undo(latest)
+    assert undone.status is ApplyStatus.UNDONE
+    assert undone.stats == FileChangeStats(modified=int(committed))
+
+    restarted = Backend.for_workspace(tmp_path)
+    retry = restarted.undo(latest)
+    assert retry.edit_id == second.edit_id
+    assert retry.status is ApplyStatus.NOOP
+    assert doc.read_bytes() == b"# Guide\n\nbeta\n"
+    assert [(row.edit_id, row.status) for row in restarted.list_records()] == [
+        (second.edit_id, TransactionStatus.UNDONE),
+        (first.edit_id, TransactionStatus.COMMITTED),
+    ]
+    assert inspect_edit(restarted, latest).mode is PreviewMode.PREVIEW
+    assert restarted.apply(second.edit_id).status is ApplyStatus.APPLIED
+    assert doc.read_bytes() == b"# Guide\n\ngamma\n"
+
+
+def test_status_distinguishes_interruption_from_active_publication(
     tmp_path: Path,
 ) -> None:
-    """preview_transaction shows PREVIEW / UNDO_PREVIEW without advancing updated_at."""
+    _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(tmp_path)
+    backend = _make_backend(tmp_path, store)
+    edit = prepare(backend, _body_update())
+    with (
+        raises_transaction(TransactionCode.EDIT_INCOMPLETE),
+        WorkspaceLock(tmp_path),
+        store.publication(edit.edit_id) as guard,
+    ):
+        (active,) = backend.list_records()
+        assert active.busy
+        assert not active.incomplete
+        guard.mark_published()
+    (interrupted,) = backend.list_records(all_workspaces=True)
+    assert interrupted.busy
+    assert interrupted.incomplete
+    assert interrupted.status is TransactionStatus.PENDING
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE):
+        backend.undo(EditRef.parse("-1"))
+
+
+@pytest.mark.parametrize("reclaimed", [False, True])
+@pytest.mark.parametrize(
+    "before_load", [True, False], ids=["before-load", "before-guard"]
+)
+def test_collection_during_undo_never_writes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    reclaimed: bool,
+    before_load: bool,
+) -> None:
+    ws = tmp_path / "ws"
+    doc = ws / "doc.md"
+    _write_text(doc, "# Guide\n\nalpha\n")
+    store = _make_store(ws)
+    backend = _make_backend(ws, store)
+    edit = prepare(backend, _body_update())
+    backend.apply(edit.edit_id)
+    publication = store.publication
+
+    def collect(edit_id: EditId) -> None:
+        assert store.sweep_expired(older_than=timedelta(0)) == 1
+        if reclaimed:
+            other = tmp_path / "other"
+            _write_text(other / "doc.md", "# Guide\n\nalpha\n")
+            foreign = _make_backend(other, _make_store(other, ids=[str(edit_id)]))
+            assert prepare(foreign, _body_update()).edit_id == edit_id
+
+    if before_load:
+        begin = store.begin_undo
+
+        def collect_after_metadata(edit_id: EditId) -> TransactionStatus | None:
+            prior = begin(edit_id)
+            collect(edit_id)
+            return prior
+
+        monkeypatch.setattr(store, "begin_undo", collect_after_metadata)
+    else:
+
+        def collect_before_guard(
+            edit_id: EditId,
+        ) -> AbstractContextManager[PublicationGuard]:
+            collect(edit_id)
+            return publication(edit_id)
+
+        monkeypatch.setattr(store, "publication", collect_before_guard)
+    if reclaimed:
+        with raises_transaction(TransactionCode.EDIT_EXPIRED):
+            backend.undo(edit.edit_id)
+    else:
+        assert backend.undo(edit.edit_id).status is ApplyStatus.NOOP
+    assert doc.read_bytes() == b"# Guide\n\nbeta\n"
+
+
+def test_undone_review_cannot_expand_to_new_matches(tmp_path: Path) -> None:
+    doc = tmp_path / "doc.md"
+    _write_text(doc, "# Guide\n\nalpha\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, _body_update())
+    backend.apply(edit.edit_id)
+    backend.undo(edit.edit_id)
+    _write_text(doc, "# Guide\n\nalpha alpha\n")
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(edit.edit_id)
+    assert doc.read_bytes() == b"# Guide\n\nalpha alpha\n"
+    assert backend.list_records()[0].status is TransactionStatus.UNDONE
+
+
+def test_query_never_resets_updated_at_and_renders_undo_preview(
+    tmp_path: Path,
+) -> None:
+    """query shows PREVIEW / UNDO_PREVIEW without advancing updated_at."""
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
     store = _make_store(ws, clock=lambda: now[0])
     backend = _make_backend(ws, store)
 
-    res = backend.prepare(_body_update())
+    res = prepare(backend, _body_update())
     created_updated = backend.list_records()[0].updated_at
 
     now[0] += timedelta(hours=3)
-    re_prev = backend.preview_transaction(
-        res.edit_id, preview=PreviewOptions(diff=DiffMode.FULL)
-    )
+    re_prev = inspect_edit(backend, res.edit_id, view=ChangeView.DIFF)
     assert re_prev.mode is PreviewMode.PREVIEW
-    assert "-alpha" in re_prev.diff
-    assert "+beta" in re_prev.diff
+    assert "-alpha" in str(re_prev.items)
+    assert "+beta" in str(re_prev.items)
     assert backend.list_records()[0].updated_at == created_updated
 
     backend.apply(res.edit_id)
     applied_updated = backend.list_records()[0].updated_at
 
     now[0] += timedelta(hours=3)
-    undo_prev = backend.preview_transaction(
-        res.edit_id, preview=PreviewOptions(diff=DiffMode.FULL)
-    )
+    undo_prev = inspect_edit(backend, res.edit_id, view=ChangeView.DIFF)
     assert undo_prev.mode is PreviewMode.UNDO_PREVIEW
-    assert "-beta" in undo_prev.diff
-    assert "+alpha" in undo_prev.diff
+    assert "-beta" in str(undo_prev.items)
+    assert "+alpha" in str(undo_prev.items)
     assert backend.list_records()[0].updated_at == applied_updated
 
 
@@ -273,11 +559,13 @@ def test_s11_overlapping_edits_atomic_save_and_verified_retry(
     _write_text(doc, "# Guide\n\n## Installation\n\nUse SQLite with Python.\n")
     backend = _make_backend(ws, _make_store(ws))
     install = VfsPath.parse("guide.md/# Guide/## Installation")
-    a = backend.prepare(
-        Update(target=install, scope=UpdateScope.BODY, old="SQLite", new="PostgreSQL")
+    a = prepare(
+        backend,
+        Update(target=install, scope=UpdateScope.BODY, old="SQLite", new="PostgreSQL"),
     )
-    b = backend.prepare(
-        Update(target=install, scope=UpdateScope.BODY, old="Python", new="Rust")
+    b = prepare(
+        backend,
+        Update(target=install, scope=UpdateScope.BODY, old="Python", new="Rust"),
     )
 
     backend.apply(a.edit_id)
@@ -326,7 +614,7 @@ def test_stale_second_hunk_leaves_patch_pending_and_first_hunk_unwritten(
     backend = _make_backend(ws, _make_store(ws))
     patch = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python app.py.\n+Run uv run app.py.\n"
     target = VfsPath.parse("guide.md/# Guide/## Installation")
-    edit = backend.prepare(*parse_v4a(target, patch))
+    edit = prepare(backend, *parse_v4a(target, patch))
     external = guide.read_bytes().replace(b"Run python app.py.", b"Run python demo.py.")
     guide.write_bytes(external)
 
@@ -349,7 +637,7 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
     backend = _make_backend(ws, store)
 
     ops = parse_v4a(VfsPath.parse("guide.md/# Guide/## Install"), "@@\n-Old.\n+New.\n")
-    v4a = backend.prepare(*ops)
+    v4a = prepare(backend, *ops)
     backend.apply(v4a.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Guide\n\n## Install\n\nNew.\n"
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -362,22 +650,27 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
     payload = json.loads(raw_json)
     assert set(payload) == {"k", "tx", "sources"}
     assert set(payload["tx"]) == {
-        "operations",
-        "effects",
+        "steps",
         "evidence",
-        "include_ignored_glob",
-        "repair_links",
+        "stats",
+        "diff_stats",
     }
+    (reviewed,) = payload["tx"]["steps"]
+    assert set(reviewed) == {"step", "effects", "fingerprint"}
     backend.undo(v4a.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Guide\n\n## Install\n\nOld.\n"
 
-    rm = backend.prepare(Remove(target=VfsPath.parse("assets/logo.bin")))
+    rm = prepare(backend, Remove(target=VfsPath.parse("assets/logo.bin")))
     assert _blob_count(store.db_path, rm.edit_id) == 1
     backend.apply(rm.edit_id)
     assert not binary_path.exists()
     assert _blob_count(store.db_path, rm.edit_id) == 1
     backend.undo(rm.edit_id)
     assert binary_path.read_bytes() == binary
+    assert _blob_count(store.db_path, rm.edit_id) == 1
+    backend.apply(rm.edit_id)
+    assert not binary_path.exists()
+    backend.sweep_expired(older_than=timedelta(0))
     assert _blob_count(store.db_path, rm.edit_id) == 0
 
 
@@ -392,11 +685,12 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
     _write_text(ws / "# notes" / "x.md", "# X\n\nBody X.\n")
     backend = _make_backend(ws, _make_store(ws))
 
-    ext = backend.prepare(
+    ext = prepare(
+        backend,
         Move(
             source=VfsPath.parse("guide.md/# Café/## Setup"),
             destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
-        )
+        ),
     )
     extracted = backend.apply(ext.edit_id)
     assert extracted.edit_id == ext.edit_id
@@ -407,11 +701,12 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
     assert restored.stats.deleted == 1
     assert not (ws / "tutorials").exists()
 
-    rel = backend.prepare(
+    rel = prepare(
+        backend,
         Move(
             source=VfsPath.parse("# notes/x.md"),
             destination=VfsDestination(VfsPath.parse("moved/x.md")),
-        )
+        ),
     )
     applied_rel = backend.apply(rel.edit_id)
     assert applied_rel.stats == FileChangeStats(moved=1)
@@ -420,11 +715,12 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
     assert (ws / "# notes" / "x.md").is_file()
 
     # Folder merge & apply/undo
-    mrg = backend.prepare(
+    mrg = prepare(
+        backend,
         Move(
             source=VfsPath.parse("notes"),
             destination=VfsDestination(VfsPath.parse("guide.md/# Café")),
-        )
+        ),
     )
     backend.apply(mrg.edit_id)
     assert not (ws / "notes" / "a.md").exists()
@@ -438,11 +734,12 @@ def test_undo_reports_cleanup_failure_after_restoring_file(
     ws = tmp_path / "ws"
     _write_text(ws / "guide.md", "# Guide\n")
     backend = _make_backend(ws, _make_store(ws))
-    edit = backend.prepare(
+    edit = prepare(
+        backend,
         Move(
             source=VfsPath.parse("guide.md"),
             destination=VfsDestination(VfsPath.parse("archive/guide.md")),
-        )
+        ),
     )
     backend.apply(edit.edit_id)
 
@@ -468,10 +765,10 @@ def test_remove_ignored_child_requires_explicit_opt_in_across_sessions(
     backend = _make_backend(ws, _make_store(ws))
     remove = Remove(target=VfsPath.parse("archive"))
     with raises_conflict(Reason.CONSTRAINT):
-        backend.prepare(remove)
+        prepare(backend, remove)
     assert child.read_bytes() == b"keep me\n"
 
-    edit = backend.prepare(remove, include_ignored_glob="archive/*.tmp")
+    edit = prepare(backend, remove, include_ignored_glob="archive/*.tmp")
     _make_backend(ws, _make_store(ws)).apply(edit.edit_id)
     assert not child.parent.exists()
     _make_backend(ws, _make_store(ws)).undo(edit.edit_id)
@@ -494,7 +791,7 @@ def test_split_repairs_mutual_links_and_undo_rejects_an_edited_receiver(
         )
         for title in ("One", "Two")
     )
-    edit = backend.prepare(*moves)
+    edit = prepare(backend, *moves)
     backend.apply(edit.edit_id)
     one, two = ws / "out/one.md", ws / "out/two.md"
     assert b"[Two](two.md#two)" in one.read_bytes()
@@ -508,6 +805,48 @@ def test_split_repairs_mutual_links_and_undo_rejects_an_edited_receiver(
     assert backend.list_records()[0].status is TransactionStatus.COMMITTED
 
 
+def test_case_only_rename_preserves_bytes_and_spelling_through_undo(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Guide\n")
+    backend = _make_backend(ws, _make_store(ws))
+    move = move_file(Path("guide.md"), Path("GUIDE.md"))
+    remove = Remove(target=move.destination.path)
+    assert isinstance(
+        backend.prepare((Step(operation=remove),)), backend_mod.NoopResult
+    )
+    edit = prepare(backend, move)
+    backend.apply(edit.edit_id)
+    assert [path.name for path in ws.iterdir()] == ["GUIDE.md"]
+    assert backend.apply(edit.edit_id).status is ApplyStatus.VERIFIED
+    backend.undo(edit.edit_id)
+    assert [path.name for path in ws.iterdir()] == ["guide.md"]
+    assert (ws / "guide.md").read_bytes() == b"# Guide\n"
+
+
+def test_copy_to_another_spelling_requires_a_distinct_destination(
+    tmp_path: Path,
+) -> None:
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Original\n")
+    backend = _make_backend(ws, _make_store(ws))
+    copy = Insert(
+        content=VfsPath.parse("guide.md"),
+        destination=VfsDestination(VfsPath.parse("GUIDE.md")),
+    )
+    if (ws / "GUIDE.md").exists():
+        with raises_conflict(Reason.OCCUPIED):
+            prepare(backend, copy)
+        assert not backend.list_records()
+    else:
+        edit = prepare(backend, copy)
+        backend.apply(edit.edit_id)
+        assert (ws / "GUIDE.md").read_bytes() == b"# Original\n"
+        assert not (ws / "GUIDE.md").samefile(ws / "guide.md")
+    assert (ws / "guide.md").read_bytes() == b"# Original\n"
+
+
 def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
     tmp_path: Path,
 ) -> None:
@@ -515,7 +854,7 @@ def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
     _write_text(ws / "docs/tutorials/guide.md", "# Guide\n")
     backend = _make_backend(ws, _make_store(ws))
     move = move_file(Path("docs/tutorials"), Path("learning"))
-    pending = backend.prepare(move)
+    pending = prepare(backend, move)
     index = ws / "index.md"
     _write_text(index, "[Guide](docs/tutorials/guide.md)\n")
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
@@ -524,14 +863,14 @@ def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
     assert (ws / "docs/tutorials/guide.md").is_file()
     assert not (ws / "learning").exists()
 
-    reviewed = backend.prepare(move)
+    reviewed = prepare(backend, move)
     backend.apply(reviewed.edit_id)
     assert index.read_bytes() == b"[Guide](learning/guide.md)\n"
     late = ws / "late.md"
     _write_text(late, "[New](learning/guide.md)\n")
     before = (index.read_bytes(), late.read_bytes())
     with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
-        backend.preview_transaction(reviewed.edit_id)
+        inspect_edit(backend, reviewed.edit_id)
     assert (index.read_bytes(), late.read_bytes()) == before
     with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
         backend.undo(reviewed.edit_id)
@@ -540,20 +879,23 @@ def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
     assert not (ws / "docs/tutorials").exists()
 
 
-def test_folder_merge_undo_rejects_later_insert_under_wrapper(tmp_path: Path) -> None:
+def test_folder_merge_undo_rejects_later_insert_in_appended_section(
+    tmp_path: Path,
+) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "notes/a.md", "# A\n")
     _write_text(ws / "notes/b.md", "# B\n")
     handbook = ws / "handbook.md"
     _write_text(handbook, "")
     backend = _make_backend(ws, _make_store(ws))
-    merge = backend.prepare(move_file(Path("notes"), Path("handbook.md")))
+    merge = prepare(backend, move_file(Path("notes"), Path("handbook.md")))
     backend.apply(merge.edit_id)
-    faq = backend.prepare(
+    faq = prepare(
+        backend,
         Insert(
-            destination=VfsDestination(VfsPath.parse("handbook.md/# handbook")),
+            destination=VfsDestination(VfsPath.parse("handbook.md/# A")),
             content="## FAQ\n\nRead this first.\n",
-        )
+        ),
     )
     backend.apply(faq.edit_id)
     before = handbook.read_bytes()
@@ -580,60 +922,72 @@ def test_defer_sigint_delivers_interrupt_after_block() -> None:
     assert completed == ["finished"]
 
 
-def test_workspace_roots_precedence_and_explicit_ignored_dir_opt_in(
+def test_workspace_selection_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """WorkspaceRoots honors precedence and FileSystem auto-opts-in non-empty ignored root dirs."""
+    """Explicit CLI and MCP selections win over environment and client hints."""
     ws = tmp_path / "ws"
     ws.mkdir()
-    monkeypatch.delenv("MCP_WORKSPACE_ROOT", raising=False)
-    info = Backend.resolve_workspace_info(
-        WorkspaceRoots(
-            explicit=str(ws),
-            explicit_source="argument",
-            require_absolute=True,
-        )
-    )
-    assert info.root == str(ws.resolve())
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("MCP_WORKSPACE_ROOT", str(tmp_path))
+    assert resolve_cli_workspace("ws").root == ws.resolve()
+    info = McpWorkspace(
+        argument=str(ws), override="invalid", client_roots=("bad",)
+    ).resolve()
+    assert info.root == ws.resolve()
     assert info.source == "argument"
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        McpWorkspace(argument="ws", server=str(tmp_path)).resolve()
+    assert McpWorkspace(server="ws").resolve().root == ws.resolve()
+    assert McpWorkspace(client_roots=("bad",)).resolve().source == "env"
 
-    with pytest.raises(StorageError):
-        Backend.resolve_workspace_info(
-            WorkspaceRoots(explicit="relative/path", require_absolute=True)
-        )
-
+    monkeypatch.delenv("MCP_WORKSPACE_ROOT")
     uri = ws.resolve().as_uri()
     if os.name == "nt":
-        uri = uri.replace(":", "%3A", 1).replace("file%3A///", "file:///")
-    client_info = Backend.resolve_workspace_info(
-        WorkspaceRoots(client=uri, client_source="client")
-    )
-    assert client_info.root == str(ws.resolve())
+        uri = uri[:9] + uri[9:].replace(":", "%3A", 1)
+    client_info = McpWorkspace(client_roots=(uri,)).resolve()
+    assert client_info.root == ws.resolve()
     assert client_info.source == "client"
 
-    # Explicit non-empty .gitignore'd directory auto-opts in while honoring deeper .gitignore.
+
+def test_explicit_ignored_dir_opt_in_preserves_nested_rules(tmp_path: Path) -> None:
+    ws = tmp_path
+
     _write_text(ws / ".gitignore", "drafts/\n")
     _write_text(ws / "drafts" / "keep.md", "# Keep\n")
     _write_text(ws / "drafts" / ".gitignore", "secret.md\n")
     _write_text(ws / "drafts" / "secret.md", "# Secret\n")
     fs = FileSystem(ws)
-    root_children = [e.path.as_posix() for e in fs.list_children(VfsPath())]
+    root_children = [e.path.as_posix() for e in fs.workspace.list_children(VfsPath())]
     assert "drafts" not in root_children
+    drafts = VfsPath.parse("drafts")
     drafts_children = [
-        e.path.as_posix() for e in fs.list_children(VfsPath.parse("drafts"))
+        e.path.as_posix()
+        for e in fs.workspace.list_children(drafts, ListingOptions(opt_in=drafts))
     ]
     assert "drafts/keep.md" in drafts_children
     assert "drafts/secret.md" not in drafts_children
 
 
 def test_backend_import_keeps_heavy_dependencies_lazy() -> None:
-    """Importing mdrefit.backend leaves heavy optional/parser dependencies unloaded."""
-    script = (
-        "import sys; import mdrefit.backend; "
-        "loaded = [m for m in ('markdown_it', 'ruamel', 'purejq', 'rich', 'cyclopts', 'fastmcp') "
-        "if any(k == m or k.startswith(m + '.') for k in sys.modules)]; "
-        "assert not loaded, loaded"
-    )
+    """A fresh backend can outline YAML and TOML documents without their decoders."""
+    script = r"""
+import sys
+from pathlib import Path
+
+import mdrefit.backend
+from mdrefit.query import query_vfs
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+
+lazy = {"ruamel", "tomlkit", "purejq", "rich", "cyclopts", "fastmcp"}
+assert not (lazy | {"markdown_it"}) & sys.modules.keys()
+fs = FileSystem(Snapshot({
+    Path("a.md"): b"---\nkey: value\n---\n# A\n",
+    Path("b.md"): b'+++\nkey = "value"\n+++\n# B\n',
+}))
+assert len(query_vfs(fs.workspace).items) == 6
+assert not lazy & sys.modules.keys(), lazy & sys.modules.keys()
+"""
     result = subprocess.run(
         [sys.executable, "-c", script],
         capture_output=True,
@@ -644,19 +998,18 @@ def test_backend_import_keeps_heavy_dependencies_lazy() -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_resolve_workspace_root_accepts_uppercase_file_scheme(tmp_path: Path) -> None:
-    """resolve_workspace_root accepts uppercase FILE:// client URIs."""
-    from mdrefit.storage.workspace import resolve_workspace_root
-
+def test_workspace_accepts_uppercase_file_scheme(tmp_path: Path) -> None:
     uri = tmp_path.resolve().as_uri()
     upper = "FILE://" + uri[len("file://") :]
-    assert resolve_workspace_root(client=upper) == tmp_path.resolve()
+    info = McpWorkspace(client_roots=(upper,)).resolve()
+    assert info.root == tmp_path.resolve()
+    assert info.source == "client"
 
 
 def test_update_context_counts_toward_undo_payload_limit() -> None:
     """UpdateContext before/after bytes count toward MAX_UNDO_PAYLOAD_BYTES via public plan()."""
     from mdrefit.domain.intents import UpdateContext
-    from mdrefit.engine import plan
+    from tests.backend.support import plan
 
     before_ctx = "a" * 2_000_000
     after_ctx = "b" * 500_000
@@ -695,56 +1048,58 @@ def test_update_context_counts_toward_undo_payload_limit() -> None:
 
 
 @pytest.mark.parametrize(
-    ("explicit", "cwd", "client_roots"),
+    ("argument", "client_roots"),
     [
-        ("ANCHOR", None, ()),
-        ("bad\x00path", None, ()),
-        (None, "bad\x00path", ()),
-        (None, None, ("relative/path",)),
+        ("ANCHOR", ()),
+        ("bad\x00path", ()),
+        ("", ()),
+        (None, ("bad\x00path",)),
+        (None, ("relative/path",)),
     ],
-    ids=["fs-root", "explicit-nul", "cwd-nul", "relative-client-root"],
+    ids=["fs-root", "argument-nul", "blank", "client-nul", "relative-client-root"],
 )
 def test_workspace_root_rejects_invalid_inputs(
     tmp_path: Path,
-    explicit: str | None,
-    cwd: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    argument: str | None,
     client_roots: tuple[str, ...],
 ) -> None:
-    """resolve_workspace_root rejects root, NUL bytes, and relative client roots."""
-    from mdrefit.storage.workspace import resolve_workspace_root
-
-    resolved_explicit = tmp_path.anchor if explicit == "ANCHOR" else explicit
+    monkeypatch.delenv("MCP_WORKSPACE_ROOT", raising=False)
+    path = tmp_path.anchor if argument == "ANCHOR" else argument
     with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-        resolve_workspace_root(
-            explicit=resolved_explicit, cwd=cwd, client_roots=client_roots
-        )
+        McpWorkspace(argument=path, client_roots=client_roots).resolve()
 
 
-def test_workspace_root_translates_resolve_value_error_and_client_cwd(
+def test_workspace_root_translates_resolve_value_error(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """POSIX Path.resolve ValueError maps to INVALID_WORKSPACE; client_cwd matches roots."""
-    from mdrefit.storage.workspace import (
-        resolve_workspace_detail,
-        resolve_workspace_root,
-    )
-
     def _raise_nul(_self: Path, strict: bool = False) -> Path:
         del strict
         raise ValueError("embedded null character in path")
 
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(Path, "resolve", _raise_nul)
-        with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-            resolve_workspace_root(explicit=str(tmp_path))
+    monkeypatch.setattr(Path, "resolve", _raise_nul)
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        resolve_cli_workspace(str(tmp_path))
 
+
+def test_multiple_client_roots_require_a_cwd_match(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("MCP_WORKSPACE_ROOT", raising=False)
     ws = tmp_path / "client_ws"
     ws.mkdir()
-    resolved, source = resolve_workspace_detail(
-        client_roots=(str(ws),), client_source="client_cwd", cwd=ws
-    )
-    assert resolved == ws.resolve()
-    assert source == "client_cwd"
+    other = tmp_path / "other"
+    other.mkdir()
+    request = McpWorkspace(client_roots=(other.as_uri(), str(ws)))
+    monkeypatch.chdir(tmp_path)
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        request.resolve()
+    monkeypatch.chdir(ws)
+    info = request.resolve()
+    assert info.root == ws.resolve()
+    assert info.source == "client_cwd"
 
 
 def test_undo_on_surviving_crlf_file_converted_to_lf_preserves_lf(
@@ -754,13 +1109,14 @@ def test_undo_on_surviving_crlf_file_converted_to_lf_preserves_lf(
     crlf_file = tmp_path / "note.md"
     crlf_file.write_bytes(b"# Title\r\nhello world\r\n")
     backend = Backend.for_workspace(tmp_path)
-    preview = backend.prepare(
+    preview = prepare(
+        backend,
         Update(
             target=VfsPath.parse("note.md"),
             scope=UpdateScope.PROSE,
             old="hello",
             new="hi",
-        )
+        ),
     )
     backend.apply(preview.edit_id)
     assert crlf_file.read_bytes() == b"# Title\r\nhi world\r\n"
@@ -778,7 +1134,7 @@ def test_undo_detects_kind_change_and_recreated_removed_entries(
     doc = ws / "note.md"
     doc.write_text("# Note\n\nBody.\n", encoding="utf-8")
     backend = Backend.for_workspace(ws)
-    rm = backend.prepare(Remove(target=VfsPath.parse("note.md")))
+    rm = prepare(backend, Remove(target=VfsPath.parse("note.md")))
     backend.apply(rm.edit_id)
     assert not doc.exists()
 

@@ -1,18 +1,20 @@
-"""Shared harness, Protocol types, and runners for CLI unit and integration tests."""
+"""In-memory CLI integration harness and real-disk runners."""
 
+import json
 from dataclasses import dataclass
 from io import StringIO
-from typing import Protocol, cast
+from pathlib import Path
+from typing import Any, cast
 
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
-from mdrefit.domain.intents import Operation
-from mdrefit.domain.paths import VirtualWorkspace
-from mdrefit.domain.preview import PreviewOptions
+from mdrefit.common import View
+from mdrefit.domain.intents import Step
+from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError
 from mdrefit.persistence.store import TransactionSummary
-from tests.fakes import FakeBackend, FakeWorkspace
+from tests.fakes import FakeBackend, snapshot_workspace
 
 DEFAULT_CLI_DOCS: dict[str, str | bytes] = {
     "docs/guide.md": (
@@ -36,49 +38,23 @@ class CliHarness:
     def run(self, argv: list[str]) -> ExitCode:
         return main(argv, deps=self.deps)
 
-    def prepared_call(
-        self, index: int = 0
-    ) -> tuple[tuple[Operation, ...], str | None, bool, PreviewOptions]:
+    def prepared_call(self) -> tuple[tuple[Step, ...], View, int | None, int | None]:
         __tracebackhide__ = True
-        op_name, _root, payload = self.calls[index]
-        assert op_name == "prepare", f"Expected prepare call at {index}, got {op_name}"
-        return cast(
-            tuple[tuple[Operation, ...], str | None, bool, PreviewOptions],
-            payload,
-        )
-
-    def prepared_ops(self, index: int = 0) -> tuple[Operation, ...]:
-        __tracebackhide__ = True
-        return self.prepared_call(index)[0]
+        [(action, _root, payload)] = self.calls
+        assert action == "prepare"
+        return cast(tuple[tuple[Step, ...], View, int | None, int | None], payload)
 
 
-class MakeCli(Protocol):
-    def __call__(
-        self,
-        docs: dict[str, str | bytes] | None = None,
-        *,
-        ignored: frozenset[str] = frozenset(),
-        stdin: str = "",
-        is_tty: bool = False,
-        error: MdrefitError | None = None,
-        summaries: tuple[TransactionSummary, ...] | None = None,
-    ) -> CliHarness: ...
-
-
-def build_cli_harness(
+def make_cli(
     docs: dict[str, str | bytes] | None = None,
     *,
-    ignored: frozenset[str] = frozenset(),
     stdin: str = "",
     is_tty: bool = False,
     error: MdrefitError | None = None,
     summaries: tuple[TransactionSummary, ...] | None = None,
 ) -> CliHarness:
-    """Construct a CliHarness backed by shared in-memory FakeWorkspace/FakeBackend."""
-    ws = FakeWorkspace(
-        docs if docs is not None else DEFAULT_CLI_DOCS,
-        ignored=ignored,
-    )
+    """Run CLI commands against a snapshot and a recording backend."""
+    ws = snapshot_workspace(docs if docs is not None else DEFAULT_CLI_DOCS)
     calls: list[tuple[str, str | None, object]] = []
     out = StringIO()
     err = StringIO()
@@ -105,10 +81,26 @@ def build_cli_harness(
     return CliHarness(deps=deps, out=out, err=err, calls=calls)
 
 
-def run_cli(argv: list[str], *, stdin: str = "") -> tuple[ExitCode, str, str]:
-    """Run main(argv) against real disk with isolated stdin/stdout/stderr buffers."""
-    out = StringIO()
-    err = StringIO()
-    deps = CliDependencies(stdin=StringIO(stdin), stdout=out, stderr=err, is_tty=False)
-    code = main(argv, deps=deps)
-    return code, out.getvalue(), err.getvalue()
+@dataclass(frozen=True)
+class DiskCli:
+    """Run commands in one real workspace with fresh streams for each invocation."""
+
+    root: Path
+
+    def run(self, *args: str, stdin: str = "") -> tuple[ExitCode, str, str]:
+        out = StringIO()
+        err = StringIO()
+        deps = CliDependencies(
+            stdin=StringIO(stdin), stdout=out, stderr=err, is_tty=False
+        )
+        code = main(["-W", str(self.root), *args], deps=deps)
+        return code, out.getvalue(), err.getvalue()
+
+    def text(self, *args: str, stdin: str = "") -> str:
+        __tracebackhide__ = True
+        code, out, err = self.run(*args, stdin=stdin)
+        assert code is ExitCode.SUCCESS, (args, err)
+        return out
+
+    def json(self, *args: str, stdin: str = "") -> Any:
+        return json.loads(self.text(*args, "-F", "json", stdin=stdin))

@@ -1,20 +1,17 @@
-"""Shared SQLite store, Backend wiring, and spy helpers for backend lifecycle tests."""
+"""SQLite store and backend setup for lifecycle tests."""
 
 import sqlite3
-from collections.abc import Callable, Generator, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from mdrefit.backend import Backend, EditId, TransactionStore
 from mdrefit.domain.intents import Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
-from mdrefit.engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from mdrefit.persistence.store import (
     DEFAULT_TRANSACTION_TTL,
-    PublicationGuard,
     SqliteTransactionStore,
-    TransactionSummary,
 )
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.locks import WorkspaceLock
@@ -68,97 +65,18 @@ def body_update(
     )
 
 
-def blob_count(db_path: Path, edit_id: EditId) -> int:
+def _count_rows(db_path: Path, edit_id: EditId, query: str) -> int:
     with closing(sqlite3.connect(db_path)) as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM payload_blobs WHERE edit_id = ?", (str(edit_id),)
-        ).fetchone()
-        return int(row[0])
+        return int(conn.execute(query, (str(edit_id),)).fetchone()[0])
+
+
+def blob_count(db_path: Path, edit_id: EditId) -> int:
+    return _count_rows(
+        db_path, edit_id, "SELECT COUNT(*) FROM payload_blobs WHERE edit_id = ?"
+    )
 
 
 def row_count(db_path: Path, edit_id: EditId) -> int:
-    with closing(sqlite3.connect(db_path)) as conn:
-        row = conn.execute(
-            "SELECT COUNT(*) FROM transactions WHERE edit_id = ?", (str(edit_id),)
-        ).fetchone()
-        return int(row[0])
-
-
-class DelegatingGuard:
-    """Wrap PublicationGuard to optionally fail completion."""
-
-    def __init__(
-        self,
-        inner: PublicationGuard,
-        *,
-        on_complete: Callable[[str], None] | None,
-    ) -> None:
-        self._inner = inner
-        self._on_complete = on_complete
-
-    def mark_published(self) -> None:
-        self._inner.mark_published()
-
-    def complete_commit(self, committed: CommittedTransaction) -> None:
-        if self._on_complete is not None:
-            self._on_complete("commit")
-        self._inner.complete_commit(committed)
-
-    def complete_undo(self) -> None:
-        if self._on_complete is not None:
-            self._on_complete("undo")
-        self._inner.complete_undo()
-
-
-class DelegatingStore:
-    """Forward TransactionStore calls with optional completion failure hooks."""
-
-    def __init__(
-        self,
-        inner: SqliteTransactionStore,
-        *,
-        on_complete: Callable[[str], None] | None = None,
-    ) -> None:
-        self.inner = inner
-        self.on_complete = on_complete
-
-    @property
-    def workspace_root(self) -> str:
-        return self.inner.workspace_root
-
-    def register(self, tx: PendingTransaction, *, diff_stats: str = "") -> EditId:
-        return self.inner.register(tx, diff_stats=diff_stats)
-
-    def require(self, edit_id: EditId) -> TransactionRecord:
-        return self.inner.require(edit_id)
-
-    def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
-        return self.inner.get_if_present(edit_id)
-
-    def discard(self, edit_id: EditId) -> None:
-        self.inner.discard(edit_id)
-
-    def list_records(
-        self, *, workspace_root: str | None = None
-    ) -> tuple[TransactionSummary, ...]:
-        return self.inner.list_records(workspace_root=workspace_root)
-
-    def sweep_expired(
-        self,
-        *,
-        workspace_root: str | None = None,
-        older_than: timedelta | None = None,
-        include_busy: bool = False,
-        compact: bool = False,
-    ) -> int:
-        return self.inner.sweep_expired(
-            workspace_root=workspace_root,
-            older_than=older_than,
-            include_busy=include_busy,
-            compact=compact,
-        )
-
-    @contextmanager
-    def publication(self, edit_id: EditId) -> Generator[PublicationGuard]:
-        with self.inner.publication(edit_id) as guard:
-            yield DelegatingGuard(guard, on_complete=self.on_complete)
+    return _count_rows(
+        db_path, edit_id, "SELECT COUNT(*) FROM transactions WHERE edit_id = ?"
+    )

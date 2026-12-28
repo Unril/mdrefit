@@ -1,6 +1,6 @@
 # CLI and MCP design
 
-This is the target interface. For commands that run today, use the [generated CLI reference](./cli-reference.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md). The [migration table](#transaction-persistence) identifies the breaking changes.
+See the [generated CLI reference](./cli-reference.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md).
 
 **Prepare once, inspect as often as needed.** CLI and MCP share one history per workspace. Keep the full ID for retries. See [query fields and example output](./query-and-preview.md), [tool signatures](#tool-signatures-and-response-types) and [exit codes](#error-formatting-and-exit-codes).
 
@@ -22,7 +22,7 @@ Both adapters support `move`, `copy`, `insert`, `remove` and `update`. The CLI a
 
 - **Choose targets once.** Use `query` to find targets and pass explicit paths to `prepare_edit`. On apply, mdrefit rechecks those paths without rerunning a search that could pick up new files. Defining search options once [keeps MCP schemas small](#mcp-implementation-notes) and leaves more model context for the text being edited.
 - **One review for all changes.** Earlier steps change the private workspace seen by later steps. A failed step leaves no partial edit. An ID always names the same review. To revise one, edit the original command or array and prepare again.
-- **One set of views.** Preparation defaults to `files` and query to `outline`. Supplying the same [view](./query-and-preview.md#views-and-scope) at preparation and on the new ID gives the same records if the workspace is unchanged. Only query adds path selection, jq and paging controls.
+- **One set of views.** Preparation and bare edit IDs default to `files`. Live paths and paths under an edit default to `outline`. The same [view](./query-and-preview.md#views-and-scope) returns the same records for an unchanged draft. Preparation adds review totals. Query adds selection and paging.
 - **One publication boundary.** Only apply and undo publish changes. Filtering, paging and formatting cannot change the contents of the saved edit.
 
 A coding agent can work with a virtual path much like a regular file. Read it with `query(view="raw")`, then use `update` for a literal edit or `patch` for contextual hunks. CLI users can supply replacement text directly and export a review with `-F patch` without writing V4A. To [split a page](./architecture-scenarios.md#s02-split-mutually-linked-sections), inspect backlinks, pass the section paths to `move` and review the link repairs. The agent can move the original prose without generating it again.
@@ -39,34 +39,17 @@ mdrefit query abc12345 --view diff
 mdrefit apply abc12345
 ```
 
-An existing directory receives `tutorials` under its basename. An existing Markdown document receives the directory's eligible direct Markdown files as a merge. Check the destination and warnings. Even a case-only rename updates incoming links and rebases outgoing relative links by default.
+An existing directory receives `tutorials` under its basename. An existing Markdown document receives the directory's eligible direct Markdown files as a merge. The preview warns when move or copy appends to an existing document and says whether the source will remain. Even a case-only rename updates incoming links and rebases outgoing relative links by default.
+
+Use the spelling shown by `query` for every file and directory. A differently capitalized source counts as missing on all platforms. A copy to a different spelling of the same file fails if the filesystem aliases the names. See [case-only renames](./architecture-scenarios.md#s24-fast-metadata-only-rename-and-case-only-file-rename).
+
+Query and copy accept read sources such as `../shared/guide.md/# Setup`, `/home/me/notes.md` on POSIX and `C:/notes/guide.md` on Windows. Scans follow readable links, even outside the workspace. A copy creates independent content. Use workspace-relative paths for all writes, including the source of a move.
 
 ## Transaction persistence
 
-CLI and MCP share history and accept the same [edit references](#edit-references). Run `mdrefit status` in the same workspace to find an edit an agent prepared. Save its full ID for retries. See [current behavior](../docs/src/content/docs/concepts/safety-and-transactions.md#current-behavior) before running a command.
+CLI and MCP share history and accept the same [edit references](#edit-references). Run `mdrefit status` in the same workspace to find an edit an agent prepared. Save its full ID for retries. See [what apply and undo do](../docs/src/content/docs/concepts/safety-and-transactions.md#what-apply-and-undo-do) before running a command.
 
-| Question | Today | Target |
-| - | - | - |
-| How do I prepare edits? | One operation or group. MCP uses `operation`. | Chain steps with `+`. MCP `operations` and CLI `prepare --from-json` take an array. |
-| How do I identify operands? | `source`, `target` or transfer pairs, depending on the operation. | Use `paths` even for one move, copy, removal or update. Expand paths in order. Split transfers by destination into ordered steps. |
-| What if a replacement misses one path? | A multi-document literal `prose` or `all` update can skip unmatched documents. | A missing match on any path rejects the edit, just like repeating the command with `+`. |
-| How do I see skipped reads? | `--meta` can let an ordinary query return partial results. | Ordinary queries fail on required read errors. Broken-link audits always report skipped paths. |
-| Where can I supply V4A? | CLI `prepare patch` | MCP `prepare_edit` with `op="patch"` and one `path`. |
-| How do I inspect an edit? | `prepare EDIT_ID` or `prepare_edit(edit_id=...)` | `query EDIT_ID` or `query(root=...)`. Use an optional subpath or `select` to narrow the output. |
-| How do I filter a preview? | `prepare --file PATH` | Prepare the whole edit, then run `query EDIT_ID/PATH`. |
-| How do I read MCP previews? | `PreviewResponse` has `summary` and `diff` strings. | Read the selected view in `items` and follow `next_skip` on the [extended query page](#preview-arguments-and-response). |
-| How do I choose output? | `--template` for queries, `--diff` for previews, `-F raw` for strings or content. | `--view` for both. Choose `diff` for a complete diff, `raw` for content or `-F plain` for selected strings. |
-| What about donor metadata? | A document merge needs explicit permission to drop it. | Merge by key. To omit it, remove the source block before moving. |
-| What happens to headings? | Extraction can promote a heading or add a title. | Appending to a file preserves levels. Use an explicit step for a title or a level change. See [placement](#choosing-an-operation). |
-| Which edit is `-1`? | The most recently updated entry. | The most recently created entry. |
-| Can I reapply after undo? | No. Undo removes the entry. | Yes, after revalidating the original review. |
-| What does undo return for a pending edit? | `DISCARDED` (`"discarded"`). | `"undone"`. |
-| How do I identify interrupted writes in status JSON? | `busy` covers active and interrupted writes. | Keep `status` and `busy`. Check [`incomplete`](#planned-status-output) for interrupted writes. |
-| How do I collect flagged records? | `gc --include-busy` opts in. | Drop the flag. Normal GC checks the lock before removal. |
-| When does history disappear? | Ordinary entries expire after one day by default. | Entries remain visible until collection. Age and the approximate 1 GiB global target determine eligibility. |
-| What happens to incomplete edits? | Ordinary cleanup leaves them alone. | Normal collection applies once the workspace lock is free. |
-
-**Before upgrading.** The [schema 9 reset](./architecture-contracts.md#schema-reset) clears pending reviews, undo data and diagnostics across all workspaces. Review [incomplete edits](../docs/src/content/docs/concepts/safety-and-transactions.md#incomplete-edits) first. A failed publication or rollback can leave a guard (`busy=1`) and `uncertain_paths` across restarts. The guard blocks replay until the record is removed.
+**Before upgrading.** The [schema reset](./architecture-contracts.md#schema-reset) clears pending reviews, undo data and diagnostics across all workspaces. Review [incomplete edits](../docs/src/content/docs/concepts/safety-and-transactions.md#incomplete-edits) first. A failed publication or rollback can leave a guard (`busy=1`) and `uncertain_paths` across restarts. The guard blocks replay until the record is removed.
 
 **State location.** `~/.mdrefit/` holds `state.db` and `locks/<sha256(canonical_workspace)>.lock`. Set `MDREFIT_STATE_DIR` to relocate both. Kernel locks release on process exit. Live queries and `check-links` create no state files. Inspecting an edit takes its workspace lock but leaves history and timestamps unchanged. See [SQLite storage](./architecture-contracts.md#sqlite-storage) and [retention and lock checks](./architecture-contracts.md#history-retention-and-garbage-collection).
 
@@ -88,7 +71,7 @@ Resolve the first available root in this order.
 2. Active scoped `workspace(path=...)` override (`"override"`).
 3. Explicit server startup workspace (`"server"`).
 4. `MCP_WORKSPACE_ROOT` environment variable (`"env"`).
-5. Codex clients can supply `x-codex-turn-metadata` in request `_meta`. Decode `file://` workspace URIs. Use `"client"` for workspace entries and `"client_cwd"` for the fallback working directory.
+5. Codex clients can supply `x-codex-turn-metadata` in request `_meta`. Decode `file://` workspace URIs. A single root selects `"client"`. With multiple roots, select `"client_cwd"` only when the working directory matches one of them. Otherwise report an ambiguous workspace.
 6. Server process `cwd` (`"cwd"`).
 
 Calling `workspace()` with no arguments returns `workspace=None, source="unresolved", error=...` rather than raising when resolution fails. Passing both `path` and `reset=True` fails with `InputError(INVALID_OPERATION)`. [S22](./architecture-scenarios.md#s22-retry-undo-and-reapply-after-a-restart) shows how to switch workspaces for one call or until reset.
@@ -108,35 +91,35 @@ Within the selected workspace, `root` chooses a live path or an edit, `view` cho
 
 Interpret only the first component as a possible reference. A missing or ambiguous reference fails without falling back to a live path. Strip exactly one leading `./` to force live lookup. Bare `./` selects the workspace root, `./cafe/menu.md` reads a live file and `././abc` fails normal virtual path validation. Operation operands always name virtual paths.
 
-An explicitly named ignored root is eligible for traversal. Deeper ignore rules still apply and `.git/` stays excluded. Missing content raises `ConflictError(Reason.MISSING)` with up to five close heading suggestions where relevant.
+An explicitly named ignored root is eligible for traversal. Deeper ignore rules still apply and `.git/` stays excluded. Use `/` between path segments even in PowerShell. If a heading is missing, query and edit diagnostics suggest up to five full paths by heading title. An exact title can reveal a missing parent. Missing metadata and reference blocks never suggest unrelated headings.
 
 ### CLI `mdrefit query [ROOT]`
 
 | Option | Effect |
 | - | - |
-| `--view NAME` | Choose a [view](./query-and-preview.md#views-and-scope). Default `outline`. Use `broken-links` on the CLI and `broken_links` in JSON. |
+| `--view NAME` | Choose a [view](./query-and-preview.md#views-and-scope). Use `broken-links` on the CLI and `broken_links` in JSON. |
 | `-d N` / `--max-depth N` | Bound filesystem traversal. Zero stays at the root and one includes direct entries. Omit for unlimited recursion. |
-| `--heading-depth N` | Bound virtual traversal for `outline` only. Zero stays at the file or selected section. One adds frontmatter and top-level headings, or direct children of the selected section. |
+| `--heading-depth N` | Bound virtual traversal for `outline` only. Zero stays at the file or selected section. One adds frontmatter, closing reference definitions and top-level headings, or direct children of the selected section. |
 | `-I` / `--no-ignore`, `-E GLOB` / `--exclude GLOB` | Disable ignore rules or exclude workspace-relative matches before symlink probing. Repeat `-E` as needed. [Glob rules](./architecture-contracts.md#virtual-workspace-port-and-draft) apply. |
 | `-s EXPR` / `--select EXPR` | Run [purejq](https://github.com/adam2go/purejq) on the view's records. Use `.` for [all applicable fields](./query-and-preview.md#reading-a-section-record). |
 | `--arg NAME VALUE` / `--argjson NAME JSON` | Bind a string or JSON variable. Both may repeat. |
 | `--slurp` | Collect the input into one array for the expression. See [an ordered copy](./query-and-preview.md#copy-examples-into-a-parallel-directory). |
 | `--limit N` | Emit at most N values after selection. Require at least one. Stop reading early when the view permits. |
 | `-e` / `--exit-status` | Exit with `3` if the query emits no values. |
-| `-F FORMAT` / `--output-format FORMAT` | Choose [serialization](#query-output-formats). |
-| `-C N` / `--context N` | Show 0–3 lines per heading in an outline tree. Default 0. |
-| `--max-lines N` | Bound a `trimmed` excerpt only. Default 40, range 1–500. |
+| `-F FORMAT` / `--format FORMAT` | Choose [serialization](#query-output-formats). |
+| `-C N` / `--context N` | Show 0-3 lines per heading in an outline tree. Default 0. |
+| `--max-lines N` | Bound a `trimmed` excerpt only. Default 40, range 1-500. |
 
 Heading depth counts ancestry. Filter on `.level == 2` to select H2s even if a document skips levels. A live listing of `path`, `kind` and `size` at heading depth zero opens no Markdown files. A section root, excerpts or line spans can require parsing. See [field loading](./architecture-contracts.md#query-field-loading).
 
 #### Query output formats
 
-- **Outline.** An unprojected terminal outline defaults to `tree`. Positive `-C` selects a tree even through a pipe. Skip leading blank lines in each excerpt and preserve indentation and interior blanks. Reject positive context with `--select`, `--slurp`, another view or an explicit non-tree format.
-- **Records.** Use `json` for an array, `ndjson` for one value per line or `table` for flat objects. Default to JSON on a terminal and NDJSON on pipes for ordinary projections, and link views. Aggregation defaults to JSON. Use `-F plain` for selected strings, one per line.
-- **Review.** Change views default to `text` for human review. `-F json` on an edit returns the [structured page](./query-and-preview.md#structured-preview), including whole-edit totals. `-F patch` exports a complete edit and implies `--view diff`.
+- **Human output.** `-F text` shows outlines as trees and links, backlinks and broken links as one line per occurrence with source, line, target and status. Use `-F table` for all link fields. Positive `-C` requests an outline tree even through a pipe. Skip leading blank lines in each excerpt and preserve indentation and interior blanks. Reject positive context with `--select`, `--slurp`, another view or an explicit format other than text.
+- **Records.** Use `json` for structured results, `ndjson` for one value per line, `table` for flat objects or `plain` for selected strings with one LF per value. Projections default to JSON on a terminal and NDJSON on pipes. Aggregation defaults to JSON. An unprojected outline defaults to text on a terminal and NDJSON on pipes.
+- **Review.** Change views default to text. A [structured preparation](./query-and-preview.md#structured-preview) includes whole-edit totals. Query returns just the requested data with paging, identity and applicable diagnostics. `-F patch` exports a complete edit and implies `--view diff`.
 - **Literal content.** `--view raw` emits each file or explicitly selected section once, including its descendants. Omit `--heading-depth`. Default to `plain` for a single text target and JSON for multiple targets. Reject explicit `-F plain` for multiple raw records. See [raw and patch output](./query-and-preview.md#trimmed-and-full-diffs).
 
-Incompatible combinations exit with `2`. Keep warnings and edit identity off data-only stdout. Only `broken_links` reports [scan diagnostics](./query-and-preview.md#link-fields) automatically, including skipped paths. Other views fail on required read errors.
+Incompatible combinations exit with `2`. Keep warnings and edit identity off data-only stdout. Text previews show the first five unresolved references and count the rest. Inspect the complete warning list with `mdrefit query EDIT_ID -F json`. Other warnings remain visible. Only `broken_links` reports [scan diagnostics](./query-and-preview.md#link-fields) automatically, including skipped paths. Other views fail on required read errors.
 
 ### MCP `query` tool
 
@@ -146,9 +129,11 @@ For bulk edits, collect the full selection before calling `prepare_edit`. While 
 
 ### CLI `mdrefit check-links [ROOT]`
 
+Omit `ROOT` or pass `.` to scan the current workspace.
+
 This live-path shortcut runs the `broken_links` view over a directory, document or section and gives [audit exit codes](#error-formatting-and-exit-codes). For projected content use `mdrefit query -1 --view broken-links`. Use `query` for filtering, tables, NDJSON or limits.
 
-Use `-I`, `-E GLOB` and `-F text|json`. Terminal text identifies each source, line, destination and failure, for example `docs/faq.md:27: ./guide.md#legacy (broken_fragment in docs/guide.md)`. Pipes default to a JSON array of broken links. Scan metadata goes to stderr. An empty array can still mean an incomplete scan.
+Use `-I`, `-E GLOB` and `-F text|json`. Terminal text identifies each source, line, destination and failure, for example `docs/faq.md:27: ./guide.md#legacy (broken_fragment in docs/guide.md)`. Pipes default to a JSON array of broken links. Scan metadata goes to stderr. An empty array can still mean an incomplete scan. If nothing was scanned and paths were excluded, check ancestor ignore rules and explicit exclusions before treating the audit as clean.
 
 ## Preparing and previewing edits
 
@@ -162,17 +147,17 @@ See [operation types](#operation-types).
 
 | Operation | Required input | Optional input |
 | - | - | - |
-| `move`, `copy` | `paths`, `destination` | `before`, `repair_links` |
+| `move`, `copy` | `paths`, `destination` | `before`, `repair_links`, `select` for copy |
 | `insert` | `destination`, `content` | `before`, `repair_links` |
 | `remove` | `paths` | Safety checks always run |
 | `update` | `paths`, `scope`, `new` | `old` for matching, `repair_links` for headings |
-| `patch` (MCP only) | `path`, `patch` | V4A applies to the direct section body or the document after frontmatter |
+| `patch` (MCP only) | `path`, `patch` | Apply V4A to a document after frontmatter, a direct section body or `@references`. Use `update` for frontmatter. |
 
 **Selecting targets.** Both adapters require `paths: list[VfsPath]` for `move`, `copy`, `remove` and `update`. Serialize even one path as an array of strings, such as `["a.md"]`. An empty array raises `InputError(INVALID_OPERATION)`. A removal can mix node kinds. See [matching an update](#matching-an-update) for per-path validation. A patch takes one `path` string and keeps all hunks together.
 
 Each path expands in order to a single-path step with the same options. `mdrefit prepare remove a.md b.md` means `mdrefit prepare remove a.md + remove b.md`. Resolve each path against the draft left by the preceding step, including link repairs. A failure anywhere rejects the entire request.
 
-**When nothing needs changing.** Skip a removal if the target is already absent, a move or copy onto the same file, a section move to its current position or a replacement that leaves the selected text unchanged. Check the source and placement before merging. Missing transfer sources, ambiguous addresses and moves into descendants still fail.
+**When nothing needs changing.** Skip a removal if the target is already absent, a move or copy onto the same file or named block, a section move to its current position or a replacement that leaves the selected text unchanged. Check the source and placement before merging. Missing transfer sources, ambiguous addresses and moves into descendants still fail.
 
 Review the changes that remain. If every step was skipped, preparation succeeds with [`noop` and no edit ID](./query-and-preview.md#skipped-steps). Stop there. Using `apply -1` could publish an older edit.
 
@@ -190,19 +175,21 @@ mdrefit prepare move a.md b.md
 
 `copy` keeps `a.md`. In a merge, `{title: Draft, owner: Ada}` from `a.md` and `{title: Guide, published: true}` in `b.md` yield `{title: Draft, published: true, owner: Ada}`. Review lists overwritten keys. Incoming values replace whole values, even lists and mappings. The same rule applies to matching frontmatter blocks and folder merges. Adopt a missing block and reject incompatible formats.
 
-**Other transfers.** Move and copy accept sections, frontmatter, documents, opaque files and directories. All paths in one list share a `destination` and an optional `before`. Use separate operations for different destinations or placements.
+**Other transfers.** Move and copy accept sections, frontmatter, closing reference blocks, documents, opaque files and directories. All paths in one list share a `destination` and an optional `before`. Use separate operations for different destinations or placements.
 
 - Resolve repeated paths again. Moving a page away and then moving its old path fails if that path is now missing.
 - A directory destination derives `<slug>.md` for an extracted section. A file destination without `--before` preserves levels and gaps for any number of sources, whether the file exists or is new. An appended H3 naturally nests under a preceding H2. Inspect the result with `--view outline`.
-- A heading destination requires a direct child and `--before` requires a sibling of the named section. When needed, shift only the incoming subtree by the smallest uniform amount that satisfies the placement. Reject impossible placement or levels outside H1–H6. Use an explicit heading update to change an existing heading. See [transfer rules](./architecture-contracts.md#move-endpoints).
+- A heading destination requires a direct child and `--before` requires a sibling of the named section. When needed, shift only the incoming subtree by the smallest uniform amount that satisfies the placement. Reject impossible placement or levels outside H1-H6. Use an explicit heading update to change an existing heading. See [transfer rules](./architecture-contracts.md#move-endpoints).
 
-**Insertion.** Supply a section, a complete document at a vacant Markdown path or the raw YAML/TOML frontmatter interior.
+**Insertion.** Supply a section, a complete document at a vacant Markdown path, the raw YAML/TOML frontmatter interior or a closing block of [reference definitions](./query-and-preview.md#reference-definitions). When adding a section and definitions together, insert the section first and the definitions at `@references` in a separate step.
+
+**Generated content.** For `insert.content` or `update.new`, pass a string or `{"root":"guide.md","select":"toc"}`. For `copy`, provide `select` to generate Markdown from each source in order. The source supplies the root. Without `select`, copy transfers the original node. See [contents lists](./query-and-preview.md#generate-a-contents-list). Generated strings follow the [joining rules](./query-and-preview.md#generate-a-contents-list). An update needs at least one result. Emit `""` to clear text intentionally.
 
 **Link repair.** Transfers, insertion and heading updates repair inbound links and rebase relative links by default. Opt out with `repair_links=False` (`--no-repair-links`). On all its operations, the CLI accepts `--include-ignored GLOB` (`include_ignored_glob`) for discovery and backlink scans. When repairing links for an explicitly ignored operand without this option, preview warns that ignored files were skipped.
 
 #### Matching an update
 
-Use `scope="body"` or `"all"` for `@frontmatter.*`. Apply the same scope, `old` and `new` to each path in sequence. Each must support that scope. If selections overlap, the later update sees the earlier replacement.
+Use `scope="body"` or `"all"` for `@frontmatter.*` and `@references`. A reference block also accepts `file_link` to retarget destinations. Apply the same scope, `old` and `new` to each path in sequence. Each must support that scope. If selections overlap, the later update sees the earlier replacement.
 
 To change the same word in two disjoint sections without touching a third, list both paths in one command. Use separate steps for different scopes or replacements. After a heading change, use the new path in later steps.
 
@@ -211,13 +198,13 @@ mdrefit prepare update "faq.md/# FAQ/## Install" "faq.md/# FAQ/## Upgrade" \
   --scope prose --old OldTool --new mdrefit
 ```
 
-Literal replacement changes every eligible match by default. Zero matches on any path, including a `prose` or `all` update, fail preparation with `ConflictError(Reason.MISSING)`. Whole-fragment updates replace each selected fragment in order.
+Literal replacement changes every eligible match by default. Zero matches on any path fail preparation with `ConflictError(Reason.MISSING)`. Check the reported path and scope. On a document, `body` searches only the preamble before the first heading. Target the section directly or use `prose` to search across sections. Whole-fragment updates replace each selected fragment in order.
 
 With `--unique` or either context flag, **every target must match exactly once**. A missing or ambiguous match in any path rejects the entire request.
 
 | Input | Rule |
 | - | - |
-| Omitted `old` | Replace a whole `body` or `heading`, or use `all` on a document or frontmatter node. A section subtree requires `old` for `all`. Omit context and uniqueness options. |
+| Omitted `old` | Replace a whole `body` or `heading`, or use `all` on a document, frontmatter or reference block. A section subtree requires `old` for `all`. Omit context and uniqueness options. |
 | Empty `old` | Supply nonempty `before_context` or `after_context`. `unique=True` alone is insufficient. |
 | `scope="file_link"` | Require nonempty `old` and reject context and uniqueness options. |
 | `--unique`, `--before-context TEXT` or `--after-context TEXT` | CLI only. Either context flag implies `unique=True`. |
@@ -225,7 +212,7 @@ With `--unique` or either context flag, **every target must match exactly once**
 
 Invalid combinations raise `InputError(INVALID_OPERATION)`. Check scope, matches and uniqueness even when `old == new`. A valid match with identical text or an identical whole-fragment replacement is a no-op.
 
-MCP translates patches with `parse_v4a(VfsPath.parse(path), patch)`. Matching and V4A hunks share `Update.context: UpdateContext | None`. Both adapters submit operations to `Backend.prepare`.
+MCP translates patches with `parse_v4a(VfsPath.parse(path), patch)`. Matching and V4A hunks share `Update.context: UpdateContext | None`. Both adapters submit operations to `Backend.prepare`. Expand and validate the operations before opening history. The CLI suggests canonical commands for common synonyms such as `rename` -> `move`, including within chains.
 
 ### CLI `mdrefit prepare`
 
@@ -245,22 +232,13 @@ This leaves the destination's metadata alone. Removing the source block before a
 Use a nonempty JSON array for `prepare --from-json`. The equivalent input is also the value of MCP `operations`.
 
 ```json
-[
-  { "op": "remove", "paths": ["a.md/@frontmatter.yaml"] },
-  { "op": "move", "paths": ["a.md"], "destination": "b.md" }
-]
+[{ "op": "remove", "paths": ["a.md/@frontmatter.yaml"] }, { "op": "move", "paths": ["a.md"], "destination": "b.md" }]
 ```
 
 **Which section moves second?** Move `## A` first, then resolve `## B` in the remaining document. Repeating `docs/ops.md/## A` as the second path would fail because the first move removed it. Neither move would be saved.
 
 ```json
-[
-  {
-    "op": "move",
-    "paths": ["docs/ops.md/## A", "docs/ops.md/## B"],
-    "destination": "docs/combined.md"
-  }
-]
+[{ "op": "move", "paths": ["docs/ops.md/## A", "docs/ops.md/## B"], "destination": "docs/combined.md" }]
 ```
 
 Reject leading, trailing or consecutive separators. `a+b.md`, `C++` and `and` remain ordinary arguments. The shell strips quotes from `"+"`. For a literal plus use `--content=+`, `--new=+` or JSON. Top-level JSON and command steps are alternative inputs. Neither accepts a saved edit as a step.
@@ -274,7 +252,7 @@ For retries, save the full ID returned by either adapter. A prefix can become am
 | Reference | Resolution | Failure |
 | - | - | - |
 | Full ID such as `abc12345` | Eight lowercase hex digits. Bypass `list_records()`. | Wrong workspace gives `EDIT_EXPIRED`. Absent IDs give `EDIT_EXPIRED` except on undo, which returns `noop`. |
-| Prefix such as `abc` | Match 3–7 lowercase hex digits against retained IDs in this workspace. | No match gives `EDIT_EXPIRED` even on undo. Multiple matches give `ConflictError(Reason.AMBIGUOUS)` with matching IDs. |
+| Prefix such as `abc` | Match 3-7 lowercase hex digits against retained IDs in this workspace. | No match gives `EDIT_EXPIRED` even on undo. Multiple matches give `ConflictError(Reason.AMBIGUOUS)` with matching IDs. |
 | Position such as `-1` | Count from the newest entry in `status` order (`created_at DESC, rowid DESC`). | Out of range gives `EDIT_EXPIRED`, including an empty workspace. |
 
 Positions use a minus sign followed by a positive decimal integer without leading zeros. Where an edit reference is required, `-0`, `-01`, `-0x1`, `-1.5` and `mov` raise `InputError(INVALID_OPERATION)` (exit `2`). In `query` an ordinary name such as `mov` is a path. For `mdrefit prepare mov` suggest `move`. GC can release a full ID for reuse.
@@ -290,13 +268,15 @@ Choose a subcommand after `mdrefit prepare`. For bulk targets, see [JSON and lin
 | `remove` | One or more paths, including mixed node kinds. |
 | `update` | One or more paths, `--scope` (`prose`, `all`, `heading`, `body` or `file_link`) and `--new TEXT` (including `""`), `--new-file PATH` or piped stdin. |
 
+For generated text use `copy SOURCE --to DEST -s EXPR`, or supply `--from ROOT -s EXPR` instead of literal or file input to `insert` or `update`. The two options belong together for those commands. The query reads the draft at this step. It cannot refer to a saved edit.
+
 For `update`, supply `--old TEXT` or `--old-file PATH` for a literal replacement. Omitting both replaces a whole fragment where supported. See [matching an update](#matching-an-update) for scope, context and uniqueness rules.
 
 For `move`, `copy` and `insert`, `--before PART` names a sibling (`VfsPathPart`). See [choosing an operation](#choosing-an-operation) for transfer destinations, donor metadata and link repair.
 
-**Only one input may read stdin.** This applies across the CLI. A second explicit `-` or an implicit fallback fails with `ExitCode.INVALID_INPUT` (`2`). For example, `update --from-lines -` needs an explicit replacement from `--new` or a separate file.
+**Only one input may read stdin across the whole command chain.** An explicit `-` reserves the stream for that argument. For example, `update --from-lines -` needs an explicit replacement from `--new` or a separate file. A later step that tries to read stdin again, even implicitly, fails with `ExitCode.INVALID_INPUT` (`2`) before preparation.
 
-**Review the result.** CLI preparation returns all matching records. Choose any [view](./query-and-preview.md#views-and-scope) with `--view`. Use `files` (default) for the affected paths, `trimmed` for a short review or `diff` for the complete changes. Only `trimmed` accepts `--max-lines`. Use the same [output formats](#query-output-formats) as query, including `tree` for outlines, `ndjson` for records and `table` for flat objects. Choose `-F json` for the structured page, `-F patch` for a [lossless export](./query-and-preview.md#trimmed-and-full-diffs) or `-F plain` for a single raw result. There is no `--apply` flag.
+**Review the result.** Choose any [view](./query-and-preview.md#views-and-scope) with `--view`. Use `files` (default) for the affected paths, `trimmed` for a short review or `diff` for the complete changes. Only `trimmed` accepts `--max-lines`. Use the same [output formats](#query-output-formats) as query, including `text` for outlines, `ndjson` for records and `table` for flat objects. Choose `-F json` for the structured page, `-F patch` for a [lossless export](./query-and-preview.md#trimmed-and-full-diffs) or `-F plain` for a single raw result. There is no `--apply` flag.
 
 ### MCP `prepare_edit` tool
 
@@ -325,7 +305,7 @@ Both adapters return [file counts and status](#apply-and-undo-arguments-and-resp
 
 ### CLI `mdrefit apply` and `mdrefit undo`
 
-Use `-F text` (default) or `-F json`. To see the next change without writing, run `mdrefit query EDIT_ID --view diff`. For a committed edit the diff shows the reversal, while `--view raw` still shows the applied content. See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case-matrix) for replay checks and failures.
+Use `-F text` (default) or `-F json`. On success, print one line with the outcome, full ID, affected file count and applicable replacements. Send warnings to stderr. Text shows up to five unresolved references and counts any others. Choose JSON before execution for the full list. To see the next change without writing, run `mdrefit query EDIT_ID --view diff`. For a committed edit the diff shows the reversal, while `--view raw` still shows the applied content. See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case-matrix) for replay checks and failures.
 
 ```sh
 mdrefit apply abc12345
@@ -343,9 +323,9 @@ Call either tool with `edit_id` and an optional workspace. Both accept the same 
 
 ## Maintenance and server commands (CLI-only)
 
-`status` and `gc` use the selected workspace unless you pass `--all`. For today's flags, output and retention, see the [generated CLI reference](./cli-reference.md#mdrefit-status) and [current cleanup rules](../docs/src/content/docs/concepts/safety-and-transactions.md#inspect-and-clear-history-today).
+`status` and `gc` use the selected workspace unless you pass `--all`. For flags, output and retention, see the [generated CLI reference](./cli-reference.md#mdrefit-status) and [current cleanup rules](../docs/src/content/docs/concepts/safety-and-transactions.md#manage-saved-edits).
 
-### Planned status output
+### Status output
 
 `mdrefit status [-n N] [--all] [-F FORMAT]` lists retained edits in creation order, newest first. `Backend.list_records` breaks ties by descending `rowid`. Use `-n 0` for all entries. Negative limits exit with `2`.
 
@@ -363,7 +343,7 @@ Include flagged entries even beyond the limit. Keep their true positions. If the
 
 JSON always reports the stored lifecycle in `status` (`pending`, `committed` or `undone`). Ordinary rows have both flags false and show the lifecycle in the table. For a flagged row, keep `busy=true` and [probe the lock without waiting](./architecture-contracts.md#sqlite-storage). A held lock gives `incomplete=false` and the table label `busy`. A free lock gives `incomplete=true` and the table label `incomplete`. See [S15](./architecture-scenarios.md#s15-publication-fails-after-a-receiver-write).
 
-### Planned garbage collection
+### Garbage collection
 
 `mdrefit gc [--all] [--older-than DURATION] [-F FORMAT]` removes eligible history and compacts SQLite via `Backend.sweep_expired(..., compact=True)`. It never changes workspace files.
 
@@ -397,7 +377,7 @@ The CLI uses these exit codes.
 | `INVALID_INPUT` | `2` | `CycloptsError`, invalid CLI flag/JSON/output-format combinations, `InputError` (`INVALID_PATH`, `INVALID_GLOB`, `INVALID_QUERY`, `INVALID_OPERATION`, including malformed `edit_id`), or path/root `StorageError` (`PATH_OUTSIDE_WORKSPACE`, `PATH_RESERVED`, `INVALID_WORKSPACE` on bad root) |
 | `CONFLICT` | `3` | `ConflictError` (including missing explicit `ROOT` on `query` with heading suggestions), `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED`, `WORKSPACE_BUSY`, or empty `-e` query match |
 | `BROKEN_LINKS` | `4` | `check-links` found one or more broken local targets or fragments (takes precedence over `INCOMPLETE_SCAN`) |
-| `INCOMPLETE_SCAN` | `5` | `check-links` found zero broken links _and_ skipped oversized (`> 5 MiB`), unreadable, invalid-UTF-8, or symlink files during scanning |
+| `INCOMPLETE_SCAN` | `5` | `check-links` found zero broken links but skipped unreadable, oversized or invalid-UTF-8 files, broken filesystem links or directory cycles |
 | `INTERRUPTED` | `130` | `KeyboardInterrupt` / `SIGINT` cancellation (after verified cleanup/compensation) |
 
 ## Composable JSON pipelines and CLI workflows
@@ -407,7 +387,7 @@ Both input flags accept a filename or `-` for stdin. Choose the form that matche
 | Input | Command | Accepted data |
 | - | - | - |
 | One complete edit | `mdrefit prepare --from-json -` | One nonempty JSON array of operations, each with `op` and no unknown fields. |
-| Targets | `mdrefit prepare <op> --from-json -` | A JSON array of path strings or one JSON string per line (NDJSON). Transfers require `--to`. |
+| Targets | `mdrefit prepare <op> --from-json -` | A JSON array of path strings or one JSON string per line (NDJSON). LF and CRLF separate records. Unicode separators inside strings are data. Transfers require `--to`. |
 | Plain paths | `mdrefit prepare <op> --from-lines -` | One virtual address per line. Remove only LF or CRLF and skip empty lines. Spaces in names survive. |
 
 Only `move`, `copy`, `update` and `remove` accept target streams. Choose exactly one source of targets per subcommand (positional, JSON or lines). An empty stream raises `ConflictError(Reason.MISSING)`. A JSON array with no records (`[]`) raises `InputError(INVALID_OPERATION)`.
@@ -428,7 +408,7 @@ fd -e md . docs \
   | mdrefit prepare --from-json - --view trimmed
 ```
 
-**Check the producer succeeded before applying.** A failed command can leave a partial stream. Each new preparation starts from the live workspace. Earlier steps within the same request are visible. A [literal update](#matching-an-update) requires a match on every path and a move can add repairs outside the selection. Apply rechecks the saved operations and repairs without rerunning the query.
+**Check the producer succeeded before applying.** A failed command can leave a partial stream. Each new preparation starts from the live workspace. Earlier steps within the same request are visible. A [literal update](#matching-an-update) requires a match on every path and a move can add repairs outside the selection. Apply rechecks the saved paths and repairs. It cannot rerun an external pipeline. For a query embedded in an operation, it regenerates the text and rejects changes.
 
 Inspect `mdrefit query EDIT_ID --view files` without a path filter. Use `--view ops` to understand each change. Narrow the excerpt or [export the complete patch](./query-and-preview.md#trimmed-and-full-diffs).
 
@@ -443,7 +423,7 @@ For `EDIT_INCOMPLETE`, follow [Incomplete edits](../docs/src/content/docs/concep
 
 ## Tool signatures and response types
 
-These signatures describe the target adapter boundary. The [output reference](./query-and-preview.md) shows concrete values.
+The [output reference](./query-and-preview.md) shows concrete values.
 
 ### Workspace response
 
@@ -474,6 +454,8 @@ class QueryMetaResult(TypedDict):
     excluded: list[str]
     skipped: list[str]
     total: int
+    excluded_count: NotRequired[int]
+    skipped_count: NotRequired[int]
 
 
 class QueryPage(TypedDict):
@@ -485,17 +467,17 @@ class QueryPage(TypedDict):
 
 def query(
     root: str = "",
-    view: View = View.OUTLINE,
+    view: View | None = None,
     select: str | None = None,
     max_depth: int | None = None,
     heading_depth: int | None = None,
     skip: int = 0,  # >= 0
     limit: int = 100,  # 1 <= limit <= 1000
     workspace: str | None = None,
-) -> QueryPage | PreviewResponse: ...
+) -> QueryResponse: ...
 ```
 
-Return `QueryPage` for a live path and its extension `PreviewResponse` for an edit root.
+`QueryResponse` carries the `QueryPage` fields. For a saved edit it also includes the full `edit_id`, direction (`mode`) and applicable warnings. Only preparation adds review totals.
 
 ### Operation types
 
@@ -505,6 +487,7 @@ type McpEditOperation = Annotated[
     Field(discriminator="op"),
 ]  # MCP omits ignore overrides and contextual UpdateOp options.
 
+# cli/operations.py
 type CliEditOperation = Annotated[
     CliMoveOp | CliCopyOp | CliInsertOp | CliRemoveOp | CliUpdateOp,
     Field(discriminator="op"),
@@ -521,28 +504,30 @@ class FileChangeStatsDict(TypedDict):
     moved: int
 
 
-class PreviewResponse(QueryPage):
-    edit_id: EditId
-    mode: Literal["preview", "undo_preview"]
+class PreviewResponse(TypedDict, total=False):
+    status: Literal["noop"]
     warnings: list[str]
+    items: list[object]
+    truncated: bool
+    next_skip: int | None
+    meta: QueryMetaResult | None
+    edit_id: str
+    mode: Literal["preview", "undo_preview"]
     stats: FileChangeStatsDict
     replacements: int | None
     diff_stats: str
 
 
-class NoopResponse(TypedDict):
-    status: Literal["noop"]
-    warnings: list[str]
-
-
 def prepare_edit(
     operations: Annotated[list[McpEditOperation], Field(min_length=1)],
-    view: View = View.FILES,
+    view: View = ChangeView.FILES,
     workspace: str | None = None,
-) -> PreviewResponse | NoopResponse: ...
+) -> PreviewResponse: ...
 ```
 
-MCP preparation returns the first 100 items at most. Share the [edit response and item size limit](./query-and-preview.md#structured-preview) with `query`. Keep the underlying review intact even when the response shows just one page.
+A no-op returns only `status` and `warnings`. Otherwise MCP returns at most 100 items within the [32 KiB page budget](./query-and-preview.md#structured-preview). Page before saving the review and keep the complete edit.
+
+MCP shows up to five examples of repeated no-op notices and reports the full count when shortened. Keep other warnings intact. For broken-link audits, `excluded_count` or `skipped_count` appears only when the corresponding list is shortened to five examples. Narrow the root or run the CLI audit for details. These counts are independent of `next_skip`. Group repeated argument failures by cause and identify affected fields without echoing the submitted payload.
 
 ### Apply and undo arguments and response
 
@@ -565,12 +550,12 @@ def undo_edit(edit_id: str, workspace: str | None = None) -> ApplyResponse: ...
 
 ## Internal adapter architecture
 
-The [adapter layer](./module-layout.md#adapter-layer-operationspy-mcppy-srcmdrefitcli) supplies `WorkspaceRoots`, parses requests and formats public results. Keep persistence, engine and storage behind the backend. A root determines which resources to open.
+The [adapter layer](./module-layout.md#adapter-layer-operationspy-mcppy-srcmdrefitcli) supplies the CLI workspace argument or `McpWorkspace` inputs, parses requests and formats public results. Keep persistence, engine and storage behind the backend. A root determines which resources to open.
 
 | Request | Route |
 | - | - |
 | Live `query` or `check-links` | Open the read-only workspace. Run the query without history or locks. |
-| New edit | Validate the request and call `Backend.prepare` once. Return `NoopResponse` if every step was skipped. Otherwise render the staged result. |
+| New edit | Validate the request and call `Backend.prepare` once. Return `status="noop"` if every step was skipped. Otherwise render the staged result. |
 | Edit-root `query` | `Backend.query` resolves one reference under lock and passes the verified view to the same query engine. |
 | Apply, undo, status or GC | Use the backend's [transaction store and lock rules](./architecture-contracts.md#orchestration-stores-and-preview). |
 
@@ -595,13 +580,13 @@ Reuse the [architecture diagram](./architecture.md#layered-architecture) and the
 | Structured output | Use [JSONHighlighter](https://rich.readthedocs.io/en/latest/highlighting.html) for colored JSON and NDJSON. Use `RegexHighlighter` for edit summaries and link reports. |
 | Diagnostics | Disable markup, highlighting and emoji on stderr. Keep JSON errors and patch output uncolored. |
 
-Share a [Console](https://rich.readthedocs.io/en/latest/console.html) factory and [theme](https://rich.readthedocs.io/en/latest/style.html#themes). Use `ANSI_LIGHT` with standard colors 1–6, bold, dim and italic. Avoid bright slots and background padding. Enable word wrapping for highlighted diffs.
+Share a [Console](https://rich.readthedocs.io/en/latest/console.html) factory and [theme](https://rich.readthedocs.io/en/latest/style.html#themes). Use `ANSI_LIGHT` with standard colors 1-6, bold, dim and italic. Avoid bright slots and background padding. Enable word wrapping for highlighted diffs.
 
 #### Startup and checks
 
-- Defer heavy imports in `cli/commands.py` and `cli/context.py` with [`__lazy_modules__`](https://peps.python.org/pep-0810/). Import `mdrefit.mcp` inside the server command. Cache Rich themes and highlighters.
+- Defer heavy CLI imports with [`__lazy_modules__`](https://peps.python.org/pep-0810/). Import `mdrefit.mcp` inside the server command. Cache Rich themes and highlighters in `cli/rendering.py`.
 - [The generator](../scripts/generate_docs.py) combines [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) with the FastMCP tool list. `just docs` updates the developer CLI reference and both public references. `just docs --check` detects drift.
-- Inject `CliDependencies` into `main` to exercise parsing, exits, pipes and JSON errors in [CLI tests](../tests/cli/). Keep real-disk workflows in [the integration suite](../tests/cli/test_integration_cli.py).
+- Inject `CliDependencies` into `main` for [integration tests](../tests/cli/integration/). Use [end-to-end workflows](../tests/cli/e2e/test_workflows.py) and [query examples](../tests/cli/e2e/test_query_examples.py) for real workspaces.
 
 ### MCP implementation notes
 

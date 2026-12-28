@@ -31,7 +31,7 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Ignore scan | 2 or 20 directories of 103 Markdown files each, nested rules, a pruned build directory and 0 or 300 extra root patterns |
 | Malformed link scan | 800 or 1,600 unclosed link destinations in one paragraph (`open` and `inner-link`) |
 | Titled links | One paragraph with 2,000 protected link titles and one ordinary link |
-| Tree query (`query -F tree`) | 100 or 500 sections, each with a child heading, list and fenced example |
+| Tree query (`query -F text`) | 100 or 500 sections, each with a child heading, list and fenced example |
 | Update, preview/apply/undo | One section body in the same 100- or 500-section documents |
 | Copy and move, preview/apply/undo | One subtree between two documents with 300 sections each |
 | Directory rename, preview/apply/undo | 20 or 100 referring documents and an outbound relative link |
@@ -40,7 +40,7 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Heading move, preview/apply/undo | Extract Authentication from a 100-section guide to a new subdirectory and repair links in both directions |
 | Literal replacement, preview/apply/undo | 20 or 100 files with prose, inline code and a fenced example (`UpdateScope.PROSE` replaces prose while skipping inline code and fences). |
 
-Edit workflows include full diff rendering, real file publication, correctness checks and restoration of the original bytes. Fixture construction is outside the measurement. Each test reuses one `Backend.for_workspace(root)` against the same warmed workspace. The tree-query case measures `query_vfs` / `mdrefit query -F tree` parsing and rendering from a single document in `FileSystem`. These measurements cover the engine locally, including disk I/O, and exclude MCP transport and model latency.
+Edit workflows include full diff rendering, real file publication, correctness checks and restoration of the original bytes. Fixture construction is outside the measurement. Each test reuses one `Backend.for_workspace(root)` against the same warmed workspace. The tree-query case measures `query_vfs` / `mdrefit query -F text` parsing and rendering from a single document in `FileSystem`. These measurements cover the engine locally, including disk I/O, and exclude MCP transport and model latency.
 
 The baseline measured a version that deleted the transaction after successful undo. Under the [retained history design](./architecture.md#persistence-expiration-and-independent-undo), each new preview adds a record that survives undo until GC. Report the starting history size and any GC during future runs so readers can compare results.
 
@@ -50,9 +50,9 @@ The table shows selected medians in milliseconds on the same host with Python 3.
 
 | Workflow | Baseline `c5cde3d` | Full `949ef3b` | Focused `949ef3b` |
 | - | -: | -: | -: |
-| Large ignore scan | 2,062 | 2,075 | — |
-| Rename, 100 referrers | 2,336 | 2,232 | — |
-| Replace, 100 files | 2,713 | 2,779 | — |
+| Large ignore scan | 2,062 | 2,075 | - |
+| Rename, 100 referrers | 2,336 | 2,232 | - |
+| Replace, 100 files | 2,713 | 2,779 | - |
 | Titled links | 93 | 165 | 129 |
 | Inner links, 1,600 malformed destinations | 57 | 102 | 72 |
 | Tree query, 500 sections | 234 | 430 | 288 |

@@ -2,29 +2,27 @@
 
 from itertools import product
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
+from mdrefit.domain import markdown
 from mdrefit.domain.changes import TextChange
 from mdrefit.domain.intents import (
-    HunkConstraints,
     Move,
     Update,
     UpdateContext,
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import CommittedTransaction, plan
+from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import commit, move_file, plan, publish
+from .support import guide_snapshot as snapshot
 from .support import section_update as update
-
-
-def snapshot(text: str) -> Snapshot:
-    return Snapshot({Path("guide.md"): text.encode()})
 
 
 @pytest.mark.parametrize(
@@ -43,16 +41,41 @@ def test_independent_previews_in_one_body(
     live = base
     committed_list: list[CommittedTransaction] = []
     for i in apply_order:
-        validated = transactions[i].revalidate(live)
-        live = publish(live, validated.candidate)
-        committed_list.append(
-            validated.commit(snapshot_evidence(live, validated.candidate))
-        )
+        committed, live = commit(live, transactions[i])
+        committed_list.append(committed)
     assert b"Use PostgreSQL with Rust." in live.files[Path("guide.md")]
+    second = committed_list[1].as_pending()
+    assert second.steps[0].effects != transactions[apply_order[1]].steps[0].effects
+    assert second.steps == committed_list[1].steps
     by_idx = dict(zip(apply_order, committed_list, strict=True))
     for i in undo_order:
         live = publish(live, by_idx[i].prepare_undo(live).inverse)
     assert live.files == base.files
+
+
+def test_named_section_beside_untitled_branch_is_editable_and_suggested() -> None:
+    tail = "##\n### Nested\nuntitled branch\n"
+    base = snapshot("## Installation\nbody\n" + tail)
+    tx, _ = plan(base, (update("body", "done"),))
+    committed, applied = commit(base, tx)
+    assert applied == snapshot("## Installation\ndone\n" + tail)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+    with raises_conflict(Reason.MISSING) as missing:
+        plan(base, (update("body", "done", title="Install"),))
+    assert "guide.md/## Installation" in str(missing.value)
+
+
+def test_update_requiring_an_unaddressable_owner_refuses_the_whole_change() -> None:
+    base = snapshot("## Installation\nbody\n##\nbody\n")
+    op = Update(
+        target=VfsPath.parse("guide.md"),
+        scope=UpdateScope.PROSE,
+        old="body",
+        new="done",
+    )
+    with raises_conflict(Reason.CONSTRAINT, match="untitled"):
+        plan(base, (op,))
 
 
 def test_contextual_selection_and_gap() -> None:
@@ -79,6 +102,22 @@ def test_contextual_selection_and_gap() -> None:
     with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(snapshot("## Installation\n\na red door\n"))
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+
+
+def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
+    base = snapshot(
+        "## Installation\n\nCurrent:\nPython on Linux\nLegacy:\nPython on Mac\n"
+    )
+    op = update("Python", "Rust", context=UpdateContext(before="Current:\n"))
+    review, preview = plan(base, (op,))
+    assert b"Rust on Linux" in publish(base, preview).files[Path("guide.md")]
+
+    # Both original lines still exist, but the label now selects the other one.
+    live = snapshot(
+        "## Installation\n\nLegacy:\nPython on Linux\nCurrent:\nPython on Mac\n"
+    )
+    with raises_conflict(Reason.MODIFIED):
+        review.revalidate(live)
 
 
 def test_partial_satisfaction_rejected_and_conflicting_updates() -> None:
@@ -169,9 +208,7 @@ def test_explicit_context_distinguishes_owned_line_after_drift(other: str) -> No
     heading = "## Installation\n\n"
     base = snapshot(heading + "Owned:\nA\nOther:\nB\n")
     tx, _ = plan(base, (update("A", "B", context=UpdateContext(before="Owned:\n")),))
-    validated = tx.revalidate(base)
-    applied = publish(base, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -202,9 +239,7 @@ def test_exact_evidence_rejects_overlapping_candidates(
     heading = "## Installation\n\n"
     base = snapshot(heading + base_body)
     tx, _ = plan(base, (update("A\nX", "B\nB", context=UpdateContext()),))
-    validated = tx.revalidate(base)
-    applied = publish(base, validated.candidate)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed, applied = commit(base, tx)
     assert applied == snapshot(heading + committed_body)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -253,11 +288,11 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
     heading = "## Installation\n\n"
     base = snapshot(heading + "Café uses Go, then Go and `BETA`.\n")
     tx, tx_cand = plan(base, (update("Go", "BETA", scope=UpdateScope.PROSE),))
-    first, second = tx_cand.effects.write_set
-    assert isinstance(first, TextChange)
-    assert isinstance(second, TextChange)
-    assert second.before.start == len("\nCafé uses Go, then ")
-    assert second.after.start == len("\nCafé uses BETA, then ")
+    (change,) = tx_cand.effects.write_set
+    assert isinstance(change, TextChange)
+    _, (edit, after) = change.after_slices()
+    assert edit.start == len("\nCafé uses Go, then ")
+    assert after.start == len("\nCafé uses BETA, then ")
     preapply = snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
@@ -269,12 +304,11 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
 def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
     base = snapshot("## Installation\n\nSQLite\n\n### Advanced\n\nSQLite\n")
     tx, tx_cand = plan(base, (update("SQLite", "PostgreSQL"),))
-    validated = tx.revalidate(base)
+    committed, applied = commit(base, tx)
     assert (
-        publish(base, validated.candidate).files
+        applied.files
         == snapshot("## Installation\n\nPostgreSQL\n\n### Advanced\n\nSQLite\n").files
     )
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
     live = snapshot(
         "## Installation\n\nOur PostgreSQL-inspired design.\n\n### Advanced\n\nSQLite\n"
     )
@@ -339,8 +373,7 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
         base,
         (update("blue ", "", context=UpdateContext(before="a ", after="door")),),
     )
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
+    committed, live = commit(base, tx)
     changed = snapshot(
         "## Installation\n\na red door\n\n## Configuration\n\nKeep this.\n"
     )
@@ -348,7 +381,6 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
         committed.verify_applied(changed)
     with raises_conflict(Reason.AMBIGUOUS):
         committed.prepare_undo(changed)
-    live = publish(base, validated.candidate)
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
@@ -372,9 +404,7 @@ def test_prose_ignores_code_drift_through_apply_retry_and_undo(new: str) -> None
 
     code = "\n`Python Rust`\n\n~~~text\nPython Rust\n~~~\n"
     drifted = snapshot(heading + "Note.\n\nUse Python here.\n" + code)
-    validated = tx.revalidate(drifted)
-    live = publish(drifted, validated.candidate)
-    committed = validated.commit(snapshot_evidence(drifted, validated.candidate))
+    committed, live = commit(drifted, tx)
     assert live == snapshot(heading + f"Note.\n\nUse {new} here.\n" + code)
 
     later_code = "\n`Python Rust`\n"
@@ -383,6 +413,92 @@ def test_prose_ignores_code_drift_through_apply_retry_and_undo(new: str) -> None
     assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
         heading + "Note.\n\nUse Python here.\n" + code + later_code
     )
+
+
+def test_prose_batches_separate_bodies_without_parsing_partial_replacements() -> None:
+    def page(word: str) -> str:
+        return (
+            f"Use {word}.\n\n# Python\n\nUse {word} twice, {word}.\n\n"
+            f"## More\n\nUse [{word}](Python.md) and `Python`.\n"
+        )
+
+    original, expected = page("Python"), page("`Rust`")
+    base = snapshot(original)
+    op = Update(
+        target=VfsPath.parse("guide.md"),
+        scope=UpdateScope.PROSE,
+        old="Python",
+        new="`Rust`",
+    )
+    with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
+        tx, preview = plan(base, (op,))
+    assert preview.effects.replacements == 4
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(expected)
+    assert [call.args[0] for call in parse.call_args_list] == [original, expected]
+
+    note = "\nIndependent note with `Rust`.\n"
+    live = snapshot(expected + note)
+    committed.verify_applied(live)
+    with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
+        restored = publish(live, committed.prepare_undo(live).inverse)
+    assert restored == snapshot(original + note)
+    assert [call.args[0] for call in parse.call_args_list] == [
+        expected + note,
+        original + note,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        ("a", "x", "x`a`<b>x x<b"),
+        ("a<b", "x", "a`a`<b>a x"),
+    ],
+)
+def test_prose_exclusion_boundaries(old: str, new: str, expected: str) -> None:
+    heading = "## Installation\n\n"
+    base = snapshot(heading + "a`a`<b>a a<b\n")
+    tx, _ = plan(base, (update(old, new, scope=UpdateScope.PROSE),))
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(heading + expected + "\n")
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('[Secret](a.md "Secret")', '[public](a.md "Secret")'),
+        ('> [Secret](a.md "Secret\n> title")', '> [public](a.md "Secret\n> title")'),
+        ('> [Secret](a.md\n> "Secret")', '> [public](a.md\n> "Secret")'),
+        ('> [Secret](a.md "Secret"\n> )', '> [public](a.md "Secret"\n> )'),
+        ('> [Secret](\n> a.md "Secret")', '> [public](\n> a.md "Secret")'),
+        ('- [Secret](a.md "Secret\n  title")', '- [public](a.md "Secret\n  title")'),
+        (
+            '![outer ![Secret](b.png "Secret")](a.png)',
+            '![outer ![public](b.png "Secret")](a.png)',
+        ),
+    ],
+)
+def test_prose_protects_definitions_and_titles_but_edits_visible_labels(
+    before: str, after: str
+) -> None:
+    definitions = '[Secret]: a.md "Secret"\n[empty]: <> "Secret"\n\n'
+    heading = "## Installation\n\n"
+    base = snapshot(heading + definitions + before + "\n")
+    tx, _ = plan(base, (update("Secret", "public", scope=UpdateScope.PROSE),))
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(heading + definitions + after + "\n")
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_prose_undo_and_retry_report_missing_document() -> None:
+    base = snapshot("## Installation\n\nUse Python.\n")
+    tx, _ = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
+    committed, _ = commit(base, tx)
+    for check in (committed.prepare_undo, committed.verify_applied):
+        with raises_conflict(Reason.MISSING):
+            check(Snapshot({}))
 
 
 def test_prose_retry_rejects_when_replacement_is_only_in_code() -> None:
@@ -459,11 +575,8 @@ def test_contextual_eof_insert_preserves_crlf_and_shifted_undo_coordinates() -> 
     assert publish(base, tx_cand) == snapshot("## Installation\r\n\r\nCafé ☕")
 
     live = snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé")
-    validated = tx.revalidate(live)
-    committed = validated.commit(snapshot_evidence(live, validated.candidate))
-    assert publish(live, validated.candidate) == snapshot(
-        "## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕"
-    )
+    committed, applied = commit(live, tx)
+    assert applied == snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕")
     later = snapshot("## Installation\r\n\r\nA longer intro.\r\n\r\nCafé ☕")
     committed.verify_applied(later)
     assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
@@ -476,9 +589,8 @@ def test_prose_undo_uses_exact_owned_code_postimage_after_shift() -> None:
     tx, tx_cand = plan(base, (update("Python", "`Rust`", scope=UpdateScope.PROSE),))
     expected = snapshot("## Installation\n\nUse `Rust`.\n")
     assert publish(base, tx_cand) == expected
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert publish(base, validated.candidate) == expected
+    committed, applied = commit(base, tx)
+    assert applied == expected
     committed.verify_applied(expected)
     assert publish(expected, committed.prepare_undo(expected).inverse) == base
 
@@ -494,16 +606,17 @@ def test_prose_undo_uses_exact_owned_code_postimage_after_shift() -> None:
         committed.prepare_undo(now_fenced)
 
 
+_GUIDE_PROSE_UPDATE = Update(
+    target=VfsPath.parse("guide.md"),
+    scope=UpdateScope.PROSE,
+    old="Python",
+    new="Rust",
+)
+
+
 def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
-    path = Path("guide.md")
     base = snapshot("## Installation\n\nUse Python.\n\n### Child\n\nRust.\n")
-    op = Update(
-        target=path_to_vfs(path),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, tx_cand = plan(base, (op,))
+    tx, tx_cand = plan(base, (_GUIDE_PROSE_UPDATE,))
     assert any(
         "1 existing destination occurrence" in warning
         for warning in tx_cand.effects.warnings
@@ -531,16 +644,8 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
     heading = "## Installation\n\n"
     other = "\n## Other\n\n"
     reviewed = snapshot(heading + "Use Python.\n" + other + "Other.\n")
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, _ = plan(reviewed, (op,))
-    validated = tx.revalidate(reviewed)
-    applied = publish(reviewed, validated.candidate)
-    committed = validated.commit(snapshot_evidence(reviewed, validated.candidate))
+    tx, _ = plan(reviewed, (_GUIDE_PROSE_UPDATE,))
+    committed, applied = commit(reviewed, tx)
     assert applied == snapshot(heading + "Use Rust.\n" + other + "Other.\n")
 
     # An independent destination is not owned, but exact undo of the actual write is safe.
@@ -555,34 +660,19 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
         verify(rewritten)
 
 
-def test_cross_fragment_collision_supplied_before_apply_rejects() -> None:
-    heading = "## Installation\n\n"
-    other = "\n## Other\n\n"
-    reviewed = snapshot(heading + "Use Python.\n" + other + "Use Python.\n")
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("Python", "Rust"), ("Rust", "Python")],
+    ids=["second-fragment-satisfied", "first-fragment-satisfied"],
+)
+def test_cross_fragment_collision_supplied_before_apply_rejects(
+    first: str, second: str
+) -> None:
+    reviewed = snapshot("## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n")
+    tx, _ = plan(reviewed, (_GUIDE_PROSE_UPDATE,))
+    preapply = snapshot(
+        f"## Installation\n\nUse {first}.\n\n## Other\n\nUse {second}.\n"
     )
-    tx, _ = plan(reviewed, (op,))
-    preapply = snapshot(heading + "Use Python.\n" + other + "Use Rust.\n")
-    with raises_conflict(Reason.MODIFIED):
-        tx.revalidate(preapply)
-
-
-def test_loss_of_independently_satisfied_value_requires_exact_owned_postimage() -> None:
-    first = "## Installation\n\n"
-    second = "\n## Other\n\n"
-    base = snapshot(first + "Use Python.\n" + second + "Use Python.\n")
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, _ = plan(base, (op,))
-    preapply = snapshot(first + "Use Rust.\n" + second + "Use Python.\n")
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
 
@@ -590,13 +680,7 @@ def test_loss_of_independently_satisfied_value_requires_exact_owned_postimage() 
 def test_apply_allows_unreviewed_new_value_in_other_fragment() -> None:
     intro = "## Use Python\n\nUse Python.\n\n## Other\n\n"
     base = snapshot(intro + "Other.\n")
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, _ = plan(base, (op,))
+    tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
     other_live = snapshot(intro + "Rust.\n")
     assert publish(other_live, tx.revalidate(other_live).candidate) == snapshot(
         "## Use Python\n\nUse Rust.\n\n## Other\n\nRust.\n"
@@ -607,13 +691,7 @@ def test_apply_allows_collision_moving_between_fragments_when_counts_match() -> 
     base = snapshot(
         "## Installation\n\nUse Python.\n\n## Known\n\nRust.\n\n## Other\n\nOther.\n"
     )
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, _ = plan(base, (op,))
+    tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
     moved = snapshot(
         "## Installation\n\nUse Python.\n\n## Known\n\nOther.\n\n## Other\n\nRust.\n"
     )
@@ -656,16 +734,9 @@ def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned(
     None
 ):
     base = snapshot("## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n")
-    op = Update(
-        target=VfsPath.parse("guide.md"),
-        scope=UpdateScope.PROSE,
-        old="Python",
-        new="Rust",
-    )
-    tx, _ = plan(base, (op,))
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert publish(base, validated.candidate) == snapshot(
+    tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(
         "## Installation\n\nUse Rust.\n\n## Other\n\nUse Rust.\n"
     )
 
@@ -677,6 +748,22 @@ def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned(
             check(live)
 
 
+def test_subtree_update_tracks_renamed_ancestors_and_descendants() -> None:
+    base = snapshot(
+        "## Old\n\nOld body.\n\n### Old child\n\nOld text.\n\n## Other\n\nOld.\n"
+    )
+    tx, preview = plan(
+        base, (update("Old", "New", title="Old", scope=UpdateScope.ALL),)
+    )
+    assert preview.effects.replacements == 4
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(
+        "## New\n\nNew body.\n\n### New child\n\nNew text.\n\n## Other\n\nOld.\n"
+    )
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
 def test_scoped_postimage_follows_the_renamed_selection() -> None:
     suffix = "\nBody.\n\n## Other\n\nOther.\n"
     base = snapshot("## Python\n" + suffix)
@@ -684,9 +771,8 @@ def test_scoped_postimage_follows_the_renamed_selection() -> None:
         base,
         (update("Python", "Rust", title="Python", scope=UpdateScope.ALL),),
     )
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert publish(base, validated.candidate) == snapshot("## Rust\n" + suffix)
+    committed, applied = commit(base, tx)
+    assert applied == snapshot("## Rust\n" + suffix)
 
     drift = "\nBody.\n\n## Other\n\nRust.\n"
     live = snapshot("## Rust\n" + drift)
@@ -711,11 +797,8 @@ def test_overlapping_substitution_does_not_reverse_a_new_word(
     heading = "## Installation\n\n"
     base = snapshot(heading + original + "\n")
     tx, _ = plan(base, (update(old, new),))
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert publish(base, validated.candidate) == snapshot(
-        heading + committed_text + "\n"
-    )
+    committed, applied = commit(base, tx)
+    assert applied == snapshot(heading + committed_text + "\n")
     shifted = snapshot(heading + "Note.\n\n" + committed_text + "\n")
     committed.verify_applied(shifted)
     assert publish(shifted, committed.prepare_undo(shifted).inverse) == snapshot(
@@ -764,11 +847,9 @@ def test_heading_update_refuses_to_move_text_into_body(scope: UpdateScope) -> No
         )
 
 
-def test_mixed_unsupported_groups_refused() -> None:
+def test_later_source_must_resolve_after_rename() -> None:
     base = snapshot("## Installation\n\nOld.\n")
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(base, (update("Old.", "New."), update("New.", "Final.")))
-    with raises_conflict(Reason.CONSTRAINT):
+    with raises_conflict(Reason.MISSING):
         plan(
             base,
             (
@@ -776,9 +857,10 @@ def test_mixed_unsupported_groups_refused() -> None:
                 update("Old.", "New."),
             ),
         )
-    hunk = update("Old.\n", "New.\n", context=UpdateContext(hunk=HunkConstraints()))
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(base, (hunk, update("Old.", "Different.")))
+
+
+def test_physical_move_refuses_heading_anchor() -> None:
+    base = snapshot("## Installation\n\nOld.\n")
     anchored = Move(
         source=VfsPath.parse("guide.md"),
         destination=VfsDestination(

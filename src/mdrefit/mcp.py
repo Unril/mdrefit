@@ -1,39 +1,40 @@
 """Expose the lean 5-tool FastMCP server with scoped workspace state and DI support."""
 
-import os
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Generator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import cache
 from importlib.metadata import version
-from typing import TYPE_CHECKING, Annotated, Literal, TypedDict, cast
-from urllib.parse import unquote, urlparse
+from typing import TYPE_CHECKING, Annotated, Literal, NotRequired, TypedDict, cast
 
 import anyio
 from fastmcp import Context, FastMCP
 from fastmcp.exceptions import ToolError
+from fastmcp.exceptions import ValidationError as ToolValidationError
 from fastmcp.server.lifespan import lifespan
-from mcp.types import ToolAnnotations
-from pydantic import Field
+from fastmcp.server.middleware import CallNext, Middleware, MiddlewareContext
+from fastmcp.tools import ToolResult
+from mcp.types import CallToolRequestParams, ToolAnnotations
+from pydantic import Field, ValidationError
 
 from .backend import (
-    ApplyResult,
     Backend,
     EditBackend,
-    EditResult,
+    McpWorkspace,
     WorkspaceInfo,
-    WorkspaceRoots,
+    dispatch_query,
+    open_live_workspace,
 )
-from .common import EditRef, parse_edit_ref
-from .domain.paths import VfsPath, VirtualWorkspace
-from .domain.preview import DiffMode, PreviewOptions
+from .common import ChangeView, ContentView, EditRef
+from .domain.workspace import VirtualWorkspace
 from .errors import (
     InputError,
     InputErrorCode,
     MdrefitError,
 )
-from .operations import McpEditOperation, format_error_json, prepare_operation
-from .query import QueryMeta, QueryTemplate, VfsQuery
-from .query import query_vfs as run_query_vfs
+from .operations import McpEditOperation, expand_steps
+from .query import QueryRoot, VfsQuery
+from .responses import format_error_json
 
 __all__ = [
     "ApplyResponse",
@@ -42,21 +43,24 @@ __all__ = [
     "PreviewResponse",
     "QueryMetaResult",
     "QueryPage",
+    "QueryResponse",
     "WorkspaceResponse",
     "WorkspaceState",
     "create_server",
     "discover_client_roots",
-    "format_mcp_error",
     "main",
     "mcp",
     "run_server",
 ]
 
 _CONVERSATION_META_KEY = "antigravity.google/conversation_id"
+_PAGE_BYTES = 32 * 1024
+_EXAMPLES = 5
 _SERVER_INSTRUCTIONS = (
-    "Inspect and refactor Markdown workspaces safely. "
-    "Use query for read-only discovery, frontmatter, links, and backlinks. "
-    "Edits are two-step: call prepare_edit for an 8-hex edit_id preview, then apply_edit or undo_edit."
+    'Start with an outline. List paths with query(heading_depth=0, select=".path"). '
+    'Read individual sections with view="raw". Pass ordered operations to prepare_edit. '
+    "Review files or stats first, trimmed for intent and diff for full changes. "
+    "Review before apply_edit. Use the full ID for retries. A noop creates no ID."
 )
 
 
@@ -71,16 +75,18 @@ class WorkspaceResponse(TypedDict):
 
 
 class QueryMetaResult(TypedDict):
-    """Execution completeness metadata (populated automatically by template='broken_links')."""
+    """Audit totals with samples of skipped and excluded paths."""
 
     scanned: int
     excluded: list[str]
+    excluded_count: NotRequired[int]
     skipped: list[str]
+    skipped_count: NotRequired[int]
     total: int
 
 
 class QueryPage(TypedDict):
-    """Paginated query wire response with optional execution metadata."""
+    """Selected items and the continuation offset, if more results exist."""
 
     items: list[object]
     truncated: bool
@@ -89,7 +95,7 @@ class QueryPage(TypedDict):
 
 
 class FileChangeStatsDict(TypedDict):
-    """Typed single-bucket file change counts for MCP responses."""
+    """Disjoint file counts for the complete edit."""
 
     modified: int
     added: int
@@ -97,14 +103,27 @@ class FileChangeStatsDict(TypedDict):
     moved: int
 
 
-class PreviewResponse(TypedDict):
-    """Public response for prepare_edit."""
-
+class _Review(TypedDict, total=False):
     edit_id: str
     mode: Literal["preview", "undo_preview"]
-    summary: str
-    diff: str
     warnings: list[str]
+
+
+class QueryResponse(QueryPage, _Review):
+    """Live page or saved edit page with direction and warnings."""
+
+
+class PreviewResponse(TypedDict, total=False):
+    """Review page, or only status=noop and warnings."""
+
+    status: Literal["noop"]
+    warnings: list[str]
+    items: list[object]
+    truncated: bool
+    next_skip: int | None
+    meta: QueryMetaResult | None
+    edit_id: str
+    mode: Literal["preview", "undo_preview"]
     stats: FileChangeStatsDict
     replacements: int | None
     diff_stats: str
@@ -114,38 +133,25 @@ class ApplyResponse(TypedDict):
     """Compact execution response for apply_edit and undo_edit."""
 
     edit_id: str
-    status: Literal["applied", "verified", "undone", "discarded", "noop"]
+    status: Literal["applied", "verified", "undone", "noop"]
     stats: FileChangeStatsDict
     replacements: int | None
     warnings: list[str]
 
 
-def _default_open_workspace(roots: WorkspaceRoots) -> VirtualWorkspace:
-    """Open a read-only VirtualWorkspace via Backend.open_workspace_for_roots."""
-    return Backend.open_workspace_for_roots(roots)
-
-
-def _default_open_backend(roots: WorkspaceRoots) -> EditBackend:
-    """Open a locked EditBackend via Backend.for_roots."""
-    return Backend.for_roots(roots)
-
-
-def _default_resolve_workspace(roots: WorkspaceRoots) -> WorkspaceInfo:
-    """Resolve canonical workspace path and source tag via Backend.resolve_workspace_info."""
-    return Backend.resolve_workspace_info(roots)
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class McpDependencies:
-    """Injectable workspace/backend factories enabling disk-free MCP unit tests."""
+    """Resolve a tool request once, then open a live reader or a history backend.
 
-    open_workspace: Callable[[WorkspaceRoots], VirtualWorkspace] = (
-        _default_open_workspace
+    The default workspace comes from server startup, below a scoped override
+    and above environment or client discovery.
+    """
+
+    open_workspace: Callable[[WorkspaceInfo], VirtualWorkspace] = open_live_workspace
+    open_backend: Callable[[WorkspaceInfo], EditBackend] = lambda info: (
+        Backend.for_workspace(info.root)
     )
-    open_backend: Callable[[WorkspaceRoots], EditBackend] = _default_open_backend
-    resolve_workspace: Callable[[WorkspaceRoots], WorkspaceInfo] = (
-        _default_resolve_workspace
-    )
+    resolve_workspace: Callable[[McpWorkspace], WorkspaceInfo] = McpWorkspace.resolve
     default_workspace: str | None = None
 
 
@@ -163,45 +169,37 @@ class WorkspaceState:
             return existing
         return fallback_state
 
-    def resolve_roots(
-        self,
-        ctx: Context,
-        deps: McpDependencies,
-        call_workspace: str | None,
-    ) -> tuple[WorkspaceRoots, str | None]:
-        """Compute `(WorkspaceRoots, source_tag)` according to workspace precedence."""
-        if call_workspace is not None:
-            return WorkspaceRoots(
-                explicit=call_workspace, require_absolute=True
-            ), "argument"
-        override = self.overrides.get(_workspace_scope(ctx))
-        if override is not None:
-            return WorkspaceRoots(explicit=override, require_absolute=True), "override"
-        if deps.default_workspace is not None:
-            return WorkspaceRoots(explicit=deps.default_workspace), "server"
-        client_roots = discover_client_roots(ctx)
-        return WorkspaceRoots(client=client_roots or None), None
+    def workspace_inputs(
+        self, ctx: Context, deps: McpDependencies, argument: str | None
+    ) -> McpWorkspace:
+        """Capture request metadata on the event loop before worker-thread resolution."""
+        return McpWorkspace(
+            argument=argument,
+            override=self.overrides.get(_workspace_scope(ctx)),
+            server=deps.default_workspace,
+            client_roots=discover_client_roots(ctx),
+        )
 
     async def inspect(
         self, ctx: Context, deps: McpDependencies, scope: str
     ) -> WorkspaceResponse:
         """Resolve and report the active workspace without raising on missing/invalid root."""
-        source_tag: str | None = None
+        override_active = scope in self.overrides
         try:
-            roots, source_tag = self.resolve_roots(ctx, deps, None)
-            info = await anyio.to_thread.run_sync(deps.resolve_workspace, roots)
+            inputs = self.workspace_inputs(ctx, deps, None)
+            info = await anyio.to_thread.run_sync(deps.resolve_workspace, inputs)
         except MdrefitError as err:
             return {
                 "workspace": None,
                 "source": "unresolved",
-                "override_active": source_tag == "override",
+                "override_active": override_active,
                 "scope": scope,
                 "error": str(err),
             }
         return {
-            "workspace": info.root,
-            "source": source_tag or info.source,
-            "override_active": source_tag == "override",
+            "workspace": str(info.root),
+            "source": info.source,
+            "override_active": override_active,
             "scope": scope,
             "error": None,
         }
@@ -212,12 +210,12 @@ class WorkspaceState:
         """Validate and persist a scoped workspace override without mutating state on error."""
         info = await anyio.to_thread.run_sync(
             deps.resolve_workspace,
-            WorkspaceRoots(explicit=path, require_absolute=True),
+            McpWorkspace(override=path),
         )
-        self.overrides[scope] = info.root
+        self.overrides[scope] = str(info.root)
         return {
-            "workspace": info.root,
-            "source": "override",
+            "workspace": str(info.root),
+            "source": info.source,
             "override_active": True,
             "scope": scope,
             "error": None,
@@ -253,14 +251,9 @@ _MUTATION_ANNOTATIONS = ToolAnnotations(
     open_world_hint=False,
 )
 _EDIT_REF_HELP = (
-    "8-hex ID, unique 3-7 hex prefix or position (-1 most recently updated)"
+    "8-hex ID, unique 3-7 hex prefix or position (-1 newest by creation time)"
 )
 _EditRefArg = Annotated[str, Field(description=_EDIT_REF_HELP)]
-
-
-def format_mcp_error(error: MdrefitError) -> str:
-    """Serialize any MdrefitError into a structured JSON payload for ToolError."""
-    return format_error_json(error)
 
 
 def _request_meta(ctx: Context) -> dict[str, object]:
@@ -279,97 +272,104 @@ def _workspace_scope(ctx: Context) -> str:
     return "default"
 
 
-def _decode_root_uri(value: str) -> str:
-    """Decode a `file://` URI into a local filesystem path when applicable."""
-    if value[:7].lower() != "file://":
-        return value
-    parsed = urlparse(value)
-    path = unquote(parsed.path)
-    netloc = unquote(parsed.netloc)
-    if netloc and netloc.lower() != "localhost":
-        if os.name == "nt":
-            return f"//{netloc}{path}"
-        return value
-    if len(path) >= 3 and path[0] == "/" and path[2] == ":":
-        path = path[1:]
-    return path
-
-
 def discover_client_roots(ctx: Context) -> tuple[str, ...]:
     """Extract client-reported workspace roots from Codex turn metadata."""
     turn = _request_meta(ctx).get("x-codex-turn-metadata")
     if isinstance(turn, dict):
         workspaces = cast(dict[str, object], turn).get("workspaces")
         if isinstance(workspaces, dict):
-            return tuple(
-                _decode_root_uri(str(root))
-                for root in cast(dict[str, object], workspaces)
-            )
+            return tuple(map(str, cast(dict[str, object], workspaces)))
     return ()
 
 
-def _meta_result(meta: QueryMeta | None) -> QueryMetaResult | None:
-    """Convert QueryMeta to its wire TypedDict when populated."""
+def _sample_audit(meta: QueryMetaResult | None) -> None:
+    """Shorten only the wire copy, independently of the broken-link record page."""
     if meta is None:
-        return None
-    return {
-        "scanned": meta.scanned,
-        "excluded": [str(path) for path in meta.excluded],
-        "skipped": list(meta.skipped),
-        "total": meta.total,
-    }
+        return
+    if len(meta["excluded"]) > _EXAMPLES:
+        meta["excluded_count"] = len(meta["excluded"])
+        del meta["excluded"][_EXAMPLES:]
+    if len(meta["skipped"]) > _EXAMPLES:
+        meta["skipped_count"] = len(meta["skipped"])
+        del meta["skipped"][_EXAMPLES:]
 
 
-def _preview_response(result: EditResult) -> PreviewResponse:
-    """Convert EditResult into the PreviewResponse wire dict."""
-    return cast(PreviewResponse, result.to_dict())
-
-
-def _apply_response(result: ApplyResult) -> ApplyResponse:
-    """Convert ApplyResult into the compact ApplyResponse wire dict."""
-    return cast(ApplyResponse, result.to_dict())
-
-
-def _preview_options(diff: DiffMode, files: list[str] | None) -> PreviewOptions:
-    """Validate MCP preview options and construct PreviewOptions."""
-    if files is not None:
-        if not files:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION, "files must not be empty."
+def _validation_summary(error: ValidationError) -> str:
+    """Group failures across array indexes and keep the first field path per cause."""
+    groups: dict[tuple[str, str], tuple[str, int]] = {}
+    for issue in error.errors(include_input=False, include_url=False):
+        loc = issue["loc"]
+        path = ".".join(map(str, loc)) or "arguments"
+        message = issue["msg"][:200]
+        if issue["type"] == "union_tag_not_found":
+            message = (
+                "Missing required field 'op'. Set it to an operation such as 'move'."
             )
-        file_paths = tuple(VfsPath.parse(item) for item in files)
-    else:
-        file_paths = ()
-    return PreviewOptions(diff=diff, files=file_paths)
+        elif issue["type"] == "union_tag_invalid":
+            choices = issue.get("ctx", {}).get("expected_tags", "")
+            message = f"Expected op from {choices}"
+        key = ".".join(part for part in loc if isinstance(part, str)), message
+        first, count = groups.get(key, (path, 0))
+        groups[key] = first, count + 1
+
+    total = error.error_count()
+    summary = f"{total} validation {'error' if total == 1 else 'errors'}."
+    if len(groups) > _EXAMPLES:
+        summary += f" Showing {_EXAMPLES} of {len(groups)} causes."
+    examples: list[str] = []
+    for (_, message), (path, count) in list(groups.items())[:_EXAMPLES]:
+        repeat = f" ({count} occurrences)" if count > 1 else ""
+        examples.append(f"{path[:160]}{repeat}: {message}")
+    return summary + " " + "; ".join(examples)
 
 
-def _parse_mcp_ref(text: str) -> EditRef:
-    """Report malformed references before workspace discovery."""
+class _ArgumentErrors(Middleware):
+    """Format argument failures that FastMCP raises before entering a tool."""
+
+    async def on_call_tool(
+        self,
+        context: MiddlewareContext[CallToolRequestParams],
+        call_next: CallNext[CallToolRequestParams, ToolResult],
+    ) -> ToolResult:
+        try:
+            return await call_next(context)
+        except ToolValidationError as error:
+            cause = error.__cause__
+            if not isinstance(cause, ValidationError):
+                raise
+            code = (
+                InputErrorCode.INVALID_QUERY
+                if context.message.name == "query"
+                else InputErrorCode.INVALID_OPERATION
+            )
+            raise ToolError(
+                format_error_json(InputError(code, _validation_summary(cause)))
+            ) from error
+
+
+@contextmanager
+def _tool_errors() -> Generator[None]:
+    """Give request validation and backend failures the same wire format."""
     try:
-        return parse_edit_ref(text)
-    except InputError as err:
-        raise ToolError(format_mcp_error(err)) from err
+        yield
+    except MdrefitError as err:
+        raise ToolError(format_error_json(err)) from err
 
 
-async def _run_tool[ResourceT, ResultT](
+async def _run_tool[ResultT](
     ctx: Context,
     deps: McpDependencies,
     call_workspace: str | None,
     fallback_state: WorkspaceState,
-    open_resource: Callable[[WorkspaceRoots], ResourceT],
-    action: Callable[[ResourceT], ResultT],
+    action: Callable[[WorkspaceInfo], ResultT],
 ) -> ResultT:
     """Resolve workspace inputs on the event loop and run blocking work in a thread."""
-    try:
+    with _tool_errors():
         state = WorkspaceState.for_context(ctx, fallback_state)
-        roots, _ = state.resolve_roots(ctx, deps, call_workspace)
-
-        def _exec() -> ResultT:
-            return action(open_resource(roots))
-
-        return await anyio.to_thread.run_sync(_exec)
-    except MdrefitError as err:
-        raise ToolError(format_mcp_error(err)) from err
+        inputs = state.workspace_inputs(ctx, deps, call_workspace)
+        return await anyio.to_thread.run_sync(
+            lambda: action(deps.resolve_workspace(inputs))
+        )
 
 
 def _register_workspace_tool(
@@ -387,7 +387,7 @@ def _register_workspace_tool(
     ) -> WorkspaceResponse:
         """Inspect, set, or reset the active workspace root."""
         scope = _workspace_scope(ctx)
-        try:
+        with _tool_errors():
             if path is not None and reset:
                 raise InputError(
                     InputErrorCode.INVALID_OPERATION,
@@ -400,8 +400,6 @@ def _register_workspace_tool(
             if path is not None:
                 return await state.set_override(deps, scope, path)
             return await state.inspect(ctx, deps, scope)
-        except MdrefitError as err:
-            raise ToolError(format_mcp_error(err)) from err
 
 
 def _register_query_tool(
@@ -412,48 +410,49 @@ def _register_query_tool(
     @server.tool(annotations=_READ_ANNOTATIONS)
     async def query(
         ctx: Context,
-        root: Annotated[str, Field(description="Root path")] = "",
-        max_depth: Annotated[
-            int | None, Field(description="Max dir depth", ge=0)
-        ] = None,
-        heading_depth: Annotated[
-            int | None, Field(description="Max heading depth", ge=0)
-        ] = None,
-        template: Annotated[
-            QueryTemplate | None, Field(description="Preset query")
+        root: Annotated[
+            str, Field(description="Path or ID[/path], ./ forces live")
+        ] = "",
+        view: Annotated[
+            ContentView | ChangeView | None,
+            Field(description="Bare edits default to files, paths to outline"),
         ] = None,
         select: Annotated[str | None, Field(description="jq filter")] = None,
-        skip: Annotated[int, Field(description="Offset", ge=0)] = 0,
-        limit: Annotated[int, Field(description="Page size", ge=1, le=1000)] = 100,
-        workspace: Annotated[
-            str | None, Field(description="Workspace override")
-        ] = None,
-    ) -> QueryPage:
-        """Query workspace files, headings, frontmatter, links, or backlinks."""
+        max_depth: Annotated[int | None, Field(ge=0)] = None,
+        heading_depth: Annotated[int | None, Field(ge=0)] = None,
+        skip: Annotated[int, Field(ge=0)] = 0,
+        limit: Annotated[int, Field(ge=1, le=1000)] = 100,
+        workspace: str | None = None,
+    ) -> QueryResponse:
+        """Read a path or edit. Select only needed fields, e.g. `view="links", select=".target"`.
 
-        def _exec(ws: VirtualWorkspace) -> QueryPage:
-            res = run_query_vfs(
-                ws,
-                VfsQuery(
-                    root=VfsPath.parse(root),
-                    max_depth=max_depth,
-                    heading_depth=heading_depth,
-                    template=template,
-                    select=select,
-                    skip=skip,
-                    limit=limit,
-                ),
-            )
-            return {
-                "items": list(res.items),
-                "truncated": res.truncated,
-                "next_skip": res.next_skip,
-                "meta": _meta_result(res.meta),
-            }
-
-        return await _run_tool(
-            ctx, deps, workspace, fallback_state, deps.open_workspace, _exec
+        Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same selection.
+        """
+        with _tool_errors():
+            address = QueryRoot.parse(root)
+        request = VfsQuery(
+            view=view or address.default_view,
+            select=select,
+            max_depth=max_depth,
+            heading_depth=heading_depth,
+            skip=skip,
+            limit=limit,
+            max_page_bytes=_PAGE_BYTES,
         )
+
+        def _exec(info: WorkspaceInfo) -> QueryResponse:
+            result = dispatch_query(
+                address,
+                request,
+                workspace=info,
+                open_workspace=deps.open_workspace,
+                open_backend=deps.open_backend,
+            )
+            payload = cast(QueryResponse, result.to_dict())
+            _sample_audit(payload["meta"])
+            return payload
+
+        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
 
 
 def _register_edit_tools(
@@ -464,41 +463,43 @@ def _register_edit_tools(
     @server.tool(annotations=_PREPARE_ANNOTATIONS)
     async def prepare_edit(
         ctx: Context,
-        operation: Annotated[
-            McpEditOperation | None, Field(description="Edit to plan")
-        ] = None,
-        edit_id: Annotated[str | None, Field(description=_EDIT_REF_HELP)] = None,
-        diff: Annotated[DiffMode, Field(description="Preview detail")] = DiffMode.FILES,
-        files: Annotated[
-            list[str] | None,
-            Field(
-                description="Filter preview paths only. Apply covers the whole edit."
-            ),
-        ] = None,
-        workspace: Annotated[
-            str | None, Field(description="Workspace override")
-        ] = None,
+        operations: Annotated[list[McpEditOperation], Field(min_length=1)],
+        view: ContentView | ChangeView = ChangeView.FILES,
+        workspace: str | None = None,
     ) -> PreviewResponse:
-        """Preview an edit. Pass exactly one of `operation` (new edit) or `edit_id` (existing edit)."""
-        ref = _parse_mcp_ref(edit_id) if edit_id is not None else None
+        """Plan ordered operations. Inspect more with query(root=`edit_id`)."""
+        with _tool_errors():
+            steps = expand_steps(operations)
 
-        def _exec(backend: EditBackend) -> PreviewResponse:
-            if (operation is None) == (ref is None):
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    "Specify exactly one of operation or edit_id.",
-                )
-            preview = _preview_options(diff, files)
-            if operation is not None:
-                return _preview_response(
-                    prepare_operation(backend, operation, preview=preview)
-                )
-            assert ref is not None
-            return _preview_response(backend.preview_transaction(ref, preview=preview))
+        def _exec(info: WorkspaceInfo) -> PreviewResponse:
+            result = deps.open_backend(info).prepare(
+                steps,
+                view=view,
+                limit=100,
+                max_page_bytes=_PAGE_BYTES,
+                max_noop_examples=_EXAMPLES,
+            )
+            payload = cast(PreviewResponse, result.to_dict())
+            _sample_audit(payload.get("meta"))
+            return payload
 
-        return await _run_tool(
-            ctx, deps, workspace, fallback_state, deps.open_backend, _exec
-        )
+        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
+
+    async def _mutate(
+        ctx: Context,
+        workspace: str | None,
+        edit_id: str,
+        action: Literal["apply", "undo"],
+    ) -> ApplyResponse:
+        with _tool_errors():
+            ref = EditRef.parse(edit_id)
+
+        def _exec(info: WorkspaceInfo) -> ApplyResponse:
+            backend = deps.open_backend(info)
+            result = backend.apply(ref) if action == "apply" else backend.undo(ref)
+            return cast(ApplyResponse, result.to_dict())
+
+        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
 
     @server.tool(annotations=_MUTATION_ANNOTATIONS)
     async def apply_edit(
@@ -508,16 +509,8 @@ def _register_edit_tools(
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> ApplyResponse:
-        """Apply a pending edit or verify a committed one. Retry by full ID."""
-        ref = _parse_mcp_ref(edit_id)
-        return await _run_tool(
-            ctx,
-            deps,
-            workspace,
-            fallback_state,
-            deps.open_backend,
-            lambda backend: _apply_response(backend.apply(ref)),
-        )
+        """Apply a pending or undone edit, or verify a committed one. Retry by full ID."""
+        return await _mutate(ctx, workspace, edit_id, "apply")
 
     @server.tool(annotations=_MUTATION_ANNOTATIONS)
     async def undo_edit(
@@ -527,16 +520,8 @@ def _register_edit_tools(
             str | None, Field(description="Workspace override")
         ] = None,
     ) -> ApplyResponse:
-        """Undo a committed edit or discard a pending one. Retry by full ID."""
-        ref = _parse_mcp_ref(edit_id)
-        return await _run_tool(
-            ctx,
-            deps,
-            workspace,
-            fallback_state,
-            deps.open_backend,
-            lambda backend: _apply_response(backend.undo(ref)),
-        )
+        """Reverse a committed edit or mark a pending edit undone. Keep the ID for retries and reapplication."""
+        return await _mutate(ctx, workspace, edit_id, "undo")
 
 
 @lifespan
@@ -555,6 +540,7 @@ def create_server(deps: McpDependencies | None = None) -> FastMCP:
         version=version("mdrefit"),
         website_url="https://unril.github.io/mdrefit/",
         mask_error_details=True,
+        middleware=[_ArgumentErrors()],
         dereference_schemas=False,
         lifespan=_server_lifespan,
     )

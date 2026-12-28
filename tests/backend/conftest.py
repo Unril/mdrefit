@@ -6,15 +6,13 @@ import pytest
 
 from mdrefit.storage.filesystem import Snapshot
 
-ATLAS_FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "workspace"
-
 
 @pytest.fixture(scope="session")
-def atlas_snapshot() -> Snapshot:
+def atlas_snapshot(atlas_source: Path) -> Snapshot:
     """Immutable in-memory Snapshot of tests/fixtures/workspace/ loaded once per session."""
     files = {
-        p.relative_to(ATLAS_FIXTURE): p.read_bytes()
-        for p in ATLAS_FIXTURE.rglob("*")
+        p.relative_to(atlas_source): p.read_bytes()
+        for p in atlas_source.rglob("*")
         if p.is_file()
     }
     return Snapshot(files)

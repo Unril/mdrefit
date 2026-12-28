@@ -6,21 +6,45 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from mdrefit.domain.intents import HunkConstraints, Update, UpdateContext, UpdateScope
-from mdrefit.domain.paths import VfsPathPart
+from mdrefit.backend import Backend
+from mdrefit.domain.intents import (
+    HunkConstraints,
+    Step,
+    Update,
+    UpdateContext,
+    UpdateScope,
+)
+from mdrefit.domain.paths import VfsPath, VfsPathPart
 from mdrefit.domain.v4a import parse_v4a
-from mdrefit.engine import plan
-from mdrefit.errors import InputErrorCode, Reason
+from mdrefit.errors import InputErrorCode, Reason, TransactionCode
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
-from tests.assertions import raises_conflict, raises_input
+from tests.assertions import raises_conflict, raises_input, raises_transaction
+from tests.op_strategies import PLAIN_WORD
 
-from .support import commit, publish
+from .support import commit, plan, prepare, publish
 
 GUIDE = Path("guide.md")
 GUIDE_VFS = path_to_vfs(GUIDE)
 INSTALL = GUIDE_VFS.child(VfsPathPart.heading("Installation", 2))
 PATCH = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python.\n+Run uv.\n"
 SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInstall using pip.\n"
+
+
+@pytest.mark.parametrize(
+    "updates",
+    [
+        (),
+        (Update(target=GUIDE_VFS, scope=UpdateScope.ALL, old="a", new="b"),),
+        (*parse_v4a(INSTALL, PATCH), *parse_v4a(GUIDE_VFS, PATCH)),
+        (*parse_v4a(INSTALL, "@@\n+Last\n*** End of File"), *parse_v4a(INSTALL, PATCH)),
+    ],
+    ids=["empty", "ordinary-update", "multiple-targets", "after-eof"],
+)
+def test_step_rejects_invalid_patch_at_construction(
+    updates: tuple[Update, ...],
+) -> None:
+    with raises_conflict(Reason.CONSTRAINT):
+        Step(operation=updates)
 
 
 def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None:
@@ -32,6 +56,39 @@ def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None
     assert applied.files[GUIDE] == expected
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize("header", ["@@ # Intro", "@@"])
+def test_document_patch_cannot_follow_matching_lines_into_another_section(
+    tmp_path: Path, header: str
+) -> None:
+    guide = tmp_path / GUIDE
+    source = b"# Intro\nold\nTail\n# Other\nother\nTail\n"
+    guide.write_bytes(source)
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, *parse_v4a(GUIDE_VFS, f"{header}\n-old\n+new"))
+
+    drift = b"# Intro\nchanged\nTail\n# Other\nold\nTail\n"
+    guide.write_bytes(drift)
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(edit.edit_id)
+    assert guide.read_bytes() == drift
+
+    live = b"Preface\n" + source + b"More\n"
+    guide.write_bytes(live)
+    backend.apply(edit.edit_id)
+    assert guide.read_bytes() == live.replace(b"old", b"new")
+
+
+def test_document_patch_rejects_a_new_section_inside_matching_context() -> None:
+    source = b"# Intro\n\n```\n# Other\nold\n```\nTail\n"
+    patch = parse_v4a(GUIDE_VFS, "@@\n ```\n # Other\n-old\n+new")
+    tx, _ = plan(Snapshot({GUIDE: source}), patch)
+
+    # The first context line now closes a fence, exposing a real heading.
+    live = b"# Intro\n```\n\n```\n# Other\nold\n```\nTail\n"
+    with raises_conflict(Reason.MODIFIED):
+        tx.revalidate(Snapshot({GUIDE: live}))
 
 
 def test_document_patch_edits_whole_post_frontmatter_document() -> None:
@@ -297,9 +354,12 @@ def test_revalidation_checks_patch_resolution_before_accepting_an_append(
         tx.revalidate(Snapshot({GUIDE: source + suffix}))
 
 
-def test_revalidation_preserves_the_selected_repeated_anchor_occurrence() -> None:
+@pytest.mark.parametrize("target", [INSTALL, GUIDE_VFS], ids=["section", "document"])
+def test_revalidation_preserves_the_selected_repeated_anchor_occurrence(
+    target: VfsPath,
+) -> None:
     source = b"## Installation\nEnv\nold\nTail\nEnv\nother\nTail\n"
-    ops = parse_v4a(INSTALL, "@@ Env\n-old\n+new")
+    ops = parse_v4a(target, "@@ Env\n-old\n+new")
     tx, _ = plan(Snapshot({GUIDE: source}), ops)
     switched = source.replace(b"Env\nold", b"Env\nnew").replace(
         b"Env\nother", b"Env\nold"
@@ -334,13 +394,6 @@ def test_revalidation_preserves_unrelated_changes_outside_patch_context() -> Non
     ].replace(b"old", b"new")
 
 
-_PLAIN_WORD = st.text(
-    alphabet=st.sampled_from("abcdefghijklmnopqrstuvwxyz0123456789_-"),
-    min_size=1,
-    max_size=10,
-)
-
-
 @st.composite
 def _doc_and_v4a_patch(draw: st.DrawFn) -> tuple[str, str, str]:
     """Generate a Markdown doc, expected modified doc, and matching V4A patch."""
@@ -355,7 +408,7 @@ def _doc_and_v4a_patch(draw: st.DrawFn) -> tuple[str, str, str]:
     if start > 0:
         hunk_lines.append(f" {base_lines[start - 1]}")
     if action == "insert":
-        added = f"inserted-{draw(_PLAIN_WORD)}"
+        added = f"inserted-{draw(PLAIN_WORD)}"
         modified.insert(start, added)
         hunk_lines.append(f"+{added}")
         hunk_lines.append(f" {base_lines[start]}")
@@ -363,7 +416,7 @@ def _doc_and_v4a_patch(draw: st.DrawFn) -> tuple[str, str, str]:
         del modified[start:end]
         hunk_lines.extend(f"-{line}" for line in base_lines[start:end])
     else:
-        replacement = f"updated-{draw(_PLAIN_WORD)}"
+        replacement = f"updated-{draw(PLAIN_WORD)}"
         modified[start:end] = [replacement]
         hunk_lines.extend(f"-{line}" for line in base_lines[start:end])
         hunk_lines.append(f"+{replacement}")

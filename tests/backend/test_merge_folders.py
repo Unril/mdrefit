@@ -1,18 +1,14 @@
-"""Folder merge lifecycle, donor ordering, ignore rules, wrappers, and EOL tests."""
+"""Folder merge lifecycle, donor ordering, ignore rules, and EOL tests."""
 
 from pathlib import Path
 from typing import NamedTuple
 
 import pytest
 
-from mdrefit.domain.changes import (
-    WrapperAction,
-    WrapperChange,
-)
+from mdrefit.domain.changes import ConsumedDocument
+from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Insert, Move, MoveKind, ResolvedMove
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.domain.vfs import VfsDraft
-from mdrefit.engine import plan
 from mdrefit.errors import (
     InputErrorCode,
     Reason,
@@ -26,7 +22,7 @@ from mdrefit.storage.filesystem import (
 )
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import commit, commit_validated, move_file, plan, publish
 
 
 class _FolderMergeFixture(NamedTuple):
@@ -117,11 +113,12 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
             donors=(path_to_vfs(install), path_to_vfs(debug)),
         ),
     )
-    assert (
-        f"Merge 2 files from docs/notes into {notes_target} and remove the source files on apply."
-        in tx_cand.effects.warnings
+    assert any(
+        "2 files" in warning
+        and "docs/notes" in warning
+        and str(notes_target) in warning
+        for warning in tx_cand.effects.warnings
     )
-    assert not any("reaches H" in warning for warning in tx_cand.effects.warnings)
 
     validated = tx.revalidate(base)
     assert sum(file.path == receiver for file in validated.candidate.batch.files) == 1
@@ -144,8 +141,7 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
         "\n",
     )
 
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    committed, applied = commit_validated(base, validated)
     assert install not in applied.files
     assert debug not in applied.files
     assert applied.files[asset] == base.files[asset]
@@ -157,22 +153,20 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
         b"#### Install\n\n##### Requirements\n\n"
         b"See [Logs](installation.md#logs) and ![Diagram](notes/diagram.png).\n"
         b"#### Debug\n\n##### Logs\n\n###### Trace\n\n"
-        b"Back to [Install](installation.md#install) and ![Diagram](notes/diagram.png)."
+        b"Back to [Install](installation.md#notes) and ![Diagram](notes/diagram.png)."
     )
     assert applied.files[index] == (
-        b"[Install](docs/installation.md#install) "
+        b"[Install](docs/installation.md#notes) "
         b"[Trace](docs/installation.md#trace) "
         b"[Older](docs/notes/archive/older.md)\n"
     )
 
-    reloaded = VfsDraft(FileSystem(applied))
+    reloaded = VfsDraft(FileSystem(applied).workspace)
     trace_path = VfsPath.parse(
         "docs/installation.md/# Installation/## Setup/### Notes/"
         "#### Debug/##### Logs/###### Trace"
     )
-    assert "Back to [Install](installation.md#install)" in reloaded.read_text(
-        trace_path
-    )
+    assert "Back to [Install](installation.md#notes)" in reloaded.read_text(trace_path)
 
     committed.verify_applied(applied)
     inverse = committed.prepare_undo(applied).inverse
@@ -229,7 +223,10 @@ def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_folder_merge_handles_duplicate_slugs_and_before_anchor() -> None:
+@pytest.mark.parametrize("occurrence", [None, 1])
+def test_folder_merge_handles_duplicate_slugs_and_before_anchor(
+    occurrence: int | None,
+) -> None:
     first = Path("notes/01-first.md")
     second = Path("notes/02-second.md")
     handbook = Path("handbook.md")
@@ -238,14 +235,15 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor() -> None:
         {
             first: b"# Examples\n\nFirst example.\n",
             second: b"# Examples\n\nSecond example.\n",
-            handbook: b"# Handbook\n\n## Intro\n\nStart.\n\n## Reference\n\nEnd.\n",
+            handbook: b"# Handbook\n\n## Intro\n\nStart.\n\n## Examples\n\nEnd.\n",
             index: b"[A](notes/01-first.md) [B](notes/02-second.md)\n",
         }
     )
     move = Move(
         source=VfsPath.parse("notes"),
         destination=VfsDestination(
-            VfsPath.parse("handbook.md"), before=VfsPathPart("## Reference")
+            VfsPath.parse("handbook.md/# Handbook"),
+            before=VfsPathPart.heading("Examples", 2, occurrence=occurrence),
         ),
     )
     tx, tx_cand = plan(base, (move,), repair_links=True)
@@ -253,10 +251,7 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor() -> None:
         ResolvedMove(
             kind=MoveKind.MERGE_DIRECTORY,
             source=VfsPath.parse("notes"),
-            destination=VfsDestination(
-                VfsPath.parse("handbook.md/# Handbook"),
-                before=VfsPathPart("## Reference"),
-            ),
+            destination=move.destination,
             donors=(path_to_vfs(first), path_to_vfs(second)),
         ),
     )
@@ -265,10 +260,10 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor() -> None:
         b"# Handbook\n\n## Intro\n\nStart.\n\n"
         b"## Examples\n\nFirst example.\n\n"
         b"## Examples\n\nSecond example.\n\n"
-        b"## Reference\n\nEnd.\n"
+        b"## Examples\n\nEnd.\n"
     )
     assert applied.files[index] == (
-        b"[A](handbook.md#examples) [B](handbook.md#examples-1)\n"
+        b"[A](handbook.md#handbook) [B](handbook.md#handbook)\n"
     )
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -286,10 +281,7 @@ def _ignore_bypass_fixture() -> tuple[Snapshot, Move]:
             Path("docs/ref.tmp.md"): b"See [Alpha](drafts/01-a.md).\n",
         }
     )
-    move = Move(
-        source=VfsPath.parse("docs/drafts"),
-        destination=VfsDestination(VfsPath.parse("docs/handbook.md")),
-    )
+    move = move_file(Path("docs/drafts"), Path("docs/handbook.md"))
     return base, move
 
 
@@ -314,7 +306,7 @@ def test_folder_merge_ignore_rules_bypass_glob_and_harmless_drift() -> None:
         ResolvedMove(
             kind=MoveKind.MERGE_DIRECTORY,
             source=VfsPath.parse("docs/drafts"),
-            destination=VfsDestination(VfsPath.parse("docs/handbook.md/# Handbook")),
+            destination=VfsDestination(VfsPath.parse("docs/handbook.md")),
             donors=(
                 VfsPath.parse("docs/drafts/01-a.md"),
                 VfsPath.parse("docs/drafts/03-c.md"),
@@ -363,10 +355,7 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
     base = Snapshot(
         {Path("notes/a.md"): b"# A\n", Path("handbook.md"): b"# Handbook\n"}
     )
-    move = Move(
-        source=VfsPath.parse("notes"),
-        destination=VfsDestination(VfsPath.parse("handbook.md")),
-    )
+    move = move_file(Path("notes"), Path("handbook.md"))
     with raises_input(InputErrorCode.INVALID_GLOB):
         plan(base, (move,), include_ignored_glob=pattern)
 
@@ -423,16 +412,6 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
         ),
         (
             {
-                Path("notes/01-a.md"): b"---\nk: v\n---\n\n# A\n",
-                Path("handbook.md"): b"# Handbook\n",
-            },
-            frozenset({Path("notes")}),
-            "notes",
-            "handbook.md",
-            Reason.CONSTRAINT,
-        ),
-        (
-            {
                 Path("notes/01-a.md"): b"- # A\n\n  Item.\n",
                 Path("handbook.md"): b"# Handbook\n",
             },
@@ -459,7 +438,6 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
         "direct-self-containment",
         "nested-self-containment",
         "root-self-containment",
-        "donor-frontmatter",
         "donor-list-root",
         "conflicting-inter-donor-defs",
     ],
@@ -491,13 +469,10 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
             Path("handbook.md"): b"# Handbook\n",
         }
     )
-    move = Move(
-        source=VfsPath.parse("notes"),
-        destination=VfsDestination(VfsPath.parse("handbook.md")),
-    )
+    move = move_file(Path("notes"), Path("handbook.md"))
     tx, _ = plan(shared_base, (move,), repair_links=True)
     committed, applied = commit(shared_base, tx)
-    assert applied.files[Path("handbook.md")].count(b"[ref]: notes/diagram.png") == 2
+    assert applied.files[Path("handbook.md")].count(b"[ref]: notes/diagram.png") == 1
     assert publish(applied, committed.prepare_undo(applied).inverse) == shared_base
 
     # Matching relative, external-relative, percent-encoded, and consumed-donor
@@ -520,8 +495,7 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
     donor_link_tx, _ = plan(donor_link_base, (move,), repair_links=True)
     donor_committed, donor_link_applied = commit(donor_link_base, donor_link_tx)
     assert (
-        donor_link_applied.files[Path("handbook.md")].count(b"[top]: handbook.md#alpha")
-        == 3
+        donor_link_applied.files[Path("handbook.md")].count(b"[top]: handbook.md") == 1
     )
     assert (
         donor_link_applied.files[Path("handbook.md")].count(b"[sub]: #foo%2Dbar") == 1
@@ -530,11 +504,11 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
         donor_link_applied.files[Path("handbook.md")].count(
             b"[sub]: handbook.md#foo%2Dbar"
         )
-        == 1
+        == 0
     )
     assert (
         donor_link_applied.files[Path("handbook.md")].count(b"[ext]: ../outside.md")
-        == 2
+        == 1
     )
     donor_committed.verify_applied(donor_link_applied)
     assert (
@@ -565,7 +539,7 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
     ],
     ids=["empty-file", "whitespace-only", "frontmatter-only", "unterminated-fm"],
 )
-def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
+def test_folder_merge_s17_empty_receiver_preserves_headings_and_undo(
     initial_handbook: bytes, expected_prefix: bytes
 ) -> None:
     first = Path("notes/01-install.md")
@@ -580,191 +554,86 @@ def test_folder_merge_s17_empty_receiver_wrapper_and_undo(
             index: b"See [Install](notes/01-install.md).\n",
         }
     )
-    move = Move(
-        source=VfsPath.parse("notes"),
-        destination=VfsDestination(VfsPath.parse("handbook.md")),
-    )
+    move = move_file(Path("notes"), handbook)
     tx, tx_cand = plan(base, (move,), repair_links=True)
     assert tx_cand.effects.resolved_moves == (
         ResolvedMove(
             kind=MoveKind.MERGE_DIRECTORY,
             source=VfsPath.parse("notes"),
-            destination=VfsDestination(VfsPath.parse("handbook.md")),
+            destination=move.destination,
             donors=(path_to_vfs(first), path_to_vfs(second)),
         ),
     )
-    wrappers = [
-        change
-        for change in tx_cand.effects.write_set
-        if isinstance(change, WrapperChange) and change.action is WrapperAction.CREATE
-    ]
-    assert len(wrappers) == 1
-    assert wrappers[0].heading_text == "# handbook\n\n"
-    assert "Create # handbook in handbook.md." in tx_cand.effects.warnings
-
     committed, applied = commit(base, tx)
     assert applied.files[handbook] == (
-        expected_prefix
-        + b"# handbook\n\n## Install\n\nInstall steps.\n## Configure\n\nConfig steps.\n"
+        expected_prefix + b"# Install\n\nInstall steps.\n# Configure\n\nConfig steps.\n"
     )
-    assert applied.files[index] == b"See [Install](handbook.md#install).\n"
+    assert applied.files[index] == b"See [Install](handbook.md).\n"
     committed.verify_applied(applied)
 
-    # Undo restores donors, removes empty wrapper, and retains preexisting handbook.md.
     inverse = committed.prepare_undo(applied).inverse
-    assert publish(applied, inverse) == base
-    assert handbook in publish(applied, inverse).files
-
-    # Newly added external link to the generated wrapper blocks S17 undo.
-    linked_wrapper = Snapshot(
-        dict(applied.files)
-        | {index: applied.files[index] + b"And [Book](handbook.md#handbook).\n"}
-    )
-    with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(linked_wrapper)
-
-
-@pytest.mark.parametrize(
-    ("old", "new"),
-    [
-        (b"# handbook", b"# Book"),
-        (b"# handbook\n\n", b"Preamble.\n\n# handbook\n\n"),
-        (b"# handbook\n\n", b"# handbook\n"),
-        (b"Config steps.\n", b"Config steps.\n\n# Appendix\n\nExtra root.\n"),
-    ],
-    ids=["heading", "preamble", "separator", "extra-root"],
-)
-def test_folder_merge_s17_wrapper_mutation_blocks_retry_and_undo(
-    old: bytes, new: bytes
-) -> None:
-    handbook = Path("handbook.md")
-    base = Snapshot(
-        {
-            Path("notes/01-install.md"): b"# Install\n\nInstall steps.\n",
-            Path("notes/02-configure.md"): b"# Configure\n\nConfig steps.\n",
-            handbook: b"",
-            Path("index.md"): b"See [Install](notes/01-install.md).\n",
-        }
-    )
-    move = Move(
-        source=VfsPath.parse("notes"),
-        destination=VfsDestination(VfsPath.parse("handbook.md")),
-    )
-    tx, _ = plan(base, (move,), repair_links=True)
-    committed, applied = commit(base, tx)
-    drifted = Snapshot(
-        dict(applied.files) | {handbook: applied.files[handbook].replace(old, new, 1)}
-    )
-    for check in (committed.verify_applied, committed.prepare_undo):
-        with raises_conflict(Reason.MODIFIED):
-            check(drifted)
-
-
-def test_folder_merge_s18_keeps_wrapper_around_independent_content() -> None:
-    first = Path("notes/01-install.md")
-    second = Path("notes/02-configure.md")
-    handbook = Path("handbook.md")
-    index = Path("index.md")
-    base = Snapshot(
-        {
-            first: b"# Install\n\nInstall steps.\n",
-            second: b"# Configure\n\nConfig steps.\n",
-            handbook: b"",
-            index: b"See [Install](notes/01-install.md).\n",
-        }
-    )
-    merge_tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("notes"),
-                destination=VfsDestination(VfsPath.parse("handbook.md")),
-            ),
-        ),
-        repair_links=True,
-    )
-    merge_committed, applied = commit(base, merge_tx)
-
-    # Variant A: insert sibling ## FAQ under wrapper via a second transaction + external wrapper link.
-    faq_tx, _ = plan(
-        applied,
-        (
-            Insert(
-                content="## FAQ\n\nRead this first.\n",
-                destination=VfsDestination(VfsPath.parse("handbook.md/# handbook")),
-            ),
-        ),
-    )
-    _, with_faq = commit(applied, faq_tx)
-    with_faq_and_link = Snapshot(
-        dict(with_faq.files)
-        | {index: with_faq.files[index] + b"Also [Book](handbook.md#handbook).\n"}
-    )
-    merge_committed.verify_applied(with_faq_and_link)
-    with raises_conflict(Reason.MODIFIED):
-        merge_committed.prepare_undo(with_faq_and_link)
-
-    # Variant B: independent prose under wrapper also rejects folder-merge undo.
-    with_prose = Snapshot(
-        dict(applied.files)
-        | {
-            handbook: applied.files[handbook].replace(
-                b"# handbook\n\n", b"# handbook\n\nOverview.\n\n", 1
-            )
-        }
-    )
-    merge_committed.verify_applied(with_prose)
-    with raises_conflict(Reason.MODIFIED):
-        merge_committed.prepare_undo(with_prose)
-
-    # Inserting inside an owned donor subtree refuses both retry and undo.
-    inside_donor = Snapshot(
-        dict(applied.files)
-        | {handbook: applied.files[handbook] + b"### Nested FAQ\n\nOwned.\n"}
-    )
-    for check in (merge_committed.verify_applied, merge_committed.prepare_undo):
-        with raises_conflict(Reason.MODIFIED):
-            check(inside_donor)
+    restored = publish(applied, inverse)
+    assert restored == base
+    assert handbook in restored.files
 
 
 @pytest.mark.parametrize("op", ["move", "copy"])
-def test_folder_merge_can_drop_donor_frontmatter(op: str) -> None:
+def test_folder_merge_transfers_donor_frontmatter(op: str) -> None:
     donor = Path("notes/intro.md")
     receiver = Path("handbook.md")
     base = Snapshot({donor: b"---\ntitle: Intro\n---\n\n# Intro\n", receiver: b""})
     source = VfsPath.parse("notes")
     destination = VfsDestination(path_to_vfs(receiver))
     operation = (
-        Move(source=source, destination=destination, drop_donor_frontmatter=True)
+        Move(source=source, destination=destination)
         if op == "move"
-        else Insert(
-            content=source, destination=destination, drop_donor_frontmatter=True
-        )
+        else Insert(content=source, destination=destination)
     )
 
     tx, _ = plan(base, (operation,))
-    _, applied = commit(base, tx)
+    committed, applied = commit(base, tx)
+    assert applied.files[receiver] == b"---\ntitle: Intro\n---\n\n# Intro\n"
+    if op == "copy":
+        assert applied.files[donor] == base.files[donor]
+    else:
+        assert donor not in applied.files
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
-    assert applied.files[receiver] == b"# Intro\n"
+
+@pytest.mark.parametrize("prose", ["notes/0.md", "notes/c.md"])
+def test_folder_merge_preserves_shared_links_and_per_donor_anchors(prose: str) -> None:
+    guide = Path("guide.md")
+    index = Path("index.md")
+    base = Snapshot(
+        {
+            Path(prose): b"Check [link](a.md#caf%C3%A9)",
+            Path("notes/a.md"): "# Café\n\n[ref]: b.md#caf%C3%A9\n".encode(),
+            Path("notes/b.md"): "# Café\n\n[ref]: #caf%C3%A9\n".encode(),
+            guide: b"# Guide\n",
+            index: b"# Unrelated\n\n[Go](notes/b.md#caf%C3%A9)\n",
+        }
+    )
+    tx, candidate = plan(base, (move_file(Path("notes"), guide),))
+    assert {
+        change.path.as_posix(): [anchor.after.slug for anchor in change.merged_anchors]
+        for change in candidate.effects.write_set
+        if isinstance(change, ConsumedDocument)
+    } == {prose: [], "notes/a.md": ["café"], "notes/b.md": ["café-1"]}
+    committed, applied = commit(base, tx)
+    assert applied.files[guide].endswith(b"\n\n[ref]: guide.md#caf%C3%A9-1\n")
+    assert b"Check [link](guide.md#caf%C3%A9)" in applied.files[guide]
+    assert applied.files[index] == b"# Unrelated\n\n[Go](guide.md#caf%C3%A9-1)\n"
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_folder_merge_single_donor_into_empty_receiver_omits_wrapper() -> None:
+def test_folder_merge_single_donor_into_empty_receiver_preserves_heading() -> None:
     only = Path("notes/01-install.md")
     handbook = Path("handbook.md")
     base = Snapshot({only: b"# Install\n\nBody.\n", handbook: b""})
-    tx, tx_cand = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("notes"),
-                destination=VfsDestination(VfsPath.parse("handbook.md")),
-            ),
-        ),
-    )
-    assert not any(
-        isinstance(change, WrapperChange) for change in tx_cand.effects.write_set
-    )
+    tx, candidate = plan(base, (move_file(Path("notes"), handbook),))
     committed, applied = commit(base, tx)
+    assert candidate.effects.resolved_moves[0].donors == (path_to_vfs(only),)
     assert applied.files[handbook] == b"# Install\n\nBody.\n"
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -781,22 +650,14 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
             handbook: b"---\ntitle: Book\n---",
         }
     )
-    merge_tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("notes"),
-                destination=VfsDestination(VfsPath.parse("handbook.md")),
-            ),
-        ),
-    )
+    merge_tx, _ = plan(base, (move_file(Path("notes"), handbook),))
     merge_committed, applied = commit(base, merge_tx)
     with_faq = Snapshot(
-        dict(applied.files) | {handbook: applied.files[handbook] + b"## FAQ\n\nKeep.\n"}
+        dict(applied.files) | {handbook: applied.files[handbook] + b"# FAQ\n\nKeep.\n"}
     )
     merge_committed.verify_applied(with_faq)
-    with raises_conflict(Reason.MODIFIED):
-        merge_committed.prepare_undo(with_faq)
+    restored = publish(with_faq, merge_committed.prepare_undo(with_faq).inverse)
+    assert restored.files[handbook] == b"---\ntitle: Book\n---\n# FAQ\n\nKeep.\n"
 
 
 @pytest.mark.parametrize(
@@ -807,65 +668,54 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
     ],
     ids=["first-leading-blank", "both-leading-blank"],
 )
-def test_folder_merge_empty_receiver_leading_blank_line_preserves_wrapper_body_edits(
+def test_folder_merge_empty_receiver_leading_blank_line_preserves_blanks(
     first_raw: bytes, second_raw: bytes
 ) -> None:
     first = Path("notes/01-install.md")
     second = Path("notes/02-configure.md")
     handbook = Path("handbook.md")
     base = Snapshot({first: first_raw, second: second_raw, handbook: b""})
-    move = Move(
-        source=VfsPath.parse("notes"),
-        destination=VfsDestination(VfsPath.parse("handbook.md")),
-    )
+    move = move_file(Path("notes"), handbook)
     tx, _ = plan(base, (move,))
     committed, applied = commit(base, tx)
-    assert applied.files[handbook].startswith(b"# handbook\n\n## Install\n")
+    assert applied.files[handbook] == first_raw + second_raw
     committed.verify_applied(applied)
-
-    # Clean S17 undo restores donors verbatim including leading blank lines.
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
-    # Independent edits under generated wrapper reject folder-merge undo with MODIFIED.
-    with_faq = Snapshot(
-        dict(applied.files) | {handbook: applied.files[handbook] + b"## FAQ\n\nKeep.\n"}
-    )
-    committed.verify_applied(with_faq)
-    with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(with_faq)
 
-    with_prose = Snapshot(
-        dict(applied.files)
-        | {
-            handbook: applied.files[handbook].replace(
-                b"# handbook\n\n", b"# handbook\n\nOverview.\n\n", 1
-            )
+def test_later_donor_prose_and_repairs_belong_to_the_final_placement() -> None:
+    receiver = Path("manual.md")
+    base = Snapshot(
+        {
+            receiver: b"# Guide\n",
+            Path("notes/1.md"): b"# Topic\n\nRead [more](other/guide.md).",
+            Path("notes/2.md"): b"Also [here](other/details.md).\n\n# Topic\n\nEnd.\n",
+            Path("notes/other/guide.md"): b"Guide.",
+            Path("notes/other/details.md"): b"Details.",
         }
     )
-    committed.verify_applied(with_prose)
-    with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(with_prose)
+    pending, _ = plan(base, (move_file(Path("notes"), receiver),))
+    committed, applied = commit(base, pending)
+    assert applied.files[receiver] == (
+        b"# Guide\n# Topic\n\nRead [more](notes/other/guide.md).\n\n"
+        b"Also [here](notes/other/details.md).\n\n# Topic\n\nEnd.\n"
+    )
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_drop_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
+def test_merge_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
     """F07: Merging a frontmatter donor with preamble text does not insert a triple newline."""
     donor, receiver = Path("donor.md"), Path("recv.md")
-    donor_raw = b"---\ntitle: DropMe\n---\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
+    donor_raw = b"---\ntitle: Guide\n---\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
     base = Snapshot({donor: donor_raw, receiver: b"# Recv\n"})
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=path_to_vfs(donor),
-                destination=VfsDestination(path_to_vfs(receiver)),
-                drop_donor_frontmatter=True,
-            ),
-        ),
-    )
+    tx, _ = plan(base, (move_file(donor, receiver),))
     committed, applied = commit(base, tx)
     text = applied.files[receiver].decode()
-    assert "## donor\n\nPreamble." in text
-    assert "## donor\n\n\nPreamble." not in text
+    assert (
+        text
+        == "---\ntitle: Guide\n---\n# Recv\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
+    )
     restored = publish(applied, committed.prepare_undo(applied).inverse)
     assert restored.files[donor] == donor_raw
 
@@ -873,17 +723,16 @@ def test_drop_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
 def test_plan_rejects_mismatched_merge_donor_text() -> None:
     """plan() rejects a merge when the donor file changes between staging and batch verification."""
     donor, receiver = Path("donor.md"), Path("recv.md")
-    donor_vfs = path_to_vfs(donor)
     reads = 0
 
     class _ShiftingDonorSession(FileSystem):
-        def read_text(self, path: VfsPath) -> str:
+        def read_physical_text(self, path: Path) -> str:
             nonlocal reads
-            if path == donor_vfs:
+            if path == donor:
                 reads += 1
                 if reads > 1:
                     return "# Stale\n"
-            return super().read_text(path)
+            return super().read_physical_text(path)
 
     with raises_conflict(Reason.MODIFIED):
         plan(

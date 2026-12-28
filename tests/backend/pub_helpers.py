@@ -1,6 +1,9 @@
 """Shared real-disk helpers for publication, lock, and compensation tests."""
 
+import os
+import sys
 from asyncio import CancelledError
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -30,6 +33,11 @@ def create_symlink_or_skip(link: Path, target: Path, *, is_dir: bool = False) ->
     try:
         link.symlink_to(target, target_is_directory=is_dir)
     except OSError as error:
+        if is_dir and sys.platform == "win32" and error.winerror == 1314:
+            import _winapi
+
+            _winapi.CreateJunction(str(target), str(link))
+            return
         pytest.skip(f"Symlink creation unavailable: {error}")
 
 
@@ -38,13 +46,36 @@ def raise_cancelled() -> None:
     raise CancelledError
 
 
-def three_file_batch(
+def fail_replace_once(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    failure: Callable[[], BaseException],
+    *,
+    after_replace: bool,
+) -> None:
+    """Capture the fault before replacement and let rollback use the real operation."""
+    real_replace = os.replace
+
+    def replace(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
+        if Path(dest) != target:
+            real_replace(source, dest)
+            return
+        monkeypatch.setattr(os, "replace", real_replace)
+        error = failure()
+        if after_replace:
+            real_replace(source, dest)
+        raise error
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def replacement_batch(
     root: Path,
-    names: tuple[str, str, str],
+    names: tuple[str, ...],
     before_prefix: str,
     after_prefix: str,
 ) -> FileBatch:
-    """Create three files and a FileBatch replacing before_prefix with after_prefix."""
+    """Seed each named file and guard its replacement against the initial revision."""
     for name in names:
         (root / name).write_bytes(f"{before_prefix}{name}\n".encode())
     return FileBatch(

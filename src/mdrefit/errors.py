@@ -79,11 +79,13 @@ class StorageError(MdrefitError):
     """Physical workspace, path-safety, size, or encoding failure."""
 
     code: StorageErrorCode
+    detail: str
 
     def __init__(self, code: StorageErrorCode, message: str) -> None:
         """Attach a typed StorageErrorCode alongside the diagnostic message."""
         super().__init__(f"{code}: {message}")
         self.code = code
+        self.detail = message
 
 
 class TransactionCode(StrEnum):
@@ -101,6 +103,7 @@ class TransactionError(MdrefitError):
     """Transaction lifecycle or publication failure with phase code and optional detail."""
 
     code: TransactionCode
+    detail: str
     reason: Reason | None
     uncertain_paths: tuple[str, ...]
 
@@ -115,8 +118,21 @@ class TransactionError(MdrefitError):
         """Attach a TransactionCode, optional conflict Reason, and uncertain relative slash-separated paths."""
         super().__init__(f"{code}: {message}")
         self.code = code
+        self.detail = message
         self.reason = reason
         self.uncertain_paths = uncertain_paths
+
+    @staticmethod
+    def incomplete(
+        detail: str, *, uncertain_paths: tuple[str, ...]
+    ) -> TransactionError:
+        """Name the paths requiring inspection when recovery cannot be verified."""
+        target = ", ".join(f"'{path}'" for path in uncertain_paths) or "workspace"
+        return TransactionError(
+            TransactionCode.EDIT_INCOMPLETE,
+            f"Inspect {target} manually; {detail}",
+            uncertain_paths=uncertain_paths,
+        )
 
 
 class CommitError(TransactionError):

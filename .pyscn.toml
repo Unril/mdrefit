@@ -59,9 +59,9 @@ ignore_tests = true
 enabled = true
 
 # Enforce the strict acyclic Hexagonal layer architecture:
-# adapters -> backend -> (persistence, engine, storage, domain, primitives)
+# adapters -> backend -> (query, persistence, engine, storage, domain, primitives)
 # persistence -> (engine, storage, domain, primitives)  [physical persistence adapter]
-# engine -> (domain, storage, primitives)
+# engine -> (query, domain, storage, primitives)
 # storage -> (domain, primitives)
 # query -> (domain, primitives)
 # domain -> (primitives)
@@ -80,9 +80,11 @@ packages = [
   "mdrefit.__main__",
   "mdrefit.cli",
   "mdrefit.cli.context",
+  "mdrefit.cli.rendering",
   "mdrefit.cli.commands",
   "mdrefit.mcp",
   "mdrefit.operations",
+  "mdrefit.responses",
 ]
 
 [[architecture.layers]]
@@ -113,20 +115,24 @@ name = "query"
 description = "Read-only VFS and link query layer"
 packages = [
   "mdrefit.query",
+  "mdrefit.query_select",
 ]
 
 [[architecture.layers]]
 name = "storage"
-description = "Physical filesystem, overlay, locking, staging, compensation, batch compilation, and guarded publication"
+description = "Physical filesystem, relocations, locking, staging, compensation, batch compilation, and guarded publication"
 packages = [
   "mdrefit.storage",
   "mdrefit.storage.filesystem",
+  "mdrefit.storage.compilation",
   "mdrefit.storage.publication",
+  "mdrefit.storage.publication_session",
   "mdrefit.storage.locks",
   "mdrefit.storage.fs_staging",
   "mdrefit.storage.compensation",
   "mdrefit.storage.batch",
-  "mdrefit.storage.overlay",
+  "mdrefit.storage.relocations",
+  "mdrefit.storage.projection",
   "mdrefit.storage.workspace",
 ]
 
@@ -139,6 +145,7 @@ packages = [
   "mdrefit.domain.text",
   "mdrefit.domain.frontmatter",
   "mdrefit.domain.paths",
+  "mdrefit.domain.workspace",
   "mdrefit.domain.markdown",
   "mdrefit.domain.links",
   "mdrefit.domain.intents",
@@ -148,7 +155,7 @@ packages = [
   "mdrefit.domain.link_checks",
   "mdrefit.domain.references",
   "mdrefit.domain.virtual_overlay",
-  "mdrefit.domain.vfs",
+  "mdrefit.domain.draft",
   "mdrefit.domain.updates",
   "mdrefit.domain.matching",
   "mdrefit.domain.restore",
@@ -178,8 +185,8 @@ deny = ["persistence", "engine", "storage"]
 
 [[architecture.rules]]
 from = "backend"
-allow = ["backend", "persistence", "engine", "storage", "domain", "primitives"]
-deny = ["adapters", "query"]
+allow = ["backend", "query", "persistence", "engine", "storage", "domain", "primitives"]
+deny = ["adapters"]
 
 [[architecture.rules]]
 from = "persistence"
@@ -188,8 +195,8 @@ deny = ["adapters", "backend", "query"]
 
 [[architecture.rules]]
 from = "engine"
-allow = ["engine", "domain", "storage", "primitives"]
-deny = ["adapters", "backend", "persistence", "query"]
+allow = ["engine", "query", "domain", "storage", "primitives"]
+deny = ["adapters", "backend", "persistence"]
 
 [[architecture.rules]]
 from = "query"

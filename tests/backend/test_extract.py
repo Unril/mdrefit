@@ -1,4 +1,4 @@
-"""Section extraction, slug preservation, grouped detach, and multi-section wrapper tests."""
+"""Section extraction, slug preservation, grouped detach, and multi-section placement tests."""
 
 from pathlib import Path
 
@@ -6,8 +6,6 @@ import pytest
 
 from mdrefit.domain.changes import (
     SubtreeChange,
-    WrapperAction,
-    WrapperChange,
 )
 from mdrefit.domain.intents import (
     Move,
@@ -15,16 +13,14 @@ from mdrefit.domain.intents import (
     ResolvedMove,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import plan
 from mdrefit.errors import Reason
-from mdrefit.operations import CopyOp, MoveOp
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
 from tests.assertions import raises_conflict
 
-from .support import commit, publish, snapshot_evidence
+from .support import commit, commit_validated, plan, publish
 
 
 def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
@@ -58,15 +54,26 @@ def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
     ("destination", "final"),
     [
         ("docs", "docs/notes-1.md"),
+        ("# Notes", "# Notes/notes-1.md"),
+        ("docs/@references", "docs/@references/notes-1.md"),
         ("docs/notes-1.md", "docs/notes-1.md"),
         ("absent/nested/notes.md", "absent/nested/notes.md"),
     ],
-    ids=["existing-dir", "explicit-file", "nested-absent-dir"],
+    ids=[
+        "existing-dir",
+        "heading-dir",
+        "references-dir",
+        "explicit-file",
+        "nested-absent-dir",
+    ],
 )
-def test_extraction_uses_original_slug_and_normalizes_both_destination_forms(
+def test_extraction_uses_original_slug_and_preserves_depth_in_both_destination_forms(
     destination: str, final: str
 ) -> None:
-    guide, directory = Path("guide.md"), Path("docs")
+    guide, directory = (
+        Path("guide.md"),
+        Path(destination if not destination.endswith(".md") else "docs"),
+    )
     original = b"\xef\xbb\xbf# Guide\r\n\r\n### Notes\r\n\r\nFirst.\r\n\r\n### Notes ###\r\n\r\nLast.\r\n\r\n##### Detail\r\n\r\n```\r\n### Not a heading\r\n```"
     base = Snapshot({guide: original}, frozenset({directory}))
     source = VfsPath.parse("guide.md/# Guide/### Notes[2]")
@@ -84,12 +91,10 @@ def test_extraction_uses_original_slug_and_normalizes_both_destination_forms(
     )
     with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(occupied)
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    committed, applied = commit(base, tx)
     assert (
         applied.files[Path(final)]
-        == b"\xef\xbb\xbf# Notes ###\r\n\r\nLast.\r\n\r\n## Detail\r\n\r\n```\r\n### Not a heading\r\n```"
+        == b"\xef\xbb\xbf### Notes ###\r\n\r\nLast.\r\n\r\n##### Detail\r\n\r\n```\r\n### Not a heading\r\n```"
     )
     assert (
         applied.files[guide]
@@ -125,36 +130,49 @@ def test_extraction_refuses_unsafe_or_occupied_filename(
         plan(base, (move,))
 
 
-def test_grouped_extraction_preserves_original_slugs_after_detach() -> None:
-    guide, docs = Path("guide.md"), Path("docs")
-    base = Snapshot(
-        {guide: b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"},
-        frozenset({docs}),
-    )
+def test_repeated_heading_is_resolved_after_the_previous_extraction() -> None:
+    guide = Path("guide.md")
+    base = Snapshot({guide: b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"})
     moves = tuple(
         Move(
-            source=VfsPath.parse(f"guide.md/# Guide/## Notes[{ordinal}]"),
-            destination=VfsDestination(path_to_vfs(docs)),
+            source=VfsPath.parse("guide.md/# Guide/## Notes[1]"),
+            destination=VfsDestination(VfsPath.parse(target)),
         )
-        for ordinal in (1, 2)
+        for target in ("first.md", "second.md")
     )
-    tx, _ = plan(base, moves)
-    committed, applied = commit(base, tx)
-    assert applied.files[docs / "notes.md"] == b"# Notes\n\nFirst.\n\n"
-    assert applied.files[docs / "notes-1.md"] == b"# Notes\n\nSecond.\n"
+    transaction, _ = plan(base, moves)
+    committed, applied = commit(base, transaction)
+    assert applied.files[Path("first.md")] == b"## Notes\n\nFirst.\n\n"
+    assert applied.files[Path("second.md")] == b"## Notes\n\nSecond.\n"
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_extraction_keeps_setext_syntax_and_hard_breaks() -> None:
+@pytest.mark.parametrize(
+    ("source", "section"),
+    [
+        pytest.param(
+            "guide.md/# Guide/## Notes",
+            b"Notes\n-----\n\nKeep this  \nLast",
+            id="setext-and-hard-breaks",
+        ),
+        pytest.param(
+            "guide.md/# Notes",
+            b"# Notes\n\n- Keep this\n  - And its child\n",
+            id="standalone-h1-nested-list",
+        ),
+    ],
+)
+def test_extraction_preserves_section_bytes(source: str, section: bytes) -> None:
     guide, receiver = Path("guide.md"), Path("notes.md")
-    base = Snapshot({guide: b"# Guide\n\nNotes\n-----\n\nKeep this  \nLast"})
+    base = Snapshot({guide: b"# Guide\n\n" + section})
     move = Move(
-        source=VfsPath.parse("guide.md/# Guide/## Notes"),
+        source=VfsPath.parse(source),
         destination=VfsDestination(path_to_vfs(receiver)),
     )
     tx, _ = plan(base, (move,))
     committed, applied = commit(base, tx)
-    assert applied.files[receiver] == b"Notes\n=====\n\nKeep this  \nLast"
+    assert applied.files[receiver] == section
+    committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
@@ -175,21 +193,6 @@ def test_extraction_rejects_a_list_owned_root(heading: str, destination: str) ->
         plan(base, (move,))
 
 
-def test_extraction_preserves_nested_lists_in_a_standalone_h1_body() -> None:
-    guide, receiver = Path("guide.md"), Path("notes.md")
-    section = b"# Notes\n\n- Keep this\n  - And its child\n"
-    base = Snapshot({guide: b"# Guide\n\n" + section})
-    move = Move(
-        source=VfsPath.parse("guide.md/# Notes"),
-        destination=VfsDestination(path_to_vfs(receiver)),
-    )
-    tx, _ = plan(base, (move,))
-    committed, applied = commit(base, tx)
-    assert applied.files[receiver] == section
-    committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
 def test_grouped_extraction_refuses_colliding_slugs() -> None:
     files = {Path(filename): b"## Notes\n" for filename in ("first.md", "second.md")}
     base = Snapshot(files, frozenset({Path("docs")}))
@@ -204,7 +207,7 @@ def test_grouped_extraction_refuses_colliding_slugs() -> None:
         plan(base, moves)
 
 
-def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
+def test_adjacent_extractions_restore_per_step_gaps_in_reverse_order() -> None:
     guide = Path("guide.md")
     original = b"# Guide\n\n## Intro\n\nIntro body.\n\n## Install\n\nInstall body.\n\n## Configure\n\nConfigure body.\n\n## Verify\n\nVerify body.\n\n## Reference\n\nReference body.\n"
     base = Snapshot({guide: original})
@@ -223,7 +226,7 @@ def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
         if isinstance(change, SubtreeChange)
     ]
     assert len(effects) == 3
-    assert len({change.restore_gap for change in effects}) == 1
+    assert len({change.restore_gap for change in effects}) == 3
     validated = tx.revalidate(base)
     assert (
         len([file for file in validated.candidate.batch.files if file.path == guide])
@@ -233,8 +236,7 @@ def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
         dependency.receiver.name
         for dependency in validated.candidate.batch.dependencies
     ] == [f"{title.lower()}.md" for title in order]
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    committed, applied = commit_validated(base, validated)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
     occupied = Snapshot(
@@ -260,39 +262,7 @@ def test_adjacent_extractions_restore_one_outer_gap_in_source_order() -> None:
     }
 
 
-@pytest.mark.parametrize("destination", ["new.md", "a.md/# Z"])
-@pytest.mark.parametrize(
-    "sources",
-    [["a.md/# A/## X"], ["a.md/# A/## X", "a.md/# A/## Y"]],
-    ids=["single", "group"],
-)
-@pytest.mark.parametrize("op", ["move", "copy"])
-def test_section_transfers_reject_drop_donor_frontmatter(
-    op: str, sources: list[str], destination: str
-) -> None:
-    base = Snapshot({Path("a.md"): b"# A\n\n## X\n\n## Y\n\n# Z\n"})
-    transfer = (
-        MoveOp(
-            op="move",
-            source=sources,
-            destination=destination,
-            drop_donor_frontmatter=True,
-        )
-        if op == "move"
-        else CopyOp(
-            op="copy",
-            source=sources,
-            destination=destination,
-            drop_donor_frontmatter=True,
-        )
-    )
-    operations = transfer.to_intents()
-
-    with raises_conflict(Reason.CONSTRAINT, match="drop_donor_frontmatter"):
-        plan(base, operations)
-
-
-def test_s21_multi_section_extraction_into_absent_file_synthesizes_wrapper_and_undoes() -> (
+def test_s21_multi_section_extraction_into_absent_file_preserves_levels_and_undoes() -> (
     None
 ):
     a, b, index = Path("docs/a.md"), Path("docs/b.md"), Path("index.md")
@@ -314,18 +284,10 @@ def test_s21_multi_section_extraction_into_absent_file_synthesizes_wrapper_and_u
             destination=VfsDestination(path_to_vfs(faq)),
         ),
     )
-    tx, tx_cand = plan(base, moves, repair_links=True)
-    wrappers = [
-        c
-        for c in tx_cand.effects.write_set
-        if isinstance(c, WrapperChange) and c.action is WrapperAction.CREATE
-    ]
-    assert len(wrappers) == 1
-    assert wrappers[0].heading_text == "# faq\n\n"
-
+    tx, _ = plan(base, moves, repair_links=True)
     committed, live = commit(base, tx)
-    assert live.files[faq] == b"# faq\n\n## FAQ\n\nAnswer A.\n## FAQ\n\nAnswer B.\n"
-    assert live.files[index] == b"[A](docs/faq.md#faq-1) and [B](docs/faq.md#faq-2)\n"
+    assert live.files[faq] == b"## FAQ\n\nAnswer A.\n## FAQ\n\nAnswer B.\n"
+    assert live.files[index] == b"[A](docs/faq.md#faq) and [B](docs/faq.md#faq-1)\n"
     committed.verify_applied(live)
     # Clean undo deletes the created faq.md file completely and restores donors & links.
     restored = publish(live, committed.prepare_undo(live).inverse)
@@ -333,9 +295,7 @@ def test_s21_multi_section_extraction_into_absent_file_synthesizes_wrapper_and_u
     assert restored == base
 
 
-def test_s21_multi_section_extraction_keeps_wrapper_when_independent_content_added() -> (
-    None
-):
+def test_s21_multi_section_extraction_retains_independent_edits() -> None:
     a, b, setup = Path("a.md"), Path("b.md"), Path("docs/setup.md")
     base = Snapshot(
         {
@@ -355,7 +315,7 @@ def test_s21_multi_section_extraction_keeps_wrapper_when_independent_content_add
     )
     tx, _ = plan(base, moves)
     committed, live = commit(base, tx)
-    # Add an independent sibling under # setup.
+    # Append a sibling outside both owned sections.
     with_extra = Snapshot(
         dict(live.files) | {setup: live.files[setup] + b"## Extra\n\nKeep me.\n"}
     )
@@ -363,4 +323,4 @@ def test_s21_multi_section_extraction_keeps_wrapper_when_independent_content_add
     undone = publish(with_extra, committed.prepare_undo(with_extra).inverse)
     assert undone.files[a] == base.files[a]
     assert undone.files[b] == base.files[b]
-    assert undone.files[setup] == b"# setup\n\n## Extra\n\nKeep me.\n"
+    assert undone.files[setup] == b"## Extra\n\nKeep me.\n"

@@ -7,12 +7,11 @@ from pathlib import Path
 
 import pytest
 
-from mdrefit.domain.intents import Move
+from mdrefit.backend import TransactionStatus
+from mdrefit.domain.intents import Insert, Move, Remove
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import plan
 from mdrefit.errors import CommitError, TransactionCode
 from mdrefit.storage import compensation, publication
-from mdrefit.storage.batch import verify_batch_result
 from mdrefit.storage.filesystem import (
     DirectoryAction,
     DirectoryChange,
@@ -26,13 +25,15 @@ from mdrefit.storage.workspace import (
     FileRevision,
 )
 from tests.assertions import raises_transaction
+from tests.backend.support import move_file, plan, prepare
 
 from .pub_helpers import dir_entry as _dir_entry
+from .pub_helpers import fail_replace_once, replacement_batch
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import moved_referrer_batch as _moved_referrer_batch
 from .pub_helpers import raise_cancelled as _raise_cancelled
 from .pub_helpers import rev as _rev
-from .pub_helpers import three_file_batch as _three_file_batch
+from .store_helpers import build_backend, build_store
 
 
 def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(
@@ -59,18 +60,13 @@ def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(
         },
     )
 
-    real_replace = os.replace
     receiver_present_before_donor: list[bytes] = []
 
-    def fail_donor(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        if Path(dest) == root / donor_rel:
-            receiver_present_before_donor.append((root / receiver_rel).read_bytes())
-            raise OSError("donor write failed")
-        real_replace(source, dest)
+    def fail_donor() -> OSError:
+        receiver_present_before_donor.append((root / receiver_rel).read_bytes())
+        return OSError("donor write failed")
 
-    monkeypatch.setattr(os, "replace", fail_donor)
+    fail_replace_once(monkeypatch, root / donor_rel, fail_donor, after_replace=False)
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -124,10 +120,9 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
     assert (root / receiver_rel).read_bytes() == b"foreign-edit\n"
 
 
-def test_compensation_guard_preserves_receiver_when_donor_drifts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path.resolve()
+def _two_donor_batch(
+    root: Path, *, first_after: bytes | None
+) -> tuple[FileBatch, Path, Path, Path]:
     a_rel, b_rel, merged_rel = Path("a.md"), Path("b.md"), Path("merged.md")
     (root / a_rel).write_bytes(b"one\n")
     (root / b_rel).write_bytes(b"two\n")
@@ -135,7 +130,7 @@ def test_compensation_guard_preserves_receiver_when_donor_drifts(
     guards = {rel: _rev(root, rel) for rel in (a_rel, b_rel, merged_rel)}
     batch = FileBatch(
         files=(
-            FileChange(path=a_rel, before=b"one\n", after=b""),
+            FileChange(path=a_rel, before=b"one\n", after=first_after),
             FileChange(path=b_rel, before=b"two\n", after=b""),
             FileChange(path=merged_rel, before=b"intro\n", after=b"intro\none\ntwo\n"),
         ),
@@ -145,17 +140,22 @@ def test_compensation_guard_preserves_receiver_when_donor_drifts(
         ),
         guards=guards,
     )
-    real_replace = os.replace
+    return batch, a_rel, b_rel, merged_rel
 
-    def tamper_b_when_a_fails(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        if Path(dest) == root / a_rel:
-            (root / b_rel).write_bytes(b"external\n")
-            raise OSError("a failed")
-        real_replace(source, dest)
 
-    monkeypatch.setattr(os, "replace", tamper_b_when_a_fails)
+def test_compensation_restores_receiver_and_preserves_external_donor_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    batch, a_rel, b_rel, merged_rel = _two_donor_batch(root, first_after=b"")
+
+    def tamper_b_when_a_fails() -> OSError:
+        (root / b_rel).write_bytes(b"external\n")
+        return OSError("a failed")
+
+    fail_replace_once(
+        monkeypatch, root / a_rel, tamper_b_when_a_fails, after_replace=False
+    )
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -181,22 +181,10 @@ def test_mid_batch_interrupt_or_cancellation_compensates_in_reverse(
 ) -> None:
     root = tmp_path.resolve()
     names = ("a.md", "b.md", "c.md")
-    batch = _three_file_batch(root, names, "before-", "after-")
-    real_replace = os.replace
-    armed = True
-
-    def interrupt_middle(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        nonlocal armed
-        if Path(dest) == root / "b.md" and armed:
-            armed = False
-            if after_replace:
-                real_replace(source, dest)
-            raise exc_factory()
-        real_replace(source, dest)
-
-    monkeypatch.setattr(os, "replace", interrupt_middle)
+    batch = replacement_batch(root, names, "before-", "after-")
+    fail_replace_once(
+        monkeypatch, root / "b.md", exc_factory, after_replace=after_replace
+    )
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -256,7 +244,6 @@ def test_moved_and_rewritten_orders_referrer_then_rename_then_moved_write(
     monkeypatch.setattr(os, "rename", record_rename)
 
     result = FileSystem(root).publish(batch)
-    verify_batch_result(batch, result.revisions)
     assert events == [
         "replace:ref.md",
         "rename:old.md->nested/new.md",
@@ -274,16 +261,12 @@ def test_moved_file_rewrite_failure_reverses_rename_and_referrer(
     root = tmp_path.resolve()
     batch, src_rel, dst_rel, ref_rel = _moved_referrer_batch(root)
 
-    real_replace = os.replace
-
-    def fail_moved_write(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        if Path(dest) == root / dst_rel:
-            raise OSError("moved rewrite failed")
-        real_replace(source, dest)
-
-    monkeypatch.setattr(os, "replace", fail_moved_write)
+    fail_replace_once(
+        monkeypatch,
+        root / dst_rel,
+        lambda: OSError("moved rewrite failed"),
+        after_replace=False,
+    )
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -340,21 +323,15 @@ def test_end_to_end_s15_extract_and_f03_cleanup_on_real_disk(
     candidate = tx.revalidate(FileSystem(root))
 
     # Inject S15 failure on donor write after receiver & tutorials/ were created.
-    real_replace = os.replace
     seen_receiver: list[bool] = []
-    with monkeypatch.context() as patch:
 
-        def fail_donor(
-            src: str | os.PathLike[str], dst: str | os.PathLike[str]
-        ) -> None:
-            if Path(dst) == guide:
-                seen_receiver.append((root / "tutorials/setup.md").exists())
-                raise OSError("S15 donor write failure")
-            real_replace(src, dst)
+    def fail_donor() -> OSError:
+        seen_receiver.append((root / "tutorials/setup.md").exists())
+        return OSError("S15 donor write failure")
 
-        patch.setattr(os, "replace", fail_donor)
-        with pytest.raises(CommitError) as exc_info:
-            FileSystem(root).publish(candidate.candidate.batch)
+    fail_replace_once(monkeypatch, guide, fail_donor, after_replace=False)
+    with pytest.raises(CommitError) as exc_info:
+        FileSystem(root).publish(candidate.candidate.batch)
     assert seen_receiver == [True]
     assert exc_info.value.code is TransactionCode.WRITE_FAILED
     assert exc_info.value.path == "guide.md"
@@ -393,40 +370,14 @@ def test_two_donor_merge_second_donor_failure_restores_all_with_refreshed_identi
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_replace: bool
 ) -> None:
     root = tmp_path.resolve()
-    a_rel, b_rel, merged_rel = Path("a.md"), Path("b.md"), Path("merged.md")
-    (root / a_rel).write_bytes(b"one\n")
-    (root / b_rel).write_bytes(b"two\n")
-    (root / merged_rel).write_bytes(b"intro\n")
-    guards = {rel: _rev(root, rel) for rel in (a_rel, b_rel, merged_rel)}
-    batch = FileBatch(
-        files=(
-            FileChange(path=a_rel, before=b"one\n", after=None),
-            FileChange(path=b_rel, before=b"two\n", after=b""),
-            FileChange(path=merged_rel, before=b"intro\n", after=b"intro\none\ntwo\n"),
-        ),
-        dependencies=(
-            WriteDependency(donor=a_rel, receiver=merged_rel),
-            WriteDependency(donor=b_rel, receiver=merged_rel),
-        ),
-        guards=guards,
-    )
-    real_replace = os.replace
-    armed = True
+    batch, a_rel, b_rel, merged_rel = _two_donor_batch(root, first_after=None)
     observations: list[tuple[bool, bytes]] = []
 
-    def fail_b(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
-        nonlocal armed
-        if Path(dest) == root / b_rel and armed:
-            armed = False
-            observations.append(
-                ((root / a_rel).exists(), (root / merged_rel).read_bytes())
-            )
-            if after_replace:
-                real_replace(source, dest)
-            raise OSError("b failed")
-        real_replace(source, dest)
+    def fail_b() -> OSError:
+        observations.append(((root / a_rel).exists(), (root / merged_rel).read_bytes()))
+        return OSError("b failed")
 
-    monkeypatch.setattr(os, "replace", fail_b)
+    fail_replace_once(monkeypatch, root / b_rel, fail_b, after_replace=after_replace)
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
     assert observations == [(False, b"intro\none\ntwo\n")]
@@ -437,10 +388,7 @@ def test_two_donor_merge_second_donor_failure_restores_all_with_refreshed_identi
     assert (root / merged_rel).read_bytes() == b"intro\n"
 
 
-def test_moved_file_rewrite_failure_after_replace_reverses_directory_rename(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = tmp_path.resolve()
+def _directory_rewrite_batch(root: Path) -> FileBatch:
     src_dir = root / "docs"
     src_dir.mkdir()
     (src_dir / "a.md").write_bytes(b"[img](x.png)\n")
@@ -458,7 +406,7 @@ def test_moved_file_rewrite_failure_after_replace_reverses_directory_rename(
             _file_entry(root, Path("docs/asset.png")),
         ),
     )
-    batch = FileBatch(
+    return FileBatch(
         files=(
             FileChange(
                 path=ref_rel,
@@ -487,20 +435,121 @@ def test_moved_file_rewrite_failure_after_replace_reverses_directory_rename(
             Path(): _dir_entry(root, Path()),
         },
     )
-    real_replace = os.replace
-    armed = True
 
-    def fail_b_after_replace(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(Remove(target=VfsPath.parse("e/sub")), id="removed-subdirectory"),
+        pytest.param(
+            Insert(
+                content="new\n", destination=VfsDestination(VfsPath.parse("e/new.md"))
+            ),
+            id="created-file",
+        ),
+        pytest.param(
+            Insert(
+                content="new\n",
+                destination=VfsDestination(VfsPath.parse("e/nested/new.md")),
+            ),
+            id="created-parents",
+        ),
+    ],
+)
+def test_rollback_restores_moved_tree_after_member_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: Remove | Insert
+) -> None:
+    original = tmp_path / "d/sub/old.md"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"old\n")
+    backend = build_backend(tmp_path, build_store(tmp_path))
+    edit = prepare(backend, move_file(Path("d"), Path("e")), change)
+
+    def fail_assembly(_publisher: publication.BatchPublisher) -> None:
+        raise OSError("revision assembly failed")
+
+    monkeypatch.setattr(
+        publication.BatchPublisher, "_assemble_revisions", fail_assembly
+    )
+    with pytest.raises(CommitError) as failed:
+        backend.apply(edit.edit_id)
+
+    assert isinstance(failed.value.__cause__, OSError)
+    assert original.read_bytes() == b"old\n"
+    assert not (tmp_path / "d/new.md").exists()
+    assert not (tmp_path / "d/nested").exists()
+    assert not (tmp_path / "e").exists()
+    (record,) = backend.list_records()
+    assert record.status is TransactionStatus.PENDING
+    assert not record.busy
+
+
+def test_renamed_directory_with_a_new_member_cannot_claim_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    batch = _directory_rewrite_batch(root)
+    rename = os.rename
+    foreign = root / "learning/new.md"
+
+    def add_member(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        rename(src, dst)
+        if Path(dst) == foreign.parent:
+            foreign.write_bytes(b"foreign\n")
+
+    monkeypatch.setattr(os, "rename", add_member)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as incomplete:
+        FileSystem(root).publish(batch)
+    assert "docs" in incomplete.value.uncertain_paths
+    assert not (root / "docs").exists()
+    assert foreign.read_bytes() == b"foreign\n"
+    assert (root / "ref.md").read_bytes() == b"[a](docs/a.md)\n"
+
+
+def test_moved_rewrites_verify_all_members_before_first_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    batch = _directory_rewrite_batch(root)
+    rename = os.rename
+    replace = os.replace
+    writes: list[Path] = []
+
+    def edit_after_rename(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
     ) -> None:
-        nonlocal armed
-        if Path(dest) == root / "learning/b.md" and armed:
-            armed = False
-            real_replace(source, dest)
-            raise OSError("b post-replace failed")
-        real_replace(source, dest)
+        rename(src, dst)
+        if Path(dst) == root / "learning":
+            (root / "learning/b.md").write_bytes(b"foreign\n")
 
-    monkeypatch.setattr(os, "replace", fail_b_after_replace)
+    def record_replace(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst).parent == root / "learning":
+            writes.append(Path(dst))
+        replace(src, dst)
+
+    monkeypatch.setattr(os, "rename", edit_after_rename)
+    monkeypatch.setattr(os, "replace", record_replace)
+    with pytest.raises(CommitError) as exc_info:
+        FileSystem(root).publish(batch)
+    assert exc_info.value.path == "learning/b.md"
+    assert writes == []
+    assert (root / "docs/b.md").read_bytes() == b"foreign\n"
+    assert (root / "ref.md").read_bytes() == b"[a](docs/a.md)\n"
+
+
+def test_moved_file_rewrite_failure_after_replace_reverses_directory_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    batch = _directory_rewrite_batch(root)
+    fail_replace_once(
+        monkeypatch,
+        root / "learning/b.md",
+        lambda: OSError("b post-replace failed"),
+        after_replace=True,
+    )
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
     assert exc_info.value.code is TransactionCode.WRITE_FAILED
@@ -509,11 +558,12 @@ def test_moved_file_rewrite_failure_after_replace_reverses_directory_rename(
     assert (root / "docs/a.md").read_bytes() == b"[img](x.png)\n"
     assert (root / "docs/b.md").read_bytes() == b"[img](y.png)\n"
     assert (root / "docs/asset.png").read_bytes() == b"PNG"
-    assert (root / ref_rel).read_bytes() == b"[a](docs/a.md)\n"
+    assert (root / "ref.md").read_bytes() == b"[a](docs/a.md)\n"
 
 
-def test_grouped_relocations_compensate_first_move_when_second_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("after_rename", [False, True], ids=["before", "after"])
+def test_grouped_relocations_compensate_when_second_rename_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_rename: bool
 ) -> None:
     root = tmp_path.resolve()
     (root / "a.md").write_bytes(b"A\n")
@@ -548,6 +598,8 @@ def test_grouped_relocations_compensate_first_move_when_second_fails(
     ) -> None:
         if Path(src) == root / "b.md":
             moved_first.append((root / "learning/a.md").read_bytes())
+            if after_rename:
+                real_rename(src, dst)
             raise OSError("second rename failed")
         real_rename(src, dst)
 
@@ -562,39 +614,90 @@ def test_grouped_relocations_compensate_first_move_when_second_fails(
     assert not (root / "learning").exists()
 
 
+def test_rename_destination_replaced_before_acknowledgement_preserves_foreign_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    batch, source, destination, referrer = _moved_referrer_batch(root)
+    rename = os.rename
+
+    def replace_destination(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        rename(src, dst)
+        if Path(dst) == root / destination:
+            foreign = root / "foreign.md"
+            foreign.write_bytes(b"foreign\n")
+            foreign.replace(dst)
+
+    monkeypatch.setattr(os, "rename", replace_destination)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as incomplete:
+        FileSystem(root).publish(batch)
+    assert source.as_posix() in incomplete.value.uncertain_paths
+    assert not (root / source).exists()
+    assert (root / destination).read_bytes() == b"foreign\n"
+    assert (root / referrer).read_bytes() == b"[doc](old.md)\n"
+
+
+@pytest.mark.parametrize("outcome", ["denied", "removed", "reoccupied"])
+def test_donor_unlink_failure_rolls_back_receiver_without_overwriting_other_writers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    root = tmp_path.resolve()
+    batch, donor, other, receiver = _two_donor_batch(root, first_after=None)
+    unlink = Path.unlink
+
+    def interrupt_removal(path: Path, *, missing_ok: bool = False) -> None:
+        if path != root / donor:
+            unlink(path, missing_ok=missing_ok)
+            return
+        if outcome == "denied":
+            raise PermissionError("donor in use")
+        unlink(path)
+        if outcome == "removed":
+            raise OSError("lost deletion acknowledgement")
+        path.write_bytes(b"foreign\n")
+
+    monkeypatch.setattr(Path, "unlink", interrupt_removal)
+    if outcome == "denied":
+        with pytest.raises(CommitError) as failure:
+            FileSystem(root).publish(batch)
+        assert failure.value.code is TransactionCode.WRITE_FAILED
+        assert failure.value.path == donor.as_posix()
+        assert (root / donor).read_bytes() == b"one\n"
+    else:
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as incomplete:
+            FileSystem(root).publish(batch)
+        assert donor.as_posix() in incomplete.value.uncertain_paths
+        if outcome == "removed":
+            assert not (root / donor).exists()
+        else:
+            assert (root / donor).read_bytes() == b"foreign\n"
+    assert (root / other).read_bytes() == b"two\n"
+    assert (root / receiver).read_bytes() == b"intro\n"
+
+
 def test_foreign_replacement_before_compensation_raises_edit_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    (root / "first.md").write_bytes(b"one\n")
-    (root / "second.md").write_bytes(b"two\n")
-    guards = {
-        Path("first.md"): _rev(root, Path("first.md")),
-        Path("second.md"): _rev(root, Path("second.md")),
-    }
-    batch = FileBatch(
-        files=(
-            FileChange(path=Path("first.md"), before=b"one\n", after=b"one-new\n"),
-            FileChange(path=Path("second.md"), before=b"two\n", after=b"two-new\n"),
-        ),
-        guards=guards,
+    batch = replacement_batch(root, ("first.md", "second.md"), "old-", "new-")
+
+    def tamper_first_and_fail_second() -> OSError:
+        (root / "first.md").write_bytes(b"foreign-writer\n")
+        return OSError("second write failed")
+
+    fail_replace_once(
+        monkeypatch,
+        root / "second.md",
+        tamper_first_and_fail_second,
+        after_replace=False,
     )
-    real_replace = os.replace
-
-    def tamper_first_and_fail_second(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        if Path(dest) == root / "second.md":
-            (root / "first.md").write_bytes(b"foreign-writer\n")
-            raise OSError("second write failed")
-        real_replace(source, dest)
-
-    monkeypatch.setattr(os, "replace", tamper_first_and_fail_second)
     with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
     assert "first.md" in exc_info.value.uncertain_paths
     assert (root / "first.md").read_bytes() == b"foreign-writer\n"
-    assert (root / "second.md").read_bytes() == b"two\n"
+    assert (root / "second.md").read_bytes() == b"old-second.md\n"
 
 
 def _s01_transfer_fixture(
@@ -693,19 +796,8 @@ def test_post_rollback_verification_failure_records_uncertain_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verification_fault: str
 ) -> None:
     root = tmp_path.resolve()
+    batch = replacement_batch(root, ("first.md", "second.md"), "old-", "new-")
     first_rel, second_rel = Path("first.md"), Path("second.md")
-    (root / first_rel).write_bytes(b"old-1\n")
-    (root / second_rel).write_bytes(b"old-2\n")
-    batch = FileBatch(
-        files=(
-            FileChange(path=first_rel, before=b"old-1\n", after=b"new-1\n"),
-            FileChange(path=second_rel, before=b"old-2\n", after=b"new-2\n"),
-        ),
-        guards={
-            first_rel: _rev(root, first_rel),
-            second_rel: _rev(root, second_rel),
-        },
-    )
     real_replace = os.replace
     real_read_opt = compensation.read_optional_current
     rolled_back_first = False
@@ -719,7 +811,7 @@ def test_post_rollback_verification_failure_records_uncertain_path(
         real_replace(source, dest)
         if (
             Path(dest) == root / first_rel
-            and (root / first_rel).read_bytes() == b"old-1\n"
+            and (root / first_rel).read_bytes() == b"old-first.md\n"
         ):
             rolled_back_first = True
 

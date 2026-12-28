@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import (
     Insert,
     Move,
@@ -14,27 +15,160 @@ from mdrefit.domain.intents import (
     Update,
     UpdateScope,
 )
-from mdrefit.domain.paths import (
-    VacantDestination,
-    VfsDestination,
-    VfsEntryKind,
-    VfsPath,
-    VfsPathPart,
-)
-from mdrefit.domain.vfs import VfsDraft
-from mdrefit.engine import plan
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
+from mdrefit.domain.workspace import VacantDestination, VfsEntryKind
+from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
+from mdrefit.query import walk_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
+from tests.backend.support import plan
 
-from .support import commit, publish, snapshot_evidence
+from .support import commit, commit_validated, move_file, publish
+
+_REPEATED = b"# Start\n\n## Next\n\nbody\n\n## Next\n\nbody\n"
+
+
+def _edit_second(path: Path) -> Update:
+    return Update(
+        target=path_to_vfs(path)
+        .child("# Start")
+        .child(VfsPathPart.heading("Next", 2, occurrence=2)),
+        scope=UpdateScope.PROSE,
+        old="body",
+        new="edited",
+    )
+
+
+def _assert_indexed_postimage(
+    committed: CommittedTransaction, applied: Snapshot, path: Path
+) -> None:
+    committed.verify_applied(applied)
+    edited = b"## Next\n\nedited"
+    changed = applied.files[path].replace(edited, edited + b"\n\n" + edited)
+    drift = replace(applied, files={**applied.files, path: changed})
+    with raises_conflict(Reason.AMBIGUOUS):
+        committed.verify_applied(drift)
+    with raises_conflict(Reason.AMBIGUOUS):
+        committed.prepare_undo(drift)
+
+
+@pytest.mark.parametrize("folder", ["# Notes", "@references", "docs/# Notes"])
+def test_indexed_review_uses_the_file_inside_a_selector_named_directory(
+    folder: str,
+) -> None:
+    path = Path(folder, "guide.md")
+    base = Snapshot({path: _REPEATED})
+    tx, _ = plan(base, (_edit_second(path),))
+    committed, applied = commit(base, tx)
+    _assert_indexed_postimage(committed, applied, path)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+    with raises_conflict(Reason.AMBIGUOUS):
+        tx.revalidate(Snapshot({path: _REPEATED + b"\n## Next\n\nbody\n"}))
 
 
 @pytest.mark.parametrize(
+    ("source", "middle", "final"),
+    [(Path("a.md"), Path("b.md"), Path("c.md")), (Path("a"), Path("b"), Path("c"))],
+    ids=["file", "directory"],
+)
+def test_indexed_postimage_follows_chained_renames(
+    source: Path, middle: Path, final: Path
+) -> None:
+    child = "" if source.suffix else "guide.md"
+    original, target = source / child, final / child
+    base = Snapshot({original: _REPEATED})
+    tx, _ = plan(
+        base,
+        (_edit_second(original), move_file(source, middle), move_file(middle, final)),
+    )
+    committed, applied = commit(base, tx)
+    _assert_indexed_postimage(committed, applied, target)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+
+@pytest.mark.parametrize("renamed", [True, False], ids=["renamed", "stationary"])
+def test_cancelling_indexed_writes_preserve_the_sibling_guard(renamed: bool) -> None:
+    source, target = Path("a.md"), Path("b.md")
+    base = Snapshot({source: _REPEATED})
+    edit = _edit_second(source)
+    revert = replace(edit, old="edited", new="body")
+    last = (
+        move_file(source, target)
+        if renamed
+        else Insert(
+            content="Independent.\n", destination=VfsDestination(path_to_vfs(target))
+        )
+    )
+    tx, _ = plan(base, (edit, revert, last))
+    committed, applied = commit(base, tx)
+    path = target if renamed else source
+    assert applied.files[path] == _REPEATED
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+    changed = _REPEATED.replace(b"# Start\n", b"# Start\n\n## Next\n\nbody\n")
+    drift = replace(applied, files={**applied.files, path: changed})
+    with raises_conflict(Reason.AMBIGUOUS):
+        committed.verify_applied(drift)
+    with raises_conflict(Reason.AMBIGUOUS):
+        committed.prepare_undo(drift)
+
+
+def test_reusing_the_vacated_path_keeps_the_index_guard_on_the_renamed_file() -> None:
+    source, target = Path("a.md"), Path("b.md")
+    base = Snapshot({source: _REPEATED})
+    replacement = Insert(
+        destination=VfsDestination(path_to_vfs(source)),
+        content="# New\n\nIndependent.\n",
+    )
+    tx, _ = plan(base, (_edit_second(source), move_file(source, target), replacement))
+    committed, applied = commit(base, tx)
+    _assert_indexed_postimage(committed, applied, target)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+
+def test_unindexed_edit_survives_independent_body_changes_after_rename() -> None:
+    source, target = Path("# Notes/a.md"), Path("b.md")
+    base = Snapshot({source: b"# Start\n\nbody\n\n# Other\n\nOriginal.\n"})
+    update = Update(
+        target=path_to_vfs(source).child("# Start"),
+        scope=UpdateScope.PROSE,
+        old="body",
+        new="edited",
+    )
+    tx, _ = plan(base, (update, move_file(source, target)))
+    committed, applied = commit(base, tx)
+    drift = replace(
+        applied, files={target: applied.files[target].replace(b"Original", b"Changed")}
+    )
+    committed.verify_applied(drift)
+    restored = publish(drift, committed.prepare_undo(drift).inverse)
+    assert restored.files[source] == base.files[source].replace(b"Original", b"Changed")
+
+
+def _assert_undo_preserves_body_edit(
+    base: Snapshot, committed: CommittedTransaction, live: Snapshot
+) -> None:
+    physical = Path("guide.md")
+    independent = Snapshot(
+        {physical: live.files[physical].replace(b"Original", b"Changed")}
+    )
+    restored = publish(independent, committed.prepare_undo(independent).inverse)
+    assert restored.files[physical] == base.files[physical].replace(
+        b"Original", b"Changed"
+    )
+
+
+frontmatter_formats = pytest.mark.parametrize(
     ("format_name", "delimiter"),
     [("yaml", b"---"), ("toml", b"+++")],
     ids=["yaml", "toml"],
 )
+
+
+@frontmatter_formats
 def test_metadata_leaf_insert_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
@@ -42,7 +176,7 @@ def test_metadata_leaf_insert_owns_only_its_block(
     document = VfsPath.parse("guide.md")
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{format_name}")
     base = Snapshot({physical: b"# Guide\n\nOriginal body.\n"})
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     vacancy = draft.resolve_destination(metadata)
     assert isinstance(vacancy, VacantDestination)
     assert vacancy.ancestor == draft.resolve(document)
@@ -54,28 +188,18 @@ def test_metadata_leaf_insert_owns_only_its_block(
     assert live.files[physical] == expected_block + b"# Guide\n\nOriginal body.\n"
     committed.verify_applied(live)
 
-    after_draft = VfsDraft(FileSystem(live))
-    children = after_draft.list_children(document, include_ignored=True)
+    after_draft = VfsDraft(FileSystem(live).workspace)
+    _, *children = walk_vfs(after_draft.view, roots=(document,))
     assert children[0].kind is VfsEntryKind.FRONTMATTER
     assert children[0].path == metadata
     assert after_draft.read_text(metadata) == "key = 'Before'\n"
     with raises_conflict(Reason.OCCUPIED):
         plan(live, (insert,))
 
-    independent = Snapshot(
-        {physical: live.files[physical].replace(b"Original", b"Changed")}
-    )
-    restored = publish(independent, committed.prepare_undo(independent).inverse)
-    assert restored.files[physical] == base.files[physical].replace(
-        b"Original", b"Changed"
-    )
+    _assert_undo_preserves_body_edit(base, committed, live)
 
 
-@pytest.mark.parametrize(
-    ("format_name", "delimiter"),
-    [("yaml", b"---"), ("toml", b"+++")],
-    ids=["yaml", "toml"],
-)
+@frontmatter_formats
 def test_metadata_leaf_update_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
@@ -90,22 +214,12 @@ def test_metadata_leaf_update_owns_only_its_block(
     committed, live = commit(base, tx)
     assert live.files[physical] == after_block + b"# Guide\n\nOriginal body.\n"
     committed.verify_applied(live)
-    assert VfsDraft(FileSystem(live)).read_text(metadata) == "key = 'After'\n"
+    assert VfsDraft(FileSystem(live).workspace).read_text(metadata) == "key = 'After'\n"
 
-    independent = Snapshot(
-        {physical: live.files[physical].replace(b"Original", b"Changed")}
-    )
-    restored = publish(independent, committed.prepare_undo(independent).inverse)
-    assert restored.files[physical] == base.files[physical].replace(
-        b"Original", b"Changed"
-    )
+    _assert_undo_preserves_body_edit(base, committed, live)
 
 
-@pytest.mark.parametrize(
-    ("format_name", "delimiter"),
-    [("yaml", b"---"), ("toml", b"+++")],
-    ids=["yaml", "toml"],
-)
+@frontmatter_formats
 def test_metadata_leaf_remove_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
@@ -119,16 +233,10 @@ def test_metadata_leaf_remove_owns_only_its_block(
     committed, live = commit(base, tx)
     assert live.files[physical] == b"# Guide\n\nOriginal body.\n"
     committed.verify_applied(live)
-    children = VfsDraft(FileSystem(live)).list_children(document, include_ignored=True)
+    children = walk_vfs(FileSystem(live).workspace, roots=(document,))
     assert not any(entry.kind is VfsEntryKind.FRONTMATTER for entry in children)
 
-    independent = Snapshot(
-        {physical: live.files[physical].replace(b"Original", b"Changed")}
-    )
-    restored = publish(independent, committed.prepare_undo(independent).inverse)
-    assert restored.files[physical] == base.files[physical].replace(
-        b"Original", b"Changed"
-    )
+    _assert_undo_preserves_body_edit(base, committed, live)
 
 
 @pytest.mark.parametrize("container", ["absent", "directory", "opaque"])
@@ -139,7 +247,7 @@ def test_metadata_destination_needs_an_existing_document(container: str) -> None
         frozenset({path}) if container == "directory" else frozenset(),
     )
     metadata = VfsPath.parse(f"{path}/@frontmatter.yaml")
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     if container == "opaque":
         with raises_conflict(Reason.MISSING):
             draft.resolve(metadata)
@@ -166,7 +274,7 @@ def test_metadata_destination_does_not_offer_a_second_format(
         {Path("guide.md"): f"{delimiter}\nkey = 1\n{delimiter}\n# Guide\n".encode()}
     )
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{attempted}")
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     assert draft.resolve(metadata) is None
     with raises_conflict(Reason.OCCUPIED):
         draft.resolve_destination(metadata)
@@ -210,13 +318,7 @@ def test_destination_uses_the_reviewed_third_same_name_sibling(moving: bool) -> 
         if moving
         else Insert(content=inserted.decode(), destination=destination)
     )
-    tx, tx_cand = plan(base, (operation,))
-    if moving:
-        assert tx_cand.effects.resolved_moves == (
-            ResolvedMove(
-                kind=MoveKind.MOVE_SECTION, source=source, destination=destination
-            ),
-        )
+    tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert (
         live.files[path]
@@ -247,7 +349,7 @@ def test_insert_refuses_unproven_sibling(
         plan(base, (Insert(content="## Added\n", destination=destination),))
 
 
-def test_group_move_keeps_the_original_numbered_sibling_after_detach() -> None:
+def test_second_move_uses_the_current_numbered_sibling() -> None:
     path, receiver = Path("guide.md"), Path("first.md")
     heading = b"# Guide\n\n"
     first = b"## Notes\n\nFirst.\n\n"
@@ -268,200 +370,57 @@ def test_group_move_keeps_the_original_numbered_sibling_after_detach() -> None:
             ),
         ),
     )
-    tx, tx_cand = plan(base, operations)
-    move = tx_cand.effects.resolved_moves[1]
-    assert isinstance(move, ResolvedMove)
-    assert move.destination.before == VfsPathPart.heading("Notes", 2, occurrence=1)
-    assert move.original_anchor == VfsPath.parse("guide.md/# Guide/## Notes[2]")
-    with raises_conflict(Reason.AMBIGUOUS):
-        tx.revalidate(Snapshot({path: heading + first + third + setup}))
-    validated = tx.revalidate(base)
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    live = publish(base, validated.candidate)
-    assert live.files[path].index(b"Configure.") < live.files[path].index(b"Second.")
-    committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def _assert_group_move_parent(
-    base: Snapshot,
-    guide: Path,
-    drifted: Snapshot,
-    moves: tuple[Move, ...],
-    *,
-    original: VfsPath,
-    expected_dest: VfsPath,
-    ordered_pair: tuple[str, str] | None = None,
-) -> None:
-    tx, tx_cand = plan(base, moves)
-    resolved = tx_cand.effects.resolved_moves[-1]
-    assert isinstance(resolved, ResolvedMove)
-    assert resolved.destination.path == expected_dest
-    assert resolved.original_anchor == original
-    with raises_conflict(Reason.AMBIGUOUS):
-        tx.revalidate(drifted)
+    tx, _ = plan(base, operations)
     committed, live = commit(base, tx)
-    original_second = VfsDraft(FileSystem(live)).read_text(resolved.destination.path)
-    assert "Configure." in original_second
-    if ordered_pair is not None:
-        first_text, second_text = ordered_pair
-        assert original_second.index(first_text) < original_second.index(second_text)
+    assert (
+        live.files[path].index(b"Second.")
+        < live.files[path].index(b"Configure.")
+        < live.files[path].index(b"Third.")
+    )
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
-    assert guide in live.files
 
 
-@pytest.mark.parametrize(
-    (
-        "variant",
-        "nested",
-        "move_specs",
-        "original_str",
-        "expected_dest_str",
-        "ordered_pair",
-    ),
-    [
-        (
-            "append",
-            False,
-            (
-                ("guide.md/# Guide[1]", "first.md", None),
-                ("guide.md/# Donor/## Setup", "guide.md/# Guide[2]", None),
-            ),
-            "guide.md/# Guide[2]",
-            "guide.md/# Guide[1]",
-            None,
-        ),
-        (
-            "repeated-ancestor",
-            True,
-            (
-                ("guide.md/# Guide[1]", "first.md", None),
-                ("guide.md/# Donor/### Setup", "guide.md/# Guide[2]/## Details", None),
-            ),
-            "guide.md/# Guide[2]/## Details",
-            "guide.md/# Guide[1]/## Details",
-            None,
-        ),
-        (
-            "new-sibling",
-            False,
-            (
-                ("guide.md/# Guide[1]", "first.md", None),
-                ("guide.md/# Donor/## Later", "guide.md/# Guide[2]", None),
-                ("guide.md/# Donor/## Setup", "guide.md/# Guide[2]", "Later"),
-            ),
-            "guide.md/# Guide[2]",
-            "guide.md/# Guide[1]",
-            ("Configure.", "Land first."),
-        ),
-        (
-            "now-unique",
-            False,
-            (
-                ("guide.md/# Guide[1]", "first.md", None),
-                ("guide.md/# Guide[3]", "third.md", None),
-                ("guide.md/# Donor/## Setup", "guide.md/# Guide[2]", None),
-            ),
-            "guide.md/# Guide[2]",
-            "guide.md/# Guide",
-            None,
-        ),
-    ],
-    ids=["append", "repeated-ancestor", "new-sibling", "now-unique"],
-)
-def test_group_move_keeps_original_parent_after_renumbering(
-    variant: str,
-    nested: bool,
-    move_specs: tuple[tuple[str, str, str | None], ...],
-    original_str: str,
-    expected_dest_str: str,
-    ordered_pair: tuple[str, str] | None,
-) -> None:
-    del variant
+def test_later_step_uses_renumbered_parent_and_checks_its_identity_on_replay() -> None:
     guide = Path("guide.md")
-    if nested:
-        heading = b"# Guide\n\n## Details\n\n"
-        first, second, third = (
-            heading + body + b"\n\n" for body in (b"First.", b"Second.", b"Third.")
-        )
-        donor = b"# Donor\n\n### Setup\n\nConfigure.\n\n## Later\n\nLand first.\n"
-    else:
-        first, second, third = (
-            b"# Guide\n\n" + body + b"\n\n"
-            for body in (b"First.", b"Second.", b"Third.")
-        )
-        donor = b"# Donor\n\n## Setup\n\nConfigure.\n\n## Later\n\nLand first.\n"
-    moves = tuple(
-        Move(
-            source=VfsPath.parse(src),
-            destination=VfsDestination(
-                VfsPath.parse(dst),
-                VfsPathPart.heading(before, 2) if before is not None else None,
-            ),
-        )
-        for src, dst, before in move_specs
+    original = b"# Guide\n\nFirst.\n\n# Guide\n\nSecond.\n\n# Guide\n\nThird.\n"
+    base = Snapshot({guide: original})
+    first = Move(
+        source=VfsPath.parse("guide.md/# Guide[1]"),
+        destination=VfsDestination(VfsPath.parse("first.md")),
     )
-    _assert_group_move_parent(
-        Snapshot({guide: first + second + third + donor}),
-        guide,
-        Snapshot({guide: first + third + second + donor}),
-        moves,
-        original=VfsPath.parse(original_str),
-        expected_dest=VfsPath.parse(expected_dest_str),
-        ordered_pair=ordered_pair,
+    add = Insert(
+        destination=VfsDestination(VfsPath.parse("guide.md/# Guide[2]")),
+        content="## Added\n",
     )
+    tx, _ = plan(base, (first, add))
+    committed, live = commit(base, tx)
+    assert live.files[guide].index(b"Third.") < live.files[guide].index(b"## Added")
+    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    with raises_conflict(Reason.AMBIGUOUS):
+        tx.revalidate(Snapshot({guide: original.replace(b"Third.", b"Different.")}))
 
 
-@pytest.mark.parametrize("before", [False, True], ids=["append", "missing-sibling"])
-def test_group_move_refuses_explicit_parent_moved_out_of_file(before: bool) -> None:
-    guide = Path("guide.md")
+def test_later_move_rejects_an_ambiguous_sibling() -> None:
     base = Snapshot(
         {
-            guide: b"# Guide\n\nFirst.\n\n# Guide\n\nSecond.\n\n## Later\n\nStays.\n\n# Donor\n\n## Setup\n"
+            Path(
+                "guide.md"
+            ): b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n\n## Notes\n\nThird.\n\n## Setup\n"
         }
     )
-    parent = VfsPath.parse("guide.md/# Guide[1]")
-    moves = (
-        Move(source=parent, destination=VfsDestination(VfsPath.parse("first.md"))),
-        Move(
-            source=VfsPath.parse("guide.md/# Donor/## Setup"),
-            destination=VfsDestination(
-                parent, VfsPathPart.heading("Later", 2) if before else None
-            ),
+    first = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Notes[2]"),
+        destination=VfsDestination(VfsPath.parse("second.md")),
+    )
+    second = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Setup"),
+        destination=VfsDestination(
+            VfsPath.parse("guide.md/# Guide"), VfsPathPart.heading("Notes", 2)
         ),
     )
-    with raises_conflict(Reason.MODIFIED):
-        plan(base, moves)
-
-
-@pytest.mark.parametrize(
-    ("anchor", "reason"),
-    [("Notes[2]", Reason.MODIFIED), ("Notes", Reason.AMBIGUOUS)],
-    ids=["removed-numbered", "ambiguous-unnumbered"],
-)
-def test_group_move_does_not_reinterpret_a_lost_or_ambiguous_anchor(
-    anchor: str, reason: Reason
-) -> None:
-    guide = Path("guide.md")
-    notes = b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n\n## Setup\n"
-    if anchor == "Notes[2]":
-        notes = notes.replace(b"## Setup", b"## Notes\n\nThird.\n\n## Setup")
-    operations = (
-        Move(
-            source=VfsPath.parse("guide.md/# Guide/## Notes[2]"),
-            destination=VfsDestination(VfsPath.parse("second.md")),
-        ),
-        Move(
-            source=VfsPath.parse("guide.md/# Guide/## Setup"),
-            destination=VfsDestination(
-                VfsPath.parse("guide.md/# Guide"),
-                VfsPath.parse(f"guide.md/## {anchor}").parts[-1],
-            ),
-        ),
-    )
-    with raises_conflict(reason):
-        plan(Snapshot({guide: notes}), operations)
+    with raises_conflict(Reason.AMBIGUOUS):
+        plan(base, (first, second))
 
 
 def test_group_move_can_anchor_before_an_earlier_insertion() -> None:
@@ -491,11 +450,7 @@ def test_group_move_can_anchor_before_an_earlier_insertion() -> None:
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-@pytest.mark.parametrize(
-    ("format_name", "delimiter"),
-    [("yaml", b"---"), ("toml", b"+++")],
-    ids=["yaml", "toml"],
-)
+@frontmatter_formats
 def test_metadata_update_reports_each_occurrence_but_owns_the_block(
     format_name: str, delimiter: bytes
 ) -> None:
@@ -529,8 +484,7 @@ def test_metadata_update_reports_each_occurrence_but_owns_the_block(
     validated = tx.revalidate(base)
     assert validated.candidate.effects.replacements == expected
     assert len(validated.candidate.effects.write_set) == 1
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    live = publish(base, validated.candidate)
+    committed, live = commit_validated(base, validated)
     assert live.files[path] == block.replace(b'"A"', b'"B"') + body
     independent = Snapshot(
         {path: live.files[path].replace(b"Original.", b"Independent.")}

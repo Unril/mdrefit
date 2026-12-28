@@ -1,58 +1,104 @@
 """Execute metadata, whole-fragment, scoped, and contextual Update operations on VfsDraft."""
 
+from collections.abc import Iterator
 from dataclasses import replace
 
 from ..errors import ConflictError, Reason
-from .changes import ChangeOrigin, ReplayMode, TextChange
-from .documents import Document, Fragment, MarkdownText, Owner, Section
-from .edits import CharOffset, Edit, Edits
-from .intents import Update, UpdateContext, UpdateScope
+from .changes import ReplayMode
+from .documents import (
+    Document,
+    Fragment,
+    Owner,
+    ProseExclusions,
+    Section,
+    TextSplice,
+    collect_addresses,
+    heading_separator,
+)
+from .draft import BoundOwner, VfsDraft
+from .edits import CharOffset, Edit, apply_edits
+from .intents import Update, UpdateScope
 from .matching import is_heading_level_edit, replacement_starts, substitution_edits
-from .paths import VfsEntryKind, VfsPath
-from .vfs import VfsDraft
+from .text import missing_blank_separator
 
 __all__ = [
     "apply_update",
-    "match_update",
+    "count_update",
 ]
 
 
-def match_update(
-    draft: VfsDraft, operation: Update
-) -> dict[tuple[VfsPath, Fragment], Edits]:
-    """Collect replacement edits per fragment, falling back to full document text when cross-boundary."""
-    owner = draft.resolve_owner(operation.target)
-    exclusions = (
-        draft.documents[draft.physical_file(operation.target)].prose_exclusions()
-        if operation.scope == UpdateScope.PROSE
-        else {}
-    )
-    matches: dict[tuple[VfsPath, Fragment], Edits] = {}
-    for path, fragment in draft.fragments(operation.target, operation.scope):
-        text = draft.text(path, fragment)
+type _Match = tuple[Owner, Fragment, list[int]]
+
+
+def _fragments(
+    owner: Owner, scope: UpdateScope
+) -> Iterator[tuple[Owner, Fragment, str]]:
+    """Select direct heading or body text, or walk the selected subtree in source order."""
+    if scope == UpdateScope.HEADING:
+        if not isinstance(owner, Section):
+            raise ConflictError(
+                Reason.CONSTRAINT, "A heading update requires a section"
+            )
+        yield owner, Fragment.HEADING, owner.heading.source
+        return
+    if scope == UpdateScope.BODY:
+        fragment = Fragment.PREAMBLE if isinstance(owner, Document) else Fragment.BODY
+        yield owner, fragment, owner.body
+        return
+    for node, fragment, text in owner.fragments():
+        if scope != UpdateScope.PROSE or fragment != Fragment.HEADING:
+            yield node, fragment, text
+
+
+def _match_count(matches: list[_Match]) -> int:
+    """Count occurrences across the selected fragments."""
+    return sum(len(starts) for _, _, starts in matches)
+
+
+def _match_update(
+    owner: Owner, operation: Update, exclusions: ProseExclusions | None
+) -> list[_Match]:
+    """Keep offsets on their owners unless a document match crosses fragment boundaries."""
+    if operation.target.is_references:
+        assert isinstance(owner, Document)
+        starts = replacement_starts(owner.references, operation)
+        return [(owner, Fragment.REFERENCES, starts)] if starts else []
+    matches: list[_Match] = []
+    for node, fragment, text in _fragments(owner, operation.scope):
         eligible = replacement_starts(
             text,
             operation,
-            excluded=exclusions.get((draft.resolve_owner(path), fragment), ()),
+            excluded=exclusions[node, fragment] if exclusions is not None else (),
         )
         if eligible:
-            matches[path, fragment] = substitution_edits(operation, eligible)
+            matches.append((node, fragment, eligible))
     if operation.scope == UpdateScope.ALL and isinstance(owner, Document):
-        full = draft.text(operation.target, Fragment.DOCUMENT)
-        full_matches = replacement_starts(full, operation)
-        if len(full_matches) != sum(map(len, matches.values())):
-            matches = {
-                (operation.target, Fragment.DOCUMENT): substitution_edits(
-                    operation, full_matches
-                )
-            }
+        full_matches = replacement_starts(owner.markdown(), operation)
+        if len(full_matches) != _match_count(matches):
+            return [(owner, Fragment.DOCUMENT, full_matches)]
     return matches
 
 
-def _compute_metadata_replacement(interior: str, operation: Update) -> tuple[str, int]:
-    """Compute replacement frontmatter interior and match count."""
+def _match_scope(bound: BoundOwner, operation: Update) -> ProseExclusions | None:
+    """Use the same protection spans for replacement, collision checks and replay."""
+    return (
+        bound.document.prose_exclusions()
+        if operation.scope == UpdateScope.PROSE
+        else None
+    )
+
+
+def count_update(draft: VfsDraft, operation: Update) -> int:
+    """Count eligible matches for replay without constructing edits."""
+    bound = draft.bind_owner(operation.target)
+    exclusions = _match_scope(bound, operation)
+    return _match_count(_match_update(bound.owner, operation, exclusions))
+
+
+def _metadata_replacement(interior: str, operation: Update) -> tuple[str, int]:
+    """Replace all or part of the frontmatter interior."""
     if operation.old is None:
-        return operation.new, 1
+        return operation.replacement, 1
     if not operation.old and operation.context is None:
         raise ConflictError(
             Reason.CONSTRAINT, "Metadata insertion requires a proven gap"
@@ -63,180 +109,176 @@ def _compute_metadata_replacement(interior: str, operation: Update) -> tuple[str
             Reason.AMBIGUOUS if starts else Reason.MISSING,
             "Metadata selection is not valid",
         )
-    result = MarkdownText(interior).apply(substitution_edits(operation, starts)).source
+    result = apply_edits(interior, substitution_edits(operation, starts))
     return result, len(starts)
 
 
 def _update_metadata(draft: VfsDraft, operation: Update) -> None:
     """Replace matching text (or whole interior when old is None) inside frontmatter."""
+    bound = draft.bind_block(operation.target)
     if operation.scope not in (UpdateScope.ALL, UpdateScope.BODY):
         raise ConflictError(Reason.CONSTRAINT, "Metadata requires BODY or ALL scope")
-    interior = draft.read_text(operation.target)
-    result, count = _compute_metadata_replacement(interior, operation)
-    _, owner, _ = draft.metadata_owner(operation.target)
-    assert owner.frontmatter is not None
-    updated = owner.frontmatter.with_interior(result)
-    draft.write_metadata(operation.target, updated.render())
-    draft.record_replacements(count if updated.interior != interior else 0)
+    metadata = bound.document.frontmatter
+    assert metadata is not None
+    interior = metadata.interior
+    result, count = _metadata_replacement(interior, operation)
+    updated = metadata.with_interior(result)
+    draft.replace_block(bound, Fragment.FRONTMATTER, updated.render())
+    draft.step.record_replacements(count if updated.interior != interior else 0)
 
 
-def _whole_fragment_update(draft: VfsDraft, operation: Update) -> None:
+def _whole_fragment_update(
+    draft: VfsDraft, bound: BoundOwner, operation: Update
+) -> None:
     """Replace an entire document, body, or heading fragment when `operation.old` is None."""
+    owner = bound.owner
     if operation.scope is UpdateScope.ALL:
-        owner = draft.resolve_owner(operation.target)
         if not isinstance(owner, Document):
             raise ConflictError(
                 Reason.CONSTRAINT,
                 "Omitting 'old' with scope='all' requires a document target",
             )
-        current = draft.text(operation.target, Fragment.DOCUMENT)
-        draft.splice(
-            operation.target,
-            Fragment.DOCUMENT,
-            (
-                Edit(
-                    start=CharOffset(0),
-                    end=CharOffset(len(current)),
-                    text=operation.new,
-                ),
-            ),
-            replay_mode=ReplayMode.EXACT,
-            scope=UpdateScope.ALL,
-        )
-        draft.record_replacements(1 if operation.new != current else 0)
-        return
-    if operation.scope not in (UpdateScope.BODY, UpdateScope.HEADING):
+        fragment, current = Fragment.DOCUMENT, owner.markdown()
+    elif operation.scope in (UpdateScope.BODY, UpdateScope.HEADING):
+        ((_, fragment, current),) = _fragments(owner, operation.scope)
+    else:
         raise ConflictError(
             Reason.CONSTRAINT,
             "Omitting 'old' is supported only for ALL, BODY, HEADING, or frontmatter",
         )
-    ((path, fragment),) = draft.fragments(operation.target, operation.scope)
-    current = draft.text(path, fragment)
-    replacement = operation.new
+    replacement = operation.replacement
     if fragment == Fragment.HEADING:
-        owner = draft.resolve_owner(path)
         assert isinstance(owner, Section)
         replacement = owner.heading.format_replacement(replacement)
+    elif fragment in (Fragment.BODY, Fragment.PREAMBLE) and replacement:
+        doc = bound.document
+        if owner is not doc.last_body():
+            replacement += heading_separator(replacement, None)
+        elif doc.references:
+            replacement += missing_blank_separator(replacement)
     draft.splice(
-        path,
+        operation.target,
         fragment,
         (Edit(start=CharOffset(0), end=CharOffset(len(current)), text=replacement),),
+        owner=bound,
         replay_mode=ReplayMode.EXACT,
         scope=operation.scope,
         allow_level_change=fragment == Fragment.HEADING,
     )
-    draft.record_replacements(1 if replacement != current else 0)
+    draft.step.record_replacements(1 if replacement != current else 0)
 
 
-def _destination_collisions(draft: VfsDraft, operation: Update) -> int:
+def _destination_collisions(
+    owner: Owner, operation: Update, exclusions: ProseExclusions | None
+) -> int:
     """Count existing occurrences of the replacement text within the same update scope."""
-    if not operation.new or operation.new == operation.old:
+    if not operation.replacement or operation.replacement == operation.old:
         return 0
-    destinations = match_update(
-        draft, replace(operation, old=operation.new, new=operation.old, context=None)
-    )
-    return sum(map(len, destinations.values()))
-
-
-def _refresh_retry_owners(draft: VfsDraft, spans: list[tuple[Owner, int, int]]) -> None:
-    """Record final post-rename owner paths in retry_owner for earlier body splices."""
-    final_addresses = draft.addresses()
-    for owner, start, end in spans:
-        final_path = final_addresses.get(owner)
-        if final_path is None:
-            continue
-        for slot in draft.slots_slice(start, end):
-            change = slot.change
-            if isinstance(change, TextChange) and change.after.owner != final_path:
-                slot.change = replace(change, retry_owner=final_path)
-
-
-def _record_direct_replacements(
-    draft: VfsDraft, context: UpdateContext | None, spans: list[tuple[Owner, int, int]]
-) -> None:
-    """Record direct TextChange counts for non-hunk matched updates."""
-    if context is not None and context.hunk is not None:
-        return
-    draft.record_replacements(
-        sum(
-            isinstance(slot.change, TextChange)
-            and slot.change.origin == ChangeOrigin.DIRECT
-            for _, start, end in spans
-            for slot in draft.slots_slice(start, end)
-        )
-    )
+    destination = replace(operation, old=operation.replacement, context=None)
+    return _match_count(_match_update(owner, destination, exclusions))
 
 
 def _splice_selected_matches(
     draft: VfsDraft,
+    bound: BoundOwner,
     operation: Update,
-    selected: list[tuple[Owner, Fragment, Edits]],
-    context: UpdateContext | None,
-) -> list[tuple[Owner, int, int]]:
+    selected: list[_Match],
+) -> None:
     """Splice selected matches bottom-up, refreshing addresses only after heading edits."""
-    spans: list[tuple[Owner, int, int]] = []
-    addresses = draft.addresses()
-    for owner, fragment, edits in reversed(selected):
-        before_slot = draft.slot_count()
+    context = operation.context
+    addresses = collect_addresses({bound.physical: bound.document})
+    for owner, fragment, starts in reversed(selected):
+        edits = substitution_edits(operation, starts)
         owner_path = addresses[owner]
         allow_level = (
             fragment == Fragment.HEADING
             and operation.scope == UpdateScope.HEADING
-            and is_heading_level_edit(draft.text(owner_path, fragment), edits)
+            and isinstance(owner, Section)
+            and is_heading_level_edit(owner.heading.source, edits)
         )
         draft.splice(
             owner_path,
             fragment,
             edits,
+            owner=replace(bound, owner=owner),
+            addresses=addresses,
             replay_mode=ReplayMode.EXACT if context is not None else ReplayMode.SCOPED,
             scope=operation.scope,
             context=context,
             allow_level_change=allow_level,
         )
-        if fragment == Fragment.HEADING:
-            addresses = draft.addresses()
-        spans.append((owner, before_slot, draft.slot_count()))
-    return spans
 
 
-def _apply_matched_update(draft: VfsDraft, operation: Update) -> None:
+def _validate_match_count(owner: Owner, operation: Update, count: int) -> None:
+    """Explain which target failed without echoing potentially large input text."""
+    if count == 0:
+        detail = f"No match in {operation.target} (scope={operation.scope.value})."
+        if (
+            operation.scope == UpdateScope.BODY
+            and isinstance(owner, Document)
+            and not operation.target.is_references
+        ):
+            detail += " Document body covers only text before the first heading. Target a section or use scope=prose."
+        raise ConflictError(Reason.MISSING, detail)
+    if operation.context is not None and count != 1:
+        raise ConflictError(
+            Reason.AMBIGUOUS,
+            f"Context does not uniquely select replacement in {operation.target} ({count} matches)",
+        )
+
+
+def _apply_matched_update(
+    draft: VfsDraft, bound: BoundOwner, operation: Update
+) -> None:
     """Locate and splice non-empty scoped or contextual matches from descendants upward."""
     context = operation.context
     if not operation.old and context is None:
         raise ConflictError(Reason.CONSTRAINT, "An insertion requires a unique gap")
-    matches = match_update(draft, operation)
-    count = sum(map(len, matches.values()))
-    if count == 0:
-        raise ConflictError(Reason.MISSING, "Replacement text missing")
-    if context is not None and count != 1:
-        raise ConflictError(
-            Reason.AMBIGUOUS, "Context does not uniquely select replacement"
+    owner = bound.owner
+    exclusions = _match_scope(bound, operation)
+    matches = _match_update(owner, operation, exclusions)
+    count = _match_count(matches)
+    _validate_match_count(owner, operation, count)
+    collisions = _destination_collisions(owner, operation, exclusions)
+    if exclusions is None:
+        _splice_selected_matches(draft, bound, operation, matches)
+    else:
+        splices = (
+            TextSplice(node, fragment, substitution_edits(operation, starts))
+            for node, fragment, starts in reversed(matches)
         )
-    collisions = _destination_collisions(draft, operation)
-    selected: list[tuple[Owner, Fragment, Edits]] = [
-        (draft.resolve_owner(path), fragment, edits)
-        for (path, fragment), edits in matches.items()
-    ]
-    spans = _splice_selected_matches(draft, operation, selected, context)
-    if any(fragment == Fragment.HEADING for _, fragment, _ in selected):
-        _refresh_retry_owners(draft, spans)
-    _record_direct_replacements(draft, context, spans)
+        draft.splice_prose(bound.document, splices, exclusions, context=context)
+    if context is None or context.hunk is None:
+        draft.step.record_replacements(
+            count if operation.old != operation.replacement else 0
+        )
     if collisions:
-        draft.warn(
-            f"{collisions} existing destination occurrence(s) of {operation.new!r}; "
+        draft.step.warn(
+            f"{operation.target}: {collisions} existing destination occurrence(s) of {operation.replacement!r}; "
             "undo requires exact ownership when values collide"
         )
 
 
 def apply_update(draft: VfsDraft, operation: Update) -> None:
     """Apply a contextual, whole-fragment, or scoped update and record undo warnings."""
-    target_entry = draft.resolve(operation.target)
-    if target_entry is not None and target_entry.kind == VfsEntryKind.FRONTMATTER:
+    if operation.target.is_references:
+        if operation.scope not in (UpdateScope.ALL, UpdateScope.BODY):
+            raise ConflictError(
+                Reason.CONSTRAINT, "References require BODY or ALL scope"
+            )
+        bound = draft.bind_block(operation.target)
+        if operation.old is None:
+            original = bound.document.references
+            draft.replace_block(bound, Fragment.REFERENCES, operation.replacement)
+            draft.step.record_replacements(int(operation.replacement != original))
+        else:
+            _apply_matched_update(draft, bound, operation)
+        return
+    if operation.target.is_metadata:
         _update_metadata(draft, operation)
         return
-    if target_entry is None and operation.target.is_metadata:
-        raise ConflictError(Reason.MISSING, f"Metadata missing: {operation.target}")
+    bound = draft.bind_owner(operation.target)
     if operation.old is None:
-        _whole_fragment_update(draft, operation)
+        _whole_fragment_update(draft, bound, operation)
         return
-    _apply_matched_update(draft, operation)
+    _apply_matched_update(draft, bound, operation)

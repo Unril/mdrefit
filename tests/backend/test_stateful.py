@@ -12,10 +12,12 @@ from hypothesis.extra.hypofuzz import in_hypofuzz_run
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from mdrefit.backend import ApplyStatus, Backend
+from mdrefit.common import ContentView
 from mdrefit.domain.documents import Document
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
-from mdrefit.domain.paths import VfsDestination, VfsEntryKind, VfsPath, VfsPathPart
-from mdrefit.engine import CommittedTransaction, PendingTransaction, plan
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
+from mdrefit.domain.workspace import VfsEntryKind
+from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     CommitError,
     ConflictError,
@@ -25,11 +27,11 @@ from mdrefit.errors import (
     TransactionError,
 )
 from mdrefit.persistence.codec import decode_record, encode_record
-from mdrefit.query import QueryTemplate, VfsQuery, query_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import Snapshot, session
-from mdrefit.storage.workspace import resolve_workspace_root
+from mdrefit.storage.workspace import resolve_cli_workspace
 from tests.assertions import raises_transaction
-from tests.backend.support import commit, publish
+from tests.backend.support import commit, plan, prepare, publish
 
 _GUIDE_DOC = (
     "# Guide\n\n"
@@ -78,15 +80,18 @@ def _h2_sections(snap: Snapshot) -> list[tuple[str, VfsPath, str]]:
     return found
 
 
+def _section_destination(document: str) -> VfsDestination:
+    heading = "# Guide" if document == "guide.md" else "# Notes"
+    return VfsDestination(VfsPath.parse(f"{document}/{heading}"))
+
+
 def _pick_prose_token(snap: Snapshot, doc_path: Path) -> str | None:
     raw = snap.files.get(doc_path)
     if raw is None:
         return None
     doc = Document.parse(raw.decode("utf-8"))
     for word in ("alpha", "here", "command", "Details", "body"):
-        if any(
-            word in sec.body.source for root in doc.children for sec in root.children
-        ):
+        if any(word in sec.body for root in doc.children for sec in root.children):
             return word
     return None
 
@@ -116,8 +121,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         except ConflictError:
             event("rule:conflict")
             return False
-        raw_p, blobs_p = encode_record(pending)
-        assert decode_record(raw_p, blobs_p) == pending
+        _assert_codec_roundtrip(pending)
         committed, after = commit(before, pending)
         _assert_codec_roundtrip(committed)
         committed.verify_applied(after)
@@ -172,15 +176,12 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         notes = _notes_path(self.live)
         assert notes is not None
         doc_name = "guide.md" if use_guide else notes.as_posix()
-        root_heading = "# Guide" if use_guide else "# Notes"
         self._counter += 1
         self._try_apply(
             (
                 Insert(
                     content=f"## Added {self._counter}\n\nAlpha body {self._counter}.\n",
-                    destination=VfsDestination(
-                        VfsPath.parse(f"{doc_name}/{root_heading}")
-                    ),
+                    destination=_section_destination(doc_name),
                 ),
             )
         )
@@ -197,17 +198,8 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         sections = _h2_sections(self.live)
         src_doc, sec_path, _ = sections[src_index % len(sections)]
         dest_name = notes.as_posix() if src_doc == "guide.md" else "guide.md"
-        dest_root = "# Notes" if dest_name == notes.as_posix() else "# Guide"
-        self._try_apply(
-            (
-                Insert(
-                    content=sec_path,
-                    destination=VfsDestination(
-                        VfsPath.parse(f"{dest_name}/{dest_root}")
-                    ),
-                ),
-            )
-        )
+        destination = _section_destination(dest_name)
+        self._try_apply((Insert(content=sec_path, destination=destination),))
 
     @precondition(
         lambda self: (
@@ -226,17 +218,8 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         dest_name = "guide.md" if dest_is_guide else notes.as_posix()
         if src_doc == dest_name:
             return
-        root_heading = "# Guide" if dest_is_guide else "# Notes"
-        self._try_apply(
-            (
-                Move(
-                    source=sec_path,
-                    destination=VfsDestination(
-                        VfsPath.parse(f"{dest_name}/{root_heading}")
-                    ),
-                ),
-            )
-        )
+        destination = _section_destination(dest_name)
+        self._try_apply((Move(source=sec_path, destination=destination),))
 
     @precondition(lambda self: _notes_path(self.live) is not None)
     @rule()
@@ -334,7 +317,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         if self._removed_any:
             return
         broken = query_vfs(
-            session(self.live), VfsQuery(template=QueryTemplate.BROKEN_LINKS)
+            session(self.live).workspace, VfsQuery(view=ContentView.BROKEN_LINKS)
         )
         assert broken.items == ()
 
@@ -352,7 +335,9 @@ TestMarkdownWorkspaceMachine = MarkdownWorkspaceMachine.TestCase
 
 @given(
     steps=st.lists(
-        st.sampled_from(("prose", "rename", "insert", "relocate", "frontmatter")),
+        st.sampled_from(
+            ("prose", "rename", "insert", "relocate", "archive", "frontmatter")
+        ),
         min_size=1,
         max_size=5,
     )
@@ -367,6 +352,7 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
     notes = Path("notes.md")
     last_word = "alpha"
     for idx, step in enumerate(steps, start=1):
+        extra: tuple[Operation, ...] = ()
         if step == "prose":
             found = _pick_prose_token(live, Path("guide.md"))
             word = found if found is not None else last_word
@@ -392,6 +378,15 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
                 content=f"## Extra {idx}\n\nBody {idx}.\n",
                 destination=VfsDestination(VfsPath.parse("guide.md/# Guide")),
             )
+        elif step == "archive":
+            source = VfsPath.parse(notes.as_posix())
+            op = Move(
+                source=source,
+                destination=VfsDestination(VfsPath.parse(f"archive-{idx}.md")),
+            )
+            extra = (
+                Insert(content=f"# Notes {idx}\n", destination=VfsDestination(source)),
+            )
         elif step == "relocate":
             dest = (
                 Path("docs/notes.md") if notes == Path("notes.md") else Path("notes.md")
@@ -408,7 +403,7 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
                 if live.files[Path("guide.md")].startswith(b"---\n")
                 else Insert(content=f"rev: {idx}\n", destination=VfsDestination(fm))
             )
-        pending, _ = plan(live, (op,), repair_links=True)
+        pending, _ = plan(live, (op, *extra), repair_links=True)
         committed, live = commit(live, pending)
         committed.verify_applied(live)
         stack.append(committed)
@@ -511,10 +506,10 @@ def test_algebraic_forward_inverse_operations_restore_exact_state(
     crlf=st.booleans(),
     fresh_word=_SAFE_TOKEN,
 )
-def test_real_disk_backend_discard_undo_and_conflict_rollback(
+def test_real_disk_backend_undo_reapply_and_conflict_rollback(
     bom: bool, crlf: bool, fresh_word: str
 ) -> None:
-    """Real Backend discard, undo, and FILE_CHANGED preserve exact raw BOM/EOL bytes."""
+    """Undo and refused reapplication preserve exact BOM and line endings."""
     eol = "\r\n" if crlf else "\n"
     prefix = b"\xef\xbb\xbf" if bom else b""
     guide_raw = prefix + _GUIDE_DOC.replace("\n", eol).encode("utf-8")
@@ -528,9 +523,8 @@ def test_real_disk_backend_discard_undo_and_conflict_rollback(
         notes_file = ws / "notes.md"
         guide_file.write_bytes(guide_raw)
         notes_file.write_bytes(notes_raw)
-        prev_env = os.environ.get("MDREFIT_STATE_DIR")
-        os.environ["MDREFIT_STATE_DIR"] = str(state_dir)
-        try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("MDREFIT_STATE_DIR", str(state_dir))
             backend = Backend.for_workspace(ws)
             op = Update(
                 target=VfsPath.parse("guide.md/# Guide/## Setup"),
@@ -538,34 +532,22 @@ def test_real_disk_backend_discard_undo_and_conflict_rollback(
                 old="Setup",
                 new=f"Install {fresh_word}",
             )
-            # Pending discard leaves disk untouched and clears SQLite row.
-            discard_res = backend.prepare(op)
-            assert backend.undo(discard_res.edit_id).status is ApplyStatus.DISCARDED
+            edit_id = prepare(backend, op).edit_id
+            assert backend.undo(edit_id).status is ApplyStatus.UNDONE
             assert guide_file.read_bytes() == guide_raw
             assert notes_file.read_bytes() == notes_raw
-            assert backend.list_records() == ()
 
-            # Apply + undo restores exact raw bytes including BOM and CRLF.
-            tx_res = backend.prepare(op)
-            assert backend.apply(tx_res.edit_id).status is ApplyStatus.APPLIED
-            assert backend.undo(tx_res.edit_id).status is ApplyStatus.UNDONE
+            assert backend.apply(edit_id).status is ApplyStatus.APPLIED
+            assert backend.undo(edit_id).status is ApplyStatus.UNDONE
             assert guide_file.read_bytes() == guide_raw
             assert notes_file.read_bytes() == notes_raw
-            assert backend.list_records() == ()
 
-            # Conflicting external edit rejects apply cleanly with zero partial writes.
-            conflict_res = backend.prepare(op)
             edited_raw = guide_raw.replace(b"Setup", b"External")
             guide_file.write_bytes(edited_raw)
             with raises_transaction(TransactionCode.FILE_CHANGED):
-                backend.apply(conflict_res.edit_id)
+                backend.apply(edit_id)
             assert guide_file.read_bytes() == edited_raw
             assert notes_file.read_bytes() == notes_raw
-        finally:
-            if prev_env is None:
-                os.environ.pop("MDREFIT_STATE_DIR", None)
-            else:
-                os.environ["MDREFIT_STATE_DIR"] = prev_env
 
 
 @pytest.mark.skipif(
@@ -591,17 +573,17 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
         }
         for name, content in files.items():
             (ws / name).write_bytes(content)
-        prev_env = os.environ.get("MDREFIT_STATE_DIR")
-        os.environ["MDREFIT_STATE_DIR"] = str(state_dir)
-        try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("MDREFIT_STATE_DIR", str(state_dir))
             backend = Backend.for_workspace(ws)
-            pending = backend.prepare(
+            pending = prepare(
+                backend,
                 Update(
                     target=VfsPath.parse("guide.md/# Guide/## Setup"),
                     scope=UpdateScope.HEADING,
                     old="Setup",
                     new=f"Install {fresh_word}",
-                )
+                ),
             )
             calls = 0
 
@@ -626,16 +608,11 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
             assert exc.value.code is TransactionCode.WRITE_FAILED
             for name, original_raw in files.items():
                 assert (ws / name).read_bytes() == original_raw
-        finally:
-            if prev_env is None:
-                os.environ.pop("MDREFIT_STATE_DIR", None)
-            else:
-                os.environ["MDREFIT_STATE_DIR"] = prev_env
 
 
 def test_query_vfs_depth_limits_are_non_vacuous() -> None:
     """heading_depth=0 returns only physical entries; max_depth=0 stops at root."""
-    ws = session(_seed_snapshot())
+    ws = session(_seed_snapshot()).workspace
     flat = query_vfs(ws, VfsQuery(heading_depth=0))
     assert len(flat.items) >= 2
     assert all(isinstance(item, dict) for item in flat.items)
@@ -645,7 +622,7 @@ def test_query_vfs_depth_limits_are_non_vacuous() -> None:
     )
     assert query_vfs(ws, VfsQuery(max_depth=0, heading_depth=0)).items == ()
     root_doc = query_vfs(
-        ws, VfsQuery(root=VfsPath.parse("guide.md"), max_depth=0, heading_depth=0)
+        ws, VfsQuery(max_depth=0, heading_depth=0), roots=(VfsPath.parse("guide.md"),)
     )
     assert len(root_doc.items) == 1
     depth_one = query_vfs(ws, VfsQuery(max_depth=1, heading_depth=0))
@@ -658,7 +635,7 @@ def test_query_vfs_depth_limits_are_non_vacuous() -> None:
 )
 def test_query_vfs_pagination_invariants(skip: int, limit: int) -> None:
     """Pagination slices match the full non-empty query output."""
-    ws = session(_seed_snapshot())
+    ws = session(_seed_snapshot()).workspace
     full = query_vfs(ws, VfsQuery(limit=200))
     assert len(full.items) >= 2
     page = query_vfs(ws, VfsQuery(skip=skip, limit=limit))
@@ -670,12 +647,12 @@ def test_query_vfs_pagination_invariants(skip: int, limit: int) -> None:
 
 
 @given(raw=st.text(alphabet="abc/\\\x00~.: ", max_size=25))
-def test_resolve_workspace_root_arbitrary_explicit_typed_errors(raw: str) -> None:
+def test_arbitrary_explicit_workspace_typed_errors(raw: str) -> None:
     """Arbitrary explicit workspace strings return an existing non-root dir or INVALID_WORKSPACE."""
     resolved: Path | None = None
     error_code: StorageErrorCode | None = None
     try:
-        resolved = resolve_workspace_root(explicit=raw)
+        resolved = resolve_cli_workspace(raw).root
     except StorageError as exc:
         error_code = exc.code
     if error_code is not None:

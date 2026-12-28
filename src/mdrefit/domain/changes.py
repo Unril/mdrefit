@@ -1,15 +1,17 @@
 """Immutable logical changeset, replay evidence, and draft output records."""
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from typing import assert_never
+from itertools import pairwise
+from typing import NewType, assert_never
 
 from .._compat import freeze
 from ..errors import ConflictError, Reason
-from .documents import Fragment
-from .edits import CharOffset
+from .documents import Fragment, Owner, Section
+from .edits import CharOffset, Edit, Edits, apply_edits
+from .frontmatter import Frontmatter
 from .intents import (
     ResolvedMove,
     UpdateContext,
@@ -23,13 +25,15 @@ __all__ = [
     "AnchorTarget",
     "BatchPreview",
     "Change",
-    "ChangeOrigin",
     "ChangeSet",
     "ConsumedDocument",
     "DerivedKind",
     "DraftOutputs",
+    "FileChangeStats",
     "FileDigest",
     "FilePreview",
+    "FragmentSource",
+    "FrontmatterChange",
     "GapEvidence",
     "PhysicalAction",
     "PhysicalChange",
@@ -41,10 +45,28 @@ __all__ = [
     "TextChange",
     "TextSlice",
     "UndoScope",
-    "WrapperAction",
-    "WrapperChange",
+    "net_relocations",
     "reverse_endpoints",
 ]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class FileChangeStats:
+    """Count each changed file once, including a move with repairs as one move."""
+
+    modified: int = 0
+    added: int = 0
+    deleted: int = 0
+    moved: int = 0
+
+    def to_dict(self) -> dict[str, int]:
+        """Return the public file totals shared by CLI and MCP."""
+        return {
+            "modified": self.modified,
+            "added": self.added,
+            "deleted": self.deleted,
+            "moved": self.moved,
+        }
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -70,6 +92,20 @@ class FilePreview:
     before_binary_bytes: int | None = None
     after_binary_bytes: int | None = None
 
+    @property
+    def is_creation(self) -> bool:
+        return self.before is None and self.before_binary_bytes is None
+
+    @property
+    def is_deletion(self) -> bool:
+        return self.after is None and self.after_binary_bytes is None
+
+    @property
+    def is_binary(self) -> bool:
+        return (
+            self.before_binary_bytes is not None or self.after_binary_bytes is not None
+        )
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BatchPreview:
@@ -80,51 +116,31 @@ class BatchPreview:
     directory_relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
-    cleanup_directories: tuple[VfsPath, ...] = ()
-
-    def is_empty(self) -> bool:
-        """Return True when the preview contains no files, relocations, or directory actions."""
-        return not (
-            self.files
-            or self.relocations
-            or self.directory_relocations
-            or self.created_directories
-            or self.removed_directories
-            or self.cleanup_directories
-        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UndoScope:
-    """Pure virtual operands, created receivers, absent paths, and cleanup dirs from StorageSession.undo_scope()."""
+    """Absence guards and owned directories for the entire inverse batch."""
 
-    operands: tuple[VfsPath, ...]
-    created_receivers: frozenset[VfsPath]
     absent_paths: tuple[VfsPath, ...]
     cleanup_dirs: tuple[VfsPath, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DraftOutputs:
-    """Pure virtual outputs emitted by VfsDraft for StorageSession compilation."""
+    """Virtual writes and origins ready for physical compilation."""
 
-    documents: Mapping[VfsPath, str]
-    raw_files: Mapping[VfsPath, bytes]
+    documents: frozendict[VfsPath, str]
+    raw_files: frozendict[VfsPath, bytes]
     removed_files: frozenset[VfsPath]
     created_directories: tuple[VfsPath, ...]
     removed_directories: tuple[VfsPath, ...]
     relocations: tuple[Relocation, ...]
     cleanup_dirs: tuple[VfsPath, ...] = ()
-    format_sources: Mapping[VfsPath, VfsPath] = field(
-        default_factory=lambda: freeze({})
-    )
+    format_sources: frozendict[VfsPath, VfsPath] = field(default_factory=frozendict)
 
 
-class ChangeOrigin(StrEnum):
-    """Distinguish user-requested edits from derived link or structural repairs."""
-
-    DIRECT = "direct"
-    DERIVED = "derived"
+FragmentSource = NewType("FragmentSource", str)
 
 
 class DerivedKind(StrEnum):
@@ -141,20 +157,29 @@ class ReplayMode(StrEnum):
     SCOPED = "scoped"
 
 
-class WrapperAction(StrEnum):
-    """Explicit creation or removal action for a derived merge H1 wrapper."""
-
-    CREATE = "create"
-    REMOVE = "remove"
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
-class WrapperChange:
-    """Record creation or removal of a derived H1 wrapper heading in an empty receiver."""
+class FrontmatterChange:
+    """Own only the top-level keys changed by one merge in this document."""
 
     document: VfsPath
-    heading_text: str
-    action: WrapperAction
+    keys: tuple[str, ...]
+    before: Frontmatter | None
+    after: Frontmatter | None
+
+    def apply(self, current: Frontmatter | None) -> Frontmatter | None:
+        """Verify affected keys and replay the recorded edit over independent metadata."""
+        if current == self.before:
+            return self.after
+        if (
+            current is None
+            or self.before is None
+            or current.format != self.before.format
+        ):
+            raise ConflictError(
+                Reason.MODIFIED, f"Frontmatter changed in {self.document}"
+            )
+        result = current.restore_keys(self.before, self.after, self.keys)
+        return None if self.after is None and not result.interior.strip() else result
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -202,52 +227,84 @@ class TextSlice:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TextChange:
-    """Keep exact committed evidence to verify and reverse one text replacement."""
+    """One ordered splice against the input revision of a single fragment."""
 
-    before: TextSlice
-    after: TextSlice
+    owner: VfsPath
+    final_owner: VfsPath
+    fragment: Fragment
+    source: FragmentSource
+    edits: Edits
+    excluded: tuple[Span, ...] = ()
+    final_excluded: tuple[Span, ...] = ()
     derived_kind: DerivedKind | None = None
     replay_mode: ReplayMode = ReplayMode.SCOPED
     scope: UpdateScope | None = None
     context: UpdateContext | None = None
     retry_owner: VfsPath | None = None
 
-    @property
-    def origin(self) -> ChangeOrigin:
-        """Derive DIRECT vs. DERIVED strictly from whether derived_kind is set."""
-        return (
-            ChangeOrigin.DERIVED
-            if self.derived_kind is not None
-            else ChangeOrigin.DIRECT
-        )
+    def __post_init__(self) -> None:
+        """Reject invalid or unordered evidence, including corrupt saved batches."""
+        if not self.edits or any(a.end > b.start for a, b in pairwise(self.edits)):
+            raise ValueError("Expected nonempty, ordered, disjoint edits")
+        for spans, length in (
+            (self.excluded, len(self.source)),
+            (self.final_excluded, len(self.result)),
+        ):
+            if any(not 0 <= left <= right <= length for left, right in spans):
+                raise ValueError("Protection span outside its fragment")
 
     @property
-    def committed_after(self) -> TextSlice:
-        """Return the final postimage TextSlice with retry_owner substituted when present."""
-        return (
-            replace(self.after, owner=self.retry_owner)
-            if self.retry_owner is not None
-            else self.after
+    def result(self) -> str:
+        return apply_edits(self.source, self.edits)
+
+    def before_slice(self, edit: Edit) -> TextSlice:
+        """Read a reviewed site without materializing the edited fragment."""
+        return TextSlice(
+            owner=self.owner,
+            fragment=self.fragment,
+            source=self.source,
+            start=edit.start,
+            value=self.source[edit.start : edit.end],
+            excluded=self.excluded,
         )
+
+    def after_slices(self, *, retry: bool = False) -> Iterator[tuple[Edit, TextSlice]]:
+        """Pair each edit with its resulting site, preserving adjacent deletion gaps."""
+        result = self.result
+        owner = (
+            self.retry_owner
+            if retry and self.retry_owner is not None
+            else self.final_owner
+        )
+        delta = 0
+        for edit in self.edits:
+            yield (
+                edit,
+                TextSlice(
+                    owner=owner,
+                    fragment=self.fragment,
+                    source=result,
+                    start=CharOffset(edit.start + delta),
+                    value=edit.text,
+                    excluded=self.final_excluded,
+                ),
+            )
+            delta += edit.delta
 
     def signature(self) -> tuple[object, ...]:
-        """Project this text change to an offset-independent tuple for structural comparison."""
+        """Compare reviewed effects independently of offsets in unrelated text."""
         return (
-            self.before.owner,
-            self.before.fragment,
-            self.before.value,
-            self.after.owner,
-            self.after.fragment,
-            self.after.value,
+            self.owner,
+            self.final_owner,
+            self.fragment,
+            tuple((self.source[e.start : e.end], e.text) for e in self.edits),
             self.retry_owner,
-            self.origin,
             self.derived_kind,
             self.replay_mode,
         )
 
     def referenced_paths(self, *, inverse: bool, retry: bool) -> list[VfsPath]:
-        """Collect virtual owner paths referenced during apply, undo, or retry checks."""
-        result = [(self.after if inverse else self.before).owner]
+        result = [self.final_owner if inverse else self.owner]
         if retry and self.retry_owner is not None:
             result.append(self.retry_owner)
         return result
@@ -260,6 +317,26 @@ class GapEvidence:
     parent: VfsPath
     left: VfsPathPart | None
     right: VfsPathPart | None
+
+    @classmethod
+    def capture(
+        cls,
+        parent: Owner,
+        index: int,
+        addresses: Mapping[Owner, VfsPath],
+        *,
+        occupied: bool = False,
+    ) -> GapEvidence:
+        """Record both neighbors of a vacant gap or an occupied section slot."""
+        children = parent.children
+        right = index + int(occupied)
+        return cls(
+            parent=addresses[parent],
+            left=addresses[children[index - 1]].parts[-1] if index else None,
+            right=addresses[children[right]].parts[-1]
+            if right < len(children)
+            else None,
+        )
 
     def paths(self) -> list[VfsPath]:
         """Collect parent and sibling virtual paths identifying this gap."""
@@ -281,6 +358,19 @@ class PlacedSection:
     source: str
     gap: GapEvidence
 
+    @classmethod
+    def capture(
+        cls, parent: Owner, section: Section, addresses: Mapping[Owner, VfsPath]
+    ) -> PlacedSection:
+        """Snapshot a section and its neighbors in the same revision."""
+        return cls(
+            part=addresses[section].parts[-1],
+            source=section.render(),
+            gap=GapEvidence.capture(
+                parent, parent.children.index(section), addresses, occupied=True
+            ),
+        )
+
     @property
     def path(self) -> VfsPath:
         """Derive the section's virtual address from its gap parent and path part."""
@@ -293,14 +383,13 @@ class PlacedSection:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ConsumedDocument:
-    """Snapshot of a document's path and rendered text before a merge consumes it."""
+    """Remove or restore a donor independently of the shape of the appended text."""
 
+    action: PhysicalAction
     path: VfsPath
     text: str
-
-    def paths(self) -> list[VfsPath]:
-        """Collect the consumed document's virtual path."""
-        return [self.path]
+    receiver: VfsPath
+    merged_anchors: tuple[AnchorChange, ...] = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -323,12 +412,10 @@ class AnchorChange:
 class SubtreeChange:
     """Before and after placement of a moved, extracted, removed, or merged subtree."""
 
-    before: PlacedSection | GapEvidence | ConsumedDocument
-    after: PlacedSection | GapEvidence | ConsumedDocument
-    origin: ChangeOrigin = ChangeOrigin.DIRECT
+    before: PlacedSection | GapEvidence
+    after: PlacedSection | GapEvidence
     restore_gap: GapEvidence | None = None
     final_donor: VfsPath | None = None
-    merged_anchors: tuple[AnchorTarget, ...] = ()
 
     def referenced_paths(self, *, inverse: bool, retry: bool) -> list[VfsPath]:
         """Collect virtual paths needed to locate this subtree change for apply, undo, or retry."""
@@ -357,6 +444,23 @@ class Relocation:
     destination: VfsPath
 
 
+def net_relocations(moves: Iterable[Relocation]) -> tuple[Relocation, ...]:
+    """Keep the original source through consecutive renames, omitting round trips."""
+    origins: dict[VfsPath, VfsPath] = {}
+    for move in moves:
+        if move.destination in origins:
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Move destination {move.destination} is already claimed by a previous move. Use separate edits.",
+            )
+        source = origins.pop(move.source, move.source)
+        if source != move.destination:
+            origins[move.destination] = source
+    return tuple(
+        Relocation(source=src, destination=dst) for dst, src in origins.items()
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RemovedFile:
     """Capture exact raw file bytes for reversible physical removal."""
@@ -381,10 +485,22 @@ class PhysicalChange:
     is_directory: bool
     files: tuple[RemovedFile, ...] = ()
     directories: tuple[VfsPath, ...] = ()
-    origin: ChangeOrigin = ChangeOrigin.DIRECT
+
+    def paths(self) -> Iterator[VfsPath]:
+        """Yield the root once, then descendant directories and files for vacancy checks."""
+        yield self.path
+        yield from (path for path in self.directories if path != self.path)
+        yield from (item.path for item in self.files if item.path != self.path)
 
 
-type Change = TextChange | WrapperChange | SubtreeChange | Relocation | PhysicalChange
+type Change = (
+    TextChange
+    | FrontmatterChange
+    | ConsumedDocument
+    | SubtreeChange
+    | Relocation
+    | PhysicalChange
+)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -395,20 +511,24 @@ class ChangeSet:
     warnings: tuple[str, ...] = ()
     resolved_moves: tuple[ResolvedMove, ...] = ()
     target_counts: Mapping[VfsPath, int] = field(default_factory=dict[VfsPath, int])
+    exposed_definitions: tuple[tuple[VfsPath, str], ...] = ()
+    prior_links: tuple[tuple[VfsPath, Fragment, str], ...] = ()
     replacements: int | None = None
     anchor_changes: tuple[AnchorChange, ...] = ()
 
     def __post_init__(self) -> None:
         """Keep reviewed match counts independent of the caller's working map."""
-        object.__setattr__(self, "target_counts", freeze(dict(self.target_counts)))
+        object.__setattr__(self, "target_counts", freeze(self.target_counts))
+
+    def text_changes(self) -> Iterator[TextChange]:
+        """Yield direct and derived splices in their recorded order."""
+        return (change for change in self.write_set if isinstance(change, TextChange))
 
     @property
     def edits_heading(self) -> bool:
         """Report whether the write set contains any text change targeting a heading fragment."""
         return any(
-            isinstance(change, TextChange)
-            and change.before.fragment == Fragment.HEADING
-            for change in self.write_set
+            change.fragment == Fragment.HEADING for change in self.text_changes()
         )
 
     def effect_signatures(self) -> tuple[object, ...]:
@@ -421,34 +541,29 @@ class ChangeSet:
     def referenced_paths(self, *, inverse: bool, retry: bool = False) -> list[VfsPath]:
         """Collect all virtual paths referenced by resolved moves and write-set entries."""
         result: list[VfsPath] = []
-        if not inverse:
+        if inverse:
+            result.extend(owner for owner, _ in self.exposed_definitions)
+        else:
             for move in self.resolved_moves:
                 result.extend(move.destination_paths())
         for change in self.write_set:
             if isinstance(change, (TextChange, SubtreeChange)):
                 result.extend(change.referenced_paths(inverse=inverse, retry=retry))
+            elif isinstance(change, FrontmatterChange):
+                result.append(change.document)
+            elif isinstance(change, ConsumedDocument):
+                result.extend((change.path, change.receiver))
         return result
 
-    def inverse_targets(self) -> tuple[Change, ...]:
-        """Return reversed write-set entries with swapped endpoints for undo checks."""
-        return tuple(reverse_endpoints(change) for change in reversed(self.write_set))
 
-
-def reverse_endpoints(change: Change) -> Change:
-    """Invert any Change variant for undo, clearing retry_owner and SubtreeChange restoration metadata."""
+def reverse_endpoints(
+    change: FrontmatterChange | PhysicalChange | ConsumedDocument | SubtreeChange,
+) -> FrontmatterChange | PhysicalChange | ConsumedDocument | SubtreeChange:
+    """Reverse structural evidence after the change has been verified."""
     match change:
-        case Relocation():
-            return Relocation(source=change.destination, destination=change.source)
-        case WrapperChange():
-            return replace(
-                change,
-                action=(
-                    WrapperAction.REMOVE
-                    if change.action is WrapperAction.CREATE
-                    else WrapperAction.CREATE
-                ),
-            )
-        case PhysicalChange():
+        case FrontmatterChange():
+            return replace(change, before=change.after, after=change.before)
+        case PhysicalChange() | ConsumedDocument():
             return replace(
                 change,
                 action=(
@@ -458,12 +573,6 @@ def reverse_endpoints(change: Change) -> Change:
                 ),
             )
         case SubtreeChange():
-            return SubtreeChange(
-                before=change.after, after=change.before, origin=change.origin
-            )
-        case TextChange():
-            return replace(
-                change, before=change.after, after=change.before, retry_owner=None
-            )
+            return SubtreeChange(before=change.after, after=change.before)
         case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
             assert_never(unreachable)

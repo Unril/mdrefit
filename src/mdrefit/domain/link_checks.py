@@ -2,32 +2,28 @@
 
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
-from enum import StrEnum
+from dataclasses import dataclass
 from urllib.parse import quote, unquote
 
 from ..errors import ConflictError, Reason
 from .changes import TextSlice
-from .documents import Document, Fragment, Owner, Section, markdown_input, paths
-from .edits import CharOffset
-from .links import Link, posix_parent, target_path
-from .markdown import parse_blocks
+from .documents import Document, Fragment, Owner, Section, collect_addresses, paths
+from .edits import CharOffset, Edit, Edits
+from .links import Link, is_relative_spelling, posix_parent, target_path
 from .paths import VfsPath
 
 __all__ = [
     "DefinitionTarget",
-    "LinkStatus",
     "Occurrence",
     "ReferenceDocuments",
-    "ResolvedLinkTarget",
+    "anchor_fragment",
     "anchor_slug",
-    "collect_addresses",
     "collect_anchors",
     "definition_target",
+    "document_anchors",
     "document_occurrences",
     "effective_definitions",
     "link_occurrences",
-    "offset_in_fragment",
     "project_definition_target",
     "resolve_local_path",
     "shared_merge_definitions",
@@ -38,25 +34,6 @@ __all__ = [
 ]
 
 
-class LinkStatus(StrEnum):
-    """Classify VFS-resolved link target status (shared by queries and link checks)."""
-
-    OK = "ok"
-    BROKEN_FILE = "broken_file"
-    BROKEN_FRAGMENT = "broken_fragment"
-    EXTERNAL = "external"
-    SKIPPED = "skipped"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class ResolvedLinkTarget:
-    """VFS-layer resolution of a syntactic Link target string."""
-
-    status: LinkStatus
-    resolved: VfsPath | None = None
-    fragment: str | None = None
-
-
 type ReferenceDocuments = Mapping[VfsPath, Document]
 
 
@@ -65,12 +42,7 @@ type DefinitionTarget = tuple[str, str, bool]
 
 def _posix_to_vfs(raw: str) -> VfsPath | None:
     """Convert a normalized relative POSIX path string to VfsPath, or None if escaping/invalid."""
-    if (
-        any(ch in raw for ch in ("\x00", "\r", "\n"))
-        or raw.startswith(("/", "\\"))
-        or ":" in raw.split("/", 1)[0]
-        or ".." in raw.split("/")
-    ):
+    if not is_relative_spelling(raw) or ".." in raw.split("/"):
         return None
     return VfsPath.from_posix(raw)
 
@@ -108,31 +80,28 @@ class Occurrence:
         return self.link.raw_token
 
 
-def collect_addresses(documents: ReferenceDocuments) -> dict[Owner, VfsPath]:
-    """Map every live owning node across documents to its current VfsPath address."""
-    return {
-        owner: path
-        for address, doc in documents.items()
-        for owner, path in paths(doc, address)
-    }
+def document_anchors(
+    path: VfsPath, doc: Document, slugs: tuple[str, ...]
+) -> Iterator[tuple[Section, tuple[VfsPath, str]]]:
+    """Bind the parsed slugs to this revision's editable sections in source order."""
+    sections = tuple(doc.children.walk())
+    if len(sections) != len(slugs):
+        raise ConflictError(
+            Reason.CONSTRAINT, "Structural edit changed visible headings"
+        )
+    for node, slug in zip(sections, slugs, strict=True):
+        yield node, (path, slug)
 
 
 def collect_anchors(
     documents: ReferenceDocuments,
 ) -> dict[Section, tuple[VfsPath, str]]:
-    """Map each Section to its document path and slug, rejecting mismatched heading counts."""
-    result: dict[Section, tuple[VfsPath, str]] = {}
-    for path, doc in documents.items():
-        sections = tuple(doc.children.walk())
-        slugs = doc.parsed_markdown().slugs
-        if len(sections) != len(slugs):
-            raise ConflictError(
-                Reason.CONSTRAINT, "Structural edit changed visible headings"
-            )
-        result.update(
-            (node, (path, slug)) for node, slug in zip(sections, slugs, strict=True)
-        )
-    return result
+    """Map each section to its document path and slug."""
+    return dict(
+        pair
+        for path, doc in documents.items()
+        for pair in document_anchors(path, doc, doc.analysis().source.slugs)
+    )
 
 
 def anchor_slug(fragment: str) -> str:
@@ -140,27 +109,26 @@ def anchor_slug(fragment: str) -> str:
     return unquote(fragment.removeprefix("#"))
 
 
-def offset_in_fragment(link: Link, delta: int) -> Link:
-    """Shift a Link's half-open character span by delta without altering other fields."""
-    return replace(
-        link, start=CharOffset(link.start + delta), end=CharOffset(link.end + delta)
-    )
+def anchor_fragment(fragment: str, slug: str) -> str:
+    """Keep a matching fragment verbatim and preserve percent encoding on replacement."""
+    if fragment and anchor_slug(fragment) == slug:
+        return fragment
+    return "#" + (quote(slug) if "%" in fragment else slug)
 
 
-def document_occurrences(path: VfsPath, document: Document) -> Iterator[Occurrence]:
+def document_occurrences(
+    path: VfsPath,
+    fragments: Iterator[tuple[Owner, Fragment, str, CharOffset]],
+    links: tuple[Link, ...],
+) -> Iterator[Occurrence]:
     """Yield fragment-rebased link occurrences, raising CONSTRAINT if a link crosses boundaries."""
-    # Scan complete documents via Document's cached syntactic links,
-    # then transfer coordinates to each direct source fragment.
-    fragments = document.fragments()
-    owner, fragment, source = next(fragments)
-    offset = 1  # LinkScan sees the padding that disables frontmatter detection.
-    for link in document.links():
+    owner, fragment, source, offset = next(fragments)
+    for link in links:
         resolved = resolve_local_path(link, path)
         if resolved is None:
             continue
         while link.start >= offset + len(source):
-            offset += len(source)
-            owner, fragment, source = next(fragments)
+            owner, fragment, source, offset = next(fragments)
         if link.end > offset + len(source):
             raise ConflictError(
                 Reason.CONSTRAINT, "Link crosses Markdown ownership boundaries"
@@ -169,7 +137,7 @@ def document_occurrences(path: VfsPath, document: Document) -> Iterator[Occurren
             owner=owner,
             fragment=fragment,
             document=path,
-            link=offset_in_fragment(link, -offset),
+            link=link.shifted(-offset),
             resolved_posix=resolved[0],
             target=resolved[1],
         )
@@ -178,7 +146,9 @@ def document_occurrences(path: VfsPath, document: Document) -> Iterator[Occurren
 def link_occurrences(documents: ReferenceDocuments) -> Iterator[Occurrence]:
     """Yield every supported link occurrence across documents in mapping order."""
     for path, document in documents.items():
-        yield from document_occurrences(path, document)
+        yield from document_occurrences(
+            path, document.fragment_offsets(), document.analysis().links
+        )
 
 
 def verify_link_destinations(
@@ -214,7 +184,12 @@ def verify_link_destinations(
                 occurrence.link.start,
                 occurrence.spelling,
             )
-            for occurrence in document_occurrences(path, documents[path])
+            for occurrence in document_occurrences(
+                path,
+                documents[path].fragment_offsets(),
+                documents[path].analysis().links,
+            )
+            if occurrence.owner in addresses
         }
         if not destinations <= actual:
             raise ConflictError(
@@ -245,7 +220,7 @@ def effective_definitions(
     """Collect the first effective CommonMark-normalized reference definition per label."""
     effective: dict[str, DefinitionTarget] = {}
     # The parser supplies CommonMark-normalized labels in source order, including shadows.
-    for token in parse_blocks(markdown_input(document.markdown())):
+    for token in document.analysis().source.tokens:
         if token.type != "definition":
             continue
         label, href = token.meta["id"], token.meta["url"]
@@ -265,26 +240,48 @@ def verify_definitions(
             )
 
 
+def _duplicate_spans(donor: Document, shared: Mapping[str, DefinitionTarget]) -> Edits:
+    """Omit shared closing labels and their shadows in donor fragment coordinates."""
+    if not shared or not donor.references:
+        return ()
+    parsed = donor.analysis().source
+    boundary = len(parsed.text) - len(donor.references)
+    removed: list[Edit] = []
+    end = CharOffset(len(donor.references))
+    for token in reversed(parsed.tokens):
+        if token.type != "definition" or token.level:
+            break
+        start = CharOffset(parsed.offsets[token.require_map()[0]] - boundary)
+        if token.meta["id"] in shared:
+            # Own the separator following the omitted entry so the first retained
+            # definition still begins the fragment, even after several deletions.
+            removed.append(Edit(start=start, end=end, text=""))
+        end = start
+    return tuple(reversed(removed))
+
+
 def shared_merge_definitions(
     donors: Iterable[tuple[VfsPath, Document]],
     receiver_path: VfsPath,
     receiver: Document,
-) -> dict[str, DefinitionTarget]:
-    """Return definition labels shared across donors and receiver after rejecting conflicting targets."""
+) -> tuple[dict[str, DefinitionTarget], dict[VfsPath, Edits]]:
+    """Check effective targets in order and locate equivalent incoming closing definitions."""
     seen = effective_definitions(receiver_path, receiver)
     shared: dict[str, DefinitionTarget] = {}
+    omissions: dict[VfsPath, Edits] = {}
     for donor_path, donor in donors:
         incoming = effective_definitions(donor_path, donor)
         overlap = {label: target for label, target in incoming.items() if label in seen}
         verify_definitions(overlap, seen)
+        omissions[donor_path] = _duplicate_spans(donor, overlap)
         shared.update(overlap)
         seen.update(incoming)
-    return shared
+    return shared, omissions
 
 
 def project_definition_target(
     target: DefinitionTarget,
-    merged: Mapping[VfsPath, Section],
+    merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
     pre_by_anchor: Mapping[tuple[VfsPath, str], Section],
     post_anchors: Mapping[Section, tuple[VfsPath, str]],
 ) -> DefinitionTarget:
@@ -294,18 +291,16 @@ def project_definition_target(
         return target
     if (root := merged.get(donor)) is None:
         return target
+    file, parent = root
     query, sep, frag = suffix.partition("#")
+    if not sep and isinstance(parent, Document):
+        return file.as_posix(), query, False
     fragment = sep + frag
-    section = pre_by_anchor.get((donor, anchor_slug(fragment))) if fragment else root
-    if section is None or section not in post_anchors:
+    section = pre_by_anchor.get((donor, anchor_slug(fragment))) if fragment else parent
+    if not isinstance(section, Section) or section not in post_anchors:
         return target
     final_path, final_slug = post_anchors[section]
-    new_frag = (
-        fragment
-        if fragment and final_slug == anchor_slug(fragment)
-        else "#" + (quote(final_slug) if "%" in fragment else final_slug)
-    )
-    return final_path.as_posix(), query + new_frag, False
+    return final_path.as_posix(), query + anchor_fragment(fragment, final_slug), False
 
 
 def verify_merge_definitions(
@@ -326,6 +321,7 @@ def verify_anchor_slugs(
     observed = {
         addresses[owner]: slug
         for owner, (_, slug) in collect_anchors(documents).items()
+        if owner in addresses
     }
     for address, slug in expected.items():
         if observed.get(address) != slug:

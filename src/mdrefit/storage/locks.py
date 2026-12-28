@@ -9,8 +9,10 @@ __lazy_modules__ = [
 
 import stat
 from asyncio import CancelledError
-from contextlib import suppress
+from collections.abc import Generator
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
+from threading import get_ident
 from types import TracebackType
 from typing import Self
 
@@ -23,13 +25,19 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .workspace import LOCKS_DIR_NAME, ensure_real_directory, lock_file_path
+from .workspace import (
+    LOCKS_DIR_NAME,
+    ensure_real_directory,
+    is_symlink_or_junction,
+    lock_file_path,
+)
 
 __all__ = [
     "WorkspaceLock",
     "check_cancellation",
     "is_cancellation",
     "is_compensable",
+    "try_workspace_lock",
 ]
 
 
@@ -64,7 +72,7 @@ def is_compensable(error: BaseException) -> bool:
 
 def _validate_lock_entry(path: Path) -> None:
     """Reject symlinked, junctioned, directory, hard-linked, or non-empty lock files."""
-    if path.is_symlink() or path.is_junction():
+    if is_symlink_or_junction(path):
         raise StorageError(
             StorageErrorCode.SYMLINK_UNSUPPORTED,
             "Unsafe workspace lock entry. Inspect the reserved lock path.",
@@ -88,6 +96,12 @@ class WorkspaceLock:
         self._root = root.resolve()
         self._timeout = timeout
         self._active: FileLock | None = None
+        self._owner: int | None = None
+
+    @property
+    def held_root(self) -> Path | None:
+        """Expose the root only while the caller owns this lock."""
+        return self._root if self._owner == get_ident() else None
 
     @property
     def path(self) -> Path:
@@ -120,6 +134,7 @@ class WorkspaceLock:
             lock.release()
             raise
         self._active = lock
+        self._owner = get_ident()
         return self
 
     def __exit__(
@@ -130,5 +145,18 @@ class WorkspaceLock:
     ) -> None:
         """Release the active workspace lock."""
         if self._active is not None:
+            self._owner = None
             self._active.release()
             self._active = None
+
+
+@contextmanager
+def try_workspace_lock(root: Path) -> Generator[bool]:
+    """Probe once and hold the lock through the caller's status read or collection."""
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(WorkspaceLock(root, timeout=0))
+        except TransactionError, StorageError, OSError:
+            yield False
+        else:
+            yield True

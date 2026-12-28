@@ -21,14 +21,30 @@ def _workflow(name: str) -> dict[str, Any]:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+def _assert_read_only_workflow(workflow: dict[str, Any], paths: list[str]) -> None:
+    assert set(workflow["on"]) == {"push", "pull_request", "workflow_call"}
+    assert workflow["on"]["pull_request"]["paths"] == paths
+    assert workflow["on"]["push"]["branches"] == ["main"]
+    assert workflow["on"]["push"]["paths"] == paths
+    assert workflow["permissions"] == {"contents": "read"}
+    for job in workflow["jobs"].values():
+        assert "permissions" not in job
+        for step in job["steps"]:
+            if "uses" in step:
+                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
+            for publish in (
+                "uv publish",
+                "twine upload",
+                "gh release create",
+                "mcp-publisher publish",
+            ):
+                assert publish not in step.get("run", "")
+
+
 def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     ci = _workflow("ci")
     expected_ci_paths = ["**", "!docs/**", "docs/src/content/docs/reference/**"]
-    assert set(ci["on"]) == {"push", "pull_request", "workflow_call"}
-    assert ci["on"]["pull_request"]["paths"] == expected_ci_paths
-    assert ci["on"]["push"]["branches"] == ["main"]
-    assert ci["on"]["push"]["paths"] == expected_ci_paths
-    assert ci["permissions"] == {"contents": "read"}
+    _assert_read_only_workflow(ci, expected_ci_paths)
     build, test = ci["jobs"]["build"], ci["jobs"]["test"]
     assert test["needs"] == "build"
     assert set(test["strategy"]["matrix"]["os"]) == {
@@ -92,46 +108,18 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
         "--installed --dist-dir dist"
     )
     assert set(ci["jobs"]) == {"build", "test"}
-    for publish in (
-        "uv publish",
-        "twine upload",
-        "gh release create",
-        "mcp-publisher publish",
-    ):
-        assert publish not in build_commands + commands
-    for job in ci["jobs"].values():
-        assert "permissions" not in job
-        for step in job["steps"]:
-            if "uses" in step:
-                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
 
 
 def test_docs_workflow_checks_and_builds_starlight_with_pinned_actions() -> None:
     docs_wf = _workflow("docs")
-    expected_paths = ["docs/**", ".github/workflows/docs.yml"]
-    assert set(docs_wf["on"]) == {"pull_request", "push", "workflow_call"}
-    assert docs_wf["on"]["pull_request"]["paths"] == expected_paths
-    assert docs_wf["on"]["push"]["branches"] == ["main"]
-    assert docs_wf["on"]["push"]["paths"] == expected_paths
-    assert docs_wf["permissions"] == {"contents": "read"}
+    _assert_read_only_workflow(docs_wf, ["docs/**", ".github/workflows/docs.yml"])
     assert set(docs_wf["jobs"]) == {"docs"}
     docs = docs_wf["jobs"]["docs"]
-    assert "permissions" not in docs
     assert docs["timeout-minutes"] == 15
     docs_commands = "\n".join(step.get("run", "") for step in docs["steps"])
     assert "npm --prefix docs ci" in docs_commands
     assert "npm --prefix docs run check" in docs_commands
     assert "npm --prefix docs run build" in docs_commands
-    for publish in (
-        "uv publish",
-        "twine upload",
-        "gh release create",
-        "mcp-publisher publish",
-    ):
-        assert publish not in docs_commands
-    for step in docs["steps"]:
-        if "uses" in step:
-            assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", step["uses"])
 
 
 def test_scorecard_publishes_sarif_with_least_privilege_and_pinned_actions() -> None:
@@ -287,6 +275,8 @@ def test_built_metadata(pytestconfig: pytest.Config) -> None:
         path.relative_to(ROOT / "src").as_posix() for path in package.rglob("*.py")
     }
     expected.add("mdrefit/py.typed")
+    license_bytes = (ROOT / "LICENSE").read_bytes()
+    assert license_bytes
     with ZipFile(wheel) as archive:
         metadata = archive.read(f"{prefix}.dist-info/METADATA")
         assert expected <= set(archive.namelist())
@@ -295,11 +285,15 @@ def test_built_metadata(pytestconfig: pytest.Config) -> None:
             archive.read(f"{prefix}.dist-info/entry_points.txt").decode()
         )
         assert entry_points["console_scripts"]["mdrefit"] == "mdrefit.cli:main"
-        assert archive.read(f"{prefix}.dist-info/licenses/LICENSE")
+        assert archive.read(f"{prefix}.dist-info/licenses/LICENSE") == license_bytes
     with tarfile.open(sdist) as source:
         info = source.extractfile(f"{prefix}/PKG-INFO")
         assert info is not None
-        assert source.getmember(f"{prefix}/LICENSE").isfile()
+        license_member = source.getmember(f"{prefix}/LICENSE")
+        assert license_member.isfile()
+        license_file = source.extractfile(license_member)
+        assert license_file is not None
+        assert license_file.read() == license_bytes
         for path in expected:
             assert source.getmember(f"{prefix}/src/{path}").isfile()
         for raw in (metadata, info.read()):

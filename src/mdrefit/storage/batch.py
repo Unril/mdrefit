@@ -4,21 +4,24 @@ from codecs import BOM_UTF8
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from operator import methodcaller
 from pathlib import Path
 from typing import Literal
 
 from .._compat import freeze
-from ..common import MAX_FILE_BYTES, MAX_FILE_SIZE_MESSAGE
 from ..domain.changes import (
     BatchPreview,
+    FileChangeStats,
     FileDigest,
     FilePreview,
     Relocation,
-    RemovedFile,
+    UndoScope,
 )
 from ..domain.paths import VfsPath
+from ..domain.text import decode_utf8_text
+from ..domain.workspace import VfsEntry, VfsEntryKind
 from ..errors import (
+    ConflictError,
+    Reason,
     StorageError,
     StorageErrorCode,
 )
@@ -26,6 +29,8 @@ from .workspace import (
     FileIdentity,
     FilePermissions,
     FileRevision,
+    case_only_name_change,
+    has_exact_prefix,
     path_to_vfs,
 )
 
@@ -40,63 +45,22 @@ __all__ = [
     "FileBatch",
     "FileChange",
     "FileGuard",
-    "FileRemoveSpec",
     "FileTextFormat",
-    "FileWriteSpec",
     "FsEntry",
-    "FsInventory",
     "FsMove",
+    "LiveInventory",
     "PhysicalEvidence",
+    "StoredInventory",
     "WriteDependency",
     "WriteOrderSpec",
     "finalize_batch_evidence",
     "matches_entry",
     "refresh_batch_relocations",
+    "same_physical_entry",
     "verify_batch_result",
 ]
 
 UNTRACKED = FileIdentity(0, 0)
-
-
-def decode_utf8_text(raw: bytes) -> tuple[str, bool, Literal["\n", "\r\n"]]:
-    """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings, returning LF text, BOM flag, and EOL."""
-    if len(raw) > MAX_FILE_BYTES:
-        raise StorageError(StorageErrorCode.FILE_TOO_LARGE, MAX_FILE_SIZE_MESSAGE)
-    crlf_count = raw.count(b"\r\n")
-    if raw.count(b"\r") > crlf_count:
-        raise StorageError(
-            StorageErrorCode.UNSUPPORTED_LINE_ENDINGS, "bare CR line ending"
-        )
-    if crlf_count and raw.count(b"\n") > crlf_count:
-        raise StorageError(
-            StorageErrorCode.UNSUPPORTED_LINE_ENDINGS,
-            "mixed LF and CRLF line endings",
-        )
-    try:
-        text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-    except UnicodeDecodeError as error:
-        raise StorageError(
-            StorageErrorCode.DECODE_ERROR,
-            f"UTF-8 decode error at byte {error.start}: {error.reason}.",
-        ) from error
-    return text, raw.startswith(BOM_UTF8), "\r\n" if crlf_count else "\n"
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FileWriteSpec:
-    """Create or rewrite a UTF-8 Markdown document."""
-
-    path: VfsPath
-    content: str
-    format_source: VfsPath | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FileRemoveSpec:
-    """Remove an existing file (capturing exact deletion guard digest when provided)."""
-
-    path: VfsPath
-    expected_digest: FileDigest | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -111,9 +75,10 @@ class WriteOrderSpec:
 class BatchSpec:
     """Storage-neutral compilation IR decoupling storage/ from domain Change types."""
 
-    writes: tuple[FileWriteSpec, ...] = ()
-    removals: tuple[FileRemoveSpec, ...] = ()
-    restores: tuple[RemovedFile, ...] = ()
+    writes: frozendict[VfsPath, str]
+    format_sources: frozendict[VfsPath, VfsPath]
+    removals: frozendict[VfsPath, FileDigest | None]
+    restores: frozendict[VfsPath, bytes]
     relocations: tuple[Relocation, ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
@@ -129,6 +94,12 @@ class FsEntry:
     path: Path
     identity: FileIdentity
     is_directory: bool
+
+    def as_vfs(self, path: VfsPath, *, size: int | None) -> VfsEntry:
+        """Use the requested address for reads and the actual spelling for occupancy."""
+        if self.is_directory:
+            return VfsEntry(path, VfsEntryKind.DIRECTORY)
+        return VfsEntry(path, VfsEntryKind.for_file(path), size=size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,7 +157,8 @@ class CommittedFile:
     format: FileTextFormat
 
 
-type FsInventory = Mapping[Path, FsEntry | FileRevision | FileGuard | None]
+type LiveInventory = Mapping[Path, FsEntry | FileRevision | None]
+type StoredInventory = Mapping[Path, FsEntry | FileGuard | None]
 type CreatedDirectories = Mapping[Path, FileIdentity]
 
 
@@ -205,6 +177,16 @@ class DirectoryChange:
     action: DirectoryAction
 
 
+def same_physical_entry(first: FsEntry | None, second: FsEntry | None) -> bool:
+    """Only tracked identities can establish that two names refer to the same entry."""
+    return (
+        first is not None
+        and second is not None
+        and first.identity != UNTRACKED
+        and first.identity == second.identity
+    )
+
+
 def matches_entry(entry: FsEntry, revised: FsEntry | FileRevision | FileGuard) -> bool:
     """Match kind and identity, treating UNTRACKED snapshot entries as identity wildcards."""
     directory = isinstance(revised, FsEntry) and revised.is_directory
@@ -221,6 +203,11 @@ class FsMove:
     destination: Path
     members: tuple[FsEntry, ...]
 
+    @property
+    def changes_case_only(self) -> bool:
+        """The old name can still reach the destination on a case-insensitive volume."""
+        return case_only_name_change(self.source, self.destination)
+
     def map_path(self, path: Path) -> Path:
         """Project a path under source to its destination position, raising if outside source."""
         return self.destination / path.relative_to(self.source)
@@ -232,27 +219,25 @@ class FsMove:
     def refresh_identities(
         self,
         written: set[tuple[str, ...]],
-        observed: Mapping[tuple[str, ...], FsEntry | FileRevision | FileGuard | None],
+        observed: Mapping[tuple[str, ...], FsEntry | FileRevision | None],
     ) -> FsMove:
-        """Refresh identities of relocated regular files rewritten during publication."""
-        members: list[FsEntry] = []
-        changed = False
-        for member in self.members:
-            dest = self.map_path(member.path).parts
-            revised = (
-                observed.get(dest)
-                if not member.is_directory and dest in written
-                else None
-            )
-            if (
-                isinstance(revised, (FsEntry, FileRevision, FileGuard))
-                and revised.identity != member.identity
-            ):
-                members.append(FsEntry(member.path, revised.identity, False))
-                changed = True
+        """Project the verified net writes back to the source spelling for inverse guards."""
+        members = {member.path.parts: member for member in self.members}
+        for parts in written:
+            path = Path(*parts)
+            if not path.is_relative_to(self.destination):
+                continue
+            original = self.source / path.relative_to(self.destination)
+            entry = observed[parts]
+            if entry is None:
+                members.pop(original.parts, None)
             else:
-                members.append(member)
-        return replace(self, members=tuple(members)) if changed else self
+                members[original.parts] = FsEntry(
+                    original,
+                    entry.identity,
+                    isinstance(entry, FsEntry) and entry.is_directory,
+                )
+        return replace(self, members=tuple(members.values()))
 
     def inverse(self) -> FsMove:
         """Build the reverse relocation with member paths rewritten to the destination."""
@@ -265,16 +250,20 @@ class FsMove:
             ),
         )
 
-    def inventory(self) -> dict[tuple[str, bool], FileIdentity]:
-        """Key member identities by POSIX path and directory flag for move comparison."""
-        return {(e.path.as_posix(), e.is_directory): e.identity for e in self.members}
+    def destination_inventory(self) -> dict[tuple[str, bool], FileIdentity]:
+        """Project identities onto exact destination spellings, including empty directories."""
+        return {
+            (self.map_path(e.path).as_posix(), e.is_directory): e.identity
+            for e in self.members
+        }
 
     def is_inverse_of(self, move: FsMove) -> bool:
         """Check reversed source/destination path parts and matching relocated member identities."""
         return (
             self.source.parts == move.destination.parts
             and self.destination.parts == move.source.parts
-            and self.inventory() == move.inverse().inventory()
+            and {(e.path.as_posix(), e.is_directory): e.identity for e in self.members}
+            == move.destination_inventory()
         )
 
     def verify_result(
@@ -283,8 +272,13 @@ class FsMove:
         written: set[tuple[str, ...]],
     ) -> None:
         """Confirm source absence and unchanged member identities, skipping paths in written."""
-        if self.source != self.destination and (
-            self.source.parts not in observed or observed[self.source.parts] is not None
+        if (
+            not self.changes_case_only
+            and self.source.parts not in written
+            and (
+                self.source.parts not in observed
+                or observed[self.source.parts] is not None
+            )
         ):
             raise StorageError(
                 StorageErrorCode.INVALID_WORKSPACE,
@@ -334,13 +328,8 @@ class WriteDependency:
 class PhysicalEvidence:
     """Opaque post-publication physical evidence retained across apply, retry, and undo."""
 
-    revisions: Mapping[Path, FsEntry | FileGuard | None] = field(
-        default_factory=lambda: freeze({})
-    )
-    created: CreatedDirectories = field(default_factory=lambda: freeze({}))
-    restore_formats: Mapping[Path, FileTextFormat] = field(
-        default_factory=lambda: freeze({})
-    )
+    revisions: StoredInventory = field(default_factory=frozendict)
+    created: CreatedDirectories = field(default_factory=frozendict)
     relocations: tuple[FsMove, ...] = ()
     cleanup_warnings: tuple[str, ...] = ()
     files: tuple[CommittedFile, ...] = ()
@@ -348,19 +337,56 @@ class PhysicalEvidence:
 
     def __post_init__(self) -> None:
         """Freeze observed mappings so callers cannot mutate retained physical evidence."""
-        object.__setattr__(self, "revisions", freeze(dict(self.revisions)))
-        object.__setattr__(self, "created", freeze(dict(self.created)))
-        object.__setattr__(self, "restore_formats", freeze(dict(self.restore_formats)))
+        object.__setattr__(self, "revisions", freeze(self.revisions))
+        object.__setattr__(self, "created", freeze(self.created))
+
+    def undo_scope(self, owned: list[Path]) -> UndoScope:
+        """Keep verified directories eligible for cleanup and drop vanished parents."""
+        absent = (set(self.absent_guards) - self.created.keys()).union(owned)
+        return UndoScope(
+            absent_paths=tuple(path_to_vfs(path) for path in absent),
+            cleanup_dirs=tuple(path_to_vfs(path) for path in owned),
+        )
+
+    def replacements(self, move: FsMove) -> dict[Path, FsEntry | FileGuard]:
+        """Only committed creations can occupy a vacated name before undo."""
+        entries = {
+            path: entry
+            for path, entry in self.revisions.items()
+            if entry is not None and has_exact_prefix(path, move.source)
+        }
+        entries.update(
+            {
+                path: FsEntry(path, identity, True)
+                for path, identity in self.created.items()
+                if has_exact_prefix(path, move.source)
+            }
+        )
+        return entries
+
+    def verify_inverse_relocations(self, relocations: tuple[FsMove, ...]) -> None:
+        """Check that undo reverses the committed moves in reverse order."""
+        if not self.relocations:
+            return
+        if len(relocations) != len(self.relocations) or not all(
+            actual.is_inverse_of(previous)
+            for previous, actual in zip(
+                reversed(self.relocations), relocations, strict=True
+            )
+        ):
+            raise ConflictError(
+                Reason.MODIFIED, "Relocation inventory changed before undo"
+            )
 
 
 def _decode_preview_side(raw: bytes | None) -> tuple[str | None, int | None]:
-    """Decode optional UTF-8 bytes to LF text for diff preview, or return raw byte length."""
+    """Keep BOM and line endings intact for lossless patch export."""
     if raw is None:
         return None, None
     if b"\x00" in raw:
         return None, len(raw)
     try:
-        return raw.decode("utf-8-sig").replace("\r\n", "\n"), None
+        return raw.decode("utf-8"), None
     except UnicodeDecodeError:
         return None, len(raw)
 
@@ -370,31 +396,46 @@ type _PreviewMoves = tuple[tuple[VfsPath, VfsPath], ...]
 
 def _preview_relocations(
     moves: tuple[FsMove, ...],
-) -> tuple[_PreviewMoves, _PreviewMoves]:
-    """Files imply their parent directories. Only empty leaves need separate rows."""
+    deleted: set[VfsPath],
+    writes: tuple[FileChange, ...],
+) -> tuple[_PreviewMoves, _PreviewMoves, dict[VfsPath, VfsPath]]:
+    """Keep directory rows for leaves empty on either side of the edit."""
     files: list[tuple[VfsPath, VfsPath]] = []
     directories: list[tuple[VfsPath, VfsPath]] = []
+    deleted_sources: dict[VfsPath, VfsPath] = {}
+    before: set[VfsPath] = set()
+    after = {
+        path_to_vfs(change.path.parent) for change in writes if change.after is not None
+    }
     for move in moves:
-        parents = {member.path.parent for member in move.members}
         for member in move.members:
-            if member.is_directory and member.path in parents:
+            src = path_to_vfs(member.path)
+            dst = path_to_vfs(move.map_path(member.path))
+            before.add(src.parent)
+            if dst in deleted:
+                deleted_sources[dst] = src
                 continue
-            pairs = directories if member.is_directory else files
-            pairs.append(
-                (path_to_vfs(member.path), path_to_vfs(move.map_path(member.path)))
-            )
-    return tuple(files), tuple(directories)
+            after.add(dst.parent)
+            entries = directories if member.is_directory else files
+            entries.append((src, dst))
+    empty = tuple(
+        (src, dst) for src, dst in directories if src not in before or dst not in after
+    )
+    return tuple(files), empty, deleted_sources
 
 
-def _preview_files(changes: tuple[FileChange, ...]) -> tuple[FilePreview, ...]:
+def _preview_files(
+    changes: tuple[FileChange, ...], deleted_sources: Mapping[VfsPath, VfsPath]
+) -> tuple[FilePreview, ...]:
     """Decode physical file changes into pure virtual FilePreview descriptors."""
     previews: list[FilePreview] = []
     for change in changes:
+        path = path_to_vfs(change.path)
         before_text, before_bin = _decode_preview_side(change.before)
         after_text, after_bin = _decode_preview_side(change.after)
         previews.append(
             FilePreview(
-                path=path_to_vfs(change.path),
+                path=deleted_sources.get(path, path),
                 before=before_text,
                 after=after_text,
                 before_binary_bytes=before_bin,
@@ -411,21 +452,30 @@ class FileBatch:
     files: tuple[FileChange, ...] = ()
     relocations: tuple[FsMove, ...] = ()
     dependencies: tuple[WriteDependency, ...] = ()
-    guards: FsInventory = field(default_factory=lambda: freeze({}))
+    guards: LiveInventory = field(default_factory=frozendict)
     directories: tuple[DirectoryChange, ...] = ()
-    cleanup: CreatedDirectories = field(default_factory=lambda: freeze({}))
+    cleanup: CreatedDirectories = field(default_factory=frozendict)
+    vacate: tuple[Path, ...] = ()
+    unchanged: Mapping[Path, FileGuard] = field(default_factory=frozendict)
 
     def __post_init__(self) -> None:
         """Freeze observed guard and cleanup mappings so later mutation cannot alter the batch."""
-        object.__setattr__(self, "guards", freeze(dict(self.guards)))
-        object.__setattr__(self, "cleanup", freeze(dict(self.cleanup)))
+        object.__setattr__(self, "guards", freeze(self.guards))
+        object.__setattr__(self, "cleanup", freeze(self.cleanup))
+        object.__setattr__(self, "unchanged", freeze(self.unchanged))
 
     def is_empty(self) -> bool:
         """Return True only when the batch schedules no writes, moves, directory changes, or cleanup."""
         return not (self.files or self.relocations or self.directories or self.cleanup)
 
-    def file_change_counts(self) -> tuple[int, int, int, int]:
-        """Return `(modified, added, deleted, moved)` files-only counts; moved overrides modified."""
+    def written_parts(self) -> set[tuple[str, ...]]:
+        """Collect exact file and directory spellings that override relocated entries."""
+        return {change.path.parts for change in self.files} | {
+            directory.path.parts for directory in self.directories
+        }
+
+    def file_change_counts(self) -> FileChangeStats:
+        """Count each relocated file once, even when its links also change."""
         moved_dests = {
             move.map_path(member.path).parts
             for move in self.relocations
@@ -434,18 +484,37 @@ class FileBatch:
         }
         modified = 0
         added = 0
-        deleted = 0
+        deleted = len(self.vacated_files())
         for change in self.files:
-            if change.path.parts in moved_dests:
-                continue
-            action = _file_action(change)
-            if action is CommittedFileAction.CREATED:
-                added += 1
-            elif action is CommittedFileAction.DELETED:
+            if change.after is None:
+                moved_dests.discard(change.path.parts)
                 deleted += 1
+            elif change.path.parts in moved_dests:
+                continue
+            elif change.before is None:
+                added += 1
             else:
                 modified += 1
-        return modified, added, deleted, len(moved_dests)
+        return FileChangeStats(
+            modified=modified, added=added, deleted=deleted, moved=len(moved_dests)
+        )
+
+    def vacated_files(self) -> tuple[FileChange, ...]:
+        """Expose verified replacement deletions even when the rename immediately fills their paths."""
+        return tuple(
+            FileChange(path=path, before=entry.raw, after=None)
+            for path in self.vacate
+            if isinstance(entry := self.guards[path], FileRevision)
+        )
+
+    def _vacated_empty_directories(self) -> tuple[VfsPath, ...]:
+        """Only empty leaves disappear without a corresponding file deletion."""
+        parents = {path.parent for path in self.vacate}
+        return tuple(
+            path_to_vfs(path)
+            for path in self.vacate
+            if path not in parents and isinstance(self.guards[path], FsEntry)
+        )
 
     def to_preview(self) -> BatchPreview:
         """Convert physical batch entries into pure virtual BatchPreview descriptors."""
@@ -459,18 +528,20 @@ class FileBatch:
             for d in self.directories
             if d.action is DirectoryAction.REMOVE
         )
-        cleanup_dirs = tuple(
-            path_to_vfs(path)
-            for path in sorted(self.cleanup, key=methodcaller("as_posix"))
+        # A folder moves before its child writes. Present a removed member as a
+        # deletion at its original path so patches apply to the unmodified tree.
+        deleted = {path_to_vfs(c.path) for c in self.files if c.after is None}
+        relocations, directory_relocations, deleted_sources = _preview_relocations(
+            self.relocations, deleted | set(removed_dirs), self.files
         )
-        relocations, directory_relocations = _preview_relocations(self.relocations)
         return BatchPreview(
-            files=_preview_files(self.files),
+            files=_preview_files(self.vacated_files(), {})
+            + _preview_files(self.files, deleted_sources),
             relocations=relocations,
             directory_relocations=directory_relocations,
             created_directories=created_dirs,
-            removed_directories=removed_dirs,
-            cleanup_directories=cleanup_dirs,
+            removed_directories=self._vacated_empty_directories()
+            + tuple(deleted_sources.get(path, path) for path in removed_dirs),
         )
 
 
@@ -487,10 +558,12 @@ def _verify_observed_entry(
         )
 
 
-def verify_batch_result(batch: FileBatch, revisions: FsInventory) -> None:
+def verify_batch_result(
+    batch: FileBatch, revisions: LiveInventory | StoredInventory
+) -> None:
     """Assert observed revisions match every planned byte transition, directory change, and relocation."""
     observed = {path.parts: revision for path, revision in revisions.items()}
-    written = {change.path.parts for change in batch.files}
+    written = batch.written_parts()
     for change in batch.files:
         _verify_observed_entry(
             change.path, observed, change.matches_observed, "Publication"
@@ -509,15 +582,16 @@ def verify_batch_result(batch: FileBatch, revisions: FsInventory) -> None:
 
 
 def refresh_batch_relocations(
-    batch: FileBatch, revisions: FsInventory
+    batch: FileBatch, revisions: LiveInventory, *, created: CreatedDirectories
 ) -> tuple[FsMove, ...]:
-    """Return batch relocations with rewritten moved-file identities refreshed."""
+    """Include explicit writes and newly owned parent directories inside relocated trees."""
     if not batch.relocations:
         return ()
-    written = {c.path.parts for c in batch.files if c.after is not None}
-    if not written:
-        return batch.relocations
+    written = batch.written_parts()
     observed = {path.parts: entry for path, entry in revisions.items()}
+    for path, identity in created.items():
+        written.add(path.parts)
+        observed[path.parts] = FsEntry(path, identity, True)
     return tuple(
         move.refresh_identities(written, observed) for move in batch.relocations
     )
@@ -534,7 +608,7 @@ def _file_action(change: FileChange) -> CommittedFileAction:
 
 def finalize_batch_evidence(
     batch: FileBatch,
-    revisions: FsInventory,
+    revisions: LiveInventory,
     *,
     created: CreatedDirectories,
     cleanup_warnings: tuple[str, ...],
@@ -543,9 +617,10 @@ def finalize_batch_evidence(
     compact = {
         path: FileGuard.from_revision(rev) if isinstance(rev, FileRevision) else rev
         for path, rev in revisions.items()
+        if path not in created
     }
-    relocations = refresh_batch_relocations(batch, revisions)
-    restore_formats = {c.path: c.format for c in batch.files if c.after is None}
+    compact.update(batch.unchanged)
+    relocations = refresh_batch_relocations(batch, revisions, created=created)
     files = tuple(
         CommittedFile(
             path=change.path, action=_file_action(change), format=change.format
@@ -556,7 +631,6 @@ def finalize_batch_evidence(
     return PhysicalEvidence(
         revisions=compact,
         created=created,
-        restore_formats=restore_formats,
         relocations=relocations,
         cleanup_warnings=cleanup_warnings,
         files=files,

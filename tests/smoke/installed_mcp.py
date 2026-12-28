@@ -58,14 +58,12 @@ async def _check_discovery_and_reads(
     items = cast(list[dict[str, object]], page["items"])
     assert any(item["kind"] == "section" and item["title"] == "Child" for item in items)
 
-    report = await _call_ok(client, "query", {"template": "broken_links"})
+    report = await _call_ok(client, "query", {"view": "broken_links"})
     meta = cast(dict[str, object], report["meta"])
     assert meta["total"] == 0
     assert meta["skipped"] == []
 
-    links_page = await _call_ok(
-        client, "query", {"root": "ref.md", "template": "links"}
-    )
+    links_page = await _call_ok(client, "query", {"root": "ref.md", "view": "links"})
     links = cast(list[dict[str, object]], links_page["items"])
     assert any(link["target"] == "readme.md#child" for link in links)
 
@@ -79,13 +77,13 @@ async def _round_trip(
     diff_fragment: str,
 ) -> None:
     preview = await _call_ok(
-        client, "prepare_edit", {"operation": operation, "diff": "full"}
+        client, "prepare_edit", {"operations": [operation], "view": "diff"}
     )
     edit_id = preview["edit_id"]
-    diff = preview["diff"]
+    records = cast(list[dict[str, str]], preview["items"])
+    diff = "".join(row["diff"] for row in records)
     assert isinstance(edit_id, str)
     assert edit_id
-    assert isinstance(diff, str)
     assert diff_fragment in diff
     assert _markdown_files(root) == original
 
@@ -113,8 +111,17 @@ def _smoke_cases(
     return [
         (
             {
+                "op": "patch",
+                "path": "readme.md/# Top/## Child",
+                "patch": "@@\n-Body\n+Patched\n",
+            },
+            original | {"readme.md": b"# Top\n\n## Child\nPatched\n"},
+            "+Patched",
+        ),
+        (
+            {
                 "op": "update",
-                "target": "readme.md/# Top/## Child",
+                "paths": ["readme.md/# Top/## Child"],
                 "scope": "heading",
                 "old": "Child",
                 "new": "Renamed",
@@ -138,30 +145,14 @@ def _smoke_cases(
             "+# X",
         ),
         (
-            {"op": "remove", "target": "sections.md/# B"},
+            {"op": "remove", "paths": ["sections.md/# B"]},
             original | {"sections.md": b"# A\n\nbody A\n\n"},
             "-# B",
         ),
         (
             {
                 "op": "move",
-                "items": [
-                    {"source": "readme.md", "destination": "guide.md"},
-                    {"source": "ref.md", "destination": "index.md"},
-                ],
-            },
-            {
-                "guide.md": original["readme.md"],
-                "index.md": b"[doc](guide.md#child) [n](docs/note.md)\n",
-                "sections.md": original["sections.md"],
-                "docs/note.md": original["docs/note.md"],
-            },
-            "+[doc](guide.md#child)",
-        ),
-        (
-            {
-                "op": "move",
-                "source": "docs",
+                "paths": ["docs"],
                 "destination": "guides",
             },
             {
@@ -175,7 +166,7 @@ def _smoke_cases(
         (
             {
                 "op": "copy",
-                "source": "sections.md/# B",
+                "paths": ["sections.md/# B"],
                 "destination": "copied.md",
             },
             original | {"copied.md": b"# B\n\nbody B\n"},
@@ -187,7 +178,7 @@ def _smoke_cases(
 async def exercise_installed_mcp(
     executable: Path, root: Path, env: dict[str, str]
 ) -> None:
-    """Run all 5 lean MCP tools and 5 edit operations (plus dir rename) against an installed executable."""
+    """Run all 5 lean MCP tools and 6 edit operations (plus dir rename) against an installed executable."""
     original = {
         "readme.md": b"# Top\n\n## Child\nBody\n",
         "sections.md": b"# A\n\nbody A\n\n# B\n\nbody B\n",

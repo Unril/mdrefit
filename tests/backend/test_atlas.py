@@ -4,16 +4,15 @@ from pathlib import Path
 
 import pytest
 
-from mdrefit.domain.intents import Insert, Move, Update, UpdateContext, UpdateScope
+from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
-from mdrefit.errors import InputErrorCode, Reason
+from mdrefit.engine import CommittedTransaction
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot, WriteDependency, path_to_vfs
-from tests.assertions import raises_conflict, raises_input
+from tests.assertions import raises_conflict
 
-from .support import commit, publish, snapshot_evidence
+from .support import commit, commit_validated, plan, publish
 
-ATLAS = Path(__file__).resolve().parents[1] / "fixtures/workspace"
 OPS = Path("docs/operations.md")
 HANDBOOK = Path("docs/reference/handbook.md")
 
@@ -62,8 +61,7 @@ def _round_trip(
     assert len({c.path for c in changes}) == len(changes)
     for change in changes:
         assert change.before == files.get(change.path)
-    committed = result.commit(snapshot_evidence(base, result.candidate))
-    live = publish(base, result.candidate)
+    committed, live = commit_validated(base, result)
     committed.verify_applied(live)
     inverse = committed.prepare_undo(live).inverse
     assert len(inverse.batch.files) == len(changes)
@@ -91,11 +89,16 @@ def test_split_keeps_fenced_examples_and_rebases_real_links(
         warning="reference definition",
     )
     eol = b"\r\n" if b"\r\n" in atlas[OPS] else b"\n"
-    assert applied[OPS] == atlas[OPS].split(b"## Move a guide")[0].rstrip() + eol
+    assert (
+        applied[OPS]
+        == atlas[OPS].split(b"## Move a guide")[0]
+        + b"[inventory]: ../notes/inventory.txt"
+        + eol
+    )
     assert b"[current guide](../guide.md)" in applied[moving]
     assert b"Before the move: [Sample](../notes/inventory.txt)" in applied[moving]
     assert b"[inventory link][inventory]" in applied[moving]
-    assert b"[inventory]: ../../notes/inventory.txt" in applied[splitting]
+    assert b"[inventory]:" not in applied[splitting]
     assert b"(../operations.md#routine-maintenance)" in applied[splitting]
 
 
@@ -138,7 +141,7 @@ def test_merge_keeps_frontmatter_and_orders_three_donors(
 @pytest.mark.parametrize(
     "reverse", [False, True], ids=["donor-first", "receiver-first"]
 )
-def test_grouped_transfer_rejects_a_file_serving_as_donor_and_receiver(
+def test_ordered_transfer_can_use_a_file_as_donor_and_receiver(
     atlas: dict[Path, bytes], reverse: bool
 ) -> None:
     middle = HANDBOOK.with_name("configuration.md")
@@ -155,12 +158,16 @@ def test_grouped_transfer_rejects_a_file_serving_as_donor_and_receiver(
             under="Handbook",
         ),
     )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(Snapshot(atlas), moves[::-1] if reverse else moves)
+    applied = _round_trip(
+        atlas, *(moves[::-1] if reverse else moves), warning="reference definition"
+    )
+    assert b"## Move a guide" in applied[middle]
+    assert b"## Field conventions" in applied[HANDBOOK]
 
 
-@pytest.mark.parametrize("target", ["new/", "new/moving.md?view=print"])
-def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -> None:
+def _move_then_link(
+    atlas: dict[Path, bytes], target: str
+) -> tuple[CommittedTransaction, Snapshot]:
     receiver = Path("docs/new/moving.md")
     base = Snapshot(atlas)
     move = _transfer(OPS, "Operations", "Move a guide", destination=receiver)
@@ -170,20 +177,21 @@ def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -
         dict(live.files)
         | {Path("docs/late.md"): f"[New tutorial]({target})\n".encode()}
     )
+    return committed, with_late
+
+
+@pytest.mark.parametrize("target", ["new/", "new/moving.md?view=print"])
+def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -> None:
+    committed, with_late = _move_then_link(atlas, target)
     inverse = committed.prepare_undo(with_late).inverse
-    assert inverse.effects.warnings
+    assert (
+        f"Unresolved reference [New tutorial]({target}) in docs/late.md"
+        in inverse.effects.warnings
+    )
 
 
 def test_undo_refuses_unreviewed_fragment_repairs(atlas: dict[Path, bytes]) -> None:
-    receiver = Path("docs/new/moving.md")
-    base = Snapshot(atlas)
-    move = _transfer(OPS, "Operations", "Move a guide", destination=receiver)
-    tx, _ = plan(base, (move,), repair_links=True)
-    committed, live = commit(base, tx)
-    with_late = Snapshot(
-        dict(live.files)
-        | {Path("docs/late.md"): b"[New tutorial](new/moving.md#move-a-guide)\n"}
-    )
+    committed, with_late = _move_then_link(atlas, "new/moving.md#move-a-guide")
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(with_late)
 
@@ -200,7 +208,7 @@ def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() ->
     )
     assert applied == {
         OPS: b"\xef\xbb\xbf# Operations\r\n\r\n",
-        receiver: b"# Receiver\nSetup\n-----\n\nKeep this  \nLast line",
+        receiver: b"# Receiver\n\nSetup\n-----\n\nKeep this  \nLast line",
     }
 
 
@@ -219,7 +227,7 @@ def test_split_undo_recovers_crlf_when_donor_has_no_lines_left() -> None:
     applied = _round_trip(base, move)
     assert applied == {
         OPS: b"\xef\xbb\xbf",
-        receiver: b"# Receiver\nSetup\n-----\n\nLast line",
+        receiver: b"# Receiver\n\nSetup\n-----\n\nLast line",
     }
 
 
@@ -270,24 +278,6 @@ def test_prose_edits_visible_labels_without_changing_urls_or_code() -> None:
         new="PostgreSQL",
     )
     tx, _ = plan(base, (op,))
-    validated = tx.revalidate(base)
-    expected = b"[PostgreSQL]" + protected
-    assert validated.candidate.batch.files[0].after == expected
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    assert (
-        committed.prepare_undo(Snapshot({OPS: expected})).inverse.batch.files[0].after
-        == base.files[OPS]
-    )
-
-
-def test_file_link_rejects_context_argument() -> None:
-    base = Snapshot({OPS: b"[Guide](guide.md)\n"})
-    op = Update(
-        target=path_to_vfs(OPS),
-        scope=UpdateScope.FILE_LINK,
-        old="docs/guide.md",
-        new="docs/tutorial.md",
-        context=UpdateContext(),
-    )
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live.files[OPS] == b"[PostgreSQL]" + protected
+    assert publish(live, committed.prepare_undo(live).inverse) == base

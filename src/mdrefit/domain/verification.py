@@ -1,102 +1,127 @@
-"""Pure virtual operation group validation and reviewed-edit verification."""
+"""Verify reviewed sites before applying and committed effects on retry."""
 
-from collections.abc import Iterable
+from collections import defaultdict
+from functools import cache
 
 from ..errors import ConflictError, Reason
 from .changes import (
-    ChangeOrigin,
     ChangeSet,
+    ConsumedDocument,
+    DerivedKind,
     PhysicalAction,
     PhysicalChange,
+    PlacedSection,
     ReplayMode,
+    SubtreeChange,
     TextChange,
     TextSlice,
 )
-from .documents import Fragment
-from .edits import CharOffset
-from .intents import (
-    Insert,
-    Move,
-    Operation,
-    Remove,
-    Update,
-    UpdateScope,
-    is_hunk_group,
-)
+from .documents import Document, Fragment, collect_addresses
+from .draft import VfsDraft
+from .edits import CharOffset, apply_edits
+from .intents import Step, Update, UpdateScope
+from .link_checks import verify_anchor_slugs, verify_link_destinations
+from .links import relabeled_destinations
 from .matching import (
     context_position,
     exact_position,
+    resolve_inverse,
     scoped_position,
-    verify_postimage,
 )
-from .paths import EditWorkspace, VfsEntryKind, VfsPath, VirtualTail
+from .paths import VfsPath
+from .restore import resolve_owned
 from .v4a import anchor_context
-from .vfs import VfsDraft
+from .workspace import VfsEntryKind
 
 __all__ = [
     "indexed_paths",
-    "validate_group",
-    "verify_hunk_position",
-    "verify_physical_change",
+    "verify_committed_step",
+    "verify_created_entry",
     "verify_reviewed_context",
-    "verify_reviewed_hunks",
-    "verify_text_effect",
 ]
 
 
 def _verify_reviewed_text_change(old: TextChange, new: TextChange) -> None:
     """Ensure a shifted derived link, contextual edit, or scoped edit still matches its reviewed site."""
-    derived_link = (
-        old.origin == ChangeOrigin.DERIVED and old.scope == UpdateScope.FILE_LINK
-    )
-    scoped = old.replay_mode is ReplayMode.SCOPED and old.scope is not None
-    if not (derived_link or old.context is not None or scoped):
-        return
-    before, live_before = old.before, new.before
-    if (before.source, before.start) == (live_before.source, live_before.start):
-        return
-    if derived_link:
-        matched = exact_position(live_before.source, before)
-    elif old.context is not None:
-        matched = context_position(live_before.source, before)
-    else:
-        matched = scoped_position(
-            live_before.source, before, old.after.value, live_before.excluded
-        )
-    if matched != live_before.start:
-        raise ConflictError(Reason.MODIFIED, "Reviewed contextual occurrence changed")
+    derived_link = old.derived_kind == DerivedKind.LINK_REPAIR
+    relabeled = relabeled_destinations(old.source, new.source) if derived_link else {}
+    same_source = old.source == new.source
+    for edit, live in zip(old.edits, new.edits, strict=True):
+        if same_source and edit.start == live.start:
+            continue
+        before = old.before_slice(edit)
+        if derived_link:
+            matched = exact_position(new.source, before, relabeled=relabeled)
+        elif old.context is not None:
+            matched = context_position(new.source, before)
+        else:
+            matched = scoped_position(new.source, before, edit.text, new.excluded)
+        if matched != live.start:
+            raise ConflictError(
+                Reason.MODIFIED, "Reviewed contextual occurrence changed"
+            )
 
 
-def verify_reviewed_context(preview: ChangeSet, live: ChangeSet) -> None:
-    """Verify strictly paired contextual, derived-link, and scoped edits match their reviewed sites."""
+def verify_reviewed_context(step: Step, preview: ChangeSet, live: ChangeSet) -> None:
+    """Recheck each paired text change according to how it was staged."""
     for old, new in zip(preview.write_set, live.write_set, strict=True):
-        if isinstance(old, TextChange) and isinstance(new, TextChange):
+        if not isinstance(old, TextChange) or not isinstance(new, TextChange):
+            continue
+        if isinstance(step.operation, tuple) and old.derived_kind is None:
+            _verify_hunks(step.operation, old, new)
+        elif (
+            old.derived_kind == DerivedKind.LINK_REPAIR
+            or old.context is not None
+            or (old.replay_mode is ReplayMode.SCOPED and old.scope is not None)
+        ):
             _verify_reviewed_text_change(old, new)
 
 
-def verify_reviewed_hunks(
-    operations: tuple[Operation, ...], preview: ChangeSet, live: ChangeSet
+def _hunk_sites(change: TextChange) -> list[tuple[VfsPath, Fragment, int]]:
+    """Keep the owner and length of each fragment covered by the ordered hunks."""
+    document = Document.from_markdown(change.source)
+    addresses = collect_addresses({change.owner: document})
+    fragments = document.fragment_offsets()
+    owner, fragment, text, offset = next(fragments)
+    sites: list[tuple[VfsPath, Fragment, int]] = []
+    for edit in change.edits:
+        # A pure insertion belongs to the gap after the preceding fragment.
+        position = edit.start - 1 if edit.start == edit.end else edit.start
+        while offset + len(text) <= position:
+            owner, fragment, text, offset = next(fragments)
+        start: int = edit.start
+        while True:
+            end = min(offset + len(text), edit.end)
+            sites.append((addresses[owner], fragment, end - start))
+            if end == edit.end:
+                break
+            start = end
+            owner, fragment, text, offset = next(fragments)
+    return sites
+
+
+def _verify_hunks(
+    updates: tuple[Update, ...], old: TextChange, new: TextChange
 ) -> None:
-    """Verify paired direct body and preamble edits still match reviewed V4A hunk anchors."""
-    hunks = [
-        op.context.hunk
-        for op in operations
-        if isinstance(op, Update) and op.context and op.context.hunk is not None
-    ]
-    if not hunks:
+    """Recheck V4A hunks on whole documents, section bodies and reference blocks."""
+    # An empty section can need a heading separator before the first hunk.
+    if old.fragment is Fragment.HEADING or old.source == new.source:
         return
-    anchors = frozenset(anchor for hunk in hunks for anchor in hunk.anchors)
-    for old, new in zip(preview.write_set, live.write_set, strict=True):
-        if (
-            isinstance(old, TextChange)
-            and isinstance(new, TextChange)
-            and old.origin == ChangeOrigin.DIRECT
-            and old.before.fragment in (Fragment.BODY, Fragment.PREAMBLE)
-        ):
-            verify_hunk_position(old.before, new.before, anchors)
+    if old.fragment is Fragment.DOCUMENT and _hunk_sites(old) != _hunk_sites(new):
+        raise ConflictError(Reason.MODIFIED, "Reviewed V4A section changed")
+    anchors = frozenset(
+        anchor
+        for update in updates
+        if update.context and update.context.hunk
+        for anchor in update.context.hunk.anchors
+    )
+    for reviewed, current in zip(old.edits, new.edits, strict=True):
+        _verify_hunk_position(
+            old.before_slice(reviewed), new.before_slice(current), anchors
+        )
 
 
-def verify_hunk_position(
+def _verify_hunk_position(
     before: TextSlice, after: TextSlice, anchors: frozenset[str]
 ) -> None:
     """Ensure a revalidated V4A hunk still resolves to the reviewed anchor or line context."""
@@ -109,244 +134,105 @@ def verify_hunk_position(
         raise ConflictError(Reason.MODIFIED, "Reviewed V4A occurrence changed")
 
 
-def _match_candidate_prefixes(
-    referenced: Iterable[VfsPath], pool: tuple[VfsPath, ...]
-) -> tuple[VfsPath, ...]:
-    """Map occurrence-indexed referenced paths onto their longest matching candidate prefix."""
-    matched: dict[VfsPath, None] = {}
-    for path in referenced:
-        if not path.has_occurrence:
-            continue
-        hits = [prefix for prefix in pool if path.has_prefix(prefix)]
-        if hits:
-            matched.setdefault(max(hits, key=lambda p: len(p.parts)), None)
-    return tuple(matched)
-
-
 def indexed_paths(
+    draft: VfsDraft,
     changes: ChangeSet,
-    candidates: Iterable[VfsPath] = (),
     *,
     inverse: bool,
     retry: bool = False,
 ) -> tuple[VfsPath, ...]:
-    """Return physical VfsPaths containing occurrence-indexed headings requiring exact digests."""
+    """Bind indexed references to staged inputs or their surviving published files."""
     referenced = changes.referenced_paths(inverse=inverse, retry=retry)
-    pool = tuple(candidates)
-    if pool:
-        return _match_candidate_prefixes(referenced, pool)
+    owners = dict.fromkeys(
+        draft.physical_file(path) for path in referenced if path.has_occurrence
+    )
+    if not inverse:
+        return tuple(owners)
+    # Undo has already reversed later renames. Restored donors have no live postimage.
     return tuple(
-        dict.fromkeys(
-            path.physical_prefix
-            for path in referenced
-            if path.has_occurrence and path.physical_prefix.parts
-        )
+        origin
+        for path in owners
+        if path not in draft.namespace.created
+        and (origin := draft.namespace.origin_of(path)) is not None
     )
 
 
-def _verify_physical_restore(live: EditWorkspace, change: PhysicalChange) -> None:
-    """Confirm created physical directories and files still exist on committed retry."""
-    if change.is_directory:
-        for directory in change.directories:
-            entry = live.resolve(directory)
-            if entry is None or entry.kind is not VfsEntryKind.DIRECTORY:
-                raise ConflictError(
-                    Reason.MODIFIED,
-                    f"Created directory missing or changed: {directory}",
-                )
-    for removed in change.files:
-        entry = live.resolve(removed.path)
-        if entry is None or entry.kind is VfsEntryKind.DIRECTORY:
-            raise ConflictError(
-                Reason.MODIFIED,
-                f"Created file missing or changed: {removed.path}",
-            )
+def verify_created_entry(live: VfsDraft, path: VfsPath, kind: VfsEntryKind) -> None:
+    """Require a created physical entry to retain its reviewed kind on retry or undo."""
+    entry = live.resolve(path)
+    if entry is None or entry.kind is not kind:
+        label = "directory" if kind is VfsEntryKind.DIRECTORY else "file"
+        raise ConflictError(
+            Reason.MODIFIED, f"Created {label} missing or changed: {path}"
+        )
 
 
-def verify_physical_change(live: EditWorkspace, change: PhysicalChange) -> None:
+def _verify_physical_change(live: VfsDraft, change: PhysicalChange) -> None:
     """Confirm removed physical entries stay absent and created physical entries still exist on retry."""
     if change.action is PhysicalAction.RESTORE:
-        _verify_physical_restore(live, change)
+        for directory in change.directories:
+            verify_created_entry(live, directory, VfsEntryKind.DIRECTORY)
+        for item in change.files:
+            verify_created_entry(live, item.path, VfsEntryKind.for_file(item.path))
         return
-    if live.occupied_entry(change.path) is not None:
-        raise ConflictError(
-            Reason.OCCUPIED, f"Removed entry was recreated: {change.path}"
-        )
-    for directory in change.directories:
-        if live.occupied_entry(directory) is not None:
-            raise ConflictError(
-                Reason.OCCUPIED, f"Removed directory was recreated: {directory}"
-            )
-    for removed in change.files:
-        if live.occupied_entry(removed.path) is not None:
-            raise ConflictError(
-                Reason.OCCUPIED, f"Removed file was recreated: {removed.path}"
-            )
+    for path in change.paths():
+        if live.namespace.occupied_entry(path) is not None:
+            raise ConflictError(Reason.OCCUPIED, f"Removed entry was recreated: {path}")
 
 
-def verify_text_effect_on(
-    draft: VfsDraft, change: TextChange, text: str
-) -> tuple[CharOffset, str]:
-    """Verify one committed text effect against `text` and return `(start, prior_text)`."""
-    end = change.committed_after
-    excluded = draft.exclusions(end.owner, end.fragment, change.scope)
-    if text == end.source or change.replay_mode is ReplayMode.EXACT:
-        start = exact_position(text, end, change.context)
-    else:
-        start = scoped_position(text, end, change.before.value, excluded)
-    verify_postimage(change, end, text, start, excluded)
-    prior = text[:start] + change.before.value + text[start + len(change.after.value) :]
-    return start, prior
+def _verify_text_changes(
+    draft: VfsDraft, effects: ChangeSet
+) -> list[tuple[TextSlice, CharOffset]]:
+    """Verify committed TextChanges, stepping backward per `(owner, fragment)` for multi-splice runs."""
+    groups: defaultdict[tuple[VfsPath, Fragment], list[TextChange]] = defaultdict(list)
+    for change in effects.text_changes():
+        path = change.retry_owner or change.final_owner
+        groups[path, change.fragment].append(change)
+    links: list[tuple[TextSlice, CharOffset]] = []
+    prose = cache(Document.prose_exclusions)
+    for (path, fragment), group in groups.items():
+        owner = draft.resolve_owner(path)
+        current = draft.fragment_text(owner, fragment)
+        while group:
+            change = group.pop()
+            excluded = ()
+            if change.scope is UpdateScope.PROSE:
+                doc = draft.documents[draft.physical_file(path)]
+                excluded = prose(doc).get((owner, fragment), ())
+            edits, endpoints = resolve_inverse(change, current, excluded, retry=True)
+            links.extend(endpoints)
+            if group:
+                current = apply_edits(current, edits)
+    return links
 
 
-def verify_text_effect(draft: VfsDraft, change: TextChange) -> CharOffset:
-    """Locate and validate a committed text effect, using local-context matching on drifted text."""
-    end = change.committed_after
-    draft.verify_text_owner(end)
-    text = draft.text(end.owner, end.fragment)
-    start, _ = verify_text_effect_on(draft, change, text)
-    return start
-
-
-def _validate_move_group(view: VfsDraft, moves: tuple[Move, ...]) -> None:
-    """Allow homogeneous section-move or physical-relocation groups; reject merges and mixes."""
-    kinds: set[str] = set()
-    for op in moves:
-        entry = view.resolve(op.source)
-        if entry is None:
-            continue
-        if entry.kind == VfsEntryKind.SECTION:
-            kinds.add("section")
-            continue
-        if entry.kind == VfsEntryKind.FRONTMATTER:
-            kinds.add("frontmatter")
-            continue
-        dest = view.resolve(op.destination.path)
-        if (
-            dest is not None
-            and dest.path != entry.path
-            and dest.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION)
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "Document and folder merges cannot be grouped with other moves",
-            )
-        kinds.add("relocate")
-    if len(kinds) > 1:
-        raise ConflictError(
-            Reason.CONSTRAINT,
-            "Cannot mix section moves and physical relocations in one group",
-        )
-    if kinds == {"relocate"}:
-        view.validate_relocations(moves)
-
-
-def _validate_update_group(
-    base: EditWorkspace, view: VfsDraft, updates: tuple[Update, ...]
-) -> None:
-    """Allow homogeneous PROSE or ALL multi-document updates without duplicate target files."""
-    seen: list[VfsPath] = []
-    for op in updates:
-        if op.context and op.context.hunk:
-            raise ConflictError(
-                Reason.CONSTRAINT, "Cannot mix V4A hunks with document updates"
-            )
-        if op.scope not in (UpdateScope.PROSE, UpdateScope.ALL):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "Multi-document updates require PROSE or ALL scope",
-            )
-        entry = view.resolve(op.target)
-        if entry is not None and entry.kind != VfsEntryKind.DOCUMENT:
-            raise ConflictError(
-                Reason.CONSTRAINT, "Multi-document updates require document targets"
-            )
-        if any(
-            prior == op.target or base.is_same_entry(prior, op.target) for prior in seen
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT, f"Duplicate update target document: {op.target}"
-            )
-        seen.append(op.target)
-
-
-def _remove_paths_overlap(
-    base: EditWorkspace,
-    first: tuple[VfsPath, VirtualTail],
-    second: tuple[VfsPath, VirtualTail],
-) -> bool:
-    """Detect duplicate or ancestor/descendant Remove targets via VirtualWorkspace overlap rules."""
-    phys_a, inner_a = first
-    phys_b, inner_b = second
-    if phys_a != phys_b:
-        return base.paths_overlap(phys_a, phys_b)
-    return inner_a.overlaps(inner_b)
-
-
-def _validate_remove_group(
-    base: EditWorkspace, view: VfsDraft, removes: tuple[Remove, ...]
-) -> None:
-    """Reject duplicate or ancestor/descendant overlapping targets in grouped Remove."""
-    split = [view.split_virtual_path(op.target) for op in removes]
-    for i, first in enumerate(split):
-        for second in split[i + 1 :]:
-            if _remove_paths_overlap(base, first, second):
-                raise ConflictError(
-                    Reason.CONSTRAINT,
-                    "Grouped removals cannot contain duplicates or overlapping paths",
-                )
-
-
-def _is_section_copy_group(operations: tuple[Operation, ...]) -> bool:
-    """Report whether every operation copies a section or entry by VfsPath."""
-    return all(
-        isinstance(op, Insert) and isinstance(op.content, VfsPath) for op in operations
+def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
+    """Check one postimage before reconstructing the preceding step."""
+    draft.load_documents(
+        draft.resolve_operand_files(effects.referenced_paths(inverse=True, retry=True)),
+        discover_links=False,
     )
-
-
-def _homogeneous_kind(operations: tuple[Operation, ...]) -> type[Operation] | None:
-    """Return the shared Operation class when every item in operations has the same type."""
-    first_type = type(operations[0])
-    return first_type if all(isinstance(op, first_type) for op in operations) else None
-
-
-def _validate_typed_group(
-    base: EditWorkspace,
-    op_type: type[Operation] | None,
-    operations: tuple[Operation, ...],
-) -> bool:
-    """Validate a homogeneous Move, Update, or Remove group; return False if unsupported."""
-    if op_type is Move:
-        _validate_move_group(
-            VfsDraft(base), tuple(op for op in operations if isinstance(op, Move))
-        )
-        return True
-    if op_type is Update:
-        _validate_update_group(
-            base,
-            VfsDraft(base),
-            tuple(op for op in operations if isinstance(op, Update)),
-        )
-        return True
-    if op_type is Remove:
-        _validate_remove_group(
-            base,
-            VfsDraft(base),
-            tuple(op for op in operations if isinstance(op, Remove)),
-        )
-        return True
-    return False
-
-
-def validate_group(base: EditWorkspace, operations: tuple[Operation, ...]) -> None:
-    """Allow homogeneous hunks, moves, section copies, doc updates, or removals."""
-    if len(operations) <= 1 or is_hunk_group(operations):
-        return
-    if _is_section_copy_group(operations):
-        return
-    if _validate_typed_group(base, _homogeneous_kind(operations), operations):
-        return
-    raise ConflictError(
-        Reason.CONSTRAINT,
-        "Only homogeneous moves, section copies, document updates, removals, or patch hunks can be grouped",
+    merged = any(isinstance(change, ConsumedDocument) for change in effects.write_set)
+    for change in reversed(effects.write_set):
+        if isinstance(change, ConsumedDocument):
+            draft.namespace.verify_vacant_file(change.path)
+            draft.resolve_owner(change.receiver)
+            verify_anchor_slugs(
+                draft.reference_documents(),
+                {item.after.path: item.after.slug for item in change.merged_anchors},
+            )
+        elif (
+            isinstance(change, SubtreeChange)
+            and isinstance(change.after, PlacedSection)
+            and not merged
+        ):
+            resolve_owned(draft, change.after)
+        elif isinstance(change, PhysicalChange):
+            _verify_physical_change(draft, change)
+    links = _verify_text_changes(draft, effects)
+    documents = draft.reference_documents()
+    verify_link_destinations(documents, links)
+    verify_anchor_slugs(
+        documents,
+        {item.after.path: item.after.slug for item in effects.anchor_changes},
     )

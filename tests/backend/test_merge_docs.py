@@ -4,13 +4,13 @@ from pathlib import Path
 
 import pytest
 
+from mdrefit import engine
 from mdrefit.domain.changes import (
     ConsumedDocument,
-    SubtreeChange,
+    PhysicalAction,
 )
-from mdrefit.domain.intents import Move
+from mdrefit.domain.intents import Insert, Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import plan
 from mdrefit.errors import (
     Reason,
     StorageErrorCode,
@@ -22,7 +22,31 @@ from mdrefit.storage.filesystem import (
 )
 from tests.assertions import raises_conflict, raises_storage
 
-from .support import commit, move_file, publish, snapshot_evidence
+from .support import commit, commit_validated, move_file, plan, publish
+
+
+def test_equal_donors_count_separately_but_share_identical_splices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    donor = "café".encode()
+    base = Snapshot(
+        {
+            Path("a.md"): donor,
+            Path("b.md"): donor,
+            Path("x.md"): b"",
+            Path("y.md"): b"",
+        }
+    )
+    moves = (
+        move_file(Path("a.md"), Path("x.md")),
+        move_file(Path("b.md"), Path("y.md")),
+    )
+    # Two verbatim donors plus one distinct nonempty receiver fragment.
+    monkeypatch.setattr(engine, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor))
+    plan(base, moves, repair_links=False)
+    monkeypatch.setattr(engine, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor) - 1)
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
+        plan(base, moves, repair_links=False)
 
 
 @pytest.mark.parametrize(
@@ -31,14 +55,14 @@ from .support import commit, move_file, publish, snapshot_evidence
         (
             "handbook.md",
             b"# Handbook\n\nKept.\n",
-            b"\nNotes\n-----\n\n### Detail\n\nKeep  \nLast",
+            b"\nNotes\n=====\n\n#### Detail\n\nKeep  \nLast",
         ),
         (
             "handbook.md/# Handbook/## Parent",
             b"# Handbook\n\n## Parent\n\nKept.\n",
-            b"### Notes\n\n#### Detail\n\nKeep  \nLast",
+            b"### Notes\n\n###### Detail\n\nKeep  \nLast",
         ),
-        ("handbook.md", b"", b"Notes\n=====\n\n## Detail\n\nKeep  \nLast"),
+        ("handbook.md", b"", b"Notes\n=====\n\n#### Detail\n\nKeep  \nLast"),
     ],
     ids=["enclosing-title", "explicit-parent", "empty-receiver"],
 )
@@ -46,16 +70,14 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     destination: str, receiver_text: bytes, owned: bytes
 ) -> None:
     donor, receiver = Path("notes.md"), Path("handbook.md")
-    original = b"\xef\xbb\xbfNotes\r\n=====\r\n\r\n##### Detail\r\n\r\nKeep  \r\nLast"
+    original = b"\xef\xbb\xbfNotes\r\n=====\r\n\r\n#### Detail\r\n\r\nKeep  \r\nLast"
     metadata = b"---\ntitle: Keep\n---\n\n" if receiver_text else b""
     base = Snapshot({donor: original, receiver: metadata + receiver_text})
     move = Move(
         source=path_to_vfs(donor),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
-    tx, tx_cand = plan(base, (move,))
-    warning = f"Merge notes.md into {destination} and remove notes.md on apply."
-    assert warning in tx_cand.effects.warnings
+    tx, _ = plan(base, (move,))
     repaired = Snapshot(
         dict(base.files) | {donor: original.replace(b"Last", b"Changed")}
     )
@@ -75,12 +97,12 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     transfer = next(
         change
         for change in validated.candidate.effects.write_set
-        if isinstance(change, SubtreeChange)
+        if isinstance(change, ConsumedDocument)
     )
-    assert transfer.before == ConsumedDocument(
-        path=path_to_vfs(donor),
-        text="Notes\n=====\n\n##### Detail\n\nKeep  \nLast",
-    )
+    assert transfer.action == PhysicalAction.REMOVE
+    assert transfer.path == path_to_vfs(donor)
+    assert transfer.receiver == path_to_vfs(receiver)
+    assert transfer.text == original.decode("utf-8-sig").replace("\r\n", "\n")
     assert validated.candidate.batch.dependencies == (
         WriteDependency(donor=donor, receiver=receiver),
     )
@@ -93,8 +115,7 @@ def test_document_merge_preserves_format_and_reverses_ownership(
         deletion.format.bom,
         deletion.format.newline,
     ) == (original, None, True, "\r\n")
-    committed = validated.commit(snapshot_evidence(base, validated.candidate))
-    applied = publish(base, validated.candidate)
+    committed, applied = commit_validated(base, validated)
     assert applied.files == {receiver: metadata + receiver_text + owned}
     committed.verify_applied(applied)
     inverse = committed.prepare_undo(applied).inverse
@@ -126,11 +147,8 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
         dict(base.files) | {receiver: original.replace(b"Keep.", b"Before.")}
     )
     committed, applied = commit(live, tx)
-    assert (
-        applied.files[receiver]
-        == live.files[receiver] + b"## notes\r\n\r\nPlain donor text."
-    )
-    assert applied.files[index] == b"See [Notes](handbook.md#notes).\n"
+    assert applied.files[receiver] == live.files[receiver] + b"Plain donor text."
+    assert applied.files[index] == b"See [Notes](handbook.md).\n"
     independent = Snapshot(
         dict(applied.files)
         | {receiver: applied.files[receiver].replace(b"Before.", b"After.")}
@@ -149,15 +167,9 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
             )
         }
     )
-    slug_drift = Snapshot(
-        dict(independent.files)
-        | {receiver: independent.files[receiver].replace(b"## Existing", b"## notes!")}
-    )
     for check in (committed.verify_applied, committed.prepare_undo):
         with raises_conflict(Reason.MODIFIED):
             check(changed)
-        with raises_conflict(Reason.MODIFIED):
-            check(slug_drift)
 
 
 def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
@@ -181,20 +193,12 @@ def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
 @pytest.mark.parametrize(
     ("source", "destination", "receiver_text"),
     [
-        (b"---\na: b\n---\n\n# Notes\n", "handbook.md", b"# Handbook\n"),
-        (b"+++\na = 1\n+++\n\n# Notes\n", "handbook.md", b"# Handbook\n"),
         (b"- # Notes\n\n  Body.\n", "handbook.md", b"# Handbook\n"),
         (b"# Notes\n", "notes.md/# Notes", b"# Handbook\n"),
-        (b"# Notes\n", "handbook.md", b"# One\n\n# Two\n"),
-        (b"# Notes\n", "handbook.md", b"Preamble outside.\n\n# Handbook\n"),
     ],
     ids=[
-        "yaml-frontmatter-donor",
-        "toml-frontmatter-donor",
         "list-embedded-root",
         "merge-into-self",
-        "multi-root-receiver",
-        "receiver-with-preamble",
     ],
 )
 def test_document_merge_refuses_unsafe_endpoints(
@@ -219,15 +223,277 @@ def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:
     )
     tx, _ = plan(
         base,
-        (
-            Move(
-                source=path_to_vfs(Path("donor.md")),
-                destination=VfsDestination(path_to_vfs(Path("recv.md"))),
-            ),
-        ),
+        (move_file(Path("donor.md"), Path("recv.md")),),
         repair_links=False,
     )
     committed, live = commit(base, tx)
     assert live.files[Path("other.md")] == base.files[Path("other.md")]
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+
+
+@pytest.mark.parametrize(
+    ("metadata", "old", "new", "expected"),
+    [
+        (
+            "---",
+            "keep: one # stored\nactive: null\n",
+            "active: {name: ready}\nadded: null\n",
+            "keep: one # stored\nactive: {name: ready}\nadded: null\n",
+        ),
+        (
+            "+++",
+            'keep = "one" # stored\n[state]\nold = 1\n',
+            "added = 42\n[state]\nready = true\n",
+            'keep = "one" # stored\nadded = 42\n[state]\nready = true\n',
+        ),
+    ],
+)
+def test_merge_changes_only_owned_keys_on_undo(
+    metadata: str,
+    old: str,
+    new: str,
+    expected: str,
+) -> None:
+    donor, receiver = Path("donor.md"), Path("guide.md")
+
+    def encoded(text: str, body: str) -> bytes:
+        return f"{metadata}\n{text}{metadata}\n{body}".encode()
+
+    base = Snapshot({donor: encoded(new, "New.\n"), receiver: encoded(old, "Old.\n")})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    assert applied.files == {receiver: encoded(expected, "Old.\n\nNew.\n")}
+    independent = Snapshot(
+        {receiver: applied.files[receiver].replace(b"one", b"unrelated edit")}
+    )
+    restored = publish(independent, committed.prepare_undo(independent).inverse)
+    assert restored.files[receiver] == base.files[receiver].replace(
+        b"one", b"unrelated edit"
+    )
+    assert restored.files[donor] == base.files[donor]
+    changed = Snapshot(
+        {receiver: applied.files[receiver].replace(b"ready", b"changed")}
+    )
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(changed)
+
+
+def test_folder_append_reverses_nested_roots_and_prose_in_order() -> None:
+    receiver = Path("guide.md")
+    base = Snapshot(
+        {
+            Path("sources/a.md"): b"## One\n",
+            Path("sources/b.md"): b"Text.\n\n#### Deep\n",
+            receiver: b"Intro.\n",
+        }
+    )
+    tx, _ = plan(base, (move_file(Path("sources"), receiver),))
+    committed, applied = commit(base, tx)
+    assert applied.files[receiver] == b"Intro.\n## One\n\nText.\n\n#### Deep\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [b"---\n- first\n- second\n---\n", b"+++\ntitle = 'Guide'\n+++\n"],
+    ids=["non-mapping", "different-format"],
+)
+def test_merge_refuses_metadata_that_cannot_be_combined(metadata: bytes) -> None:
+    donor, receiver = Path("notes.md"), Path("guide.md")
+    base = Snapshot(
+        {
+            donor: metadata + b"# Notes\n",
+            receiver: b"---\nowner: ops\n---\n# Guide\n",
+        }
+    )
+    with raises_conflict(Reason.CONSTRAINT, match="frontmatter|Frontmatter"):
+        plan(base, (move_file(donor, receiver),))
+
+
+def test_repeated_frontmatter_donor_keys_reverse_to_initial_receiver_values() -> None:
+    receiver = Path("handbook.md")
+    base = Snapshot(
+        {
+            Path("notes/01.md"): b"---\nstatus: one\n---\n# First\n",
+            Path("notes/02.md"): b"---\nstatus: two\n---\n# Last\n",
+            receiver: b"---\nstatus: original\n---\n# Receiver\n",
+        }
+    )
+    tx, _ = plan(base, (move_file(Path("notes"), receiver),))
+    committed, applied = commit(base, tx)
+    assert (
+        applied.files[receiver]
+        == b"---\nstatus: two\n---\n# Receiver\n# First\n# Last\n"
+    )
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize(
+    ("before", "incoming", "merged"),
+    [
+        pytest.param(
+            b"---\n{owner:    'ops', status: draft} # keep\n---\n",
+            b"---\n{status: live, expires: null}\n---\n",
+            b"---\n{owner:    'ops', status: live, expires: null} # keep\n---\n",
+            id="flow-yaml",
+        ),
+        pytest.param(
+            b"+++\nowner = 'ops' # keep\n[build]\nold = 1\n+++\n",
+            b"+++\nrelease = 2\n[build]\nnew = 2\n+++\n",
+            b"+++\nowner = 'ops' # keep\nrelease = 2\n[build]\nnew = 2\n+++\n",
+            id="toml-scalar-and-table",
+        ),
+    ],
+)
+def test_merge_undo_restores_replaced_keys_and_keeps_later_metadata(
+    before: bytes, incoming: bytes, merged: bytes
+) -> None:
+    donor, receiver = Path("notes.md"), Path("guide.md")
+    base = Snapshot({donor: incoming + b"# Notes\n", receiver: before + b"# Guide\n"})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    assert applied.files == {receiver: merged + b"# Guide\n# Notes\n"}
+    edited = Snapshot({receiver: applied.files[receiver].replace(b"'ops'", b"'docs'")})
+    committed.verify_applied(edited)
+    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    assert restored.files == {
+        donor: base.files[donor],
+        receiver: base.files[receiver].replace(b"'ops'", b"'docs'"),
+    }
+
+
+@pytest.mark.parametrize(
+    ("fence", "owner", "incoming", "drift", "key"),
+    [
+        ("---", "owner: ops", "expires: null\n", "", "expires"),
+        (
+            "---",
+            "owner: ops",
+            "build: {flags: [true]}\n",
+            "build: {flags: [1]}\n",
+            "build",
+        ),
+        (
+            "+++",
+            'owner = "ops"',
+            "build = {flags = [true]}\n",
+            "build = {flags = [1]}\n",
+            "build",
+        ),
+        ("---", "owner: ops", "version: 1\n", "version: 1.0\n", "version"),
+        ("+++", 'owner = "ops"', "version = 1\n", "version = 1.0\n", "version"),
+        ("---", "owner: ops", "status: ready\n", "status: ready # added\n", "status"),
+        (
+            "---",
+            "owner: ops",
+            "status: |\n  ready\n",
+            "status: | # added\n  ready\n",
+            "status",
+        ),
+        ("+++", 'owner = "ops"', "version = 1\n", "version = 1 # added\n", "version"),
+    ],
+    ids=[
+        "yaml-null-removed",
+        "yaml-nested-bool",
+        "toml-nested-bool",
+        "yaml-int-float",
+        "toml-int-float",
+        "yaml-inline-comment",
+        "yaml-block-comment",
+        "toml-inline-comment",
+    ],
+)
+def test_owned_frontmatter_key_drift_blocks_retry_and_undo(
+    fence: str,
+    owner: str,
+    incoming: str,
+    drift: str,
+    key: str,
+) -> None:
+    donor, receiver = Path("notes.md"), Path("guide.md")
+    base = Snapshot(
+        {
+            donor: f"{fence}\n{incoming}{fence}\n# Notes\n".encode(),
+            receiver: f"{fence}\n{owner}\n{fence}\n# Guide\n".encode(),
+        }
+    )
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    merged = applied.files[receiver]
+    assert incoming.encode() in merged
+    edited = Snapshot({receiver: merged.replace(incoming.encode(), drift.encode())})
+    for check in (committed.verify_applied, committed.prepare_undo):
+        with raises_conflict(Reason.MODIFIED, match=key):
+            check(edited)
+
+
+@pytest.mark.parametrize(
+    ("fence", "adopted", "added"),
+    [
+        (b"---\n", b"status: ready\n", b"added: retained\n"),
+        (b"+++\n", b"[build]\nversion = 1\n", b"[author]\nname = 'Sam'\n"),
+    ],
+    ids=["yaml-key", "toml-table"],
+)
+def test_frontmatter_adoption_preserves_later_receiver_keys_on_undo(
+    fence: bytes, adopted: bytes, added: bytes
+) -> None:
+    receiver, donor = Path("handbook.md"), Path("notes.md")
+    base = Snapshot({receiver: b"Old.\n", donor: fence + adopted + fence + b"New.\n"})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    assert applied.files[receiver].startswith(fence + adopted + fence)
+    edited = Snapshot(
+        {receiver: applied.files[receiver].replace(adopted, adopted + added)}
+    )
+    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    assert restored.files == {
+        receiver: fence + added + fence + b"Old.\n",
+        donor: base.files[donor],
+    }
+
+
+def test_chained_merges_verify_each_version_of_the_same_key() -> None:
+    first, second, receiver = Path("one.md"), Path("two.md"), Path("guide.md")
+    base = Snapshot(
+        {
+            first: b"---\nstatus: draft\n---\n# First\n",
+            second: b"---\nstatus: ready\n---\n# Second\n",
+            receiver: b"---\nowner: ops\n---\n# Guide\n",
+        }
+    )
+    tx, _ = plan(base, (move_file(first, receiver), move_file(second, receiver)))
+    committed, applied = commit(base, tx)
+    merged = applied.files[receiver]
+    assert b"status: ready" in merged
+    edited = Snapshot({receiver: merged.replace(b"ops", b"ops # independent")})
+    committed.verify_applied(edited)
+    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    assert restored.files[receiver] == base.files[receiver].replace(
+        b"ops", b"ops # independent"
+    )
+    with raises_conflict(Reason.MODIFIED, match="status"):
+        committed.verify_applied(
+            Snapshot({receiver: merged.replace(b"ready", b"draft")})
+        )
+
+
+def test_copy_document_rebases_only_the_appended_preamble() -> None:
+    source, receiver = Path("notes/intro.md"), Path("guide.md")
+    base = Snapshot(
+        {
+            source: b"See [chart](chart.png).\n",
+            receiver: b"Old.\n",
+            Path("notes/chart.png"): b"image",
+        }
+    )
+    copy = Insert(
+        content=path_to_vfs(source), destination=VfsDestination(path_to_vfs(receiver))
+    )
+    tx, _ = plan(base, (copy,))
+    committed, applied = commit(base, tx)
+    assert applied.files[source] == base.files[source]
+    assert applied.files[receiver] == b"Old.\n\nSee [chart](notes/chart.png).\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base

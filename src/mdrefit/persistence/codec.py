@@ -20,8 +20,13 @@ from typing import (
 )
 
 from .._compat import freeze
-from ..domain.changes import FileDigest, RemovedFile, TextSlice
-from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix, validate_glob
+from ..domain.changes import FileDigest, FragmentSource, RemovedFile
+from ..domain.paths import (
+    VfsPath,
+    VfsPathPart,
+    has_drive_prefix,
+    valid_disk_part,
+)
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from ..errors import ConflictError, InputError, StorageError, StorageErrorCode
 
@@ -32,9 +37,6 @@ __all__ = [
 
 _ROOT_KEYS = frozenset({"k", "tx", "sources"})
 _TAG_KEYS = frozenset({"t", "v"})
-_TEXT_SLICE_KEYS = frozenset(
-    {"owner", "fragment", "source_idx", "start", "value", "excluded"}
-)
 _REMOVED_FILE_KEYS = frozenset({"path", "blob_idx"})
 _RECORD_TYPES: dict[str, type[PendingTransaction] | type[CommittedTransaction]] = {
     "pending": PendingTransaction,
@@ -72,6 +74,13 @@ def _expect_int(raw: object, label: str) -> int:
     if not isinstance(raw, int) or isinstance(raw, bool):
         raise _corrupt(f"{label} must be an integer")
     return raw
+
+
+def _table_entry[T](table: Sequence[T], raw: object, label: str) -> T:
+    idx = _expect_int(raw, label)
+    if not 0 <= idx < len(table):
+        raise _corrupt(f"{label} out of range: {idx}")
+    return table[idx]
 
 
 def _expect_str(raw: object, label: str) -> str:
@@ -120,28 +129,27 @@ def _is_dc_type(tp: Any) -> bool:
     return isinstance(tp, type) and is_dataclass(tp)
 
 
-def _is_namedtuple_type(tp: Any) -> bool:
-    return (
-        isinstance(tp, type)
-        and issubclass(tp, tuple)
-        and isinstance(getattr(cast(object, tp), "_fields", None), tuple)
-    )
-
-
-@cache
-def _nt_fields(cls: type[Any]) -> tuple[tuple[str, Any], ...]:
-    hints = get_type_hints(cls)
-    return tuple((name, hints[name]) for name in cls._fields)
-
-
 def _is_union(origin: Any) -> bool:
     return origin is Union or origin is types.UnionType
 
 
-def _type_name(tp: Any) -> str:
+def _union_members(args: tuple[Any, ...]) -> tuple[tuple[Any, ...], bool]:
+    """Flatten named unions and separate nullable branches before tagging."""
+    members: list[Any] = []
+    for arg in args:
+        unwrapped = _unwrap_type(arg)
+        if _is_union(get_origin(unwrapped)):
+            members.extend(get_args(unwrapped))
+        else:
+            members.append(arg)
+    return tuple(a for a in members if a is not type(None)), type(None) in members
+
+
+def _branch_type(tp: Any) -> type[Any]:
     unwrapped = _unwrap_type(tp)
-    if isinstance(unwrapped, type):
-        return unwrapped.__name__
+    cls = get_origin(unwrapped) or unwrapped
+    if isinstance(cls, type):
+        return cls
     raise _corrupt(f"unsupported union member: {tp!r}")
 
 
@@ -162,23 +170,24 @@ def _validate_vfs_part(raw: object) -> VfsPathPart:
 
 def _validate_vfs_path(raw: object) -> VfsPath:
     parts = tuple(_validate_vfs_part(item) for item in _expect_list(raw, "VfsPath"))
-    for index, part in enumerate(parts):
-        if index == 0 and part.occurrence is not None:
-            raise _corrupt("root VfsPath segment cannot carry an occurrence")
-        if part.metadata_format is not None or part.heading_key is not None:
-            continue
-        if (
-            part.name in (".", "..")
-            or "/" in part.name
-            or "\\" in part.name
-            or has_drive_prefix(part.name)
-        ):
+    path = VfsPath(parts)
+    if path.is_external:
+        try:
+            if VfsPath.parse_read(str(path)) != path:
+                raise _corrupt("invalid read address in VfsPath")
+        except InputError as exc:
+            raise _corrupt(str(exc)) from exc
+        return path
+    if parts and parts[0].occurrence is not None:
+        raise _corrupt("root VfsPath segment cannot carry an occurrence")
+    for part in parts:
+        if part.heading_key is None and not valid_disk_part(part.name):
             raise _corrupt("unsafe physical segment in VfsPath")
-    return VfsPath(parts)
+    return path
 
 
 class _Encoder:
-    """Recursively encode dataclasses with deduplicated TextSlice sources and binary blobs."""
+    """Encode dataclasses with shared fragment sources and binary blobs."""
 
     def __init__(self) -> None:
         self._sources: list[str] = []
@@ -199,6 +208,8 @@ class _Encoder:
         return idx
 
     def encode_value(self, value: Any, tp: Any) -> object:
+        if tp is FragmentSource:
+            return self._intern_source(value)
         tp = _unwrap_type(tp)
         origin = get_origin(tp)
         if _is_union(origin):
@@ -215,11 +226,6 @@ class _Encoder:
         return self._encode_container(value, tp, origin)
 
     def _encode_container(self, value: Any, tp: Any, origin: Any) -> object:
-        if _is_namedtuple_type(tp):
-            return [
-                self.encode_value(getattr(value, name), f_tp)
-                for name, f_tp in _nt_fields(cast(type[Any], tp))
-            ]
         if origin is tuple:
             return self._encode_tuple(value, get_args(tp))
         if origin is Mapping:
@@ -242,15 +248,6 @@ class _Encoder:
             return [value.name, value.occurrence]
         if tp is VfsPath:
             return [[p.name, p.occurrence] for p in value.parts]
-        if tp is TextSlice:
-            return {
-                "owner": self.encode_value(value.owner, VfsPath),
-                "fragment": value.fragment.value,
-                "source_idx": self._intern_source(value.source),
-                "start": int(value.start),
-                "value": value.value,
-                "excluded": [[int(a), int(b)] for a, b in value.excluded],
-            }
         if tp is RemovedFile:
             return {
                 "path": self.encode_value(value.path, VfsPath),
@@ -259,14 +256,16 @@ class _Encoder:
         return _MISSING
 
     def _encode_union(self, value: Any, args: tuple[Any, ...]) -> object:
-        non_none = tuple(a for a in args if a is not type(None))
+        non_none, allows_none = _union_members(args)
         if value is None:
-            return None
+            if allows_none:
+                return None
+            raise _corrupt("union value must not be null")
         if len(non_none) == 1:
             return self.encode_value(value, non_none[0])
         for branch in non_none:
-            unwrapped = _unwrap_type(branch)
-            if isinstance(unwrapped, type) and isinstance(value, unwrapped):
+            unwrapped = _branch_type(branch)
+            if isinstance(value, unwrapped):
                 return {"t": unwrapped.__name__, "v": self.encode_value(value, branch)}
         raise _corrupt(f"value {type(value).__name__} not in union {non_none!r}")
 
@@ -297,19 +296,9 @@ class _Decoder:
         self._sources = sources
         self._blobs = blobs
 
-    def _source(self, raw: object) -> str:
-        idx = _expect_int(raw, "source_idx")
-        if not 0 <= idx < len(self._sources):
-            raise _corrupt(f"source_idx out of range: {idx}")
-        return self._sources[idx]
-
-    def _blob(self, raw: object) -> bytes:
-        idx = _expect_int(raw, "blob_idx")
-        if not 0 <= idx < len(self._blobs):
-            raise _corrupt(f"blob_idx out of range: {idx}")
-        return self._blobs[idx]
-
     def decode_value(self, raw: object, tp: Any, label: str) -> Any:
+        if tp is FragmentSource:
+            return _table_entry(self._sources, raw, "source_idx")
         tp = _unwrap_type(tp)
         origin = get_origin(tp)
         if _is_union(origin):
@@ -326,9 +315,6 @@ class _Decoder:
             if raw is not None:
                 raise _corrupt(f"{label} must be null")
             return None
-        leaf = self._decode_leaf(raw, tp, label)
-        if leaf is not _MISSING:
-            return leaf
         if origin is Literal:
             return self._decode_literal(raw, get_args(tp), label)
         if tp is bool:
@@ -341,11 +327,9 @@ class _Decoder:
             return _expect_str(raw, label)
         if isinstance(tp, type) and issubclass(tp, Enum):
             return self._decode_enum(raw, tp, label)
-        return _MISSING
+        return self._decode_leaf(raw, tp, label)
 
     def _decode_container(self, raw: object, tp: Any, origin: Any, label: str) -> Any:
-        if _is_namedtuple_type(tp):
-            return self._decode_namedtuple(raw, cast(type[Any], tp), label)
         if origin is tuple:
             return self._decode_tuple(raw, get_args(tp), label)
         if origin is Mapping:
@@ -354,20 +338,6 @@ class _Decoder:
             return self._decode_dataclass(raw, cast(type[Any], tp), label)
         raise _corrupt(f"unsupported decode type in {label}: {tp!r}")
 
-    def _decode_namedtuple(self, raw: object, cls: type[Any], label: str) -> Any:
-        field_defs = _nt_fields(cls)
-        items = _expect_list(raw, label)
-        if len(items) != len(field_defs):
-            raise _corrupt(f"{cls.__name__} must have length {len(field_defs)}")
-        values = [
-            self.decode_value(item, f_tp, f"{label}.{name}")
-            for item, (name, f_tp) in zip(items, field_defs, strict=True)
-        ]
-        try:
-            return cls(*values)
-        except (InputError, ValueError, TypeError, ConflictError) as exc:
-            raise _corrupt(f"invalid {cls.__name__}: {exc}") from exc
-
     def _decode_leaf(self, raw: object, tp: Any, label: str) -> Any:
         if tp is Path:
             return _expect_rel_path(raw, label)
@@ -375,50 +345,13 @@ class _Decoder:
             return _validate_vfs_part(raw)
         if tp is VfsPath:
             return _validate_vfs_path(raw)
-        if tp is TextSlice:
-            return self._decode_text_slice(raw)
         if tp is RemovedFile:
             d = _expect_dict(raw, _REMOVED_FILE_KEYS, "RemovedFile")
             return RemovedFile(
                 path=_validate_vfs_path(d["path"]),
-                raw=self._blob(d["blob_idx"]),
+                raw=_table_entry(self._blobs, d["blob_idx"], "blob_idx"),
             )
         return _MISSING
-
-    def _decode_text_slice(self, raw: object) -> TextSlice:
-        d = _expect_dict(raw, _TEXT_SLICE_KEYS, "TextSlice")
-        frag_tp = next(
-            f_tp for name, f_tp in _dc_fields(TextSlice) if name == "fragment"
-        )
-        source = self._source(d["source_idx"])
-        ex_items = _expect_list(d["excluded"], "TextSlice.excluded")
-        excluded: list[tuple[Any, Any]] = []
-        for item in ex_items:
-            pair = _expect_list(item, "Span")
-            if len(pair) != 2:
-                raise _corrupt("Span must have length 2")
-            lo = _expect_int(pair[0], "Span[0]")
-            hi = _expect_int(pair[1], "Span[1]")
-            if lo < 0 or hi < lo or hi > len(source):
-                raise _corrupt(
-                    f"Span out of bounds: ({lo}, {hi}) for len {len(source)}"
-                )
-            excluded.append((lo, hi))
-        try:
-            return TextSlice(
-                owner=_validate_vfs_path(d["owner"]),
-                fragment=self.decode_value(
-                    d["fragment"], frag_tp, "TextSlice.fragment"
-                ),
-                source=source,
-                start=cast(Any, _expect_int(d["start"], "TextSlice.start")),
-                value=_expect_str(d["value"], "TextSlice.value"),
-                excluded=cast(Any, tuple(excluded)),
-            )
-        except StorageError:
-            raise
-        except (InputError, ValueError, TypeError, ConflictError) as exc:
-            raise _corrupt(f"invalid TextSlice: {exc}") from exc
 
     def _decode_literal(self, raw: object, choices: tuple[Any, ...], label: str) -> Any:
         for choice in choices:
@@ -434,17 +367,16 @@ class _Decoder:
             raise _corrupt(f"invalid {label}: {text!r}") from exc
 
     def _decode_union(self, raw: object, args: tuple[Any, ...], label: str) -> Any:
-        allows_none = any(a is type(None) for a in args)
+        non_none, allows_none = _union_members(args)
         if raw is None:
             if allows_none:
                 return None
             raise _corrupt(f"{label} must not be null")
-        non_none = tuple(a for a in args if a is not type(None))
         if len(non_none) == 1:
             return self.decode_value(raw, non_none[0], label)
         obj = _expect_dict(raw, _TAG_KEYS, label)
         tag = _expect_str(obj["t"], f"{label}.t")
-        by_name = {_type_name(branch): branch for branch in non_none}
+        by_name = {_branch_type(branch).__name__: branch for branch in non_none}
         branch = by_name.get(tag)
         if branch is None:
             raise _corrupt(f"unknown {label} tag: {tag!r}")
@@ -476,6 +408,8 @@ class _Decoder:
             if len(pair) != 2:
                 raise _corrupt(f"{label} entry must have length 2")
             key = self.decode_value(pair[0], k_tp, f"{label}.key")
+            if key in out:
+                raise _corrupt(f"duplicate {label} key: {key!r}")
             out[key] = self.decode_value(pair[1], v_tp, f"{label}.val")
         return freeze(out)
 
@@ -521,8 +455,6 @@ def decode_record(json_text: str, blobs: Sequence[bytes]) -> TransactionRecord:
         TransactionRecord,
         decoder.decode_value(root["tx"], record_cls, record_cls.__name__),
     )
-    try:
-        validate_glob(record.include_ignored_glob)
-    except InputError as exc:
-        raise _corrupt(f"invalid include_ignored_glob: {exc}") from exc
+    if not record.steps:
+        raise _corrupt("Expected at least one reviewed step")
     return record

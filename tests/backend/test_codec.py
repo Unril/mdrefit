@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cache
 from pathlib import Path
 from typing import cast
@@ -10,128 +11,150 @@ import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
-from mdrefit.domain.intents import Remove
-from mdrefit.domain.paths import VfsPath
+from mdrefit.domain.intents import (
+    Insert,
+    QuerySource,
+    Remove,
+    Step,
+    Update,
+    UpdateScope,
+)
+from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
-from mdrefit.engine import PendingTransaction, plan
-from mdrefit.errors import StorageErrorCode
+from mdrefit.engine import CommittedTransaction, PendingTransaction
+from mdrefit.errors import Reason, StorageErrorCode
 from mdrefit.persistence.codec import decode_record, encode_record
-from mdrefit.persistence.store import SqliteTransactionStore
 from mdrefit.storage.filesystem import Snapshot
-from tests.assertions import raises_storage
-from tests.backend.support import commit
+from tests.assertions import raises_conflict, raises_storage
+from tests.backend.support import commit, move_file, plan, publish
 
 from .store_helpers import body_update as _body_update
-from .store_helpers import build_backend as _make_backend
-from .store_helpers import write_text as _write_text
+
+
+def test_saved_move_undo_distinguishes_prior_and_repaired_duplicate_headings() -> None:
+    old, new, page = Path("old.md"), Path("new.md"), Path("page.md")
+    base = Snapshot(
+        {
+            old: b"# Guide\n",
+            page: b"# [Go](new.md)\n\n[First](old.md)\n\n# [Go](old.md)\n\n[Second](old.md)\n",
+        }
+    )
+    pending, _ = plan(base, (move_file(old, new),))
+    committed, live = commit(base, pending)
+    record = decode_record(*encode_record(committed))
+    assert isinstance(record, CommittedTransaction)
+    record.verify_applied(live)
+    assert publish(live, record.prepare_undo(live).inverse).files == base.files
+
+
+def _record(value: object) -> dict[str, object]:
+    assert isinstance(value, dict)
+    return cast(dict[str, object], value)
 
 
 def _tx(obj: dict[str, object]) -> dict[str, object]:
-    tx = obj["tx"]
-    assert isinstance(tx, dict)
-    return cast(dict[str, object], tx)
+    return _record(obj["tx"])
 
 
-def _first_op(obj: dict[str, object]) -> dict[str, object]:
-    ops = _tx(obj)["operations"]
-    assert isinstance(ops, list)
-    first = cast(list[object], ops)[0]
-    assert isinstance(first, dict)
-    return cast(dict[str, object], first)
+def _first_record(items: object) -> dict[str, object]:
+    assert isinstance(items, list)
+    return _record(cast(list[object], items)[0])
+
+
+def _review(obj: dict[str, object]) -> dict[str, object]:
+    return _first_record(_tx(obj)["steps"])
+
+
+def _step(obj: dict[str, object]) -> dict[str, object]:
+    return _record(_review(obj)["step"])
 
 
 def _first_op_val(obj: dict[str, object]) -> dict[str, object]:
-    val = _first_op(obj)["v"]
-    assert isinstance(val, dict)
-    return cast(dict[str, object], val)
+    value = _record(_step(obj)["operation"])["v"]
+    if isinstance(value, list):
+        return _first_record(cast(list[object], value))
+    return _record(value)
 
 
 def _first_write(obj: dict[str, object]) -> dict[str, object]:
-    eff = _tx(obj)["effects"]
-    assert isinstance(eff, dict)
-    writes = cast(dict[str, object], eff)["write_set"]
-    assert isinstance(writes, list)
-    first = cast(list[object], writes)[0]
-    assert isinstance(first, dict)
-    return cast(dict[str, object], first)
+    return _first_record(_record(_review(obj)["effects"])["write_set"])
 
 
-def _first_write_before(obj: dict[str, object]) -> dict[str, object]:
-    val = _first_write(obj)["v"]
-    assert isinstance(val, dict)
-    before = cast(dict[str, object], val)["before"]
-    assert isinstance(before, dict)
-    return cast(dict[str, object], before)
+def _first_batch(obj: dict[str, object]) -> dict[str, object]:
+    return _record(_first_write(obj)["v"])
 
 
 def _fp(obj: dict[str, object]) -> dict[str, object]:
-    fp = _tx(obj)["fingerprint"]
-    assert isinstance(fp, dict)
-    return cast(dict[str, object], fp)
+    return _record(_review(obj)["fingerprint"])
 
 
 _PENDING_MUTATORS: dict[str, Callable[[dict[str, object]], None]] = {
     "unknown-kind": lambda o: o.__setitem__("k", "unknown"),
-    "bad-glob": lambda o: _tx(o).__setitem__("include_ignored_glob", "../bad"),
-    "bad-root-occurrence": lambda o: _first_write_before(o).__setitem__(
+    "bad-glob": lambda o: _step(o).__setitem__("include_ignored_glob", "../bad"),
+    "bad-root-occurrence": lambda o: _first_batch(o).__setitem__(
         "owner", [["# Heading", 2]]
     ),
-    "bad-span-bounds": lambda o: _first_write_before(o).__setitem__(
-        "excluded", [[0, 999999]]
-    ),
-    "negative-span-start": lambda o: _first_write_before(o).__setitem__(
-        "excluded", [[-1, 2]]
-    ),
-    "reversed-span": lambda o: _first_write_before(o).__setitem__("excluded", [[3, 2]]),
-    "bad-repair-links": lambda o: _tx(o).__setitem__("repair_links", "yes"),
+    "bad-span-bounds": lambda o: _first_batch(o).__setitem__("excluded", [[0, 999999]]),
+    "negative-span-start": lambda o: _first_batch(o).__setitem__("excluded", [[-1, 2]]),
+    "reversed-span": lambda o: _first_batch(o).__setitem__("excluded", [[3, 2]]),
+    "bad-repair-links": lambda o: _step(o).__setitem__("repair_links", "yes"),
     "bad-src-list": lambda o: o.__setitem__("sources", "not-a-list"),
-    "bad-op-tag": lambda o: _tx(o).__setitem__(
-        "operations", [{"t": "Bogus", "v": cast(dict[str, object], {})}]
+    "bad-op-tag": lambda o: _step(o).__setitem__("operation", {"t": "Bogus", "v": {}}),
+    "bad-insert-content-type": lambda o: _step(o).__setitem__(
+        "operation",
+        {
+            "t": "Insert",
+            "v": {"content": "raw", "destination": {"path": [], "before": None}},
+        },
     ),
-    "bad-insert-content-type": lambda o: _tx(o).__setitem__(
-        "operations",
-        [
-            {
-                "t": "Insert",
-                "v": {
-                    "content": "raw",
-                    "destination": {"path": cast(list[object], []), "before": None},
-                },
-            }
-        ],
+    "bad-insert-content-tag": lambda o: _step(o).__setitem__(
+        "operation",
+        {
+            "t": "Insert",
+            "v": {
+                "content": {"t": "Unknown", "v": "a"},
+                "destination": {"path": [], "before": None},
+            },
+        },
     ),
-    "bad-insert-content-tag": lambda o: _tx(o).__setitem__(
-        "operations",
-        [
-            {
-                "t": "Insert",
-                "v": {
-                    "content": {"t": "Unknown", "v": "a"},
-                    "destination": {"path": cast(list[object], []), "before": None},
-                },
-            }
-        ],
+    "bad-part-len": lambda o: _first_op_val(o).__setitem__("target", [["only-one"]]),
+    "unsafe-segment-dotdot": lambda o: _first_op_val(o).__setitem__(
+        "target", [["..", None]]
     ),
-    "bad-part-len": lambda o: _tx(o).__setitem__(
-        "operations", [{"t": "Remove", "v": {"target": [["only-one"]]}}]
+    "empty-part-name": lambda o: _first_op_val(o).__setitem__("target", [["", None]]),
+    "bad-vfs-virtual-physical": lambda o: _first_op_val(o).__setitem__(
+        "target", [["..", 2]]
     ),
-    "unsafe-segment-dotdot": lambda o: _tx(o).__setitem__(
-        "operations", [{"t": "Remove", "v": {"target": [["..", None]]}}]
-    ),
-    "empty-part-name": lambda o: _tx(o).__setitem__(
-        "operations", [{"t": "Remove", "v": {"target": [["", None]]}}]
-    ),
-    "bad-vfs-virtual-physical": lambda o: _tx(o).__setitem__(
-        "operations", [{"t": "Remove", "v": {"target": [["..", 2]]}}]
-    ),
+    "missing-effects": lambda o: _review(o).__delitem__("effects"),
+    "missing-fingerprint": lambda o: _review(o).__delitem__("fingerprint"),
+    "missing-step": lambda o: _review(o).__delitem__("step"),
+    "empty-steps": lambda o: _tx(o).__setitem__("steps", []),
     "bad-update-scope": lambda o: _first_op_val(o).__setitem__(
         "scope", "INVALID_SCOPE"
     ),
     "bad-update-target-type": lambda o: _first_op_val(o).__setitem__("target", 123),
     "bad-update-new-type": lambda o: _first_op_val(o).__setitem__("new", 123),
     "bad-change-tag": lambda o: _first_write(o).__setitem__("t", "UnknownChange"),
-    "bad-source-idx": lambda o: _first_write_before(o).__setitem__("source_idx", 999),
-    "bad-span-len": lambda o: _first_write_before(o).__setitem__("excluded", [[0]]),
+    "bad-source-idx": lambda o: _first_batch(o).__setitem__("source", 999),
+    "negative-source-idx": lambda o: _first_batch(o).__setitem__("source", -1),
+    "boolean-source-idx": lambda o: _first_batch(o).__setitem__("source", False),
+    "bad-span-len": lambda o: _first_batch(o).__setitem__("excluded", [[0]]),
+    "bad-result-span": lambda o: _first_batch(o).__setitem__(
+        "final_excluded", [[0, 999999]]
+    ),
+    "empty-edits": lambda o: _first_batch(o).__setitem__("edits", []),
+    "overlap": lambda o: _first_batch(o).__setitem__(
+        "edits",
+        [{"start": 1, "end": 3, "text": "ab"}, {"start": 2, "end": 4, "text": "b"}],
+    ),
+    "unordered": lambda o: _first_batch(o).__setitem__(
+        "edits",
+        [{"start": 2, "end": 3, "text": "a"}, {"start": 0, "end": 1, "text": "b"}],
+    ),
+    "insertion-after-same-start-replacement": lambda o: _first_batch(o).__setitem__(
+        "edits",
+        [{"start": 0, "end": 1, "text": "b"}, {"start": 0, "end": 0, "text": "a"}],
+    ),
     "bad-fp-pair-len": lambda o: _fp(o).__setitem__(
         "relocation_inventories", [["only-one"]]
     ),
@@ -147,17 +170,9 @@ def test_codec_decode_rejects_malformed_json_roots(raw: str) -> None:
 
 
 @pytest.mark.parametrize("case", sorted(_PENDING_MUTATORS))
-def test_codec_decode_rejects_corrupt_pending_payload(
-    tmp_path: Path, case: str
-) -> None:
+def test_codec_decode_rejects_corrupt_pending_payload(case: str) -> None:
     """decode_record rejects corrupted keys, types, paths, source indices, and spans."""
-    ws = tmp_path / "ws"
-    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
-    store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec.db")
-    prepared = _make_backend(ws, store).prepare(_body_update())
-    record = store.require(prepared.edit_id)
-    assert isinstance(record, PendingTransaction)
-    valid_json, valid_blobs = encode_record(record)
+    (valid_json, valid_blobs), _ = _encoded_codec_fixtures()
     mutated = json.loads(valid_json)
     assert mutated["sources"]
     _PENDING_MUTATORS[case](mutated)
@@ -166,57 +181,83 @@ def test_codec_decode_rejects_corrupt_pending_payload(
         decode_record(json.dumps(mutated), valid_blobs)
 
 
-def test_codec_decode_rejects_missing_blob(tmp_path: Path) -> None:
-    """decode_record rejects pending records referencing missing binary blobs."""
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    (ws / "asset.bin").write_bytes(b"\x01\x02")
-    store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec_b.db")
-    backend = _make_backend(ws, store)
-    rm_tx = backend.prepare(Remove(target=VfsPath.parse("asset.bin")))
-    rm_rec = store.require(rm_tx.edit_id)
-    rm_json, _ = encode_record(rm_rec)
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("target", [["other.md", None]]),
+        ("context", None),
+        ("old", None),
+        ("old", "partial"),
+        ("scope", "heading"),
+    ],
+)
+def test_codec_rejects_invalid_second_hunk(field: str, value: object) -> None:
+    base = Snapshot({Path("doc.md"): b"one\ntwo\n"})
+    patch = parse_v4a(VfsPath.parse("doc.md"), "@@\n-one\n+1\n@@\n-two\n+2\n")
+    pending, _ = plan(base, patch)
+    encoded, blobs = encode_record(pending)
+    payload = json.loads(encoded)
+    hunks = _record(_step(payload)["operation"])["v"]
+    assert isinstance(hunks, list)
+    _record(cast(list[object], hunks)[1])[field] = value
     with raises_storage(StorageErrorCode.STORE_ERROR):
-        decode_record(rm_json, [])
+        decode_record(json.dumps(payload), blobs)
+
+
+@pytest.mark.parametrize("index", [False, -1, 1])
+def test_codec_decode_rejects_invalid_blob_index(index: int) -> None:
+    """Reject invalid references to a single binary blob."""
+    rm_json, blobs = _encoded_removal()
+    assert blobs == (b"\x01\x02",)
+    payload = json.loads(rm_json)
+    _first_record(_first_batch(payload)["files"])["blob_idx"] = index
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        decode_record(json.dumps(payload), blobs)
+
+
+def test_codec_rejects_duplicate_revision_path() -> None:
+    _, (valid_json, valid_blobs) = _encoded_codec_fixtures()
+    mutated = json.loads(valid_json)
+    revisions = mutated["tx"]["evidence"]["revisions"]
+    revisions.append(revisions[0])
+
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        decode_record(json.dumps(mutated), valid_blobs)
 
 
 @pytest.mark.parametrize(
-    "case",
-    [
-        "rev-abs-path",
-        "rev-nul-path",
-        "rev-reserved-name",
-        "rev-trailing-dot",
-        "rev-negative-digest-size",
-        "rev-bogus-tag",
-    ],
+    "path",
+    ["/etc/passwd", "a\x00b", "CON", "foo."],
+    ids=["rev-abs-path", "rev-nul-path", "rev-reserved-name", "rev-trailing-dot"],
 )
-def test_codec_decode_rejects_corrupt_committed_evidence(
-    tmp_path: Path, case: str
-) -> None:
-    """decode_record rejects unsafe evidence paths, negative digests, and bogus tags."""
-    ws = tmp_path / "ws"
-    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
-    store = SqliteTransactionStore(ws, db_path=tmp_path / "state" / "codec_c.db")
-    backend = _make_backend(ws, store)
-    prepared = backend.prepare(_body_update())
-    backend.apply(prepared.edit_id)
-    committed = store.require(prepared.edit_id)
-    valid_json, valid_blobs = encode_record(committed)
+def test_codec_rejects_invalid_revision_path(path: str) -> None:
+    _, (valid_json, valid_blobs) = _encoded_codec_fixtures()
     mutated = json.loads(valid_json)
-    rev_pair = mutated["tx"]["evidence"]["revisions"][0]
-    if case == "rev-abs-path":
-        rev_pair[0] = "/etc/passwd"
-    elif case == "rev-nul-path":
-        rev_pair[0] = "a\x00b"
-    elif case == "rev-reserved-name":
-        rev_pair[0] = "CON"
-    elif case == "rev-trailing-dot":
-        rev_pair[0] = "foo."
-    elif case == "rev-negative-digest-size":
-        rev_pair[1]["v"]["digest"]["size"] = -1
-    elif case == "rev-bogus-tag":
-        rev_pair[1] = {"t": "Bogus", "v": {}}
+    mutated["tx"]["evidence"]["revisions"][0][0] = path
+
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        decode_record(json.dumps(mutated), valid_blobs)
+
+
+def _negative_digest_size(revision: dict[str, object]) -> None:
+    _record(_record(revision["v"])["digest"])["size"] = -1
+
+
+def _invalid_inode(revision: dict[str, object]) -> None:
+    _record(_record(revision["v"])["identity"])["inode"] = True
+
+
+def _bogus_tag(revision: dict[str, object]) -> None:
+    revision.update(t="Bogus", v={})
+
+
+@pytest.mark.parametrize("mutate", [_negative_digest_size, _invalid_inode, _bogus_tag])
+def test_codec_rejects_invalid_revision(
+    mutate: Callable[[dict[str, object]], None],
+) -> None:
+    _, (valid_json, valid_blobs) = _encoded_codec_fixtures()
+    mutated = json.loads(valid_json)
+    mutate(mutated["tx"]["evidence"]["revisions"][0][1])
 
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(mutated), valid_blobs)
@@ -236,31 +277,123 @@ _JSON_VALUES = st.recursive(
 )
 
 
+type _EncodedRecord = tuple[str, tuple[bytes, ...]]
+
+
+def _encode(tx: PendingTransaction | CommittedTransaction) -> _EncodedRecord:
+    raw, blobs = encode_record(tx)
+    return raw, tuple(blobs)
+
+
 @cache
-def _encoded_codec_fixtures() -> tuple[
-    tuple[str, list[bytes]], tuple[str, list[bytes]]
-]:
-    base = Snapshot({Path("guide.md"): b"# Guide\n\nBody text.\n"})
+def _encoded_removal() -> _EncodedRecord:
+    base = Snapshot({Path("asset.bin"): b"\x01\x02"})
+    pending, _ = plan(base, (Remove(target=VfsPath.parse("asset.bin")),))
+    return _encode(pending)
+
+
+@cache
+def _encoded_codec_fixtures() -> tuple[_EncodedRecord, _EncodedRecord]:
+    base = Snapshot({Path("doc.md"): b"# Guide\n\nalpha\n"})
+    pending, _ = plan(base, (_body_update(),))
+    committed, _ = commit(base, pending)
+    return _encode(pending), _encode(committed)
+
+
+@pytest.mark.parametrize("generated", [False, True], ids=["copy", "query"])
+def test_codec_preserves_external_copy_and_query_sources(generated: bool) -> None:
+    base = Snapshot({Path("doc.md"): b"# Guide\n\nalpha\n"})
+    pending, _ = plan(base, (_body_update(),))
+    donor = VfsPath.parse_read("../guide.md")
+    destination = VfsDestination(VfsPath.parse("doc.md"))
+    source = QuerySource(root=donor, select=".body") if generated else donor
+    step = Step(operation=Insert(content=source, destination=destination))
+    pending = replace(pending, steps=(replace(pending.steps[0], step=step),))
+    assert decode_record(*encode_record(pending)) == pending
+
+
+@pytest.mark.parametrize("field", ["steps", "stats", "diff_stats"])
+def test_codec_rejects_missing_committed_review_fields(field: str) -> None:
+    _, (committed, blobs) = _encoded_codec_fixtures()
+    payload = json.loads(committed)
+    del payload["tx"][field]
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        decode_record(json.dumps(payload), blobs)
+
+
+def test_committed_round_trip_retains_forward_review_for_reapplication() -> None:
+    donor, receiver = Path("notes.md"), Path("guide.md")
+    base = Snapshot({donor: b"Donor text.", receiver: b"# Guide\n\nBefore.\n\n"})
     pending, _ = plan(
         base,
-        parse_v4a(VfsPath.parse("guide.md"), "@@ # Guide\n-Body text.\n+New text.\n"),
+        (move_file(donor, receiver),),
+        repair_links=False,
+        include_ignored_glob="*.md",
     )
-    committed, _ = commit(base, pending)
-    return encode_record(pending), encode_record(committed)
+    committed, applied = commit(base, pending)
+
+    record = decode_record(*encode_record(committed))
+    assert isinstance(record, CommittedTransaction)
+    assert record.stats.to_dict() == {
+        "modified": 1,
+        "deleted": 1,
+        "added": 0,
+        "moved": 0,
+    }
+    assert record.diff_stats == "+1 -1"
+    assert record.steps[0].fingerprint == pending.steps[0].fingerprint
+    assert record.steps[0].fingerprint.merge_donor_digests
+    restored = publish(applied, record.prepare_undo(applied).inverse)
+    forward = decode_record(*encode_record(record.as_pending()))
+    assert isinstance(forward, PendingTransaction)
+    assert forward.steps == pending.steps
+    assert forward.steps == committed.steps
+    assert forward.steps[0].step.include_ignored_glob == "*.md"
+    assert not forward.steps[0].step.repair_links
+    _, reapplied = commit(restored, forward)
+    assert reapplied.files == applied.files
+    drifted = Snapshot(dict(restored.files) | {donor: b"Donor text.\n"})
+    with raises_conflict(Reason.MODIFIED):
+        forward.revalidate(drifted)
+
+
+def test_prose_batch_shares_protection_and_keeps_each_replacement_on_disk() -> None:
+    path = Path("guide.md")
+    source = b"# Guide\n\n" + b"Old and `Old`.\n" * 16
+    base = Snapshot({path: source})
+    op = Update(
+        target=VfsPath.parse("guide.md"),
+        scope=UpdateScope.PROSE,
+        old="Old",
+        new="Longer",
+    )
+    pending, preview = plan(base, (op,))
+    assert preview.effects.replacements == 16
+    encoded, blobs = encode_record(pending)
+    (batch,) = json.loads(encoded)["tx"]["steps"][0]["effects"]["write_set"]
+    assert len(batch["v"]["edits"]) == len(batch["v"]["excluded"]) == 16
+    restored = decode_record(encoded, blobs)
+    assert isinstance(restored, PendingTransaction)
+    committed, applied = commit(base, restored)
+    assert applied.files[path] == source.replace(b"Old and", b"Longer and")
+    saved = decode_record(*encode_record(committed))
+    assert isinstance(saved, CommittedTransaction)
+    saved.verify_applied(applied)
+    assert publish(applied, saved.prepare_undo(applied).inverse) == base
 
 
 def test_codec_preserves_span_covering_the_entire_source() -> None:
     (pending, blobs), _ = _encoded_codec_fixtures()
     payload = json.loads(pending)
-    before = _first_write_before(payload)
-    index = before["source_idx"]
+    before = _first_batch(payload)
+    index = before["source"]
     assert isinstance(index, int)
     source = payload["sources"][index]
     before["excluded"] = [[0, len(source)]]
 
     decoded = decode_record(json.dumps(payload), blobs)
     encoded, _ = encode_record(decoded)
-    assert _first_write_before(json.loads(encoded))["excluded"] == before["excluded"]
+    assert _first_batch(json.loads(encoded))["excluded"] == before["excluded"]
 
 
 def _mutate_record_dict(
@@ -279,15 +412,7 @@ def _mutate_record_dict(
         target_key = data.draw(st.sampled_from(keys))
         mutated[target_key] = 999999 if not isinstance(mutated[target_key], int) else []
     else:
-        tx = dict(cast(dict[str, object], mutated["tx"]))
-        raw_ops = cast(list[object], tx["operations"])
-        assert raw_ops
-        bad_op = dict(cast(dict[str, object], raw_ops[0]))
-        bad_val = dict(cast(dict[str, object], bad_op["v"]))
-        bad_val["target"] = [["..", None]]
-        bad_op["v"] = bad_val
-        tx["operations"] = [bad_op, *raw_ops[1:]]
-        mutated["tx"] = tx
+        _first_op_val(mutated)["target"] = [["..", None]]
     return mutated
 
 

@@ -1,0 +1,97 @@
+"""Raw and patch exports must be complete or leave stdout empty."""
+
+from pathlib import Path
+
+import pytest
+
+from mdrefit.cli import ExitCode
+from tests.cli.helpers import DiskCli
+
+
+def test_large_raw_and_patch_exports_keep_the_entire_line(tmp_path: Path) -> None:
+    line = "word " * 8000 + "end\n"
+    (tmp_path / "long.md").write_bytes(line.encode())
+    cli = DiskCli(tmp_path)
+    assert cli.text("query", "long.md", "--view", "raw", "-F", "plain") == line
+    patch = cli.text("prepare", "remove", "long.md", "-F", "patch")
+    assert patch.endswith("-" + line)
+
+
+@pytest.mark.parametrize("command", ["prepare", "query"])
+def test_plain_raw_export_refuses_multiple_files(tmp_path: Path, command: str) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\n")
+    (tmp_path / "b.md").write_bytes(b"# B\n")
+    if command == "prepare":
+        (tmp_path / "out").mkdir()
+        args = ["prepare", "copy", "a.md", "b.md", "--to", "out"]
+    else:
+        args = ["query"]
+
+    code, out, err = DiskCli(tmp_path).run(*args, "--view", "raw", "-F", "plain")
+    assert code is ExitCode.INVALID_INPUT
+    assert out == ""
+    assert "multiple raw records" in err
+
+
+@pytest.mark.parametrize(
+    "payload", [b"\x89PNG\xff", b"\x00\x01\x02"], ids=["invalid-utf8", "nul"]
+)
+def test_patch_refuses_binary_content_without_partial_output(
+    tmp_path: Path, payload: bytes
+) -> None:
+    (tmp_path / "image.png").write_bytes(payload)
+    cli = DiskCli(tmp_path)
+    edit_id = cli.json("prepare", "copy", "image.png", "new.png")["edit_id"]
+
+    code, out, err = cli.run("query", edit_id, "-F", "patch")
+    assert code is ExitCode.INVALID_INPUT
+    assert out == ""
+    assert "new.png" in err
+    assert "binary" in err
+    assert err.lower().count("apply or undo by id") == 1
+    assert edit_id in err
+    assert not (tmp_path / "new.png").exists()
+
+    cli.text("apply", edit_id)
+    assert (tmp_path / "new.png").read_bytes() == payload
+
+
+def test_patch_refuses_a_directory_only_change(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    cli = DiskCli(tmp_path)
+
+    code, out, err = cli.run("prepare", "copy", "empty", "backup", "-F", "patch")
+    assert code is ExitCode.INVALID_INPUT
+    assert out == ""
+    assert "directory" in err
+    assert err.lower().count("apply or undo by id") == 1
+    assert cli.json("status")[0]["edit_id"] in err
+
+
+@pytest.mark.parametrize(
+    ("leaf", "with_file"),
+    [("", False), ("nested/empty", False), ("empty", True)],
+    ids=["empty-root", "nested-empty", "mixed"],
+)
+def test_patch_refuses_partial_directory_move_before_and_after_apply(
+    tmp_path: Path, leaf: str, *, with_file: bool
+) -> None:
+    (tmp_path / "old" / leaf).mkdir(parents=True)
+    if with_file:
+        (tmp_path / "old" / "a.md").write_bytes(b"hi\n")
+    cli = DiskCli(tmp_path)
+    edit_id = cli.json("prepare", "move", "old", "new")["edit_id"]
+    patch = ("query", edit_id, "-F", "patch")
+
+    code, out, err = cli.run(*patch)
+    assert code is ExitCode.INVALID_INPUT, out
+    assert out == ""
+    assert "directory" in err
+
+    cli.text("apply", edit_id)
+    assert (tmp_path / "new" / leaf).is_dir()
+
+    code, out, err = cli.run(*patch)
+    assert code is ExitCode.INVALID_INPUT, out
+    assert out == ""
+    assert "directory" in err

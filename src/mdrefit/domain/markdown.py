@@ -1,4 +1,4 @@
-"""CommonMark H1--H6 Markdown block parser, source snapshots, and heading range index."""
+"""CommonMark H1-H6 Markdown block parser, source snapshots, and heading range index."""
 
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = [
@@ -9,21 +9,22 @@ __lazy_modules__ = [
 
 import re
 import unicodedata
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
 from operator import attrgetter
 from typing import NamedTuple, NewType
 
+from attrs import field, frozen
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
 from mdit_py_plugins.front_matter import front_matter_plugin
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edit, Edits, shift_offset
-from .text import Span, line_offsets, source_lines
+from .text import Span, line_count, line_offsets
 
 __all__ = [
     "COMMONMARK_DEPTH",
@@ -34,6 +35,7 @@ __all__ = [
     "ParsedHeading",
     "ParsedSource",
     "parse_blocks",
+    "parse_reference_uses",
 ]
 
 COMMONMARK_DEPTH = 6
@@ -50,7 +52,7 @@ class ParsedHeading:
 
     level: int
     title: str
-    visible_title: str
+    inline_index: int
     list_items: tuple[int, ...]
     list_item_end: LineIndex | None
     start: LineIndex
@@ -65,19 +67,35 @@ class ParsedHeading:
 
 
 type Headings = tuple[ParsedHeading, ...]
+# attrs inspects cached property annotations while building slots. Keep Token lazy.
+type _Tokens = tuple[Token, ...]
 
 
 @cache
-def _markdown_parser() -> MarkdownIt:
-    """Build and cache the CommonMark H1-H6 and frontmatter block parser."""
-    return MarkdownIt("commonmark", {"inline_definitions": True}).use(
-        front_matter_plugin
+def _markdown_parser(*, inline: bool, frontmatter: bool) -> MarkdownIt:
+    """Keep the block-only configuration separate from the full parser."""
+    parser = MarkdownIt(
+        "commonmark", {"inline_definitions": True, "store_labels": True}
     )
+    if frontmatter:
+        parser.use(front_matter_plugin)
+    if not inline:
+        parser.disable(["inline", "text_join"])
+    return parser
 
 
-def parse_blocks(text: str) -> list[Token]:
-    """Parse Markdown blocks with CommonMark H1-H6 and frontmatter rules."""
-    return _markdown_parser().parse(text)
+def parse_blocks(
+    text: str, *, inline: bool = True, frontmatter: bool = True
+) -> list[Token]:
+    """Parse CommonMark blocks, recognizing frontmatter only on complete inputs."""
+    return _markdown_parser(inline=inline, frontmatter=frontmatter).parse(text)
+
+
+def parse_reference_uses(text: str, labels: set[str]) -> Token:
+    """Recheck an affected inline block with the lost labels available for resolution."""
+    references = {label: {"href": "", "title": ""} for label in labels}
+    parser = _markdown_parser(inline=True, frontmatter=False)
+    return parser.parseInline(text, {"references": references})[0]
 
 
 def _closed_fence(token: Token, last_line: str) -> bool:
@@ -90,9 +108,7 @@ def _closed_fence(token: Token, last_line: str) -> bool:
     if not token.level:
         return bool(re.fullmatch(r" {0,3}" + pattern, last_line))
     # A nested closed fence can have a blockquote or list prefix.
-    content_lines = token.content.count("\n") + int(
-        bool(token.content) and not token.content.endswith("\n")
-    )
+    content_lines = line_count(token.content)
     return content_lines < end - start - 1 and bool(
         re.fullmatch(r"[ \t>]*" + pattern, last_line)
     )
@@ -108,7 +124,9 @@ class OpenFence(NamedTuple):
     @classmethod
     def at_end(cls, text: str) -> OpenFence | None:
         """Parse a detached fragment when no document outline is available."""
-        return _terminal_open_fence(parse_blocks(text), source_lines(text))
+        return _terminal_open_fence(
+            parse_blocks(text, inline=False, frontmatter=False), text
+        )
 
     def refuse(self) -> None:
         """Reject inserting or moving content after an unclosed code fence."""
@@ -118,17 +136,16 @@ class OpenFence(NamedTuple):
         )
 
 
-def _terminal_open_fence(
-    tokens: Sequence[Token], lines: Sequence[str]
-) -> OpenFence | None:
+def _terminal_open_fence(tokens: Sequence[Token], text: str) -> OpenFence | None:
     """Identify a fence that would absorb content appended to these lines."""
     for token in reversed(tokens):
         if token.type != "fence":
             continue
         start, end = token.require_map()
-        if end != len(lines):
-            continue
-        if _closed_fence(token, lines[end - 1]):
+        if end != line_count(text):
+            return None
+        last = len(text) - int(text.endswith("\n"))
+        if _closed_fence(token, text[text.rfind("\n", 0, last) + 1 : last]):
             return None
         return OpenFence(token.markup, bool(token.level), LineNumber(start + 1))
     return None
@@ -157,22 +174,22 @@ def _walk_list_items(
 
 def _visible_title(inline: Token) -> str:
     """Keep heading text, inline code and image alt text without formatting markers."""
-    return "".join(
-        child.content
-        for child in inline.children or ()
-        if child.type in ("text", "code_inline", "image")
-    )
+    parts: list[str] = []
+    for child in inline.children or ():
+        if child.type in ("softbreak", "hardbreak"):
+            parts.append(" ")
+        elif child.type in ("text", "code_inline", "image"):
+            parts.append(child.content)
+    return "".join(parts)
 
 
 def _sections_from_tokens(
     tokens: Sequence[Token],
     *,
     line_count: int,
-    list_items: dict[int, tuple[range, ...]] | None = None,
+    list_items: dict[int, tuple[range, ...]],
 ) -> list[ParsedHeading]:
     """Reuse a block parse without retaining its mutable tokens in the index."""
-    if list_items is None:
-        list_items, _ = _walk_list_items(tokens)
     result: list[ParsedHeading] = []
     # Walking backwards makes the next heading at each level known. The nearest
     # heading ends the body, while only a peer or ancestor ends the section.
@@ -194,7 +211,7 @@ def _sections_from_tokens(
                 ParsedHeading(
                     level=level,
                     title=inline.content,
-                    visible_title=_visible_title(inline),
+                    inline_index=index + 1,
                     list_items=tuple(item.start for item in owners),
                     list_item_end=LineIndex(owners[-1].stop) if owners else None,
                     start=start,
@@ -208,45 +225,98 @@ def _sections_from_tokens(
     return result
 
 
-@dataclass(frozen=True)
+@frozen
 class ParsedSource:
     """Keep CommonMark H1-H6 structure and character offsets tied to one source revision."""
 
     text: str
-    lines: tuple[str, ...]
+    inline: bool = True
+    frontmatter: bool = field(default=True, kw_only=True)
+
+    @classmethod
+    def from_body(cls, text: str, *, inline: bool = True) -> ParsedSource:
+        """Keep body coordinates exact even when the first line is a thematic break."""
+        return cls(text, inline=inline, frontmatter=False)
 
     @cached_property
-    def _tokens(self) -> tuple[Token, ...]:
+    def tokens(self) -> _Tokens:
         """Parse block tokens once per source revision for outline and code-block spans."""
-        return tuple(parse_blocks(self.text))
+        return tuple(
+            parse_blocks(self.text, inline=self.inline, frontmatter=self.frontmatter)
+        )
 
     @cached_property
-    def _outline(
-        self,
-    ) -> tuple[Headings, OpenFence | None, dict[LineIndex, tuple[LineIndex, ...]]]:
-        """Derive headings, open fence, and list-item opener chains from cached tokens."""
-        tokens = list(self._tokens)
-        list_items, item_openers = _walk_list_items(tokens)
-        parsed = _sections_from_tokens(
-            tokens, line_count=len(self.lines), list_items=list_items
+    def definition_labels(self) -> frozenset[str]:
+        """Return the parser's normalized names, collapsing shadowed definitions."""
+        return frozenset(
+            token.meta["id"] for token in self.tokens if token.type == "definition"
         )
-        return tuple(parsed), _terminal_open_fence(tokens, self.lines), item_openers
 
-    @property
+    @cached_property
+    def references_start(self) -> LineIndex | None:
+        """Locate the final run of top-level definitions, including any intervening blank lines."""
+        start = None
+        for token in reversed(self.tokens):
+            if token.type != "definition" or token.level:
+                break
+            start = LineIndex(token.require_map()[0])
+        return start
+
+    @cached_property
+    def end(self) -> LineIndex:
+        """Return the exclusive final line including an unterminated last line."""
+        return LineIndex(line_count(self.text))
+
+    @cached_property
+    def content_end(self) -> LineIndex:
+        """Stop the preamble and section tree before any closing definitions."""
+        return self.end if self.references_start is None else self.references_start
+
+    @cached_property
+    def preamble_end(self) -> LineIndex:
+        """Stop direct document text at the first heading or the end of ordinary content."""
+        return self.headings[0].start if self.headings else self.content_end
+
+    @cached_property
+    def _lists(
+        self,
+    ) -> tuple[dict[int, tuple[range, ...]], dict[LineIndex, tuple[LineIndex, ...]]]:
+        return _walk_list_items(self.tokens)
+
+    @cached_property
     def headings(self) -> Headings:
-        """Only section operations need a heading index."""
-        return self._outline[0]
+        """Keep heading ranges and list ownership independent of inline processing."""
+        return tuple(
+            _sections_from_tokens(
+                self.tokens,
+                line_count=self.content_end,
+                list_items=self._lists[0],
+            )
+        )
+
+    def parent_indices(self) -> Iterator[int | None]:
+        """Yield the nearest preceding shallower heading for each heading in order."""
+        parents: list[int] = []
+        for index, heading in enumerate(self.headings):
+            while parents and self.headings[parents[-1]].level >= heading.level:
+                parents.pop()
+            yield parents[-1] if parents else None
+            parents.append(index)
 
     @property
     def list_item_openers(self) -> dict[LineIndex, tuple[LineIndex, ...]]:
         """Map each list-item start line index to its enclosing opener line indexes."""
-        return self._outline[2]
+        return self._lists[1]
+
+    @cached_property
+    def _terminal_fence(self) -> OpenFence | None:
+        return _terminal_open_fence(self.tokens, self.text)
 
     def open_fence_at(self, end: CharOffset) -> OpenFence | None:
         """Reuse terminal fence information only for the exact document end."""
         if end != len(self.text):
             return OpenFence.at_end(self.text[:end])
-        return self._outline[1]
+        return self._terminal_fence
 
     def _heading_index(self, line: LineIndex) -> int:
         """Locate the insertion index of a heading starting at or after line."""
@@ -262,11 +332,13 @@ class ParsedSource:
     @cached_property
     def slugs(self) -> tuple[str, ...]:
         """Approximate GitHub anchors from visible heading text with unique numeric suffixes."""
+        if not self.inline:
+            raise ValueError("Heading slugs require inline parsing")
         used: set[str] = set()
         suffixes: Counter[str] = Counter()
         result: list[str] = []
         for heading in self.headings:
-            title = heading.visible_title.lower()
+            title = _visible_title(self.tokens[heading.inline_index]).lower()
             base = "".join(
                 "-" if c == " " else c
                 for c in title
@@ -280,21 +352,22 @@ class ParsedSource:
             result.append(slug)
         return tuple(result)
 
-    @classmethod
-    def fragment(cls, text: str) -> ParsedSource:
-        """Bind LF-normalized text and derived source lines into one parsed source."""
-        return cls(text, source_lines(text))
-
     @cached_property
-    def _starts(self) -> tuple[int, ...]:
+    def offsets(self) -> tuple[int, ...]:
         """Precompute character start offsets for every line plus EOF."""
-        return line_offsets(self.text, self.lines)
+        return line_offsets(self.text)
 
     def offset(self, line: LineIndex) -> CharOffset:
         """Convert a zero-based line index to a character offset, including EOF."""
-        if not 0 <= line <= len(self.lines):
+        if not 0 <= line < len(self.offsets):
             raise IndexError(line)
-        return CharOffset(self._starts[line])
+        return CharOffset(self.offsets[line])
+
+    def line_at(self, offset: int) -> LineNumber:
+        """Count EOF as a new line only after a final newline."""
+        if offset == len(self.text) and offset and not self.text.endswith("\n"):
+            return LineNumber(len(self.offsets) - 1)
+        return LineNumber(bisect_right(self.offsets, offset))
 
     def slice(self, start_line: LineIndex, end_line: LineIndex) -> str:
         """Return the half-open line range, preserving its original LF separators."""
@@ -303,7 +376,7 @@ class ParsedSource:
     def code_block_spans(self) -> tuple[Span, ...]:
         """Return half-open character ranges for fenced and indented code blocks."""
         spans: list[Span] = []
-        for token in self._tokens:
+        for token in self.tokens:
             if token.type in ("fence", "code_block"):
                 first, last = token.require_map()
                 spans.append(
@@ -311,13 +384,36 @@ class ParsedSource:
                 )
         return tuple(spans)
 
+    def preamble_text(self) -> str:
+        """Return direct Markdown before headings and closing definitions."""
+        return self.slice(LineIndex(0), self.preamble_end)
+
+    def references_text(self) -> str:
+        """Include the entire closing definition run and trailing blank lines."""
+        return (
+            self.slice(self.content_end, self.end)
+            if self.references_start is not None
+            else ""
+        )
+
     def heading_text(self, heading: ParsedHeading) -> str:
         """Preserve the heading's Markdown syntax and final newline, if present."""
         return self.slice(heading.start, heading.body_start)
 
-    def body_text(self, heading: ParsedHeading) -> str:
-        """Return the direct body with its separators, excluding child sections."""
-        return self.slice(heading.body_start, heading.body_end)
+    def body_text(
+        self, heading: ParsedHeading, *, final_end: LineIndex | None = None
+    ) -> str:
+        """Use the ordinary direct body or a saved subtree's explicit final boundary."""
+        end = (
+            final_end
+            if final_end is not None and heading is self.headings[-1]
+            else heading.body_end
+        )
+        return self.slice(heading.body_start, end)
+
+    def section_text(self, heading: ParsedHeading) -> str:
+        """Include the original heading, body and all descendants."""
+        return self.slice(heading.start, heading.end)
 
     def crosses_list_item(self, heading: ParsedHeading, edits: Edits) -> bool:
         """Check whether any edit alters non-whitespace text past the owning list item end."""

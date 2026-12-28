@@ -4,7 +4,10 @@ import errno
 import os
 import signal
 import stat
+from collections.abc import Callable, Generator, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
+from typing import BinaryIO
 
 import pytest
 
@@ -15,7 +18,8 @@ from mdrefit.errors import (
     StorageErrorCode,
     TransactionCode,
 )
-from mdrefit.storage.batch import verify_batch_result
+from mdrefit.storage import fs_staging
+from mdrefit.storage.batch import FileGuard
 from mdrefit.storage.filesystem import (
     DirectoryAction,
     DirectoryChange,
@@ -31,14 +35,15 @@ from mdrefit.storage.filesystem import (
 )
 from mdrefit.storage.workspace import (
     FileIdentity,
+    FilePermissions,
     FileRevision,
 )
 from tests.assertions import raises_conflict, raises_storage, raises_transaction
 
 from .pub_helpers import dir_entry as _dir_entry
+from .pub_helpers import fail_replace_once, replacement_batch
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import rev as _rev
-from .pub_helpers import three_file_batch as _three_file_batch
 
 
 def test_publish_rejects_snapshot_reader() -> None:
@@ -82,17 +87,43 @@ def test_empty_batch_skips_signal_change_and_verifies_guards(
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
         fs.publish(FileBatch(files=(), guards={Path("new.md"): None}))
 
-    if os.name == "nt":
-        cased = root / "Readme.md"
-        cased.write_bytes(b"# Title\n")
-        rev_guard = _rev(root, Path("Readme.md"))
-        entry_guard = FsEntry(Path("Readme.md"), rev_guard.identity, False)
-        os.rename(cased, root / "readme.md")
-        for guard in (rev_guard, entry_guard):
-            with raises_transaction(
-                TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED
-            ):
-                fs.publish(FileBatch(files=(), guards={Path("Readme.md"): guard}))
+    cased = root / "Readme.md"
+    cased.write_bytes(b"# Title\n")
+    rev_guard = _rev(root, Path("Readme.md"))
+    entry_guard = FsEntry(Path("Readme.md"), rev_guard.identity, False)
+    cased.rename(root / "readme.md")
+    reason = Reason.MODIFIED if cased.exists() else Reason.MISSING
+    for guard in (rev_guard, entry_guard):
+        with raises_transaction(TransactionCode.FILE_CHANGED, reason=reason):
+            fs.publish(FileBatch(files=(), guards={Path("Readme.md"): guard}))
+
+
+def test_guard_preflight_scans_each_directory_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    directory = root / "docs"
+    directory.mkdir()
+    guards: dict[Path, FsEntry | FileRevision | None] = {}
+    for index in range(20):
+        rel = Path("docs") / f"{index}.md"
+        (root / rel).write_bytes(b"content\n")
+        revision = _rev(root, rel)
+        guards[rel] = revision if index % 2 else FsEntry(rel, revision.identity, False)
+
+    scans: list[Path] = []
+    scandir = os.scandir
+
+    def tracked_scandir(
+        path: str | os.PathLike[str] = ".",
+    ) -> AbstractContextManager[Iterator[os.DirEntry[str]]]:
+        scans.append(Path(path))
+        return scandir(path)
+
+    monkeypatch.setattr(os, "scandir", tracked_scandir)
+    fs_staging.verify_guards(root, FileBatch(files=(), guards=guards))
+    assert scans.count(root) == 1
+    assert scans.count(directory) == 1
 
 
 def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) -> None:
@@ -125,9 +156,9 @@ def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) 
     )
 
     result = FileSystem(root).publish(batch)
-    verify_batch_result(batch, result.revisions)
     assert existing.read_bytes() == raw_after
     assert (root / new_rel).read_bytes() == new_raw
+    assert result.revisions[new_rel] == FileGuard.from_revision(_rev(root, new_rel))
     assert set(result.created) == {Path("nested"), Path("nested/deep")}
     assert result.cleanup_warnings == ()
     assert not list(root.rglob(".mdrefit.tmp-*"))
@@ -149,6 +180,15 @@ def test_publish_preserves_posix_mode(tmp_path: Path) -> None:
     assert stat.S_IMODE(doc.stat().st_mode) == 0o640
 
 
+def _disable_hard_links(
+    monkeypatch: pytest.MonkeyPatch, link_errno: int = errno.ENOTSUP
+) -> None:
+    def unsupported_link(*_args: object, **_kwargs: object) -> None:
+        raise OSError(link_errno, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
+
+
 @pytest.mark.parametrize(
     "link_errno", [errno.ENOTSUP, errno.EPERM], ids=["enotsup", "eperm"]
 )
@@ -158,28 +198,43 @@ def test_publish_creation_falls_back_to_exclusive_open_without_fsync(
     root = tmp_path.resolve()
     dest_rel = Path("new.md")
 
-    def unsupported_link(*_args: object, **_kwargs: object) -> None:
-        raise OSError(link_errno, "hard links unsupported")
-
     def reject_fsync(_fd: int) -> None:
         raise AssertionError("publish must not call os.fsync")
 
-    monkeypatch.setattr(os, "link", unsupported_link)
+    _disable_hard_links(monkeypatch, link_errno)
     monkeypatch.setattr(os, "fsync", reject_fsync)
 
     batch = FileBatch(
         files=(FileChange(path=dest_rel, before=None, after=b"# Fresh\n"),),
         guards={dest_rel: None, Path(): _dir_entry(root, Path())},
     )
-    result = FileSystem(root).publish(batch)
-    verify_batch_result(batch, result.revisions)
+    FileSystem(root).publish(batch)
     assert (root / dest_rel).read_bytes() == b"# Fresh\n"
     assert not list(root.glob(".mdrefit.tmp-*"))
 
 
+def _fail_exclusive_close(
+    monkeypatch: pytest.MonkeyPatch, target: Path, fail: Callable[[], None]
+) -> None:
+    open_exclusive = fs_staging.exclusive_open
+
+    @contextmanager
+    def fail_close(path: Path, mode: FilePermissions | None) -> Generator[BinaryIO]:
+        with open_exclusive(path, mode) as stream:
+            yield stream
+        if path == target:
+            fail()
+
+    _disable_hard_links(monkeypatch)
+    monkeypatch.setattr(fs_staging, "exclusive_open", fail_close)
+
+
 @pytest.mark.parametrize("replaced", [False, True], ids=["owned", "foreign"])
+@pytest.mark.parametrize(
+    "phase", ["verification", "exclusive-write", "exclusive-close"]
+)
 def test_failed_creation_removes_only_the_owned_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, *, replaced: bool
 ) -> None:
     root = tmp_path.resolve()
     rel = Path("new.md")
@@ -197,9 +252,29 @@ def test_failed_creation_removes_only_the_owned_file(
             foreign.replace(target)
         raise OSError("verification failed after creation")
 
-    monkeypatch.setattr(
-        "mdrefit.storage.publication.verify_publication", fail_verification
-    )
+    if phase == "exclusive-close":
+        _fail_exclusive_close(monkeypatch, target, fail_verification)
+    elif phase == "exclusive-write":
+        write = fs_staging.write_contents
+
+        def partial_write(
+            stream: BinaryIO, path: Path, raw: bytes, mode: FilePermissions | None
+        ) -> None:
+            if path != target:
+                write(stream, path, raw, mode)
+                return
+            stream.write(raw[:3])
+            stream.flush()
+            if replaced:
+                target.write_bytes(b"independent")
+            raise OSError(errno.ENOSPC, "disk full")
+
+        _disable_hard_links(monkeypatch)
+        monkeypatch.setattr(fs_staging, "write_contents", partial_write)
+    else:
+        monkeypatch.setattr(
+            "mdrefit.storage.publication_session.verify_publication", fail_verification
+        )
     if replaced:
         with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as error:
             FileSystem(root).publish(batch)
@@ -280,33 +355,41 @@ def test_partial_parent_creation_rolls_back(
     assert not parent.exists()
 
 
-@pytest.mark.parametrize(
-    "after_replace", [False, True], ids=["before-replace", "after-replace"]
-)
+@pytest.mark.parametrize("phase", ["partial-write", "before-replace", "after-replace"])
 def test_three_file_middle_write_failure_attributes_middle_and_rolls_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after_replace: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str
 ) -> None:
     root = tmp_path.resolve()
     names = ("first.md", "middle.md", "third.md")
-    batch = _three_file_batch(root, names, "old-", "new-")
+    batch = replacement_batch(root, names, "old-", "new-")
 
-    real_replace = os.replace
-    armed = True
     observed_first_at_fault: list[bytes] = []
 
-    def fail_middle(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        nonlocal armed
-        if Path(dest) == root / "middle.md" and armed:
-            armed = False
-            observed_first_at_fault.append((root / "first.md").read_bytes())
-            if after_replace:
-                real_replace(source, dest)
-            raise OSError("injected middle write failure")
-        real_replace(source, dest)
+    def fail_middle() -> OSError:
+        observed_first_at_fault.append((root / "first.md").read_bytes())
+        if phase == "partial-write":
+            return OSError(errno.ENOSPC, "disk full")
+        return OSError("injected middle write failure")
 
-    monkeypatch.setattr(os, "replace", fail_middle)
+    if phase == "partial-write":
+        write = fs_staging.write_contents
+
+        def partial_write(
+            stream: BinaryIO, path: Path, raw: bytes, mode: FilePermissions | None
+        ) -> None:
+            if raw == b"new-middle.md\n":
+                stream.write(raw[:4])
+                raise fail_middle()
+            write(stream, path, raw, mode)
+
+        monkeypatch.setattr(fs_staging, "write_contents", partial_write)
+    else:
+        fail_replace_once(
+            monkeypatch,
+            root / "middle.md",
+            fail_middle,
+            after_replace=phase == "after-replace",
+        )
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -351,22 +434,19 @@ def test_rollback_restores_create_replace_and_delete(
         ),
         guards=guards,
     )
-    real_replace = os.replace
     state_at_fault: list[tuple[bool, bytes, bool]] = []
 
-    def fail_last(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
-        if Path(dest) == root / "failed.md":
-            state_at_fault.append(
-                (
-                    (root / "created.md").exists(),
-                    (root / "replaced.md").read_bytes(),
-                    (root / "deleted.md").exists(),
-                )
+    def fail_last() -> OSError:
+        state_at_fault.append(
+            (
+                (root / "created.md").exists(),
+                (root / "replaced.md").read_bytes(),
+                (root / "deleted.md").exists(),
             )
-            raise OSError("last write failed")
-        real_replace(source, dest)
+        )
+        return OSError("last write failed")
 
-    monkeypatch.setattr(os, "replace", fail_last)
+    fail_replace_once(monkeypatch, root / "failed.md", fail_last, after_replace=False)
     with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -394,10 +474,9 @@ def test_case_only_rename_publishes_and_verifies_result(tmp_path: Path) -> None:
     )
 
     result = FileSystem(root).publish(batch)
-    verify_batch_result(batch, result.revisions)
     assert any(p.name == "readme.md" for p in root.iterdir())
     assert not any(p.name == "Readme.md" for p in root.iterdir())
-    assert result.revisions[dst_rel] is not None
+    assert result.revisions[dst_rel] == _file_entry(root, dst_rel)
 
 
 def test_explicit_directory_create_remove_and_compensation(
@@ -418,22 +497,25 @@ def test_explicit_directory_create_remove_and_compensation(
         },
     )
     created_res = FileSystem(root).publish(create_batch)
-    verify_batch_result(create_batch, created_res.revisions)
+    assert created_res.revisions[Path("dir/sub")] == _dir_entry(root, Path("dir/sub"))
     assert (root / "dir/sub/a.md").read_bytes() == b"hello\n"
     assert not created_res.created
 
-    remove_batch = FileBatch(
-        files=(FileChange(path=Path("dir/sub/a.md"), before=b"hello\n", after=None),),
-        directories=(
-            DirectoryChange(path=Path("dir/sub"), action=DirectoryAction.REMOVE),
-            DirectoryChange(path=Path("dir"), action=DirectoryAction.REMOVE),
-        ),
-        guards={
-            Path("dir/sub/a.md"): _rev(root, Path("dir/sub/a.md")),
-            Path("dir/sub"): _dir_entry(root, Path("dir/sub")),
-            Path("dir"): _dir_entry(root, Path("dir")),
-        },
-    )
+    def fresh_remove_batch() -> FileBatch:
+        return FileBatch(
+            files=(
+                FileChange(path=Path("dir/sub/a.md"), before=b"hello\n", after=None),
+            ),
+            directories=(
+                DirectoryChange(path=Path("dir/sub"), action=DirectoryAction.REMOVE),
+                DirectoryChange(path=Path("dir"), action=DirectoryAction.REMOVE),
+            ),
+            guards={
+                Path("dir/sub/a.md"): _rev(root, Path("dir/sub/a.md")),
+                Path("dir/sub"): _dir_entry(root, Path("dir/sub")),
+                Path("dir"): _dir_entry(root, Path("dir")),
+            },
+        )
 
     real_rmdir = Path.rmdir
 
@@ -445,23 +527,18 @@ def test_explicit_directory_create_remove_and_compensation(
     with monkeypatch.context() as patch:
         patch.setattr(Path, "rmdir", fail_outer_rmdir)
         with pytest.raises(CommitError) as exc_info:
-            FileSystem(root).publish(remove_batch)
+            FileSystem(root).publish(fresh_remove_batch())
     assert exc_info.value.code is TransactionCode.WRITE_FAILED
     assert exc_info.value.path == "dir"
     assert (root / "dir/sub/a.md").read_bytes() == b"hello\n"
 
-    # Now succeed cleanly.
-    remove_batch_fresh = FileBatch(
-        files=remove_batch.files,
-        directories=remove_batch.directories,
-        guards={
-            Path("dir/sub/a.md"): _rev(root, Path("dir/sub/a.md")),
-            Path("dir/sub"): _dir_entry(root, Path("dir/sub")),
-            Path("dir"): _dir_entry(root, Path("dir")),
-        },
-    )
-    removed_res = FileSystem(root).publish(remove_batch_fresh)
-    verify_batch_result(remove_batch_fresh, removed_res.revisions)
+    remove_batch = fresh_remove_batch()
+    removed_res = FileSystem(root).publish(remove_batch)
+    assert removed_res.revisions == {
+        Path("dir/sub/a.md"): None,
+        Path("dir/sub"): None,
+        Path("dir"): None,
+    }
     assert not (root / "dir").exists()
 
 
@@ -566,8 +643,7 @@ def test_exclusive_fallback_collision_reports_file_changed_and_preserves_foreign
     assert not list(root.glob(".mdrefit.tmp-*"))
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows case-only rename check")
-def test_unlink_file_rejects_windows_case_only_rename_before_deletion(
+def test_unlink_file_rejects_case_only_rename_before_deletion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
@@ -640,7 +716,9 @@ def test_verify_revision_guard_propagates_non_drift_storage_errors(
     target.write_bytes(b"hello\n")
     expected = _rev(tmp_path, Path("doc.md"))
 
-    def fail_read(_root: Path, _abs: Path) -> FileRevision:
+    def fail_read(
+        _root: Path, _abs: Path, *, names: dict[tuple[str, ...], set[str]] | None = None
+    ) -> FileRevision:
         raise StorageError(code, "non-drift error")
 
     batch = FileBatch(

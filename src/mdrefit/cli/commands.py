@@ -2,8 +2,12 @@
 
 # Defer heavy optional imports with PEP 810 until first use.
 __lazy_modules__ = [
+    "mdrefit.backend",
+    "mdrefit.cli.operations",
+    "mdrefit.cli.output",
     "mdrefit.operations",
     "mdrefit.query",
+    "more_itertools",
     "pydantic",
 ]
 
@@ -14,36 +18,37 @@ from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from importlib.metadata import version
-from typing import Annotated, Literal, cast
+from typing import Annotated, Literal
 
-from cyclopts import App, CycloptsError, Group, Parameter, validators
+from cyclopts import (
+    App,
+    CycloptsError,
+    Group,
+    MissingArgumentError,
+    Parameter,
+    validators,
+)
+from more_itertools import split_at
 from pydantic import ValidationError
 
-from ..backend import DiffMode, TransactionSummary
-from ..common import EditRef, is_valid_edit_ref, parse_edit_ref
+from ..backend import (
+    dispatch_query,
+)
+from ..common import ChangeView, ContentView, EditRef, View
 from ..domain.intents import UpdateScope
-from ..domain.paths import VfsEntryKind, VfsPath, VirtualWorkspace
+from ..domain.paths import VfsPath
 from ..errors import (
     InputError,
     InputErrorCode,
     MdrefitError,
 )
 from ..operations import (
-    CliCopyOp,
-    CliEditOperation,
-    CliInsertOp,
-    CliMoveOp,
-    CliRemoveOp,
-    CliUpdateOp,
-    PatchOp,
-    TransferItem,
-    prepare_operation,
+    ContentQuery,
+    expand_steps,
 )
 from ..query import (
-    QueryTemplate,
-    VfsNode,
+    QueryRoot,
     VfsQuery,
-    query_nodes,
     query_vfs,
 )
 from .context import (
@@ -54,14 +59,30 @@ from .context import (
     ErrorFormat,
     ExitCode,
     active_context,
-    build_table,
-    build_vfs_tree,
-    link_report_highlighter,
-    parse_duration,
-    parse_jq_vars,
-    render_raw,
-    resolve_preview_options,
     validate_single_stdin,
+)
+from .inputs import (
+    parse_duration,
+    parse_from_lines,
+    parse_jq_vars,
+    parse_operations,
+    parse_paths_json,
+)
+from .operations import (
+    CliCopyOp,
+    CliEditOperation,
+    CliInsertOp,
+    CliMoveOp,
+    CliRemoveOp,
+    CliUpdateOp,
+)
+from .output import (
+    QueryFormat,
+    emit_apply_result,
+    emit_gc,
+    emit_link_audit,
+    emit_page,
+    emit_status,
 )
 
 __all__ = ["ExitCode", "app", "main"]
@@ -71,26 +92,21 @@ _EDIT_GROUP = Group("Edit", sort_key=2)
 _TX_GROUP = Group("Transactions", sort_key=3)
 _SERVER_GROUP = Group("Server", sort_key=4)
 
-_GLOBAL_VALUE_OPTIONS = frozenset({"-W", "--workspace", "--error-format", "--color"})
-_PREPARE_SYNONYMS_BY_CMD: dict[str, tuple[str, ...]] = {
-    "move": ("mv", "rename"),
-    "copy": ("cp", "clone"),
-    "insert": ("add", "create"),
-    "remove": ("rm", "delete", "del"),
-    "update": ("edit", "replace"),
-    "patch": (),
+_PREPARE_SUGGESTIONS = {
+    "rename": "move",
+    "mv": "move",
+    "cp": "copy",
+    "rm": "remove",
+    "del": "remove",
+    "delete": "remove",
+    "add": "insert",
+    "edit": "update",
+    "replace": "update",
 }
-_PREPARE_SUBCOMMAND_NAMES = tuple(_PREPARE_SYNONYMS_BY_CMD)
+_PREPARE_SUBCOMMAND_NAMES = ("move", "copy", "insert", "remove", "update")
 _PREPARE_SUBCOMMANDS = ", ".join(_PREPARE_SUBCOMMAND_NAMES)
-_PREPARE_SYNONYMS: dict[str, str] = {
-    synonym: cmd
-    for cmd, synonyms in _PREPARE_SYNONYMS_BY_CMD.items()
-    for synonym in synonyms
-}
 
-_QueryFormat = Literal["tree", "ndjson", "json", "table", "raw"]
 _CheckFormat = Literal["text", "json"]
-_PrepareFormat = Literal["text", "json", "patch"]
 _ApplyFormat = Literal["text", "json"]
 _StatusFormat = Literal["table", "json"]
 
@@ -100,6 +116,26 @@ _IgnoreGlobOpt = Annotated[
     Parameter(
         name="--include-ignored",
         help="Glob bypassing .gitignore for discovery and backlink scans.",
+    ),
+]
+_UpdateTargetsArg = Annotated[
+    str,
+    Parameter(help="Target Markdown documents, sections, frontmatter or @references."),
+]
+_NoIgnoreOpt = Annotated[
+    bool,
+    Parameter(
+        name=["--no-ignore", "-I"],
+        negative="",
+        help="Disable .gitignore rules (.git/ is still excluded).",
+    ),
+]
+_ExcludeOpt = Annotated[
+    tuple[str, ...],
+    Parameter(
+        name=["--exclude", "-E"],
+        negative_iterable="",
+        help="Workspace-relative exclusion glob (repeatable).",
     ),
 ]
 _NoRepairLinksOpt = Annotated[
@@ -119,7 +155,9 @@ _BeforeOpt = Annotated[
 ]
 _FromJsonOpt = Annotated[
     str | None,
-    Parameter(help="Read JSON array or NDJSON records from file or '-'."),
+    Parameter(
+        help="Read a JSON array or NDJSON stream of path strings from file or '-'."
+    ),
 ]
 _FromLinesOpt = Annotated[
     str | None,
@@ -129,11 +167,13 @@ _FromLinesOpt = Annotated[
 ]
 _RootArg = Annotated[
     str,
-    Parameter(help="Workspace-relative path to inspect (default: whole workspace)."),
+    Parameter(
+        allow_leading_hyphen=True,
+        help="Live path, ID[/path] or -1[/path]. Prefix ./ to force a live path.",
+    ),
 ]
-_EDIT_REF_HELP = "Full ID (8 lowercase hex digits), unique 3-7 digit prefix or position (-1 is most recently updated)."
-_OptionalEditIdArg = Annotated[str | None, Parameter(help=_EDIT_REF_HELP)]
-_EditIdArg = Annotated[str, Parameter(help=_EDIT_REF_HELP)]
+_EDIT_REF_HELP = "Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time)."
+_EditIdArg = Annotated[str, Parameter(allow_leading_hyphen=True, help=_EDIT_REF_HELP)]
 _TransferSourcesArg = Annotated[
     str,
     Parameter(
@@ -142,19 +182,12 @@ _TransferSourcesArg = Annotated[
 ]
 _InsertDestArg = Annotated[
     str,
-    Parameter(help="Target section path, new file path, or frontmatter node."),
+    Parameter(help="Target section, new file, frontmatter or @references path."),
 ]
 _TargetsArg = Annotated[
     str,
-    Parameter(
-        help="Directory, file, frontmatter, or section virtual path(s) to target."
-    ),
+    Parameter(help="Target directories, files, sections, frontmatter or @references."),
 ]
-_PatchTargetArg = Annotated[
-    str,
-    Parameter(help="Document or section body virtual path to patch."),
-]
-
 app = App(
     name="mdrefit",
     help="Inspect and refactor Markdown documents.",
@@ -170,7 +203,7 @@ app.meta.suppress_keyboard_interrupt = False
 
 prepare_app = App(
     name="prepare",
-    help="Preview a new edit or review an existing one by ID, prefix or position.",
+    help="Plan ordered steps with + or pass a JSON array with --from-json.",
     group=_EDIT_GROUP,
     result_action="return_value",
     exit_on_error=False,
@@ -183,34 +216,52 @@ app.command(prepare_app)
 @Parameter(name="*")
 @dataclass(frozen=True)
 class PreviewFlagOptions:
-    """Shared preview detail, file-filter, line-cap, and output format flags."""
+    """Review options for the complete edit."""
 
-    diff: Annotated[
-        DiffMode | None,
-        Parameter(help="Preview detail level (default: files; full for -F patch)."),
-    ] = None
-    file: Annotated[
-        tuple[str, ...],
+    view: Annotated[
+        View | None,
         Parameter(
-            name="--file",
-            negative_iterable="",
-            help="Show only this file or directory (repeatable). Apply and undo affect the whole edit.",
+            metavar="VIEW", help="Review template (default files; patch implies diff)."
         ),
-    ] = ()
+    ] = None
     max_lines: Annotated[
         int | None,
         Parameter(
             validator=validators.Number(gte=1, lte=500),
-            help="Limit trimmed or full diffs to 1-500 lines (default 40).",
+            help="Limit trimmed diffs to 1-500 lines (default 40).",
         ),
     ] = None
     output_format: Annotated[
-        _PrepareFormat,
-        Parameter(
-            name=["--output-format", "-F"],
-            help="Use patch for an uncapped unified diff. Omit --file. Binary content and directory entries are unsupported.",
-        ),
-    ] = "text"
+        QueryFormat | None,
+        Parameter(name=["--format", "-F"], help="Export the whole edit with patch."),
+    ] = None
+
+    def merge(self, other: PreviewFlagOptions) -> PreviewFlagOptions:
+        """Review options belong to the entire request, wherever they appear."""
+        if (
+            (self.view and other.view)
+            or (self.max_lines and other.max_lines)
+            or (self.output_format and other.output_format)
+        ):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "Provide each review option only once per request.",
+            )
+        return PreviewFlagOptions(
+            view=self.view or other.view,
+            max_lines=self.max_lines or other.max_lines,
+            output_format=self.output_format or other.output_format,
+        )
+
+
+# Dataclasses evaluate field annotations at import. Keep operation models lazy.
+type _Operations = list[CliEditOperation]
+
+
+@dataclass(frozen=True)
+class _Plan:
+    operations: _Operations
+    options: PreviewFlagOptions | None
 
 
 @app.meta.default
@@ -250,112 +301,66 @@ def _meta(
         )
     out = ctx.make_console(markup=True)
     err = ctx.make_console(for_stderr=True, markup=True)
+    if tokens[0] == "prepare":
+        return _prepare_chain(ctx, tokens[1:])
     return app(tokens, console=out, error_console=err)
 
 
-def _emit_query_items(
-    ctx: CliContext,
-    items: Sequence[object],
-    *,
-    fmt: str,
-    exit_status: bool = False,
-    raw_syntax_lexer: str | None = None,
-) -> ExitCode:
-    """Write query records in ndjson, json, table, or raw format and compute exit code."""
-    if fmt == "ndjson":
-        ctx.write_stdout_ndjson(items)
-    elif fmt == "json":
-        ctx.write_stdout_json(list(items))
-    elif fmt == "table":
-        table = build_table(items)
-        if table is not None:
-            ctx.write_renderable(table, end="\n")
-    elif fmt == "raw":
-        ctx.write_stdout_text(render_raw(items), syntax_lexer=raw_syntax_lexer)
-    return ExitCode.CONFLICT if exit_status and not items else ExitCode.SUCCESS
-
-
-def _extract_raw_node_content(nodes: Sequence[VfsNode]) -> list[str]:
-    """Extract raw Markdown `.content` strings deduplicating descendants under emitted ancestors."""
-    texts: list[str] = []
-    emitted: list[VfsPath] = []
-    for node in nodes:
-        if node.kind in {VfsEntryKind.DIRECTORY, VfsEntryKind.FILE}:
-            continue
-        if any(node.path != anc and node.path.has_prefix(anc) for anc in emitted):
-            continue
-        emitted.append(node.path)
-        if node.content is not None:
-            texts.append(node.content)
-    return texts
-
-
-def _emit_tree_result(
-    ctx: CliContext,
-    items: Sequence[object],
-    *,
-    context: int,
-    exit_status: bool,
-) -> ExitCode:
-    """Render query items as a Rich tree and apply --exit-status."""
-    tree = build_vfs_tree(items, context_lines=context)
-    if tree is not None:
-        ctx.write_renderable(tree, end="\n")
-    return ExitCode.CONFLICT if exit_status and not items else ExitCode.SUCCESS
-
-
-def _run_node_query(
-    ctx: CliContext,
-    ws: object,
-    query: VfsQuery,
-    *,
-    fmt: _QueryFormat,
-    context: int,
-    implicit_raw: bool,
-    exit_status: bool,
-) -> ExitCode:
-    """Execute typed query_nodes directly for tree or implicit raw Markdown output."""
-    node_res = query_nodes(
-        cast(VirtualWorkspace, ws), query, content=implicit_raw or context > 0
-    )
-    if node_res.meta is not None:
-        ctx.emit_query_meta(node_res.meta)
-    if fmt == "tree":
-        return _emit_tree_result(
-            ctx, node_res.items, context=context, exit_status=exit_status
-        )
-    slices = _extract_raw_node_content(node_res.items)
-    return _emit_query_items(
-        ctx,
-        slices,
-        fmt="raw",
-        exit_status=exit_status,
-        raw_syntax_lexer="markdown",
-    )
-
-
-def _choose_query_format(ctx: CliContext, opts: QueryFlagOptions) -> _QueryFormat:
-    """Resolve explicit formats and context before applying terminal and pipe defaults."""
-    fmt = opts.output_format
-    if opts.context > 0:
-        if opts.select is not None or fmt not in (None, "tree"):
+def _resolve_view(view: View | None, fmt: str | None, default: View) -> View:
+    if fmt == "patch":
+        if view not in (None, ChangeView.DIFF):
             raise InputError(
-                InputErrorCode.INVALID_QUERY,
-                "-C/--context requires tree output without --select.",
+                InputErrorCode.INVALID_OPERATION, "Patch export requires --view diff."
             )
-        fmt = "tree"
-    if fmt == "tree" and (opts.template is not None or opts.slurp):
+        return ChangeView.DIFF
+    return view or default
+
+
+def _validate_format(
+    view: View, opts: QueryFlagOptions, fmt: QueryFormat | None
+) -> None:
+    if fmt == "patch" and opts.filters_patch:
         raise InputError(
             InputErrorCode.INVALID_QUERY,
-            "Tree output cannot be combined with --template or --slurp.",
+            "Patch export requires a full unfiltered diff.",
         )
+    if fmt == "plain" and opts.select is None and view != ContentView.RAW:
+        raise InputError(
+            InputErrorCode.INVALID_QUERY,
+            "Use --select for plain strings or --view raw for literal text.",
+        )
+    if fmt == "text" and opts.projected:
+        raise InputError(
+            InputErrorCode.INVALID_QUERY,
+            "Text output requires a view without --select or --slurp.",
+        )
+
+
+def _choose_format(ctx: CliContext, view: View, opts: QueryFlagOptions) -> QueryFormat:
+    """Resolve presentation before any backend writes or workspace scans."""
+    fmt = opts.output_format
+    if opts.context:
+        if view != ContentView.OUTLINE or opts.projected or fmt not in (None, "text"):
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "-C/--context requires outline text without --select or --slurp.",
+            )
+        fmt = "text"
+    _validate_format(view, opts, fmt)
     if fmt is not None:
         return fmt
     if opts.slurp:
         return "json"
-    if ctx.stdout_is_tty():
-        return "tree" if opts.template is None and opts.select is None else "json"
-    return "ndjson"
+    records: QueryFormat = "json" if ctx.stdout_is_tty() else "ndjson"
+    if opts.select is not None:
+        return records
+    if isinstance(view, ChangeView):
+        return "text"
+    if view == ContentView.RAW:
+        return "plain"
+    if view == ContentView.OUTLINE and records == "json":
+        return "text"
+    return records
 
 
 @Parameter(name="*")
@@ -378,39 +383,28 @@ class QueryFlagOptions:
             help="Limit heading traversal (0 omits child headings). Selected fields can still require parsing.",
         ),
     ] = None
-    no_ignore: Annotated[
-        bool,
+    no_ignore: _NoIgnoreOpt = False
+    exclude: _ExcludeOpt = ()
+    view: Annotated[
+        View | None,
         Parameter(
-            name=["--no-ignore", "-I"],
-            negative="",
-            help="Disable .gitignore rules (.git/ is still excluded).",
+            metavar="VIEW",
+            help="Bare edit IDs default to files. Live and projected paths default to outline.",
         ),
-    ] = False
-    exclude: Annotated[
-        tuple[str, ...],
-        Parameter(
-            name=["--exclude", "-E"],
-            negative_iterable="",
-            help="Workspace-relative exclusion glob (repeatable).",
-        ),
-    ] = ()
-    template: Annotated[
-        QueryTemplate | None,
-        Parameter(help="Built-in query preset (accepts broken-links or broken_links)."),
     ] = None
-    meta: Annotated[
-        bool,
+    max_lines: Annotated[
+        int | None,
         Parameter(
-            negative="",
-            help="Scan fully and report counts and skipped paths on stderr. Unreadable documents can be skipped.",
+            validator=validators.Number(gte=1, lte=500),
+            help="Excerpt size for trimmed only (default 40).",
         ),
-    ] = False
+    ] = None
     select: Annotated[
         str | None,
         Parameter(
             name=["--select", "-s"],
             allow_leading_hyphen=True,
-            help="jq filter expression.",
+            help="jq filter. Use `md_link` for Markdown links or toc for a contents list.",
         ),
     ] = None
     slurp: Annotated[
@@ -435,17 +429,17 @@ class QueryFlagOptions:
         ),
     ] = ()
     output_format: Annotated[
-        _QueryFormat | None,
+        QueryFormat | None,
         Parameter(
-            name=["--output-format", "-F"],
-            help="Default to tree for terminal outlines, JSON for other terminal queries and --slurp, NDJSON for other pipes.",
+            name=["--format", "-F"],
+            help="Use text for outlines, plain for strings and patch for a complete edit.",
         ),
     ] = None
     context: Annotated[
         Literal[0, 1, 2, 3],
         Parameter(
             name=["--context", "-C"],
-            help="Show 0-3 body lines per heading, skipping leading blanks. Positive values select tree output even on pipes and exclude --select, --slurp and --template.",
+            help="Show 0-3 lines per heading in tree output. Requires outline without --select or --slurp.",
         ),
     ] = 0
     limit: Annotated[
@@ -464,28 +458,56 @@ class QueryFlagOptions:
         ),
     ] = False
 
+    @property
+    def projected(self) -> bool:
+        """Selection and aggregation replace the default view records."""
+        return self.select is not None or self.slurp
 
-@app.command(name="query", group=_INSPECT_GROUP, synonym=["search", "find", "ls"])
+    def tree_fields(self, fmt: QueryFormat, view: View) -> frozenset[str] | None:
+        """Only section excerpts require text beyond the structural tree."""
+        if fmt != "text" or view != ContentView.OUTLINE:
+            return None
+        return frozenset({"body"}) if self.context else frozenset()
+
+    @property
+    def filters_patch(self) -> bool:
+        """A patch must describe the full, unprojected edit."""
+        return (
+            self.projected
+            or self.max_lines is not None
+            or self.limit is not None
+            or bool(self.exclude)
+            or self.no_ignore
+            or self.max_depth is not None
+        )
+
+
+@app.command(name="query", group=_INSPECT_GROUP)
 def cmd_query(
     root: _RootArg = "",
     *,
     options: QueryFlagOptions | None = None,
 ) -> ExitCode:
-    """Query VFS entries, frontmatter, links, backlinks, and headings.
-
-    Fields depend on entry `kind` (for example, `level`/`slug`/`title` on sections, `frontmatter` on documents, `size` on files): `path`, `kind`, `name`, `parent`, `fs_depth`, `heading_depth`, `stem`, `suffix`, `size`, `document`, `title`, `slug`, `level`, `occurrence`, `line`, `end_line`, `body_start`, `body_end`, `frontmatter`, `content`, `body`, `links`.
+    """Inspect a live path, saved edit or path within it (e.g. -1/docs).
 
     Examples:
-      mdrefit query docs -F tree -C 2
-      mdrefit query docs --template frontmatter
-      mdrefit query docs --template broken-links --meta
-      mdrefit query docs -s 'select(.kind == "document") | .path' -F raw
+      mdrefit query docs -C 2
+      mdrefit query docs --view frontmatter
+      mdrefit query -1 --view broken-links
+      mdrefit query docs -s 'select(.kind == "document") | .path' -F plain
     """
-    opts = options or QueryFlagOptions()
     ctx = active_context()
-    fmt = _choose_query_format(ctx, opts)
+    opts = options or QueryFlagOptions()
+    address = QueryRoot.parse(root)
+    if root.startswith("-") and address.ref is None:
+        raise InputError(
+            InputErrorCode.INVALID_QUERY,
+            f"Unknown option {root!r}. Prefix a live path with ./ or use query --help.",
+        )
+    view = _resolve_view(opts.view, opts.output_format, address.default_view)
+    fmt = _choose_format(ctx, view, opts)
     query = VfsQuery(
-        root=VfsPath.parse(root),
+        view=view,
         max_depth=opts.max_depth,
         heading_depth=opts.heading_depth,
         select=opts.select,
@@ -493,73 +515,43 @@ def cmd_query(
         no_ignore=opts.no_ignore,
         exclude=opts.exclude,
         slurp=opts.slurp,
-        template=opts.template,
-        include_meta=opts.meta,
         limit=opts.limit,
+        max_lines=opts.max_lines,
+        outline_fields=opts.tree_fields(fmt, view),
     )
-    ws = ctx.deps.open_workspace(ctx.workspace)
-    implicit_raw = fmt == "raw" and opts.select is None and opts.template is None
-    if (fmt == "tree" and opts.select is None) or implicit_raw:
-        return _run_node_query(
-            ctx,
-            ws,
-            query,
-            fmt=fmt,
-            context=opts.context,
-            implicit_raw=implicit_raw,
-            exit_status=opts.exit_status,
+    if fmt == "patch" and (address.ref is None or address.path is not None):
+        raise InputError(
+            InputErrorCode.INVALID_QUERY, "Patch export requires a complete edit."
         )
-    res = query_vfs(ws, query)
-    if res.meta is not None:
-        ctx.emit_query_meta(res.meta)
-    if fmt == "tree":
-        return _emit_tree_result(
-            ctx, res.items, context=opts.context, exit_status=opts.exit_status
-        )
-    return _emit_query_items(ctx, res.items, fmt=fmt, exit_status=opts.exit_status)
+    res = dispatch_query(
+        address,
+        query,
+        workspace=ctx.workspace,
+        open_workspace=ctx.deps.open_workspace,
+        open_backend=ctx.deps.open_backend,
+    )
+    emit_page(
+        ctx,
+        res,
+        view,
+        fmt,
+        context=opts.context,
+        selected=opts.projected,
+        explicit=opts.output_format is not None,
+    )
+    return ExitCode.CONFLICT if opts.exit_status and not res.items else ExitCode.SUCCESS
 
 
-def _format_broken_links_text(items: Sequence[object]) -> str:
-    """Include the resolved file when only the fragment is broken."""
-    lines: list[str] = []
-    for item in items:
-        row = cast(dict[str, object], item)
-        status = str(row["status"])
-        resolved = row.get("resolved")
-        if status == "broken_fragment" and isinstance(resolved, str):
-            detail = f"broken_fragment in {resolved}"
-        else:
-            detail = status
-        lines.append(f"{row['source']}:{row['line']}: {row['target']} ({detail})")
-    return "\n".join(lines) + ("\n" if lines else "")
-
-
-@app.command(
-    name="check-links", group=_INSPECT_GROUP, synonym=["lint", "audit", "verify"]
-)
+@app.command(name="check-links", group=_INSPECT_GROUP)
 def cmd_check_links(
-    root: _RootArg = "",
+    root: Annotated[str, Parameter(help="Live path to audit.")] = "",
     *,
-    no_ignore: Annotated[
-        bool,
-        Parameter(
-            name=["--no-ignore", "-I"],
-            negative="",
-            help="Disable .gitignore rules (.git/ is still excluded).",
-        ),
-    ] = False,
-    exclude: Annotated[
-        tuple[str, ...],
-        Parameter(
-            name=["--exclude", "-E"],
-            negative_iterable="",
-            help="Workspace-relative exclusion glob (repeatable).",
-        ),
-    ] = (),
+    no_ignore: _NoIgnoreOpt = False,
+    exclude: _ExcludeOpt = (),
     output_format: Annotated[
         _CheckFormat | None,
         Parameter(
-            name=["--output-format", "-F"],
+            name=["--format", "-F"],
             help="Format: text or json.",
         ),
     ] = None,
@@ -571,20 +563,13 @@ def cmd_check_links(
     res = query_vfs(
         ws,
         VfsQuery(
-            root=VfsPath.parse(root),
-            template=QueryTemplate.BROKEN_LINKS,
+            view=ContentView.BROKEN_LINKS,
             no_ignore=no_ignore,
             exclude=exclude,
         ),
+        roots=(VfsPath() if root == "." else VfsPath.parse_read(root),),
     )
-    if fmt == "json":
-        ctx.write_stdout_json(list(res.items))
-    else:
-        body = _format_broken_links_text(res.items)
-        if body:
-            ctx.write_stdout_text(body, highlighter=link_report_highlighter())
-    if res.meta is not None:
-        ctx.emit_query_meta(res.meta)
+    emit_link_audit(ctx, res, fmt)
     if res.items:
         return ExitCode.BROKEN_LINKS
     if res.meta is not None and res.meta.skipped:
@@ -592,108 +577,73 @@ def cmd_check_links(
     return ExitCode.SUCCESS
 
 
-def _run_prepare_op(
-    ctx: CliContext, op: CliEditOperation, opts: PreviewFlagOptions
-) -> ExitCode:
-    """Prepare one CLI edit operation and emit its formatted preview result."""
-    preview = resolve_preview_options(
-        diff=opts.diff,
-        files=opts.file,
-        max_lines=opts.max_lines,
-        output_format=opts.output_format,
-    )
-    result = prepare_operation(
-        ctx.deps.open_backend(ctx.workspace), op, preview=preview
-    )
-    ctx.emit_edit_result(result, output_format=opts.output_format)
-    return ExitCode.SUCCESS
-
-
-def _parse_prepare_ref(ref: str) -> EditRef:
-    """Offer command suggestions when a prepare argument is not an edit reference."""
-    try:
-        return parse_edit_ref(ref)
-    except InputError as err:
-        hint = _suggest_prepare_subcommand(ref)
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {ref!r}{hint}. Pass an 8-hex EDIT_ID (or 3+ hex prefix), a recent index (e.g. -1), or a subcommand ({_PREPARE_SUBCOMMANDS}).",
-        ) from err
-
-
 @prepare_app.default
 def cmd_prepare_default(
-    edit_id: _OptionalEditIdArg = None,
     *,
     from_json: Annotated[
         str | None,
-        Parameter(help="Read one edit operation JSON object from file or '-'."),
+        Parameter(help="Read a nonempty JSON array of operations from file or '-'."),
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
-    """Review a saved edit or preview one JSON operation."""
-    ctx = active_context()
-    opts = preview_opts or PreviewFlagOptions()
-    if (edit_id is None) == (from_json is None):
+) -> _Plan:
+    """Prepare a JSON array or combine subcommands with a standalone +."""
+    if from_json is None:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Pass either an edit reference (full ID, unique prefix or -1), --from-json, or a subcommand ({_PREPARE_SUBCOMMANDS}).",
+            f"Pass a subcommand ({_PREPARE_SUBCOMMANDS}) or --from-json FILE.",
         )
-    preview = resolve_preview_options(
-        diff=opts.diff,
-        files=opts.file,
-        max_lines=opts.max_lines,
-        output_format=opts.output_format,
-    )
-    if from_json is not None:
-        return _run_prepare_op(ctx, ctx.parse_single_operation_json(from_json), opts)
-    assert edit_id is not None
-    ref = _parse_prepare_ref(edit_id)
-    result = ctx.deps.open_backend(ctx.workspace).preview_transaction(
-        ref, preview=preview
-    )
-    ctx.emit_edit_result(result, output_format=opts.output_format)
-    return ExitCode.SUCCESS
+    raw = active_context().read_source_text(from_json, label="--from-json")
+    return _Plan(parse_operations(raw), preview_opts)
 
 
-def _paths_from_records(records: Sequence[object]) -> list[str]:
-    """Extract VfsPath strings from string or `{path: ...}` JSON records."""
-    paths: list[str] = []
-    for record in records:
-        if isinstance(record, str):
-            paths.append(record)
-        elif isinstance(record, dict) and isinstance(
-            raw := cast(dict[str, object], record).get("path"), str
-        ):
-            paths.append(raw)
-        else:
+def _split_steps(tokens: Sequence[str]) -> list[list[str]]:
+    """Only standalone plus signs separate command steps."""
+    parts = list(split_at(tokens, lambda arg: arg == "+"))
+    for part in parts:
+        if not part or part[0].startswith("-"):
+            if len(parts) == 1:
+                break
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
-                "Expected path strings or objects with a 'path' field in --from-json stream.",
+                "Every step around '+' must start with an operation.",
             )
-    if not paths:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION, "Empty --from-json record list."
-        )
-    return paths
-
-
-def _items_from_records(records: Sequence[object]) -> list[TransferItem]:
-    """Validate `{source, destination, before?}` records from --from-json."""
-    items: list[TransferItem] = []
-    for record in records:
-        try:
-            items.append(TransferItem.model_validate(record))
-        except ValidationError as err:
+        if part[0] not in _PREPARE_SUBCOMMAND_NAMES:
             raise InputError(
-                InputErrorCode.INVALID_OPERATION,
-                f"Expected {{source, destination, before?}} items in --from-json stream: {err}",
-            ) from err
-    if not items:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION, "Empty --from-json item list."
+                InputErrorCode.INVALID_OPERATION, _prepare_typo_message(part[0])
+            )
+    return parts
+
+
+def _prepare_chain(ctx: CliContext, tokens: Sequence[str]) -> ExitCode:
+    """Parse each step through Cyclopts before registering one backend review."""
+    parts = _split_steps(tokens)
+    plans: _Operations = []
+    options = PreviewFlagOptions()
+    for part in parts:
+        request = prepare_app(
+            part,
+            console=ctx.make_console(markup=True),
+            error_console=ctx.make_console(for_stderr=True, markup=True),
         )
-    return items
+        if not isinstance(request, _Plan):
+            return _coerce_exit_code(request)
+        plans.extend(request.operations)
+        if request.options is not None:
+            options = options.merge(request.options)
+    view = _resolve_view(options.view, options.output_format, ChangeView.FILES)
+    fmt = _choose_format(
+        ctx, view, QueryFlagOptions(output_format=options.output_format)
+    )
+    if options.max_lines is not None and view != ChangeView.TRIMMED:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION, "--max-lines requires --view trimmed."
+        )
+    steps = expand_steps(plans)
+    result = ctx.deps.open_backend(ctx.workspace).prepare(
+        steps, view=view, max_lines=options.max_lines
+    )
+    emit_page(ctx, result, view, fmt, explicit=options.output_format is not None)
+    return ExitCode.SUCCESS
 
 
 @Parameter(name="*")
@@ -706,122 +656,115 @@ class TransferFlagOptions:
         Parameter(allow_leading_hyphen=True, help="Destination virtual path."),
     ] = None
     before: _BeforeOpt = None
-    drop_donor_frontmatter: Annotated[
-        bool,
-        Parameter(negative="", help="Allow dropping donor frontmatter on merge."),
-    ] = False
     no_repair_links: _NoRepairLinksOpt = False
     include_ignored: _IgnoreGlobOpt = None
     from_json: _FromJsonOpt = None
     from_lines: _FromLinesOpt = None
 
 
-def _resolve_transfer_args(
-    ctx: CliContext,
-    sources: Sequence[str],
-    opts: TransferFlagOptions,
-) -> tuple[str | list[str] | None, list[TransferItem] | None, str | None, str | None]:
-    """Resolve positional, --from-json, or --from-lines transfer inputs."""
-    from_json, from_lines = opts.from_json, opts.from_lines
-    to, before = opts.to, opts.before
-    _check_stream_stdin(from_json, from_lines)
-    chosen = sum((bool(sources), from_json is not None, from_lines is not None))
-    if chosen != 1:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "Provide exactly one of: positional sources, --from-json, or --from-lines.",
-        )
-    if from_json is not None:
-        records = ctx.parse_records_json(from_json)
-        if to is not None:
-            return _paths_from_records(records), None, to, before
-        if before is not None:
+_SelectText = Annotated[
+    str | None,
+    Parameter(
+        name=["--select", "-s"],
+        help="Generate text from jq string results in the current draft.",
+    ),
+]
+_FromRoot = Annotated[
+    str | None, Parameter(name="--from", help="Draft path to query with --select.")
+]
+
+
+def _edit_text(
+    value: str | None,
+    file: str | None,
+    root: str | None,
+    select: str | None,
+    *,
+    label: str,
+    allow_stdin: bool = True,
+) -> str | ContentQuery:
+    if root is not None or select is not None:
+        if root is None or not select or value is not None or file is not None:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
-                "--before requires --to when --from-json supplies items.",
+                f"Use --from and --select together instead of {label} or {label}-file.",
             )
-        return None, _items_from_records(records), None, None
-    if from_lines is not None:
-        if to is None:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION,
-                "--to is required with --from-lines.",
-            )
-        return ctx.parse_from_lines(from_lines), None, to, before
-    if to is not None:
-        return list(sources), None, to, before
-    if len(sources) == 2:
-        return sources[0], None, sources[1], before
-    raise InputError(
-        InputErrorCode.INVALID_OPERATION,
-        "Pass SOURCE DESTINATION or specify --to DESTINATION.",
+        return ContentQuery(root=root, select=select)
+    text = active_context().resolve_text_arg(
+        value, file, allow_stdin=allow_stdin, required=True, label=label
     )
+    assert text is not None
+    return text
 
 
-def _check_stream_stdin(from_json: str | None, from_lines: str | None) -> None:
-    """Reject commands requesting stdin for both --from-json and --from-lines."""
-    stdin_uses = [
-        name
-        for name, flag in (
-            ("--from-json -", from_json == "-"),
-            ("--from-lines -", from_lines == "-"),
-        )
-        if flag
-    ]
-    validate_single_stdin(*stdin_uses)
-
-
-def _run_transfer_prepare(
+def _transfer(
     kind: Literal["move", "copy"],
     sources: Sequence[str],
     options: TransferFlagOptions | None,
     preview_opts: PreviewFlagOptions | None,
-) -> ExitCode:
-    """Prepare a move or copy using the same input forms and destination rules."""
-    ctx = active_context()
+    select: str | None = None,
+) -> _Plan:
+    """One destination applies to the whole ordered path list."""
     opts = options or TransferFlagOptions()
-    src, items, dest, anchor = _resolve_transfer_args(ctx, sources, opts)
+    if opts.to is None:
+        if opts.from_json is not None or opts.from_lines is not None:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "--to is required with --from-json or --from-lines.",
+            )
+        if len(sources) != 2:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "Pass SOURCE DESTINATION or specify --to DESTINATION.",
+            )
+        paths, dest = [sources[0]], sources[1]
+    else:
+        paths = _resolve_simple_targets(
+            active_context(), sources, opts.from_json, opts.from_lines
+        )
+        dest = opts.to
     transfer = (
         partial(CliMoveOp, op="move")
         if kind == "move"
-        else partial(CliCopyOp, op="copy")
+        else partial(CliCopyOp, op="copy", select=select)
     )
     op = transfer(
-        source=src,
-        items=items,
+        paths=paths,
         destination=dest,
-        before=anchor,
+        before=opts.before,
         repair_links=not opts.no_repair_links,
-        drop_donor_frontmatter=opts.drop_donor_frontmatter,
         include_ignored_glob=opts.include_ignored,
     )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
+    return _Plan([op], preview_opts)
 
 
-@prepare_app.command(name="move", synonym=list(_PREPARE_SYNONYMS_BY_CMD["move"]))
+@prepare_app.command(name="move")
 def cmd_prepare_move(
     *sources: _TransferSourcesArg,
     options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
+) -> _Plan:
     """Move or rename entries. Merging into an existing page removes the source on apply."""
-    return _run_transfer_prepare("move", sources, options, preview_opts)
+    return _transfer("move", sources, options, preview_opts)
 
 
-@prepare_app.command(name="copy", synonym=list(_PREPARE_SYNONYMS_BY_CMD["copy"]))
+@prepare_app.command(name="copy")
 def cmd_prepare_copy(
     *sources: _TransferSourcesArg,
+    select: _SelectText = None,
     options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
+) -> _Plan:
     """Copy entries. Merging into an existing page keeps the source."""
-    return _run_transfer_prepare("copy", sources, options, preview_opts)
+    return _transfer("copy", sources, options, preview_opts, select)
 
 
-@prepare_app.command(name="insert", synonym=list(_PREPARE_SYNONYMS_BY_CMD["insert"]))
+@prepare_app.command(name="insert")
 def cmd_prepare_insert(
     destination: _InsertDestArg,
     *,
+    from_root: _FromRoot = None,
+    select: _SelectText = None,
     before: _BeforeOpt = None,
     content: Annotated[
         str | None,
@@ -833,17 +776,9 @@ def cmd_prepare_insert(
     no_repair_links: _NoRepairLinksOpt = False,
     include_ignored: _IgnoreGlobOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
-    """Prepare inserting a section, new file, or frontmatter interior."""
-    ctx = active_context()
-    body = ctx.resolve_text_arg(
-        content,
-        content_file,
-        allow_stdin=True,
-        required=True,
-        label="--content",
-    )
-    assert body is not None
+) -> _Plan:
+    """Insert a section, new file, frontmatter or reference definitions."""
+    body = _edit_text(content, content_file, from_root, select, label="--content")
     op = CliInsertOp(
         op="insert",
         destination=destination,
@@ -852,7 +787,7 @@ def cmd_prepare_insert(
         repair_links=not no_repair_links,
         include_ignored_glob=include_ignored,
     )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
+    return _Plan([op], preview_opts)
 
 
 def _resolve_simple_targets(
@@ -862,41 +797,46 @@ def _resolve_simple_targets(
     from_lines: str | None,
 ) -> list[str]:
     """Resolve positional, --from-json, or --from-lines targets into a list of strings."""
+    validate_single_stdin(
+        ("--from-json", from_json),
+        ("--from-lines", from_lines),
+    )
     if sum((bool(targets), from_json is not None, from_lines is not None)) != 1:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
             "Provide exactly one of: positional targets, --from-json, or --from-lines.",
         )
     if from_json is not None:
-        return _paths_from_records(ctx.parse_records_json(from_json))
+        return parse_paths_json(ctx.read_source_text(from_json, label="--from-json"))
     if from_lines is not None:
-        return ctx.parse_from_lines(from_lines)
+        return parse_from_lines(ctx.read_source_text(from_lines, label="--from-lines"))
     return list(targets)
 
 
-@prepare_app.command(name="remove", synonym=list(_PREPARE_SYNONYMS_BY_CMD["remove"]))
+@prepare_app.command(name="remove")
 def cmd_prepare_remove(
     *targets: _TargetsArg,
     include_ignored: _IgnoreGlobOpt = None,
     from_json: _FromJsonOpt = None,
     from_lines: _FromLinesOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
-    """Prepare removing directories, files, frontmatter, or sections."""
+) -> _Plan:
+    """Remove directories, files, sections, frontmatter or reference definitions."""
     ctx = active_context()
-    _check_stream_stdin(from_json, from_lines)
     target_list = _resolve_simple_targets(ctx, targets, from_json, from_lines)
     op = CliRemoveOp(
         op="remove",
-        target=target_list,
+        paths=target_list,
         include_ignored_glob=include_ignored,
     )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
+    return _Plan([op], preview_opts)
 
 
-@prepare_app.command(name="update", synonym=list(_PREPARE_SYNONYMS_BY_CMD["update"]))
+@prepare_app.command(name="update")
 def cmd_prepare_update(
-    *targets: _TargetsArg,
+    *targets: _UpdateTargetsArg,
+    from_root: _FromRoot = None,
+    select: _SelectText = None,
     scope: Annotated[
         UpdateScope,
         Parameter(name_transform=str.lower, help="Replacement content scope."),
@@ -932,35 +872,25 @@ def cmd_prepare_update(
     from_json: _FromJsonOpt = None,
     from_lines: _FromLinesOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
+) -> _Plan:
     """Prepare scoped, contextual, or whole-fragment text replacements."""
     ctx = active_context()
-    stdin_uses = [
-        name
-        for name, flag in (
-            ("--from-json -", from_json == "-"),
-            ("--from-lines -", from_lines == "-"),
-            ("--old-file -", old_file == "-"),
-            ("--new-file -", new_file == "-"),
-        )
-        if flag
-    ]
-    validate_single_stdin(*stdin_uses)
-    new_text = ctx.resolve_text_arg(
-        new,
-        new_file,
-        allow_stdin=not bool(stdin_uses),
-        required=True,
-        label="--new",
+    stdin_claimed = validate_single_stdin(
+        ("--from-json -", from_json),
+        ("--from-lines -", from_lines),
+        ("--old-file -", old_file),
+        ("--new-file -", new_file),
     )
-    assert new_text is not None
+    new_text = _edit_text(
+        new, new_file, from_root, select, allow_stdin=not stdin_claimed, label="--new"
+    )
     target_list = _resolve_simple_targets(ctx, targets, from_json, from_lines)
     old_text = ctx.resolve_text_arg(
         old, old_file, allow_stdin=False, required=False, label="--old"
     )
     op = CliUpdateOp(
         op="update",
-        target=target_list,
+        paths=target_list,
         scope=scope,
         old=old_text,
         new=new_text,
@@ -970,35 +900,12 @@ def cmd_prepare_update(
         unique=unique,
         include_ignored_glob=include_ignored,
     )
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
-
-
-@prepare_app.command(name="patch")
-def cmd_prepare_patch(
-    target: _PatchTargetArg,
-    *,
-    patch: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="V4A patch text."),
-    ] = None,
-    patch_file: Annotated[
-        str | None, Parameter(help="Read V4A patch from file or '-'.")
-    ] = None,
-    preview_opts: PreviewFlagOptions | None = None,
-) -> ExitCode:
-    """Apply V4A hunks to a document or section body in one preview. Unified diffs are unsupported as input."""
-    ctx = active_context()
-    patch_text = ctx.resolve_text_arg(
-        patch, patch_file, allow_stdin=True, required=True, label="--patch"
-    )
-    assert patch_text is not None
-    op = PatchOp(op="patch", target=target, patch=patch_text)
-    return _run_prepare_op(ctx, op, preview_opts or PreviewFlagOptions())
+    return _Plan([op], preview_opts)
 
 
 _ApplyFormatOpt = Annotated[
     _ApplyFormat,
-    Parameter(name=["--output-format", "-F"], help="Output format (text or json)."),
+    Parameter(name=["--format", "-F"], help="Output format (text or json)."),
 ]
 
 
@@ -1007,84 +914,30 @@ def _run_tx_command(
 ) -> ExitCode:
     """Execute backend apply or undo and emit its compact result."""
     ctx = active_context()
-    ref = parse_edit_ref(edit_id)
+    ref = EditRef.parse(edit_id)
     backend = ctx.deps.open_backend(ctx.workspace)
     result = backend.apply(ref) if action == "apply" else backend.undo(ref)
-    ctx.emit_apply_result(result, output_format=output_format)
+    emit_apply_result(ctx, result, output_format=output_format)
     return ExitCode.SUCCESS
 
 
-@app.command(name="apply", group=_TX_GROUP, synonym=["commit", "run"])
+@app.command(name="apply", group=_TX_GROUP)
 def cmd_apply(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Apply a pending edit or verify a committed one. Retry by full ID."""
+    """Apply a pending or undone edit, or verify a committed one. Retry by full ID."""
     return _run_tx_command(edit_id, "apply", output_format)
 
 
-@app.command(name="undo", group=_TX_GROUP, synonym=["revert", "rollback"])
+@app.command(name="undo", group=_TX_GROUP)
 def cmd_undo(
     edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = "text"
 ) -> ExitCode:
-    """Reverse a committed edit or discard a pending preview. Both remove the entry. Retry by full ID."""
+    """Reverse a committed edit or mark a pending edit undone. Keep the ID for retries and reapplication."""
     return _run_tx_command(edit_id, "undo", output_format)
 
 
-def _select_status_rows(
-    summaries: Sequence[TransactionSummary], limit: int
-) -> tuple[list[tuple[int, TransactionSummary]], int]:
-    """Slice recent summaries while keeping any busy EDIT_INCOMPLETE rows visible."""
-    indexed = list(enumerate(summaries, start=1))
-    if limit <= 0 or len(indexed) <= limit:
-        return indexed, 0
-    selected = indexed[:limit] + [pair for pair in indexed[limit:] if pair[1].busy]
-    return selected, len(indexed) - len(selected)
-
-
-def _format_status_json_rows(
-    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
-) -> list[dict[str, object]]:
-    """Build structured JSON rows for mdrefit status."""
-    return [
-        {
-            "ref": None if all_workspaces else f"-{idx}",
-            "edit_id": s.edit_id,
-            "workspace_root": s.workspace_root,
-            "status": s.status.value,
-            "busy": s.busy,
-            "diff_stats": s.diff_stats,
-            "created_at": s.created_at.isoformat(),
-            "updated_at": s.updated_at.isoformat(),
-            "uncertain_paths": list(s.uncertain_paths),
-        }
-        for idx, s in selected
-    ]
-
-
-def _format_status_table_rows(
-    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
-) -> list[dict[str, object]]:
-    """Build compact terminal table rows for mdrefit status."""
-    show_uncertain = any(s.uncertain_paths for _, s in selected)
-    rows: list[dict[str, object]] = []
-    for idx, s in selected:
-        status_label = f"busy ({s.status.value})" if s.busy else s.status.value
-        row: dict[str, object] = {}
-        if not all_workspaces:
-            row["ref"] = f"-{idx}"
-        row["edit_id"] = s.edit_id
-        if all_workspaces:
-            row["workspace_root"] = s.workspace_root
-        row["status"] = status_label
-        row["updated_at"] = s.updated_at.strftime("%Y-%m-%d %H:%M:%SZ")
-        row["changes"] = s.diff_stats
-        if show_uncertain:
-            row["uncertain_paths"] = list(s.uncertain_paths)
-        rows.append(row)
-    return rows
-
-
-@app.command(name="status", group=_TX_GROUP, synonym=["show", "list", "log"])
+@app.command(name="status", group=_TX_GROUP)
 def cmd_status(
     *,
     limit: Annotated[
@@ -1092,7 +945,7 @@ def cmd_status(
         Parameter(
             name=["-n", "--limit"],
             validator=validators.Number(gte=0),
-            help="Show the first N entries plus any other busy entries. Use 0 for all. Defaults are 5 for tables and 0 for JSON.",
+            help="Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for tables, 0 for JSON.",
         ),
     ] = None,
     all_workspaces: Annotated[
@@ -1104,37 +957,25 @@ def cmd_status(
     output_format: Annotated[
         _StatusFormat | None,
         Parameter(
-            name=["--output-format", "-F"],
+            name=["--format", "-F"],
             help="Output format (table or json).",
         ),
     ] = None,
 ) -> ExitCode:
-    """List recent live and `EDIT_INCOMPLETE` transactions in ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db)."""
+    """List retained edits by creation time, newest first. Busy means a held lock, incomplete means an interrupted write."""
     ctx = active_context()
     fmt = output_format or ("table" if ctx.stdout_is_tty() else "json")
     effective_limit = (5 if fmt == "table" else 0) if limit is None else limit
     summaries = ctx.deps.open_backend(ctx.workspace).list_records(
         all_workspaces=all_workspaces
     )
-    selected, omitted = _select_status_rows(summaries, effective_limit)
-    if fmt == "json":
-        ctx.write_stdout_json(
-            _format_status_json_rows(selected, all_workspaces=all_workspaces)
-        )
-    else:
-        table = build_table(
-            _format_status_table_rows(selected, all_workspaces=all_workspaces)
-        )
-        if table is not None:
-            ctx.write_renderable(table, end="\n")
-        if omitted > 0:
-            ctx.write_diagnostic(
-                f"Showing {len(selected)} of {len(summaries)} transaction(s). Use -n 0 to show all."
-            )
+    emit_status(
+        ctx, summaries, all_workspaces=all_workspaces, fmt=fmt, limit=effective_limit
+    )
     return ExitCode.SUCCESS
 
 
-@app.command(name="gc", group=_TX_GROUP, synonym=["clean", "prune", "vacuum"])
+@app.command(name="gc", group=_TX_GROUP)
 def cmd_gc(
     *,
     all_workspaces: Annotated[
@@ -1147,34 +988,23 @@ def cmd_gc(
         str | None,
         Parameter(
             allow_leading_hyphen=True,
-            help="Expiration threshold (e.g. 1d, 12h, 30m, 0s).",
+            help="Time since last state change (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.",
         ),
     ] = None,
-    include_busy: Annotated[
-        bool,
-        Parameter(
-            negative="",
-            help="Also clear busy records in this workspace. Without --older-than this removes all their diagnostics.",
-        ),
-    ] = False,
     output_format: Annotated[
         _ApplyFormat,
-        Parameter(name=["--output-format", "-F"], help="Output format (text or json)."),
+        Parameter(name=["--format", "-F"], help="Output format (text or json)."),
     ] = "text",
 ) -> ExitCode:
-    """Sweep expired transaction records from ~/.mdrefit/state.db (or $MDREFIT_STATE_DIR/state.db) and compact with VACUUM."""
+    """Remove old history and compact the database. Skip busy edits and leave workspace files intact."""
     ctx = active_context()
     threshold = parse_duration(older_than) if older_than is not None else None
     removed = ctx.deps.open_backend(ctx.workspace).sweep_expired(
         older_than=threshold,
-        include_busy=include_busy,
         all_workspaces=all_workspaces,
         compact=True,
     )
-    if output_format == "json":
-        ctx.write_stdout_json({"removed": removed})
-    else:
-        ctx.write_stdout_text(f"Removed {removed} expired transaction(s).\n")
+    emit_gc(ctx, removed, output_format)
     return ExitCode.SUCCESS
 
 
@@ -1195,48 +1025,18 @@ def _coerce_exit_code(result: object) -> ExitCode:
     raise TypeError(f"Unexpected command result: {type(result).__name__}")
 
 
-def _first_command_index(tokens: Sequence[str]) -> int | None:
-    """Return the index of the top-level command token, skipping global options and values."""
-    idx = 0
-    while idx < len(tokens):
-        arg = tokens[idx]
-        if arg == "--":
-            return None
-        if arg in _GLOBAL_VALUE_OPTIONS:
-            idx += 2
-            continue
-        if arg.startswith("-"):
-            idx += 1
-            continue
-        return idx
-    return None
-
-
-def _suggest_prepare_subcommand(token: str) -> str:
-    """Return a `(did you mean '...'?)` suffix for a mistyped or synonym prepare subcommand."""
+def _prepare_typo_message(token: str) -> str:
+    """Prefer known synonyms over spelling guesses such as rename → remove."""
     lower = token.lower()
-    if lower in _PREPARE_SYNONYMS:
-        return f" (did you mean {_PREPARE_SYNONYMS[lower]!r}?)"
-    matches = difflib.get_close_matches(lower, _PREPARE_SUBCOMMAND_NAMES, n=1)
-    return f" (did you mean {matches[0]!r}?)" if matches else ""
-
-
-def _prepare_typo_message(tokens: Sequence[str]) -> str | None:
-    """Return a clearer error when Cyclopts fails on a mistyped `prepare` subcommand."""
-    cmd_idx = _first_command_index(tokens)
-    if cmd_idx is None or tokens[cmd_idx] != "prepare" or cmd_idx + 1 >= len(tokens):
-        return None
-    first = tokens[cmd_idx + 1]
-    if first.startswith("-") or first in _PREPARE_SUBCOMMAND_NAMES:
-        return None
-    lower = first.lower()
-    if lower not in _PREPARE_SYNONYMS and is_valid_edit_ref(first):
-        return None
-    did_you_mean = _suggest_prepare_subcommand(first)
+    suggestion = _PREPARE_SUGGESTIONS.get(lower)
+    if suggestion is None:
+        matches = difflib.get_close_matches(lower, _PREPARE_SUBCOMMAND_NAMES, n=1)
+        suggestion = matches[0] if matches else None
+    hint = f" (did you mean {suggestion!r}?)" if suggestion else ""
     return (
-        f"Invalid prepare subcommand or edit ID {first!r}{did_you_mean}. "
-        f"Pass a subcommand ({_PREPARE_SUBCOMMANDS}), an 8-hex EDIT_ID (or 3+ hex prefix), "
-        "or a recent index (e.g. -1)."
+        f"Invalid prepare subcommand {token!r}{hint}. "
+        f"Pass a subcommand ({_PREPARE_SUBCOMMANDS}) or --from-json. "
+        "Use query to review a saved edit."
     )
 
 
@@ -1261,9 +1061,13 @@ def main(
         err = initial_ctx.make_console(for_stderr=True, markup=True)
         return _coerce_exit_code(app.meta(tokens, console=out, error_console=err))
     except (CycloptsError, ValidationError) as error:
-        message = (
-            _prepare_typo_message(tokens) if isinstance(error, CycloptsError) else None
-        ) or str(error)
+        message = str(error)
+        if (
+            isinstance(error, MissingArgumentError)
+            and error.argument is not None
+            and error.argument.name == "--scope"
+        ):
+            message += f" Choose one of {', '.join(UpdateScope)}."
         return active_context().report_message_error(
             message,
             code="INVALID_OPERATION",

@@ -5,13 +5,15 @@ from typing import cast
 
 import pytest
 
-from mdrefit.backend import Backend, WorkspaceRoots
+from mdrefit.backend import Backend, open_live_workspace, resolve_cli_workspace
+from mdrefit.common import ContentView
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
-from mdrefit.domain.link_checks import LinkStatus
-from mdrefit.domain.paths import VfsDestination, VfsEntryKind, VfsPath
+from mdrefit.domain.paths import VfsDestination, VfsPath
+from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.errors import Reason
-from mdrefit.query import QueryTemplate, VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import LinkStatus, VfsQuery, query_vfs, walk_vfs
 from tests.assertions import raises_conflict
+from tests.backend.support import prepare
 
 FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "markdown"
 
@@ -341,8 +343,8 @@ def test_markdown_fixture_corpus_and_encodings() -> None:
 @pytest.mark.parametrize("name", sorted(EXPECTED_OUTLINES))
 def test_walk_vfs_fixture_structures(name: str) -> None:
     """walk_vfs returns exact sections, frontmatter, levels, lines, and occurrences."""
-    workspace = Backend.open_workspace_for_roots(WorkspaceRoots(explicit=str(FIXTURES)))
-    nodes = list(walk_vfs(workspace, VfsQuery(root=VfsPath.parse(name))))
+    workspace = open_live_workspace(resolve_cli_workspace(str(FIXTURES)))
+    nodes = list(walk_vfs(workspace, VfsQuery(), roots=(VfsPath.parse(name),)))
     expected_fm, expected_sections = EXPECTED_OUTLINES[name]
 
     actual_fm = [str(n.path) for n in nodes if n.kind is VfsEntryKind.FRONTMATTER]
@@ -366,14 +368,14 @@ def test_backend_fixture_heading_round_trip(tmp_path: Path, name: str) -> None:
 
     backend = Backend.for_workspace(tmp_path)
     first_section = VfsPath.parse(EXPECTED_OUTLINES[name][1][0][0])
-    preview = backend.prepare(
-        Update(target=first_section, scope=UpdateScope.HEADING, old=None, new="Updated")
+    _assert_update_round_trip(
+        backend,
+        doc_path,
+        Update(
+            target=first_section, scope=UpdateScope.HEADING, old=None, new="Updated"
+        ),
+        expected,
     )
-    backend.apply(preview.edit_id)
-    assert doc_path.read_bytes() == expected
-
-    backend.undo(preview.edit_id)
-    assert doc_path.read_bytes() == original
 
 
 @pytest.mark.parametrize(
@@ -420,13 +422,12 @@ def test_whole_heading_update_setext_styles(
     doc_path, original = _copy_fixture(tmp_path, name)
     backend = Backend.for_workspace(tmp_path)
     target = VfsPath.parse(EXPECTED_OUTLINES[name][1][0][0])
-    preview = backend.prepare(
-        Update(target=target, scope=UpdateScope.HEADING, old=None, new=new)
+    _assert_update_round_trip(
+        backend,
+        doc_path,
+        Update(target=target, scope=UpdateScope.HEADING, old=None, new=new),
+        original.replace(expected_old, expected_new, 1),
     )
-    backend.apply(preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(expected_old, expected_new, 1)
-    backend.undo(preview.edit_id)
-    assert doc_path.read_bytes() == original
 
 
 def test_whole_heading_update_atx_to_setext_and_invalid_inputs(tmp_path: Path) -> None:
@@ -435,18 +436,17 @@ def test_whole_heading_update_atx_to_setext_and_invalid_inputs(tmp_path: Path) -
     atx_original = b"# Alpha\n\nBody.\n"
     atx_path.write_bytes(atx_original)
     backend = Backend.for_workspace(tmp_path)
-    preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        atx_path,
         Update(
             target=VfsPath.parse("atx.md/# Alpha"),
             scope=UpdateScope.HEADING,
             old=None,
             new="Updated\n=====",
-        )
+        ),
+        b"Updated\n=====\n\nBody.\n",
     )
-    backend.apply(preview.edit_id)
-    assert atx_path.read_bytes() == b"Updated\n=====\n\nBody.\n"
-    backend.undo(preview.edit_id)
-    assert atx_path.read_bytes() == atx_original
 
 
 @pytest.mark.parametrize(
@@ -461,13 +461,14 @@ def test_whole_heading_update_rejects_invalid_replacements(
     _copy_fixture(tmp_path, "setext-h1.md")
     backend = Backend.for_workspace(tmp_path)
     with raises_conflict(Reason.CONSTRAINT):
-        backend.prepare(
+        prepare(
+            backend,
             Update(
                 target=VfsPath.parse("setext-h1.md/# Title"),
                 scope=UpdateScope.HEADING,
                 old=None,
                 new=invalid,
-            )
+            ),
         )
 
 
@@ -485,8 +486,9 @@ def test_headingless_fixtures_insert_copy_and_undo(
     (tmp_path / "source.md").write_bytes(b"# Added\n\nSection body.\n")
     backend = Backend.for_workspace(tmp_path)
 
-    preview = backend.prepare(
-        Insert(content=content, destination=VfsDestination(VfsPath.parse(name)))
+    preview = prepare(
+        backend,
+        Insert(content=content, destination=VfsDestination(VfsPath.parse(name))),
     )
     backend.apply(preview.edit_id)
     expected_prefix = original + (
@@ -507,20 +509,19 @@ def test_toml_frontmatter_fixture_update_and_undo(
     doc_path, original = _copy_fixture(tmp_path, "toml-frontmatter.md")
     backend = Backend.for_workspace(tmp_path)
     target = VfsPath.parse("toml-frontmatter.md/@frontmatter.toml")
-    preview = backend.prepare(
+    expected = original.replace(b"draft = false", b"draft = true")
+    assert expected.startswith(b"+++\n")
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=target,
             scope=scope,
             old="draft = false",
             new="draft = true",
-        )
+        ),
+        expected,
     )
-    backend.apply(preview.edit_id)
-    updated = doc_path.read_bytes()
-    assert updated == original.replace(b"draft = false", b"draft = true")
-    assert updated.startswith(b"+++\n")
-    backend.undo(preview.edit_id)
-    assert doc_path.read_bytes() == original
 
 
 def test_duplicate_siblings_fixture_disambiguation_and_undo(tmp_path: Path) -> None:
@@ -528,27 +529,36 @@ def test_duplicate_siblings_fixture_disambiguation_and_undo(tmp_path: Path) -> N
     doc_path, original = _copy_fixture(tmp_path, "duplicate-siblings.md")
     backend = Backend.for_workspace(tmp_path)
     with raises_conflict(Reason.AMBIGUOUS):
-        backend.prepare(
+        prepare(
+            backend,
             Update(
                 target=VfsPath.parse("duplicate-siblings.md/# Guide/## Notes"),
                 scope=UpdateScope.BODY,
                 old="notes body.",
                 new="changed.",
-            )
+            ),
         )
 
-    preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=VfsPath.parse("duplicate-siblings.md/# Guide/## Notes[2]"),
             scope=UpdateScope.BODY,
             old="Second notes body.",
             new="Updated second notes.",
-        )
+        ),
+        original.replace(b"Second notes body.", b"Updated second notes."),
     )
+
+
+def _assert_update_round_trip(
+    backend: Backend, doc_path: Path, update: Update, expected: bytes
+) -> None:
+    original = doc_path.read_bytes()
+    preview = prepare(backend, update)
     backend.apply(preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"Second notes body.", b"Updated second notes."
-    )
+    assert doc_path.read_bytes() == expected
     backend.undo(preview.edit_id)
     assert doc_path.read_bytes() == original
 
@@ -559,39 +569,34 @@ def test_list_owned_headings_fixture_edits_and_guard(tmp_path: Path) -> None:
     backend = Backend.for_workspace(tmp_path)
     target = VfsPath.parse("list-owned-headings.md/# Checklist/## Item One")
 
-    head_preview = backend.prepare(
-        Update(target=target, scope=UpdateScope.HEADING, old="One", new="Alpha")
+    _assert_update_round_trip(
+        backend,
+        doc_path,
+        Update(target=target, scope=UpdateScope.HEADING, old="One", new="Alpha"),
+        original.replace(b"- ## Item One", b"- ## Item Alpha"),
     )
-    backend.apply(head_preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"- ## Item One", b"- ## Item Alpha"
-    )
-    backend.undo(head_preview.edit_id)
-    assert doc_path.read_bytes() == original
 
-    body_preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=target,
             scope=UpdateScope.BODY,
             old="First item body.",
             new="Updated first item.",
-        )
+        ),
+        original.replace(b"First item body.", b"Updated first item."),
     )
-    backend.apply(body_preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"First item body.", b"Updated first item."
-    )
-    backend.undo(body_preview.edit_id)
-    assert doc_path.read_bytes() == original
 
     with raises_conflict(Reason.CONSTRAINT):
-        backend.prepare(
+        prepare(
+            backend,
             Update(
                 target=target,
                 scope=UpdateScope.BODY,
                 old="First item body.",
                 new="\nUnindented breakout.\n",
-            )
+            ),
         )
 
 
@@ -602,28 +607,28 @@ def test_h6_and_h7_fixture_depth_ceiling(tmp_path: Path) -> None:
     h6 = VfsPath.parse(
         "h6-and-h7.md/# Level 1/## Level 2/### Level 3/#### Level 4/##### Level 5/###### Level 6"
     )
-    preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=h6,
             scope=UpdateScope.BODY,
             old="####### Level seven is paragraph text.",
             new="####### Still paragraph text.",
-        )
+        ),
+        original.replace(
+            b"####### Level seven is paragraph text.",
+            b"####### Still paragraph text.",
+        ),
     )
-    backend.apply(preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"####### Level seven is paragraph text.",
-        b"####### Still paragraph text.",
-    )
-    backend.undo(preview.edit_id)
-    assert doc_path.read_bytes() == original
 
     with raises_conflict(Reason.CONSTRAINT):
-        backend.prepare(
+        prepare(
+            backend,
             Insert(
                 content="### Too deep\n\nBody.\n",
                 destination=VfsDestination(h6),
-            )
+            ),
         )
 
 
@@ -632,18 +637,19 @@ def test_unclosed_fence_eof_fixture_insert_refused(tmp_path: Path) -> None:
     doc_path, original = _copy_fixture(tmp_path, "unclosed-fence-eof.md")
     backend = Backend.for_workspace(tmp_path)
     with raises_conflict(Reason.CONSTRAINT) as exc:
-        backend.prepare(
+        prepare(
+            backend,
             Insert(
                 content="## After\n\nNew section.\n",
                 destination=VfsDestination(VfsPath.parse("unclosed-fence-eof.md")),
-            )
+            ),
         )
     assert "line 3" in str(exc.value)
     assert doc_path.read_bytes() == original
 
 
 def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
-    """broken_links, links templates, and file-move link rebasing handle badges, angle brackets, and refs."""
+    """broken_links, links views, and file-move link rebasing handle badges, angle brackets, and refs."""
     links_path, links_original = _copy_fixture(tmp_path, "complex-links.md")
     _copy_fixture(tmp_path, "README.md")
     _copy_fixture(tmp_path, "docs-guide.md")
@@ -653,9 +659,9 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
     broken = query_vfs(
         workspace,
         VfsQuery(
-            root=VfsPath.parse("complex-links.md"),
-            template=QueryTemplate.BROKEN_LINKS,
+            view=ContentView.BROKEN_LINKS,
         ),
+        roots=(VfsPath.parse("complex-links.md"),),
     )
     broken_records = cast(list[dict[str, object]], list(broken.items))
     assert [(r["target"], r["status"]) for r in broken_records] == [
@@ -665,9 +671,9 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
     all_links = query_vfs(
         workspace,
         VfsQuery(
-            root=VfsPath.parse("complex-links.md"),
-            template=QueryTemplate.LINKS,
+            view=ContentView.LINKS,
         ),
+        roots=(VfsPath.parse("complex-links.md"),),
     )
     all_records = cast(list[dict[str, object]], list(all_links.items))
     statuses = {(r["target"], r["status"]) for r in all_records}
@@ -678,11 +684,12 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
     assert ("https://example.com", "external") in statuses
     assert all(r["target"] != "missing.md" for r in all_records)
 
-    preview = backend.prepare(
+    preview = prepare(
+        backend,
         Move(
             source=VfsPath.parse("docs-guide.md"),
             destination=VfsDestination(VfsPath.parse("guides/docs-guide.md")),
-        )
+        ),
     )
     backend.apply(preview.edit_id)
     updated = links_path.read_bytes()
@@ -700,34 +707,28 @@ def test_unicode_and_escapes_fixture_round_trip(tmp_path: Path) -> None:
         "unicode-and-escapes.md/# Café — 日本語/## Input\\/Output \\[v1\\] \\\\ C#"
     )
 
-    body_preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=escaped,
             scope=UpdateScope.BODY,
             old="Escaped path heading body.",
             new="Updated UTF-8 body — 完了.",
-        )
+        ),
+        original.replace(
+            b"Escaped path heading body.", "Updated UTF-8 body — 完了.".encode()
+        ),
     )
-    backend.apply(body_preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"Escaped path heading body.",
-        "Updated UTF-8 body — 完了.".encode(),
-    )
-    backend.undo(body_preview.edit_id)
-    assert doc_path.read_bytes() == original
 
-    head_preview = backend.prepare(
+    _assert_update_round_trip(
+        backend,
+        doc_path,
         Update(
             target=escaped,
             scope=UpdateScope.HEADING,
             old=None,
             new="Input/Output [v2] \\ F#",
-        )
+        ),
+        original.replace(b"## Input/Output [v1] \\ C#", b"## Input/Output [v2] \\ F#"),
     )
-    backend.apply(head_preview.edit_id)
-    assert doc_path.read_bytes() == original.replace(
-        b"## Input/Output [v1] \\ C#",
-        b"## Input/Output [v2] \\ F#",
-    )
-    backend.undo(head_preview.edit_id)
-    assert doc_path.read_bytes() == original

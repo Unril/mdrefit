@@ -1,19 +1,23 @@
-<svg xmlns="http://www.w3.org/2000/svg" role="img" viewBox="0 0 32 32">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 100 100" role="img">
   <title>mdrefit</title>
   <defs>
-    <linearGradient id="g" x1="5" y1="5" x2="27" y2="27" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#36C5CD"/>
-      <stop offset="55%" stop-color="#5B87F5"/>
-      <stop offset="100%" stop-color="#7B50FF"/>
+    <radialGradient id="tile" cy=".45" r=".5">
+      <stop stop-color="#243b32"/>
+      <stop offset="1" stop-color="#121111"/>
+    </radialGradient>
+    <linearGradient id="fold" x2="0" y1="22" y2="73" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#95ebbf"/>
+      <stop offset="1" stop-color="#28b586"/>
+    </linearGradient>
+    <linearGradient id="return" x2="0" y1="22" y2="82" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#d7f9e8"/>
+      <stop offset="1" stop-color="#6bd6a9"/>
     </linearGradient>
   </defs>
-  <rect width="32" height="32" rx="7" fill="#0C101B"/>
-  <g fill="none" stroke="url(#g)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M6.2 13.8V6.2L10 10.6L13.8 6.2V13.8"/>
-    <path d="M17.4 7.8H19.6A2.8 2.8 0 0 1 22.4 10.6V15.2"/>
-    <path d="M19.9 12.7L22.4 15.2L24.9 12.7"/>
-    <path d="M7.8 17.4V19.6A2.8 2.8 0 0 0 10.6 22.4H15.2"/>
-    <path d="M12.7 19.9L15.2 22.4L12.7 24.9"/>
-    <circle cx="22.4" cy="22.4" r="3.4"/>
+  <rect width="100" height="100" rx="22" fill="url(#tile)"/>
+  <g transform="translate(0 -1.5)" fill="none" stroke-width="13" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M22 73V22L50 45" stroke="url(#fold)"/>
+    <path d="M50 45 78 22V56Q78 72 62 72H48" stroke="url(#return)"/>
+    <path d="M54 61 42 72 54 83" stroke="url(#return)" stroke-width="10"/>
   </g>
 </svg>

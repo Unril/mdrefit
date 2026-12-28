@@ -29,6 +29,7 @@ from mdrefit.domain.text import (
 )
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.errors import InputError, InputErrorCode
+from tests.op_strategies import PLAIN_WORD
 
 _SPAN_ITEM = st.tuples(
     st.integers(min_value=0, max_value=120),
@@ -40,11 +41,6 @@ _DISK_FIRST = "abcdefghijklmnopqrstuvwxyz0123456789_-"
 _DISK_BODY = "abcdefghijklmnopqrstuvwxyz0123456789._- "
 _HEADING_END = "abcdefghijklmnopqrstuvwxyz0123456789-_\\"
 _HEADING_MID = "abcdefghijklmnopqrstuvwxyz0123456789 -_/\\[]#"
-_PLAIN_WORD = st.text(
-    alphabet=st.sampled_from("abcdefghijklmnopqrstuvwxyz0123456789_-"),
-    min_size=1,
-    max_size=10,
-)
 _MD_ADV_CHARS = "#-=~`[]():>+\\\n!<>abc "
 _GLOB_SEG_LITERALS = ("docs", "notes", "a.md", "b.md", "guide.md", "sub")
 
@@ -72,11 +68,15 @@ def _heading_titles(draw: st.DrawFn) -> str:
 def _vfs_paths(draw: st.DrawFn) -> VfsPath:
     physical_names = draw(st.lists(_disk_segments(), min_size=1, max_size=3))
     parts = [VfsPathPart(name) for name in physical_names]
-    tail_kind = draw(st.sampled_from(("none", "yaml", "toml", "headings")))
+    tail_kind = draw(
+        st.sampled_from(("none", "yaml", "toml", "references", "headings"))
+    )
     if tail_kind == "yaml":
         parts.append(VfsPathPart("@frontmatter.yaml"))
     elif tail_kind == "toml":
         parts.append(VfsPathPart("@frontmatter.toml"))
+    elif tail_kind == "references":
+        parts.append(VfsPathPart("@references"))
     elif tail_kind == "headings":
         depth = draw(st.integers(min_value=1, max_value=3))
         for _ in range(depth):
@@ -91,7 +91,7 @@ def _frontmatter_chunk(draw: st.DrawFn) -> str:
     kind = draw(st.sampled_from(("none", "yaml_dash", "yaml_dots", "toml")))
     if kind == "none":
         return ""
-    title = draw(_PLAIN_WORD)
+    title = draw(PLAIN_WORD)
     if kind == "yaml_dash":
         return f"---\ntitle: {title}\n---\n\n"
     if kind == "yaml_dots":
@@ -100,8 +100,8 @@ def _frontmatter_chunk(draw: st.DrawFn) -> str:
 
 
 def _section_chunk(draw: st.DrawFn, index: int) -> str:
-    heading = draw(_PLAIN_WORD)
-    body_word = draw(_PLAIN_WORD)
+    heading = draw(PLAIN_WORD)
+    body_word = draw(PLAIN_WORD)
     if draw(st.sampled_from(("atx", "atx_close", "setext"))) == "setext":
         underline = "===" if index == 0 else "---"
         head = f"{heading}\n{underline}\n\n"
@@ -127,7 +127,7 @@ def _section_chunk(draw: st.DrawFn, index: int) -> str:
 def _markdown_documents(draw: st.DrawFn) -> str:
     chunks = [_frontmatter_chunk(draw)]
     if draw(st.booleans()):
-        chunks.append(f"{draw(_PLAIN_WORD)} intro.\n\n")
+        chunks.append(f"{draw(PLAIN_WORD)} intro.\n\n")
     count = draw(st.integers(min_value=1, max_value=4))
     chunks.extend(_section_chunk(draw, index) for index in range(count))
     if draw(st.booleans()):
@@ -401,9 +401,9 @@ def test_scan_links_bounds_never_crash(source: str) -> None:
 def _v4a_candidate(draw: st.DrawFn) -> str:
     if draw(st.booleans()):
         return draw(st.text(max_size=120))
-    heading = draw(_PLAIN_WORD)
-    old = draw(_PLAIN_WORD)
-    new = draw(_PLAIN_WORD)
+    heading = draw(PLAIN_WORD)
+    old = draw(PLAIN_WORD)
+    new = draw(PLAIN_WORD)
     return f"@@ # {heading}\n-{old}\n+{new}\n"
 
 

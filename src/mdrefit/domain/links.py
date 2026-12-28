@@ -10,14 +10,16 @@ __lazy_modules__ = [
 
 import posixpath
 import re
-from bisect import bisect_right
-from collections.abc import Iterator
-from dataclasses import dataclass
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
+from functools import cached_property
 from heapq import merge
 from operator import attrgetter, itemgetter, methodcaller
 from urllib.parse import quote, unquote
 
+from attrs import frozen
 from markdown_it.common.html_re import HTML_TAG_RE
 from markdown_it.common.utils import unescapeAll
 from markdown_it.helpers import parseLinkDestination, parseLinkTitle
@@ -26,25 +28,26 @@ from more_itertools import rlocate
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset
-from .markdown import LineNumber, parse_blocks
+from .markdown import LineNumber, ParsedSource
 from .text import Span, contains_offset, merge_overlapping_spans
 
 __all__ = [
     "Link",
     "LinkKind",
     "LinkScan",
+    "inline_link_tokens",
+    "is_relative_spelling",
+    "may_contain_links",
     "posix_parent",
     "rebase_spelling",
+    "relabeled_destinations",
     "scan_links",
     "target_path",
 ]
 
 _INLINE_TOKEN = re.compile(r"!?\[|\]\(|\]|`+")
-_REF_OPEN = re.compile(r"^[ \t]*\[[^\]\n]+\]:[ \t]*", re.MULTILINE)
-_BRACKETS = re.compile(r"\[|\](?:\(\s*)?")
-_HSPACE = re.compile(r"[ \t]*")
-_SPACE = re.compile(r"\s+")
-_TITLE_CLOSE = re.compile(r"\s*\)")
+_BRACKETS = re.compile(r"\[|\]\(?")
+_LINK_SPACE = re.compile(r"[ \t]*(?:\r?\n[ \t>]*)?")
 _AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\x00-\x20]*>")
 _BACKTICKS = re.compile(r"`+")
 
@@ -65,13 +68,8 @@ class _LinkMatch:
     end: int
     dest_start: int
     dest_end: int
-    target: str
-    query: str
-    fragment: str
-    angle: bool
-    inline: bool
-    image: bool
-    signature: str
+    kind: LinkKind
+    label: str
 
 
 def _escaped(text: str, offset: int) -> bool:
@@ -82,26 +80,26 @@ def _escaped(text: str, offset: int) -> bool:
     return (offset - start) % 2 == 1
 
 
-def _split_destination(raw_dest: str) -> tuple[str, str, str, bool]:
-    """Split a raw destination token into `(path, query, fragment, angle)`."""
-    angle = len(raw_dest) >= 2 and raw_dest[0] == "<" and raw_dest[-1] == ">"
-    inner = raw_dest[1:-1] if angle else raw_dest
-    before_frag, hash_sep, frag = inner.partition("#")
-    target, q_sep, q_rest = before_frag.partition("?")
-    return target, q_sep + q_rest, hash_sep + frag, angle
+def _skip_link_space(text: str, start: int, end: int) -> int:
+    """Skip a gap inside one inline block, including a continuation's quote markers."""
+    if start >= end or text[start] not in " \t\r\n":
+        return start
+    gap = _LINK_SPACE.match(text, start, end)
+    return gap.end() if gap else start
 
 
 def _destination_span(
-    text: str, bracket: re.Match[str], end: int, titles: set[str]
+    text: str, bracket: re.Match[str], end: int
 ) -> tuple[int, int] | None:
     """Return the protected destination-and-title span after a closing bracket, or None."""
-    if not bracket.group().startswith("]("):
+    if bracket.group() != "](":
         return None
-    destination = parseLinkDestination(text, bracket.end(), end)
+    start = _skip_link_space(text, bracket.end(), end)
+    destination = parseLinkDestination(text, start, end)
     if not destination.ok:
         return None
-    matched = _match_inline_close(text, destination.pos, end, allowed_titles=titles)
-    return (bracket.end(), matched[0]) if matched is not None else None
+    matched = _match_inline_close(text, destination.pos, end)
+    return (start, matched[0]) if matched is not None else None
 
 
 def _code_span(
@@ -120,29 +118,37 @@ def _code_span(
     return opening, closer.end()
 
 
-def _inline_openers(
-    text: str, start: int, end: int, *, include_brackets: bool
+def _inline_markers(
+    text: str,
+    start: int,
+    end: int,
+    delimiter: re.Pattern[str],
+    *,
+    include_brackets: bool = False,
 ) -> Iterator[re.Match[str]]:
-    """Yield unescaped inline delimiter openers in ascending source offset order."""
-    patterns = [HTML_TAG_RE, _AUTOLINK, _BACKTICKS]
+    """Interleave unescaped markup. Link and backtick runs handle partial escapes."""
+    patterns = [delimiter]
     if include_brackets:
         patterns.append(_BRACKETS)
-    matches = merge(
+    if text.find("<", start, end) >= 0:
+        patterns.extend((HTML_TAG_RE, _AUTOLINK))
+    if len(patterns) == 1:
+        yield from delimiter.finditer(text, start, end)
+        return
+    for match in merge(
         *(p.finditer(text, start, end) for p in patterns), key=methodcaller("start")
-    )
-    for match in matches:
-        if match.re is _BACKTICKS or not _escaped(text, match.start()):
+    ):
+        if match.re is delimiter or not _escaped(text, match.start()):
             yield match
 
 
-def _link_titles(token: Token) -> set[str]:
-    """Only accept titles recognized by the Markdown parser."""
-    return {
-        title
-        for child in token.children or ()
-        if child.type in ("link_open", "image")
-        and isinstance(title := child.attrGet("title"), str)
-    }
+def inline_link_tokens(token: Token) -> Iterator[Token]:
+    """Include links and images nested in image descriptions."""
+    for child in token.children or ():
+        if child.type in ("link_open", "image"):
+            yield child
+        if child.children:
+            yield from inline_link_tokens(child)
 
 
 def _backtick_ends(text: str, start: int, end: int) -> dict[int, int]:
@@ -155,12 +161,15 @@ def _backtick_ends(text: str, start: int, end: int) -> dict[int, int]:
 
 def _inline_exclusions(text: str, start: int, end: int, token: Token) -> Iterator[Span]:
     """Consume markup in source order so delimiters inside it cannot open new spans."""
-    titles = _link_titles(token)
+    # Parsed titles omit list and quote prefixes. Use the source for their exact spans.
+    has_title = any(
+        child.attrGet("title") is not None for child in inline_link_tokens(token)
+    )
     last_end = _backtick_ends(text, start, end)
     cursor = start
     depth = 0
-    for match in _inline_openers(
-        text, start, end, include_brackets=bool(titles or last_end)
+    for match in _inline_markers(
+        text, start, end, _BACKTICKS, include_brackets=has_title or bool(last_end)
     ):
         if match.start() < cursor:
             continue
@@ -175,64 +184,60 @@ def _inline_exclusions(text: str, start: int, end: int, token: Token) -> Iterato
             continue
         else:
             depth -= 1
-            span = _destination_span(text, match, end, titles)
+            span = _destination_span(text, match, end)
         if span:
             yield (CharOffset(span[0]), CharOffset(span[1]))
             cursor = span[1]
 
 
-def _excluded_spans(text: str, line_starts: list[int]) -> tuple[list[Span], list[Span]]:
-    """Separate inline exclusions from whole blocks that cannot define references."""
+def _excluded_spans(
+    text: str, line_starts: Sequence[int], tokens: Sequence[Token]
+) -> list[Span]:
+    """Protect non-prose blocks and inline markup from prose edits."""
     spans: list[Span] = []
-    reference_spans: list[Span] = []
-    for token in parse_blocks(text):
+    for token in tokens:
         if token.type not in (
             "fence",
             "code_block",
             "front_matter",
             "html_block",
+            "definition",
             "inline",
         ):
             continue
         first, last = token.require_map()
         start = line_starts[first]
         end = line_starts[last] if last < len(line_starts) else len(text)
-        reference_spans.append((CharOffset(start), CharOffset(end)))
         if token.type == "inline":
             spans.extend(_inline_exclusions(text, start, end, token))
         else:
             spans.append((CharOffset(start), CharOffset(end)))
-    return merge_overlapping_spans(spans), merge_overlapping_spans(reference_spans)
+    return merge_overlapping_spans(spans)
 
 
 def _match_inline_close(
     text: str,
     dest_end: int,
     limit: int,
-    *,
-    allowed_titles: set[str] | None = None,
 ) -> tuple[int, int] | None:
     """Return `(content_end, close_end)` after `)` for an inline destination and optional title."""
-    close = _TITLE_CLOSE.match(text, dest_end, limit)
-    if close is not None:
-        return dest_end, close.end()
-    gap = _SPACE.match(text, dest_end, limit)
-    if gap is None:
+    pos = _skip_link_space(text, dest_end, limit)
+    if text.startswith(")", pos, limit):
+        return dest_end, pos + 1
+    if pos == dest_end:
         return None
-    title = parseLinkTitle(text, gap.end(), limit)
-    if not title.ok or (allowed_titles is not None and title.str not in allowed_titles):
+    title = parseLinkTitle(text, pos, limit)
+    if not title.ok:
         return None
-    close = _TITLE_CLOSE.match(text, title.pos, limit)
-    return (title.pos, close.end()) if close is not None else None
+    close = _skip_link_space(text, title.pos, limit)
+    return (title.pos, close + 1) if text.startswith(")", close, limit) else None
 
 
 def _parse_inline_destination(
-    text: str, start: int, dest_prefix_end: int, *, image: bool
+    text: str, start: int, dest_prefix_end: int, limit: int, *, image: bool
 ) -> tuple[_LinkMatch | None, int | None]:
     """Parse an inline destination after `](`, returning `(match, close_end)`."""
-    limit = len(text)
-    lead = _HSPACE.match(text, dest_prefix_end, limit)
-    dest_start = lead.end() if lead is not None else dest_prefix_end
+    dest_start = _skip_link_space(text, dest_prefix_end, limit)
     if dest_start >= limit:
         return None, None
     if text[dest_start] == ")":
@@ -240,29 +245,20 @@ def _parse_inline_destination(
     dest = parseLinkDestination(text, dest_start, limit)
     if not dest.ok:
         return None, None
-    raw_dest = text[dest_start : dest.pos]
-    if "\n" in raw_dest:
+    if text.find("\n", dest_start, dest.pos) != -1:
         return None, None
     matched = _match_inline_close(text, dest.pos, limit)
     if matched is None:
         return None, None
     end = matched[1]
-    target, query, fragment, angle = _split_destination(raw_dest)
-    if not target and not fragment and not query:
-        return None, end
     return (
         _LinkMatch(
             start=start,
             end=end,
             dest_start=dest_start,
             dest_end=dest.pos,
-            target=target,
-            query=query,
-            fragment=fragment,
-            angle=angle,
-            inline=True,
-            image=image,
-            signature=text[start:end],
+            kind=LinkKind.IMAGE if image else LinkKind.LINK,
+            label=text[start + 1 + int(image) : dest_prefix_end - 2],
         ),
         end,
     )
@@ -288,10 +284,8 @@ def _resolve_inline_close(
     if _escaped(text, match.start()) or not stack:
         return None, stack, match.start() + 1
     open_start, is_image = stack.pop()
-    if "\n\n" in text[open_start : match.start()]:
-        return None, stack, match.start() + 1
     parsed, close_end = _parse_inline_destination(
-        text, open_start, match.end(), image=is_image
+        text, open_start, match.end(), match.endpos, image=is_image
     )
     if close_end is None:
         return None, stack, match.start() + 1
@@ -311,7 +305,7 @@ def _step_inline_token(
     """Advance the inline bracket scanner over one regex match."""
     marker = match.group()
     if marker.startswith("`"):
-        span = _code_span(text, match, len(text), last_end)
+        span = _code_span(text, match, match.endpos, last_end)
         return None, stack, span[1] if span is not None else match.end()
     if marker.endswith("["):
         _push_inline_opener(text, match, stack)
@@ -323,117 +317,204 @@ def _step_inline_token(
     return _resolve_inline_close(text, match, stack)
 
 
-def _inline_links(text: str) -> Iterator[_LinkMatch]:
-    """Scan inline link and image candidates in linear time with balanced brackets."""
-    last_end = _backtick_ends(text, 0, len(text))
+def _inline_links(text: str, start: int, end: int) -> Iterator[_LinkMatch]:
+    """Scan one inline block in source coordinates. Each match carries the block end in endpos."""
+    if text.find("](", start, end) < 0:
+        return
+    last_end = _backtick_ends(text, start, end)
     stack: list[tuple[int, bool]] = []
-    pos = 0
-    matches = merge(
-        *(p.finditer(text) for p in (_INLINE_TOKEN, HTML_TAG_RE, _AUTOLINK)),
-        key=methodcaller("start"),
-    )
-    for match in matches:
+    pos = start
+    for match in _inline_markers(text, start, end, _INLINE_TOKEN):
         if match.start() < pos:
             continue
         if match.re is HTML_TAG_RE or match.re is _AUTOLINK:
-            if not _escaped(text, match.start()):
-                pos = match.end()
+            pos = match.end()
             continue
         parsed, stack, pos = _step_inline_token(text, match, stack, last_end)
         if parsed is not None:
             yield parsed
 
 
-def _reference_line_end(text: str, dest_end: int, line_end: int) -> bool:
-    """Confirm a reference definition line ends after optional whitespace and a valid title."""
-    if not text[dest_end:line_end].strip():
-        return True
-    gap = _SPACE.match(text, dest_end, line_end)
-    if gap is None:
-        return False
-    title = parseLinkTitle(text, gap.end(), line_end)
-    return title.ok and not text[title.pos : line_end].strip()
-
-
-def _parse_reference_candidate(text: str, match: re.Match[str]) -> _LinkMatch | None:
-    """Parse one CommonMark reference definition line if destination and optional title match."""
-    if _escaped(text, match.start()):
+def _definition_link(source: ParsedSource, token: Token) -> _LinkMatch | None:
+    """Locate a parsed definition's original spelling without normalizing its URL or title."""
+    first, last = token.require_map()
+    text = source.text
+    start, end = source.offsets[first], source.offsets[last]
+    label: str = token.meta["label"]
+    # CommonMark strips continuation indentation. Locate just the final label line
+    # so escaped brackets, nested containers and multiline labels retain source offsets.
+    final_line = source.offsets[first + label.count("\n")]
+    suffix = label.rpartition("\n")[2] + "]:"
+    close = text.find(suffix, final_line, end)
+    if close == -1:
         return None
-    newline = text.find("\n", match.end())
-    line_end = len(text) if newline == -1 else newline
-    dest_start = match.end()
-    dest = parseLinkDestination(text, dest_start, line_end)
+    remainder = text[close + len(suffix) : end].lstrip(" \t\r")
+    if remainder.startswith("\n"):
+        # Container markers are absent from the parser's continuation text.
+        remainder = remainder[1:].lstrip(" \t>" if token.level else " \t")
+    dest_start = end - len(remainder)
+    dest = parseLinkDestination(text, dest_start, end)
     if not dest.ok or dest.pos == dest_start:
         return None
-    if not _reference_line_end(text, dest.pos, line_end):
-        return None
-    raw_dest = text[dest_start : dest.pos]
-    target, query, fragment, angle = _split_destination(raw_dest)
-    if not target and not fragment and not query:
-        return None
     return _LinkMatch(
-        start=match.start(),
-        end=line_end,
+        start=start,
+        end=end,
         dest_start=dest_start,
         dest_end=dest.pos,
-        target=target,
-        query=query,
-        fragment=fragment,
-        angle=angle,
-        inline=False,
-        image=False,
-        signature=text[match.start() : line_end],
+        kind=LinkKind.DEFINITION,
+        label=label,
     )
 
 
-def _reference_links(text: str) -> Iterator[_LinkMatch]:
-    """Scan CommonMark reference definitions including angle-bracketed destinations and titles."""
-    for match in _REF_OPEN.finditer(text):
-        parsed = _parse_reference_candidate(text, match)
-        if parsed is not None:
-            yield parsed
+def _block_links(source: ParsedSource) -> Iterator[_LinkMatch]:
+    """Scan inline blocks and definitions, including shadowed labels."""
+    for token in source.tokens:
+        if token.type == "inline":
+            first, last = token.require_map()
+            start, end = source.offsets[first], source.offsets[last]
+            yield from _inline_links(source.text, start, end)
+        elif (
+            token.type == "definition"
+            and (link := _definition_link(source, token)) is not None
+        ):
+            yield link
 
 
-@dataclass(slots=True)
+def may_contain_links(text: str) -> bool:
+    """Recognize possible inline destinations and reference definitions cheaply."""
+    start = text.find("](")
+    return (start >= 0 and text.find(")", start + 2) >= 0) or "]:" in text
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Link:
+    """Pure syntactic CommonMark link, image, or reference definition owned by Document/Section."""
+
+    kind: LinkKind
+    target: str
+    spelling: str
+    query: str
+    fragment: str
+    angle: bool
+    start: CharOffset
+    end: CharOffset
+    line: LineNumber
+    signature: str
+    label: str
+
+    @property
+    def raw_token(self) -> str:
+        """Reconstruct the full destination token including optional angle brackets."""
+        return f"<{self.target}>" if self.angle else self.target
+
+    def shifted(self, delta: int) -> Link:
+        """Translate the character span between fragment and document coordinates."""
+        return replace(
+            self, start=CharOffset(self.start + delta), end=CharOffset(self.end + delta)
+        )
+
+    @property
+    def is_inline(self) -> bool:
+        """Return True for inline links and images (False for reference definitions)."""
+        return self.kind is not LinkKind.DEFINITION
+
+
+@frozen
 class LinkScan:
-    """Reuse one set of nonoverlapping link matches for rewriting and line diagnostics."""
+    """Share syntax for one immutable source without retaining editable owners."""
 
-    candidates: list[_LinkMatch]
-    line_starts: list[int]
-    inline_excluded: tuple[Span, ...] = ()
+    source: ParsedSource
 
-    def line_at(self, offset: int) -> LineNumber:
-        """Map a character offset to its one-based source line number."""
-        return LineNumber(bisect_right(self.line_starts, offset))
+    @cached_property
+    def _excluded(self) -> list[Span]:
+        if not self.source.inline:
+            raise ValueError("Link analysis requires inline parsing")
+        return _excluded_spans(
+            self.source.text, self.source.offsets, self.source.tokens
+        )
 
-    @classmethod
-    def parse(cls, text: str, *, compute_exclusions: bool = False) -> LinkScan:
-        """Exclude protected Markdown regions before choosing which match owns each span."""
+    @cached_property
+    def _candidates(self) -> list[_LinkMatch]:
+        text = self.source.text
+        if not may_contain_links(text):
+            return []
         matches = sorted(
-            [*_reference_links(text), *_inline_links(text)],
+            _block_links(self.source),
             key=attrgetter("dest_start", "dest_end"),
         )
-        starts = [0, *(m.end() for m in re.finditer("\n", text))]
-        if not matches and not compute_exclusions:
-            return cls([], starts)
-        inline_excluded, reference_excluded = _excluded_spans(text, starts)
         candidates: list[_LinkMatch] = []
-        last_dest_end = 0
+        last_end = 0
         for match in matches:
-            excluded = inline_excluded if match.inline else reference_excluded
-            if match.dest_start < last_dest_end or contains_offset(
-                excluded, match.start
+            inline = match.kind is not LinkKind.DEFINITION
+            if match.dest_start < last_end or (
+                inline and contains_offset(self._excluded, match.start)
             ):
                 continue
-            candidates.append(match)
-            last_dest_end = match.dest_end
-        return cls(candidates, starts, tuple(inline_excluded))
+            last_end = match.dest_end
+            if not text.startswith("<>", match.dest_start, match.dest_end):
+                candidates.append(match)
+        return candidates
+
+    @cached_property
+    def links(self) -> tuple[Link, ...]:
+        """Return syntactic destinations in source order without resolving targets."""
+        return tuple(_as_link(match, self.source) for match in self._candidates)
+
+    def outside_labels(self) -> Iterator[str]:
+        """Keep all syntax except the visible text of inline links and images."""
+        cursor = 0
+        for match in self._candidates:
+            if match.kind is not LinkKind.DEFINITION:
+                start = match.start + 1 + int(match.kind is LinkKind.IMAGE)
+                yield self.source.text[cursor:start]
+                cursor = start + len(match.label)
+        yield self.source.text[cursor:]
+
+    @cached_property
+    def prose_exclusions(self) -> tuple[Span, ...]:
+        """Protect code and destination spelling, including in otherwise link-free text."""
+        spans = self._excluded.copy()
+        spans.extend(
+            (CharOffset(match.dest_start), CharOffset(match.dest_end))
+            for match in self._candidates
+            if match.kind is not LinkKind.DEFINITION
+        )
+        return tuple(merge_overlapping_spans(spans))
+
+
+def relabeled_destinations(before: str, after: str) -> dict[CharOffset, CharOffset]:
+    """Rebind unique destinations if only the visible labels of a fragment changed."""
+    if before == after:
+        return {}
+    original = LinkScan(ParsedSource.from_body(before))
+    current = LinkScan(ParsedSource.from_body(after))
+    if len(original.links) != len(current.links) or tuple(
+        original.outside_labels()
+    ) != tuple(current.outside_labels()):
+        return {}
+    counts = Counter(link.raw_token for link in original.links)
+    return {
+        old.start: new.start
+        for old, new in zip(original.links, current.links, strict=True)
+        if old.kind == new.kind
+        and old.raw_token == new.raw_token
+        and counts[old.raw_token] == 1
+    }
 
 
 def posix_parent(path: str) -> str:
     """Return the POSIX parent directory of a relative path string, or empty at root."""
     parent = posixpath.dirname(path)
     return "" if parent == "." else parent
+
+
+def is_relative_spelling(path: str) -> bool:
+    """Allow decoded relative paths, including parent segments before workspace resolution."""
+    return (
+        not path.startswith(("/", "\\"))
+        and ":" not in path.partition("/")[0]
+        and not any(ch in path for ch in ("\x00", "\r", "\n"))
+    )
 
 
 def target_path(target: str, parent: str) -> str | None:
@@ -445,19 +526,13 @@ def target_path(target: str, parent: str) -> str | None:
         target = unquote(target, errors="strict")
     except UnicodeDecodeError:
         return None
-    if (
-        any(ch in target for ch in ("\x00", "\r", "\n"))
-        or target.startswith(("/", "\\"))
-        or ":" in target.split("/", 1)[0]
-    ):
+    if not is_relative_spelling(target):
         return None
     joined = f"{parent}/{target}" if parent else target
     normalized = posixpath.normpath(joined)
     if normalized == ".":
         return ""
-    if normalized.startswith(("/", "\\")) or ":" in normalized.split("/", 1)[0]:
-        return None
-    return normalized
+    return normalized if is_relative_spelling(normalized) else None
 
 
 def _destination_pattern(*, inline: bool, use_angle: bool) -> str:
@@ -505,59 +580,27 @@ def rebase_spelling(
     return relative, use_angle
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Link:
-    """Pure syntactic CommonMark link, image, or reference definition owned by Document/Section."""
-
-    kind: LinkKind
-    target: str
-    spelling: str
-    query: str
-    fragment: str
-    angle: bool
-    start: CharOffset
-    end: CharOffset
-    line: LineNumber
-    signature: str
-
-    @property
-    def raw_token(self) -> str:
-        """Reconstruct the full destination token including optional angle brackets."""
-        return f"<{self.target}>" if self.angle else self.target
-
-    @property
-    def is_inline(self) -> bool:
-        """Return True for inline links and images (False for reference definitions)."""
-        return self.kind is not LinkKind.DEFINITION
+def _as_link(match: _LinkMatch, source: ParsedSource) -> Link:
+    raw = source.text[match.dest_start : match.dest_end]
+    angle = raw.startswith("<") and raw.endswith(">")
+    target = raw[1:-1] if angle else raw
+    before_fragment, hash_sep, fragment = target.partition("#")
+    spelling, query_sep, query = before_fragment.partition("?")
+    return Link(
+        kind=match.kind,
+        target=target,
+        spelling=spelling,
+        query=query_sep + query,
+        fragment=hash_sep + fragment,
+        angle=angle,
+        start=CharOffset(match.dest_start),
+        end=CharOffset(match.dest_end),
+        line=source.line_at(match.dest_start),
+        signature=source.text[match.start : match.end].rstrip("\r\n"),
+        label=match.label,
+    )
 
 
 def scan_links(text: str) -> tuple[Link, ...]:
-    """Scan all syntactic CommonMark links, images, and reference definitions without VFS resolution."""
-    scan = LinkScan.parse(text)
-    result: list[Link] = []
-    for match in scan.candidates:
-        if not match.target and not match.query and not match.fragment:
-            continue
-        kind = (
-            LinkKind.DEFINITION
-            if not match.inline
-            else LinkKind.IMAGE
-            if match.image
-            else LinkKind.LINK
-        )
-        raw_target = match.target + match.query + match.fragment
-        result.append(
-            Link(
-                kind=kind,
-                target=raw_target,
-                spelling=match.target,
-                query=match.query,
-                fragment=match.fragment,
-                angle=match.angle,
-                start=CharOffset(match.dest_start),
-                end=CharOffset(match.dest_end),
-                line=scan.line_at(match.dest_start),
-                signature=match.signature,
-            )
-        )
-    return tuple(result)
+    """Scan a standalone Markdown source, including its frontmatter boundary."""
+    return LinkScan(ParsedSource(text)).links

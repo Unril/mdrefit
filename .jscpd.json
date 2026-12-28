@@ -1,0 +1,23 @@
+{
+  "path": ["./src", "./tests"],
+  "format": ["python"],
+  "mode": "mild",
+  "minLines": 4,
+  "minTokens": 36,
+  "ignoreIdentifiers": true,
+  "ignoreAnnotations": true,
+  "minNodes": 16,
+  "failOnEmpty": true,
+  "noTips": true,
+  "maxGapLines": 2,
+  "similarity": 0.78,
+  "semantic": {
+    "enabled": false,
+    "scope": "same",
+    "url": "http://127.0.0.1:1234/v1",
+    "model": "text-embedding-qwen3-embedding-8b",
+    "sameThreshold": 0.9
+  },
+  "output": "work/reports/jscpd/",
+  "absolute": false
+}

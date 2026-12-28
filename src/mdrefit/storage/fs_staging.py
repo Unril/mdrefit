@@ -6,7 +6,7 @@ import signal
 import stat
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from graphlib import CycleError, TopologicalSorter
 from heapq import heappop, heappush
 from pathlib import Path
@@ -15,7 +15,6 @@ from typing import BinaryIO, Never
 from uuid import uuid4
 
 from .._compat import freeze
-from ..domain.changes import FileDigest
 from ..errors import (
     CommitError,
     Reason,
@@ -29,7 +28,6 @@ from .batch import (
     CreatedDirectories,
     FileBatch,
     FileChange,
-    FileGuard,
     FsEntry,
     FsMove,
     WriteDependency,
@@ -39,7 +37,7 @@ from .workspace import (
     FileIdentity,
     FilePermissions,
     FileRevision,
-    case_only_name_change,
+    is_symlink_or_junction,
     lstat_rename_endpoint,
     matches_disk_casing,
     read_current,
@@ -54,9 +52,9 @@ __all__ = [
     "StagedFile",
     "check_windows_writable",
     "cleanup_directories",
+    "create_directory",
     "defer_sigint",
     "exclusive_open",
-    "link_or_exclusive_create",
     "matches_current_revision",
     "order_unmoved_files",
     "raise_compensated_or_manual",
@@ -131,16 +129,58 @@ def verify_publication(
     return actual
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True)
 class StagedFile:
-    """Bind staged bytes to their verified revision within the staging context."""
+    """Keep staged bytes and the creation evidence needed even when write or close fails."""
 
     path: Path
     revision: FileRevision
+    created_revision: FileRevision | None = field(init=False, default=None)
 
     def unchanged(self) -> bool:
         """Compare the current full revision of the staged file."""
         return read_revision(self.path) == self.revision
+
+    def _try_link(self, root: Path, target: Path) -> bool:
+        """Return False only when hard links are unavailable and the target is vacant."""
+        try:
+            os.link(self.path, target)
+        except OSError as error:
+            if not _can_fallback_to_exclusive_open(error):
+                raise
+            actual = read_optional_current(root, target)
+            if actual is None:
+                return False
+            if actual.identity == self.revision.identity:
+                raise
+            raise FileExistsError(target) from error
+        return True
+
+    def create(
+        self, root: Path, target: Path, mode: FilePermissions | None
+    ) -> FileRevision:
+        """Publish without clobbering and retain ownership evidence across stream cleanup."""
+        self.created_revision = self.revision
+        if self._try_link(root, target):
+            return self.revision
+        with exclusive_open(target, mode) as stream:
+            info = os.fstat(stream.fileno())
+            self.created_revision = replace(
+                self.revision, identity=FileIdentity.from_stat(info)
+            )
+            raw = self.revision.raw
+            try:
+                write_contents(stream, target, raw, mode)
+            except BaseException:
+                # Another writer can change the length independently of our descriptor offset.
+                written = os.lseek(stream.fileno(), 0, os.SEEK_CUR)
+                self.created_revision = replace(
+                    self.created_revision,
+                    raw=raw[:written],
+                    mode=FilePermissions(stat.S_IMODE(info.st_mode)),
+                )
+                raise
+        return self.created_revision
 
     def replace_and_verify(self, root: Path, target: Path) -> FileRevision:
         """Atomically replace target with the staged file and verify the result."""
@@ -271,8 +311,7 @@ def _cleanup_one_directory(
         return
     absolute, info = inspected
     if (
-        absolute.is_symlink()
-        or absolute.is_junction()
+        is_symlink_or_junction(absolute)
         or not stat.S_ISDIR(info.st_mode)
         or (
             expected_identity != UNTRACKED
@@ -293,6 +332,23 @@ def _cleanup_one_directory(
     )
     if still_there:
         warnings.append(f"Directory '{name}' remained present after cleanup.")
+
+
+def create_directory(target: Path, relative: Path) -> FileIdentity:
+    """Create a directory and require verified ownership before allowing rollback."""
+    target.mkdir()
+    try:
+        info = target.lstat()
+        if not stat.S_ISDIR(info.st_mode) or target.is_junction():
+            raise NotADirectoryError(relative.as_posix())
+        return FileIdentity.from_stat(info)
+    except BaseException as error:
+        if not is_compensable(error):
+            raise
+        raise TransactionError.incomplete(
+            f"Cannot verify the identity of created directory '{relative.as_posix()}'.",
+            uncertain_paths=(relative.as_posix(),),
+        ) from error
 
 
 class DirectoryTracker:
@@ -317,13 +373,23 @@ class DirectoryTracker:
         for folder in reversed(missing):
             rel = folder.relative_to(root)
             checked = resolve_rename_path(root, str(rel))
-            if checked != folder or (os.name == "nt" and checked.parts != folder.parts):
+            if checked.parts != folder.parts:
                 raise StorageError(
                     StorageErrorCode.INVALID_WORKSPACE,
                     "Destination directory changed.",
                 )
-            folder.mkdir()
-            self._created[rel] = FileIdentity.from_stat(folder.lstat())
+            self._created[rel] = create_directory(folder, rel)
+
+    def cleanup_below(self, root: Path, parent: Path) -> tuple[str, ...]:
+        """Retire implicit children before rollback removes or renames their parent."""
+        children = {
+            path: identity
+            for path, identity in self._created.items()
+            if path.is_relative_to(parent)
+        }
+        for path in children:
+            del self._created[path]
+        return cleanup_directories(root, children)
 
     def snapshot(self) -> CreatedDirectories:
         """Freeze the recorded parent identities as CreatedDirectories."""
@@ -370,34 +436,6 @@ def raise_compensated_or_manual(
     ) from error
 
 
-def link_or_exclusive_create(
-    root: Path,
-    target: Path,
-    staged: StagedFile,
-    raw: bytes,
-    mode: FilePermissions | None,
-) -> FileRevision:
-    """Link the staged file into target, falling back to exclusive open if links are unsupported."""
-    try:
-        os.link(staged.path, target)
-        return staged.revision
-    except OSError as error:
-        if not _can_fallback_to_exclusive_open(error):
-            raise
-        actual = read_optional_current(root, target)
-        if actual is not None:
-            if actual.identity == staged.revision.identity:
-                raise
-            raise FileExistsError(target) from error
-        with exclusive_open(target, mode) as stream:
-            expected = replace(
-                staged.revision,
-                identity=FileIdentity.from_stat(os.fstat(stream.fileno())),
-            )
-            write_contents(stream, target, raw, mode)
-        return expected
-
-
 def matches_current_revision(root: Path, target: Path, expected: FileRevision) -> bool:
     """Return True only if target still exists with exact casing and matches expected."""
     try:
@@ -415,15 +453,14 @@ def verify_guards(root: Path, batch: FileBatch) -> None:
     case_dests = {
         move.destination.parts: move.source
         for move in batch.relocations
-        if case_only_name_change(move.source, move.destination)
+        if move.changes_case_only
     }
+    names: dict[tuple[str, ...], set[str]] = {}
     for rel, expected in batch.guards.items():
-        _verify_single_guard(root, rel, expected, case_dests)
+        _verify_single_guard(root, rel, expected, case_dests, names)
 
 
-def _verify_root_guard(
-    root: Path, expected: FsEntry | FileRevision | FileGuard | None
-) -> None:
+def _verify_root_guard(root: Path, expected: FsEntry | FileRevision | None) -> None:
     """Verify the workspace root guard entry."""
     info = root.lstat()
     if not stat.S_ISDIR(info.st_mode):
@@ -451,18 +488,8 @@ def _verify_absent_guard(
     case_dests: Mapping[tuple[str, ...], Path],
 ) -> None:
     """Confirm a guarded absent path is still absent on disk."""
-    if os.name == "nt" and rel.parts in case_dests:
-        source_abs = resolve_rename_path(root, str(case_dests[rel.parts]))
-        if lstat_rename_endpoint(absolute, source_abs) is not None:
-            raise TransactionError(
-                TransactionCode.FILE_CHANGED,
-                f"'{rel.as_posix()}' became occupied before publication.",
-                reason=Reason.OCCUPIED,
-            )
-        return
-    try:
-        absolute.lstat()
-    except FileNotFoundError, NotADirectoryError:
+    source = case_dests.get(rel.parts)
+    if lstat_rename_endpoint(absolute, root / source if source else None) is None:
         return
     raise TransactionError(
         TransactionCode.FILE_CHANGED,
@@ -472,11 +499,15 @@ def _verify_absent_guard(
 
 
 def _verify_revision_guard(
-    root: Path, rel: Path, absolute: Path, expected: FileRevision | FileGuard
+    root: Path,
+    rel: Path,
+    absolute: Path,
+    expected: FileRevision,
+    names: dict[tuple[str, ...], set[str]],
 ) -> None:
-    """Confirm a guarded regular file still matches its captured revision or compact guard."""
+    """Confirm a guarded regular file still matches its captured revision."""
     try:
-        actual = read_current(root, absolute)
+        actual = read_current(root, absolute, names=names)
     except (OSError, StorageError) as error:
         if isinstance(error, StorageError) and error.code in (
             StorageErrorCode.SYMLINK_UNSUPPORTED,
@@ -492,16 +523,7 @@ def _verify_revision_guard(
             f"'{rel.as_posix()}' changed before publication: {error}",
             reason=Reason.MISSING if missing else Reason.MODIFIED,
         ) from error
-    changed = (
-        actual != expected
-        if isinstance(expected, FileRevision)
-        else (
-            actual.identity != expected.identity
-            or FileDigest.of(actual.raw) != expected.digest
-            or actual.mode != expected.mode
-        )
-    )
-    if changed:
+    if actual != expected:
         raise TransactionError(
             TransactionCode.FILE_CHANGED,
             f"'{rel.as_posix()}' changed before publication.",
@@ -512,8 +534,9 @@ def _verify_revision_guard(
 def _verify_single_guard(
     root: Path,
     rel: Path,
-    expected: FsEntry | FileRevision | FileGuard | None,
+    expected: FsEntry | FileRevision | None,
     case_dests: Mapping[tuple[str, ...], Path],
+    names: dict[tuple[str, ...], set[str]],
 ) -> None:
     """Verify one live physical guard against disk before any mutation begins."""
     if not rel.parts:
@@ -523,8 +546,8 @@ def _verify_single_guard(
     if expected is None:
         _verify_absent_guard(root, rel, absolute, case_dests)
         return
-    if isinstance(expected, (FileRevision, FileGuard)):
-        _verify_revision_guard(root, rel, absolute, expected)
+    if isinstance(expected, FileRevision):
+        _verify_revision_guard(root, rel, absolute, expected, names)
         return
     try:
         info = absolute.lstat()
@@ -534,7 +557,7 @@ def _verify_single_guard(
             f"'{rel.as_posix()}' disappeared before publication.",
             reason=Reason.MISSING,
         ) from error
-    if not matches_disk_casing(absolute, root / rel):
+    if not matches_disk_casing(root, root / rel, names=names):
         raise TransactionError(
             TransactionCode.FILE_CHANGED,
             f"'{rel.as_posix()}' casing changed before publication.",

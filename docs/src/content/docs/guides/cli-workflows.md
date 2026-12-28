@@ -1,95 +1,160 @@
 ---
 title: CLI Workflows
-description: Recipes for querying Markdown with built-in jq filters, renaming files and folders, merging documents, patching sections, composing shell pipelines, and checking links in CI.
-sidebar:
-  order: 3
+description: Move files, split and merge documents, update frontmatter, export patches and check links in CI.
 ---
 
-Each `prepare` example is independent. It reads the current workspace and saves a preview. Review the result and [apply its ID](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit) before another command can see the change. From a local checkout, prefix commands with `uv run --locked`.
+Run these independent recipes in a fresh copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Multiline commands and pipelines use POSIX shell syntax.
 
-## Query with built-in templates and `jq`
+`prepare` saves a preview. It leaves the workspace unchanged until you [review and apply the edit](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit). To build on an earlier step without applying it first, [combine the steps](#combine-operations-in-one-edit).
 
-Before moving a section, copy its exact path and check which pages link to it. Substitute a path from the first command in the second.
+## Query with built-in views and `jq`
+
+Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/).
 
 ```sh
-mdrefit query docs/guide.md -s '.path' -F raw
-mdrefit query "docs/guide.md/# Guide/## Setup" --template backlinks
+mdrefit query docs/setup.md -s '.path' -F plain
 ```
 
-See [Querying with jq](/mdrefit/guides/querying-with-jq/) for all fields, templates and filters.
+Copy a path from the result to check which pages link to that heading.
 
-## Move, rename, extract, merge, copy, and remove
+```sh
+$ mdrefit query "docs/setup.md/# Setup/## Install" --view backlinks -s '.document' -F plain
+docs/guide.md
+README.md
+```
+
+See [Querying with jq](/mdrefit/guides/querying-with-jq/) for all fields, views and filters.
+
+## Rename a file or directory
 
 Link repair runs automatically on moves, copies, inserts, and heading renames. Pass `--no-repair-links` when you explicitly want to skip link rewriting.
 
-**Check the destination before a rename.** `mdrefit prepare move a.md --to b.md` and `mdrefit prepare move a.md b.md` are equivalent. For a rename, choose a vacant path. If `b.md` is an existing Markdown document, check the merge warning for the source and destination. A merge can add a heading without mentioning it in the warning. Run `mdrefit prepare EDIT_ID --diff full` with the returned ID and inspect the resulting headings before applying. Applying the move removes `a.md`.
+> [!WARNING]
+> **Check the destination before a rename.** If `b.md` already exists as a Markdown document, `mdrefit prepare move a.md b.md` previews a [merge](#merge-documents). Applying it removes `a.md`. Adding `--to` does not change this behavior.
 
 | Destination | What happens |
 | - | - |
 | Vacant path | Rename the source or create a copy at that path. |
-| Existing directory | Place the source under its original name inside the directory. |
+| Existing directory | Keep a file or folder's original name inside the directory. A section gets a filename derived from its heading. |
 | Existing Markdown document | Merge the source document or the folder's eligible direct Markdown files into the receiver. A move removes the merged files. A copy keeps them. |
 
-These renames assume vacant destinations.
+Rename one file to a vacant path. In Atlas, the preview also lists link repairs in `docs/guide.md` and `README.md`.
 
 ```sh
-mdrefit prepare move docs/old-guide.md docs/new-guide.md
+mdrefit prepare move docs/setup.md docs/install.md
+```
+
+Or rename an entire directory.
+
+```sh
 mdrefit prepare move docs/tutorials docs/guides
 ```
 
-Extract a section into a new file (passing an existing directory derives `<slug>.md` automatically, such as `docs/guides/setup.md`):
+## Extract a section into a new document
+
+Pass an existing directory to derive a filename from the heading. Here `First steps` becomes `docs/tutorials/first-steps.md`. To choose another name, supply the vacant file path instead.
 
 ```sh
-mdrefit prepare move "docs/guide.md/# Guide/## Setup" docs/guides
+mdrefit prepare move "docs/guide.md/# Guide/## First steps" docs/tutorials
 ```
 
-Reorder a section before a sibling heading inside the same or another document:
+## Reorder sections
+
+Give the destination parent and the name of the sibling that should follow the moved section. This puts `Before sharing` first. The parent can also be in another document.
 
 ```sh
-mdrefit prepare move "docs/guide.md/# Guide/## FAQ" "docs/guide.md/# Guide" --before "## Troubleshooting"
+mdrefit prepare move "docs/guide.md/# Guide/## Before sharing" "docs/guide.md/# Guide" --before "## First steps"
 ```
 
-To merge into an **existing** `handbook.md`, review which direct Markdown files will disappear from `docs/notes` on apply. Assets and subdirectories stay behind. Source frontmatter blocks a document merge unless you allow mdrefit to discard it with `--drop-donor-frontmatter`. This applies to document and folder merges only.
+## Merge documents
+
+Move a folder into an **existing** Markdown document. mdrefit appends eligible Markdown files directly inside the folder in case-sensitive filename order, before any closing reference definitions. In Atlas, the order is `first-note.md`, `index.md`, then `organize.md`. Applying the move removes those files from `docs/tutorials`. Assets and subdirectories stay behind.
 
 ```sh
-mdrefit prepare move docs/notes handbook.md --drop-donor-frontmatter
+mdrefit prepare move docs/tutorials docs/guide.md
 ```
 
-Copy a section, document, file, directory, or frontmatter node into another location (creating vacant destinations and rebasing relative outbound links automatically):
+Ignored files stay in place unless they match `--include-ignored`. If you explicitly name an ignored folder as the source, mdrefit includes its direct Markdown files by default. Ignore rules inside that folder still apply. Check which files the preview removes before applying.
+
+Frontmatter merges in the same order. For each top-level key, the last file that defines it wins, replacing the entire value. Other destination keys survive. All frontmatter must use the same format. Check the merge warnings and review `mdrefit query EDIT_ID --view diff` before applying.
+
+To discard source metadata, remove it in the same edit before moving the document.
 
 ```sh
-mdrefit prepare copy "docs/guide.md/# Guide/## Setup" docs/tutorials/setup.md
+mdrefit prepare remove docs/operations.md/@frontmatter.yaml + move docs/operations.md --to docs/guide.md
+```
+
+## Copy content
+
+Copy a section into a new file and keep the original. mdrefit adjusts relative links for the new location.
+
+```sh
+mdrefit prepare copy "docs/guide.md/# Guide/## First steps" docs/tutorials/first-steps.md
+```
+
+Copy also works on documents, other files, directories, frontmatter and closing reference blocks. To copy an entire document, give its path without the headings.
+
+```sh
 mdrefit prepare copy docs/guide.md guides/guide-copy.md
 ```
 
-Remove a single section, file, directory, or frontmatter block:
+## Remove content
+
+Remove a section and its descendants. Check the preview for warnings about links that would lose their targets. You can also remove files, directories, frontmatter and closing reference blocks.
 
 ```sh
-mdrefit prepare remove "docs/guide.md/# Guide/## Deprecated"
+mdrefit prepare remove "docs/guide.md/# Guide/## Before sharing"
 ```
+
+## Combine operations in one edit
+
+Move a folder and rename a heading in its new location. Separate steps with a standalone `+`. Each step sees all earlier changes, including link repairs.
+
+```sh
+mdrefit prepare move docs/tutorials guides/tutorials + \
+  update "guides/tutorials/first-note.md/# First note/## Troubleshooting" \
+  --scope heading --old Troubleshooting --new "Common problems"
+```
+
+Expect one ID for ten files and one replacement. Enter that ID in `COMBINED_ID`. Check the renamed heading in `guides/tutorials/first-note.md`, the relative paths inside it and the inbound link from `README.md`.
+
+```sh placeholder="COMBINED_ID"
+mdrefit query COMBINED_ID --view diff
+```
+
+If the whole diff looks right, apply both steps with `mdrefit apply COMBINED_ID` using your ID. Query it again to review the reversal before using `mdrefit undo COMBINED_ID`.
+
+You can update or remove a file inside a renamed folder in the same edit. To independently relocate one of its members, use a separate edit.
+
+A failed step leaves no partial review. Removing an absent item or replacing a matched value with itself gives a warning. If every step is already satisfied, preparation returns `noop` without an ID.
 
 ## Insert sections and manage frontmatter
 
-Insert Markdown before a sibling anchor using stdin:
+Read Markdown from stdin and insert a section before a sibling.
 
 ```sh
-printf '### Tips\n\nUse uv.\n' | mdrefit prepare insert "guide.md/# Guide/## Setup" --before "### Steps"
+printf '## Tips\n\nUse uv.\n' | mdrefit prepare insert "docs/setup.md/# Setup" --before "## Install"
 ```
 
-Choose the example that matches the current file. Use `@frontmatter.toml` and TOML content for a TOML block.
+Choose the example that matches your document. For TOML, use `@frontmatter.toml` with TOML content.
 
-```sh
-# Insert only when guide.md has no frontmatter.
-printf 'title: Guide\nstatus: draft\n' | mdrefit prepare insert guide.md/@frontmatter.yaml
+:::code-tabs
 
-# Update an existing YAML block containing "status: draft".
-mdrefit prepare update guide.md/@frontmatter.yaml --scope all --old "status: draft" --new "status: published"
-
-# Remove an existing YAML block.
-mdrefit prepare remove guide.md/@frontmatter.yaml
+```sh label="Insert"
+printf 'title: Guide\nstatus: draft\n' | mdrefit prepare insert docs/guide.md/@frontmatter.yaml
 ```
 
-## Scoped updates, contextual edits, and section patches
+```sh label="Update"
+mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old "status: reviewed" --new "status: published"
+```
+
+```sh label="Remove"
+mdrefit prepare remove docs/operations.md/@frontmatter.yaml
+```
+
+:::
+
+## Scoped updates and contextual edits
 
 Supply `--old` to replace every eligible occurrence. Choose `--scope` to control where mdrefit looks.
 
@@ -98,98 +163,168 @@ Supply `--old` to replace every eligible occurrence. Choose `--scope` to control
 | `all` | Document after frontmatter or a section subtree, including code and links. Heading structure must stay intact. |
 | `prose` | Prose and visible link labels. Excludes headings, code and link destinations. Requires `--old`. |
 | `body` | Document preamble or the section's own text before the first child heading |
-| `heading` | Heading text and/or H1–H6 level (repairs `#fragment` links by default) |
+| `heading` | Heading text and/or H1-H6 level (repairs `#fragment` links by default) |
 | `file_link` | Pass workspace-relative paths for `--old` and `--new`. The existing query string and fragment stay intact. |
 
-For frontmatter, target the metadata node explicitly and use `body` or `all`.
+For frontmatter, target the metadata node explicitly and use `body` or `all`. For closing link definitions, target `@references` and use `body`, `all` or `file_link`.
 
-**Omitting `--old` replaces the whole selected fragment.** Use `body` to keep a section's heading and children. Use `heading` for a complete heading. With `all`, omitting `--old` works on a document or metadata node, never a section.
+**Omitting `--old` replaces the whole selected fragment.** Use `body` to keep a section's heading and children. Use `heading` for a complete heading. With `all`, omitting `--old` works on a document, frontmatter or `@references`. A section requires `--old` with `all`.
 
-```sh
-printf 'Run `uv sync` to install dependencies.\n' | mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --new-file -
-
-# A context flag requires exactly one match.
-mdrefit prepare update "guide.md/# Guide/## Setup" --scope body --old foo --new bar --after-context " bar"
-```
-
-Preview a V4A patch against a document or section body. All hunks must match before the edit can be applied. In this example, `-pip` matches a line containing only `pip` after `## Installation`. It leaves a line such as `pip install uv` alone.
+Replace the direct body of `Install` with text from stdin.
 
 ```sh
-# [!callout /@@ ## Installation/] Each hunk anchors inside that heading; `-` removes a line and `+` inserts its replacement.
-printf '@@ ## Installation\n-pip\n+uv\n' | mdrefit prepare patch guide.md
+printf 'Run `uv sync` to install dependencies.\n' | mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body --new-file -
 ```
+
+To change only `installation` in the phrase `installation command`, include the leading space in `--after-context`. A context flag requires exactly one matching occurrence.
+
+```sh
+mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body \
+  --old installation --new setup --after-context " command"
+```
+
+### Require one match or insert at a boundary
+
+Use `--unique` when a second match would be a mistake. Each target must match exactly once. A missing or ambiguous match stops the entire preparation.
+
+```sh
+mdrefit prepare update docs/setup.md --scope prose --old "installation command" --new "setup command" --unique
+```
+
+To insert text between two phrases, pass an **empty** `--old` and at least one nonempty context flag. Here `--new "local "` includes a trailing space so the result reads `Run the local installation command`.
+
+```sh
+mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body \
+  --before-context "Run the " --old "" --after-context "installation command" --new "local "
+```
+
+### Retarget a link without moving a file
+
+Point the Operations link in `docs/guide.md` at the index. Supply both paths relative to the workspace root. The preview should show `[Operations](index.md)`. The link label stays unchanged.
+
+```sh
+mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
+```
+
+`file_link` requires a nonempty `--old` and rejects `--unique` and context flags. To limit the change, target a section or `@references`.
 
 ## Compose shell pipelines
 
-Pipe virtual paths from `query` to `--from-json -` to preserve escaping and whitespace. If the producer fails, stop. A preview based on partial input may omit targets.
+Pass virtual paths from `query` to `--from-json -` to preserve escaping and whitespace. These shell examples use `&&` so preparation runs only when the producer succeeds. `-e` makes a query with no results exit with code `3`. Stop on failure to avoid previewing partial input.
 
-Move drafts under `archive/`, preserving the directory structure so files with the same name stay distinct.
+### Move files to different destinations
+
+Archive reviewed documents while preserving their directory structure. For drafts, change `reviewed` to `draft`. Atlas has one reviewed document (`docs/operations.md`) and no drafts.
 
 ```sh
-mdrefit query docs --template frontmatter \
-  -s 'select(.frontmatter.status == "draft") | {source: .path, destination: ("archive/" + .path)}' \
-  | mdrefit prepare move --from-json -
+ops=$(mdrefit query docs --view frontmatter -e -F json \
+  -s 'select(.frontmatter.status == "reviewed") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
+  printf '%s\n' "$ops" | mdrefit prepare --from-json -
 ```
 
-To keep the originals, change the last command to `mdrefit prepare copy --from-json -`. Both CLI commands accept one destination per source. MCP `copy` takes one shared destination.
+The filter emits one operation per destination. `-F json` collects them into the single array that `prepare --from-json` expects. To keep the originals, change `"move"` to `"copy"`.
 
-Gather only H2 sections titled `FAQ` into a vacant `docs/faq.md`. One section becomes the H1. Several sections become H2s under a new `# faq` heading. Check their order and any warnings about reference definitions left in the original files.
+### Gather sections into one document
+
+Move both `### Before` sections to a vacant `docs/before.md`. To gather H2 sections titled `FAQ` instead, use `.level == 2 and .title == "FAQ"` and a vacant `docs/faq.md`. Check the order, heading levels and any warnings about definitions left in the source files.
 
 ```sh
-mdrefit query docs -F ndjson -s 'select(.level == 2 and .title == "FAQ") | .path' \
-  | mdrefit prepare move --from-json - --to docs/faq.md
+paths=$(mdrefit query docs -F ndjson -e -s 'select(.level == 3 and .title == "Before") | .path') &&
+  printf '%s\n' "$paths" | mdrefit prepare move --from-json - --to docs/before.md
 ```
 
-Find Markdown files with `rg` and replace the term in prose. In this multi-document replacement, a file with matches only in code is skipped. With `--unique` or either context flag, every target must have exactly one eligible match or the entire request fails.
+### Replace prose in files found by ripgrep
+
+Use `rg` to find Markdown files and change `workspace` to `working directory`. You can use the same pattern for a project rename such as `OldTool` to `mdrefit`. Every file must have a match in prose. A file with matches only in code rejects the request. With `--unique` or either context flag, every target must have exactly one eligible match.
 
 ```sh
-rg -l -g '*.md' 'OldTool' docs \
-  | mdrefit prepare update --from-lines - --scope prose --old OldTool --new mdrefit
+files=$(rg -l --path-separator / -g '*.md' 'workspace' docs) &&
+  printf '%s\n' "$files" | mdrefit prepare update --from-lines - --scope prose --old workspace --new 'working directory'
 ```
 
 > [!TIP]
 > `--from-lines -` removes LF or CRLF and skips empty lines. It preserves surrounding spaces. Trim them in the producer if needed. Use virtual paths such as `docs/\[draft\].md` for a file named `docs/[draft].md`. The JSON route above preserves escaping automatically. On Windows, pass `--path-separator /` to `rg` or `fd`.
 
-Select non-Markdown assets within the 5 MiB file limit. The group must also fit the [20 MiB undo limit](/mdrefit/concepts/safety-and-transactions/#size-limits).
+### Preview removal of small assets
+
+Select non-Markdown assets within the 5 MiB file limit. The group must also fit the [20 MiB undo limit](/mdrefit/concepts/safety-and-transactions/#size-limits). **Leave this preview unapplied.** Both sample images are still in use, so expect unresolved link warnings.
 
 ```sh
-mdrefit query docs/assets --heading-depth 0 -F ndjson -s 'select(.kind == "file" and .size <= 5242880) | .path' \
-  | mdrefit prepare remove --from-json -
+assets=$(mdrefit query assets --heading-depth 0 -e -F ndjson -s 'select(.kind == "file" and .size <= 5242880) | .path') &&
+  printf '%s\n' "$assets" | mdrefit prepare remove --from-json -
 ```
 
 ## Inspect previews, recent edits, and export patches
 
-Run `mdrefit status` to find your full ID and substitute it for `2e50d8e9`. Table output defaults to five entries plus any other flagged edits. JSON defaults to all entries. Use `-n 0` for the full list.
-
-Start with `files` (the default) to see all affected paths, including link repairs. Use `ops` for individual changes or `stats` for totals. Check the label beside the ID. `Apply preview` shows the proposed edit and `Undo preview` shows its reversal. JSON calls these modes `preview` and `undo_preview`.
-
-**Review the whole edit before applying or undoing.** Substitute an affected path for `docs/index.md`. For a move, either path includes the rename and its link changes. If `--file` hides other paths, a warning gives the count shown. The totals and the action still cover the whole edit. Omit `--file` for `stats` or patch export.
+In a fresh copy of Project Atlas, prepare a folder move and leave it pending.
 
 ```sh
-mdrefit prepare 2e50d8e9 --diff files
-mdrefit prepare 2e50d8e9 --diff full --file docs/index.md --max-lines 80
-mdrefit prepare 2e50d8e9 -F patch > edit.patch
+mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-`trimmed` and `full` default to 40 diff lines. The last command sends an uncapped unified diff to stdout and the ID, direction and warnings to stderr.
+Enter the full ID from the preview in `MOVE_ID` below. To find a saved edit, run `mdrefit status`. The table shows the five newest edits plus any busy or incomplete edits. Use `mdrefit status -n 0` for the full list. JSON defaults to all entries.
 
-Patch export rejects file filters, line limits, binary content changes and explicit directory entries. Moving a tree that contains even one empty subfolder also fails export before writing any patch, in either direction. A tree fully represented by file renames can still be exported.
+`prepare` summarizes changes and automatic repairs. Query a bare edit ID for the affected files, `--view ops` for individual changes or `--view stats` for totals. After apply, change views show what undo would do. JSON calls these directions `preview` and `undo_preview`.
 
-Use the saved ID when publishing the exact change matters. The text diff normalizes CRLF and omits the UTF-8 byte order mark.
+**Review the whole edit before applying or undoing.** List the affected files first.
 
-`prepare patch` accepts [V4A input](#scoped-updates-contextual-edits-and-section-patches) and cannot read the exported unified diff. See [Incomplete edits](/mdrefit/concepts/safety-and-transactions/#incomplete-edits) if publication fails.
+```sh placeholder="MOVE_ID"
+mdrefit query MOVE_ID --view files
+```
+
+Inspect an affected file. For a move, either path includes the rename and its link changes. A path suffix filters the review. The action still covers the whole edit.
+
+```sh placeholder="MOVE_ID"
+mdrefit query MOVE_ID/docs/index.md --view trimmed --max-lines 80
+```
+
+`trimmed` defaults to 40 lines per file. Use `--view diff` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
+
+```sh placeholder="MOVE_ID"
+mdrefit query MOVE_ID -F patch > edit.patch
+```
+
+Patch export preserves the BOM, line endings and missing final newline. The ID, direction and warnings go to stderr. Partial selections, binary content changes and empty directory changes prevent export. Use the saved ID to apply these edits.
+
+If writing files fails, see [Incomplete edits](/mdrefit/concepts/safety-and-transactions/#incomplete-edits).
+
+### Read a preview in a script
+
+Choose `-F json` when a script needs the review ID and warnings together. The shape depends on what you ask for.
+
+| Command | JSON on stdout |
+| - | - |
+| `query PATH` | Array of records or selected values |
+| `query EDIT_ID` | Object with `edit_id`, `mode`, `items`, paging fields, `meta` and `warnings` |
+| `prepare` with changes | Same review fields plus whole-edit `stats`, `diff_stats` and `replacements` |
+| `prepare` with every step skipped | `status: "noop"` and `warnings`, without an ID |
+
+This POSIX shell example uses the standalone `jq` command to read the response. It prints warnings and reviews the diff only when preparation returned an ID. It never applies the edit.
+
+```sh
+review=$(mdrefit prepare move docs/setup.md docs/install.md -F json) &&
+  printf '%s\n' "$review" | jq -r '.warnings[]' >&2 &&
+  id=$(printf '%s\n' "$review" | jq -r '.edit_id // empty') &&
+  if [ -n "$id" ]; then
+    mdrefit query "$id" --view diff
+  fi
+```
+
+To filter [file changes](/mdrefit/reference/query-fields/#file-change-fields) inside mdrefit, use `-s` on the records directly. When processing the saved edit's JSON with an external tool, read those records from `.items`.
 
 ## Audit links in CI
 
-Run `check-links` against your docs tree. Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. Use `docs/tests/fixtures/**` to skip that directory. The shorter `fixtures/**` misses it. Add `--error-format json` for JSON errors on stderr.
+Run `mdrefit check-links` from the workspace root to include links written in files such as `README.md`. Use `mdrefit check-links docs` to check only links written inside `docs`. That narrower scan can miss a broken link from `README.md` to a moved guide.
+
+Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. Use `docs/tests/fixtures/**` to skip that directory. The shorter `fixtures/**` misses it. Add `--error-format json` for JSON errors on stderr.
 
 ```sh
 mdrefit --error-format json check-links docs -E 'docs/tests/fixtures/**' -F json
 ```
 
-In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr.
+In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr. In Atlas, expect `[]` and `scanned=15 excluded=0 skipped=0`. Check the scan counts even when the array is empty.
 
-Drop-in GitHub Actions workflow for checking local links on pull requests and pushes:
+To check local links on pull requests and pushes to `main`, save the following GitHub Actions workflow.
 
 ```yaml title=".github/workflows/links.yml"
 name: Check Markdown links
@@ -206,12 +341,18 @@ jobs:
   links:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.15"
       - name: Check local Markdown links
-        run: uvx --from git+https://github.com/Unril/mdrefit mdrefit check-links docs -E 'docs/tests/fixtures/**'
+        run: uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit check-links docs -E 'docs/tests/fixtures/**'
 ```
 
-`check-links` exits `0` when all local links are valid, `4` when broken links are found, and `5` when files were skipped with zero broken links. See the full auto-generated [CLI Reference](/mdrefit/reference/cli/) (including the complete [exit-code table](/mdrefit/reference/cli/#exit-codes)) for every command, flag, and default.
+Files excluded by your rules count as `excluded` and do not fail the check. Files the scan could not check count as `skipped`. See the [CLI exit codes](/mdrefit/reference/cli/#exit-codes).
+
+- `0` -- The scan finished with no broken links and no skipped files.
+- `4` -- The scan found broken links, even if it also skipped files.
+- `5` -- The scan skipped files and found no broken links.

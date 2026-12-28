@@ -1,8 +1,10 @@
 """SQLite transaction store and compact validated JSONB codec."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
-__all__ = ["normalize_utc"]
+__all__ = ["DEFAULT_TRANSACTION_TTL", "normalize_utc"]
+
+DEFAULT_TRANSACTION_TTL = timedelta(days=1)
 
 
 def normalize_utc(value: datetime) -> datetime:

@@ -11,9 +11,18 @@ from mdrefit.errors import Reason
 from tests.assertions import raises_conflict
 
 
+def test_structural_outline_preserves_list_ownership_and_refuses_invented_slugs() -> (
+    None
+):
+    source = ParsedSource("- # *Release* 2\n", inline=False)
+    assert source.headings[0].list_items == (0,)
+    with pytest.raises(ValueError, match="inline"):
+        _ = source.slugs
+
+
 def test_parsed_source_coordinates_preserve_unicode_offsets() -> None:
     text = "# A\né🙂\n## B"
-    snapshot = ParsedSource.fragment(text)
+    snapshot = ParsedSource(text)
     assert [snapshot.offset(LineIndex(line)) for line in (1, 2, 3)] == [4, 7, 11]
     assert snapshot.slice(LineIndex(1), LineIndex(2)) == "é🙂\n"
     assert snapshot.text == text
@@ -21,8 +30,10 @@ def test_parsed_source_coordinates_preserve_unicode_offsets() -> None:
 
 @pytest.mark.parametrize(("text", "count"), [("", 0), ("\n", 1), ("\n\n", 2)])
 def test_blank_lines_keep_their_source_coordinates(text: str, count: int) -> None:
-    snapshot = ParsedSource.fragment(text)
-    assert snapshot.lines == ("",) * count
+    snapshot = ParsedSource(text)
+    assert snapshot.offset(LineIndex(count)) == len(text)
+    with pytest.raises(IndexError):
+        snapshot.offset(LineIndex(count + 1))
     assert snapshot.offset(LineIndex(0)) == 0
     assert snapshot.slice(LineIndex(0), LineIndex(count)) == "\n" * count
 

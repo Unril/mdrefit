@@ -1,10 +1,6 @@
 """Compact helpers for calling FastMCP tools, decoding payloads, and inspecting store state."""
 
 import json
-import os
-import sqlite3
-from contextlib import closing
-from pathlib import Path
 from typing import Any, cast
 
 from fastmcp import Client
@@ -41,15 +37,3 @@ async def call_error_payload(
     (block,) = result.content
     assert isinstance(block, TextContent)
     return cast(dict[str, Any], json.loads(block.text))
-
-
-def tx_exists(edit_id: str) -> bool:
-    """Return whether a transaction row with edit_id exists in global state.db."""
-    db_path = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
-    if not db_path.exists():
-        return False
-    with closing(sqlite3.connect(db_path)) as conn:
-        row = conn.execute(
-            "SELECT 1 FROM transactions WHERE edit_id = ?", (edit_id,)
-        ).fetchone()
-    return row is not None

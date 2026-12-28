@@ -12,39 +12,31 @@ Thanks for helping improve `mdrefit`.
 
 ## Local setup
 
-Install the locked Python dependencies. If you only need the Python environment, you can run `uv sync --locked --all-groups` directly.
+Run `just` at the repository root to list recipes by task. Install all locked Python dependency groups with:
 
 ```sh
 just setup
 ```
 
-Read [AGENTS.md](AGENTS.md) for repository boundaries, coding conventions, and architecture invariants, and [dev-docs/architecture.md](dev-docs/architecture.md) for the layered design.
+Site recipes install locked npm dependencies when `docs/node_modules` is missing. See [AGENTS.md](AGENTS.md) for repository conventions and [architecture.md](dev-docs/architecture.md) for the layered design.
 
 ## Checks before opening a PR
 
 ```sh
 just format
-just check
-just md-check
+just check-all
 ```
 
-`just check` runs all required gates:
+`just check-all` runs `just check` (workflows, static checks, tests and site validation), Markdown lint and link checks for the root guides and `dev-docs/`. Use the exit-code summary to rerun failed components directly during repairs. Finish with `just check-all`.
 
-- **Docs and workflows:** workflow validation, CLI and Starlight doc drift checks, and the Starlight docs build with link validation.
-- **Code quality:** Ruff lint/format, `dprint check`, `complexipy`, Vulture, `deptry`, and `pyscn` architecture checks.
-- **Types and tests:** `astro check`, `basedpyright`, `uv check`, and `pytest`.
+- Run `just types` for Python or `just docs-check` for Astro.
+- Run `just test -n 0 tests/backend/` for a focused serial test run.
+- Run `just md-check README.md AGENTS.md` for Markdown lint or `just mdrefit check-links README.md` for links.
 
 `just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone or `just docs-build` for the full site and its links. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 
 ```sh
 just docs
-```
-
-For local link verification on edited Markdown files:
-
-```sh
-uv run --locked mdrefit check-links dev-docs
-uv run --locked mdrefit check-links README.md
 ```
 
 ## Pull requests

@@ -1,32 +1,24 @@
-"""Tests for 5-level DiffMode preview rendering over CommitCandidate."""
+"""Query the same net edit before and after publication."""
 
+import os
+import shutil
+import subprocess
+from difflib import unified_diff
 from pathlib import Path
+from typing import cast
+from unittest.mock import patch
 
 import pytest
 
-from mdrefit.domain.changes import (
-    ChangeSet,
-    DerivedKind,
-    GapEvidence,
-    PhysicalAction,
-    PhysicalChange,
-    PlacedSection,
-    Relocation,
-    RemovedFile,
-    SubtreeChange,
-    TextChange,
-    TextSlice,
-    WrapperAction,
-    WrapperChange,
-)
-from mdrefit.domain.documents import Fragment
-from mdrefit.domain.edits import CharOffset
-from mdrefit.domain.intents import Insert, Move, UpdateScope
-from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.domain.preview import DiffMode, PreviewOptions, render_preview
-from mdrefit.engine import CommitCandidate, plan
-from mdrefit.errors import InputErrorCode
-from mdrefit.storage.filesystem import (
+from mdrefit.backend import Backend, EditResult
+from mdrefit.common import ChangeView, ContentView, EditRef, View
+from mdrefit.domain.changes import ChangeSet
+from mdrefit.domain.intents import Insert, Remove, Update, UpdateScope
+from mdrefit.domain.paths import VfsDestination, VfsPath
+from mdrefit.domain.preview import Review, diff_stats
+from mdrefit.errors import StorageErrorCode
+from mdrefit.query import QueryRoot, VfsQuery, query_vfs
+from mdrefit.storage.batch import (
     UNTRACKED,
     DirectoryAction,
     DirectoryChange,
@@ -34,309 +26,329 @@ from mdrefit.storage.filesystem import (
     FileChange,
     FsEntry,
     FsMove,
-    Snapshot,
 )
-from mdrefit.storage.workspace import FileIdentity
-from tests.assertions import raises_input
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.projection import ProjectedWorkspace
+from tests.assertions import raises_storage, snapshot_tree
+
+from .support import inspect_edit, move_file, prepare
 
 
-def _text_change(
-    owner: str,
-    before: str,
-    after: str,
-    *,
-    fragment: Fragment = Fragment.BODY,
-    scope: UpdateScope | None = UpdateScope.BODY,
-    derived_kind: DerivedKind | None = None,
-) -> TextChange:
-    """Build a minimal valid TextChange for preview tests."""
-    path = VfsPath.parse(owner)
-    return TextChange(
-        before=TextSlice(
-            owner=path,
-            fragment=fragment,
-            source=before,
-            start=CharOffset(0),
-            value=before,
+def _review(batch: FileBatch, path: str | None = None) -> Review:
+    return Review.select(
+        batch.to_preview(),
+        ChangeSet(write_set=()),
+        FileSystem(Snapshot({})).workspace,
+        VfsPath.parse(path) if path else None,
+    )
+
+
+@pytest.mark.parametrize("folder", ["# Notes", "@references"])
+def test_ops_distinguish_physical_directories_from_selectors(
+    tmp_path: Path, folder: str
+) -> None:
+    directory = tmp_path / "docs" / folder
+    directory.mkdir(parents=True)
+    (directory / "a.md").write_bytes(b"# Guide\nRead this.\n")
+    (directory / "ref.md").write_bytes(b"See [Guide](a.md).\n")
+    backend = Backend.for_workspace(tmp_path)
+    source = Path("docs", folder, "a.md")
+    target = source.with_name("b.md")
+    update = Update(
+        target=VfsPath.parse(source.as_posix()),
+        scope=UpdateScope.PROSE,
+        old="Read",
+        new="Check",
+    )
+    review = prepare(backend, update)
+    page = inspect_edit(backend, review.edit_id, ChangeView.OPS)
+    (row,) = cast(tuple[dict[str, object], ...], page.items)
+    assert row["path"] == source.as_posix()
+    assert row["operations"] == ["update (1)"]
+
+    moved = prepare(backend, update, move_file(source, target))
+    page = inspect_edit(backend, moved.edit_id, ChangeView.OPS)
+    rows = {
+        item["path"]: item for item in cast(tuple[dict[str, object], ...], page.items)
+    }
+    assert rows[target.as_posix()]["operations"] == [
+        "update (1)",
+        f"move: {source.as_posix()} -> {target.as_posix()}",
+    ]
+    repair = rows[source.with_name("ref.md").as_posix()]
+    assert repair["derived"] is True
+    assert repair["operations"] == ["repair links (1)"]
+
+
+@pytest.mark.parametrize("suffix", ["", "/guide.md"], ids=["file", "directory"])
+def test_ops_follow_updates_through_intermediate_names(
+    tmp_path: Path, suffix: str
+) -> None:
+    (tmp_path / "docs" / "# Notes").mkdir(parents=True)
+    source, intermediate, target = (
+        Path("a.md"),
+        Path("docs/# Notes/temp.md"),
+        Path("b.md"),
+    )
+
+    def member(path: Path) -> str:
+        return path.as_posix() + suffix
+
+    original = tmp_path / member(source)
+    original.parent.mkdir(exist_ok=True)
+    original.write_bytes(b"Read this.\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        move_file(source, intermediate),
+        Update(
+            target=VfsPath.parse(member(intermediate)),
+            scope=UpdateScope.PROSE,
+            old="Read",
+            new="Check",
         ),
-        after=TextSlice(
-            owner=path,
-            fragment=fragment,
-            source=after,
-            start=CharOffset(0),
-            value=after,
-        ),
-        scope=scope,
-        derived_kind=derived_kind,
+        move_file(intermediate, target),
     )
+    page = inspect_edit(backend, review.edit_id, ChangeView.OPS)
+    rows = cast(tuple[dict[str, object], ...], page.items)
+    row = next(item for item in rows if item["path"] == member(target))
+    assert row["operations"] == [
+        f"move: {member(source)} -> {member(intermediate)}",
+        "update (1)",
+        f"move: {member(intermediate)} -> {member(target)}",
+    ]
 
 
-def _placed(
-    parent: str, heading: str, source: str, right: str | None = None
-) -> PlacedSection:
-    """Build a PlacedSection anchored under parent with an optional right sibling."""
-    part = VfsPathPart(heading)
-    right_part = VfsPathPart(right) if right is not None else None
-    gap = GapEvidence(parent=VfsPath.parse(parent), left=None, right=right_part)
-    return PlacedSection(part=part, source=source, gap=gap)
-
-
-@pytest.mark.parametrize("mode", list(DiffMode), ids=[m.value for m in DiffMode])
-def test_noop_preview_across_all_modes(mode: DiffMode) -> None:
-    """No-op candidates report empty diff bodies, zero line stats, and No changes. summary."""
-    empty = CommitCandidate(effects=ChangeSet(write_set=()), batch=FileBatch(()))
-    rendered = empty.render_preview(PreviewOptions(diff=mode))
-    assert rendered.diff == ""
-    assert rendered.diff_stats == "+0 -0 lines"
-    if mode is DiffMode.STATS:
-        assert rendered.summary == ""
-    else:
-        assert rendered.summary == "No changes."
-
-
-def test_files_and_ops_modes_summarize_paths_tags_and_ops() -> None:
-    """FILES shows compact per-file lines; OPS adds indented logical operation notes."""
-    moved_src = _placed("guide.md/# Guide", "## Install", "## Install\n\nRun uv.\n")
-    moved_dst = _placed("tutorials/setup.md", "# Install", "# Install\n\nRun uv.\n")
-    inserted = _placed("guide.md/# Guide", "## Tips", "## Tips\n\nTip.\n")
-    removed = _placed("guide.md/# Guide", "## Legacy", "## Legacy\n\nOld.\n")
-
-    effects = ChangeSet(
-        write_set=(
-            _text_change(
-                "README.md/# Docs",
-                "guide.md#install",
-                "tutorials/setup.md#install",
-                scope=UpdateScope.FILE_LINK,
-                derived_kind=DerivedKind.LINK_REPAIR,
-            ),
-            Relocation(
-                source=VfsPath.parse("docs/old.md"),
-                destination=VfsPath.parse("docs/new.md"),
-            ),
-            SubtreeChange(before=moved_src, after=moved_dst),
-            SubtreeChange(
-                before=GapEvidence(
-                    parent=VfsPath.parse("guide.md/# Guide"), left=None, right=None
-                ),
-                after=inserted,
-            ),
-            SubtreeChange(
-                before=removed,
-                after=GapEvidence(
-                    parent=VfsPath.parse("guide.md/# Guide"), left=None, right=None
-                ),
-            ),
-            PhysicalChange(
-                action=PhysicalAction.REMOVE,
-                path=VfsPath.parse("old_dir"),
-                is_directory=True,
-                files=(RemovedFile(path=VfsPath.parse("old_dir/a.txt"), raw=b"x"),),
-            ),
-            TextChange(
-                before=TextSlice(
-                    owner=VfsPath.parse("guide.md/# Guide/## Old"),
-                    fragment=Fragment.HEADING,
-                    source="## Old\n",
-                    start=CharOffset(0),
-                    value="## Old\n",
-                ),
-                after=TextSlice(
-                    owner=VfsPath.parse("guide.md/# Guide/## New"),
-                    fragment=Fragment.HEADING,
-                    source="## New\n",
-                    start=CharOffset(0),
-                    value="## New\n",
-                ),
-                scope=UpdateScope.HEADING,
-            ),
-            WrapperChange(
-                document=VfsPath.parse("handbook.md"),
-                heading_text="# handbook\n\n",
-                action=WrapperAction.CREATE,
-            ),
-            _text_change("guide.md/# Guide", "alpha", "beta"),
-        ),
-        warnings=("Dangling link in index.md",),
-        replacements=2,
-    )
-    batch = FileBatch(
-        files=(
-            FileChange(
-                path=Path("tutorials/setup.md"),
-                before=None,
-                after=b"# Install\n\nRun uv.\n",
-            ),
-            FileChange(
-                path=Path("README.md"),
-                before=b"# Docs\n\n[Install](guide.md#install)\n",
-                after=b"# Docs\n\n[Install](tutorials/setup.md#install)\n",
-            ),
-            FileChange(
-                path=Path("guide.md"),
-                before=b"alpha\n",
-                after=b"beta\n",
-            ),
-        ),
-        relocations=(
-            FsMove(
-                source=Path("docs/old.md"),
-                destination=Path("docs/new.md"),
-                members=(FsEntry(Path("docs/old.md"), UNTRACKED, False),),
-            ),
-        ),
-        directories=(
-            DirectoryChange(path=Path("old_dir"), action=DirectoryAction.REMOVE),
-        ),
-    )
-    candidate = CommitCandidate(effects=effects, batch=batch)
-
-    files_view = candidate.render_preview(PreviewOptions(diff=DiffMode.FILES))
-    assert "tutorials/setup.md (+3 -0, new)" in files_view.summary
-    assert "README.md (+1 -1, derived)" in files_view.summary
-    assert "guide.md (+1 -1)" in files_view.summary
-    assert "docs/old.md -> docs/new.md (moved)" in files_view.summary
-    assert "old_dir/ (removed dir, 1 file)" in files_view.summary
-    assert "replacements: 2" in files_view.summary
-    assert "  - " not in files_view.summary
-    assert files_view.diff == ""
-    assert files_view.diff_stats == "+5 -2 lines"
-
-    ops_view = candidate.render_preview(PreviewOptions(diff=DiffMode.OPS))
-    assert (
-        "  - move: guide.md/# Guide/## Install -> tutorials/setup.md/# Install"
-        in ops_view.summary
-    )
-    assert "  - insert from move: tutorials/setup.md/# Install" in ops_view.summary
-    assert "  - repair links (1)" in ops_view.summary
-    assert (
-        "  - rename heading: guide.md/# Guide/## Old -> guide.md/# Guide/## New"
-        in ops_view.summary
-    )
-    assert "  - update (1)" in ops_view.summary
-    assert ops_view.diff == ""
-
-
-def test_trimmed_and_full_diff_formats_and_middle_elision() -> None:
-    """TRIMMED elides long contiguous runs with +/- prefix; FULL emits git-apply headers."""
-    before = "".join(f"old line {i}\n" for i in range(1, 13))
-    after = "".join(f"new line {i}\n" for i in range(1, 13))
-    candidate = CommitCandidate(
-        effects=ChangeSet(write_set=(_text_change("big.md", "old", "new"),)),
-        batch=FileBatch(
-            (
-                FileChange(
-                    path=Path("big.md"),
-                    before=before.encode(),
-                    after=after.encode(),
-                ),
-            )
-        ),
-    )
-
-    trimmed = candidate.render_preview(
-        PreviewOptions(diff=DiffMode.TRIMMED, max_lines=40)
-    )
-    assert "-... (6 removed lines omitted) ..." in trimmed.diff
-    assert "+... (6 added lines omitted) ..." in trimmed.diff
-    assert "--- big.md" in trimmed.diff
-    assert "diff --git" not in trimmed.diff
-    assert trimmed.diff_stats == "+12 -12 lines"
-
-    full = candidate.render_preview(
-        PreviewOptions(diff=DiffMode.FULL, untruncated=True)
-    )
-    assert "diff --git a/big.md b/big.md" in full.diff
-    assert "--- a/big.md" in full.diff
-    assert "+++ b/big.md" in full.diff
-    assert "-old line 12" in full.diff
-    assert "+new line 12" in full.diff
-    assert "... (" not in full.diff
-    assert full.summary == ""
-
-
-def test_relocation_and_binary_and_empty_file_diffs() -> None:
-    """Relocations, binary files, empty files, and missing EOF newlines render safely."""
-    binary = b"\x89PNG\r\n\x1a\n\xff\xfe"
-    effects = ChangeSet(
-        write_set=(
-            Relocation(
-                source=VfsPath.parse("a.md"), destination=VfsPath.parse("docs/a.md")
-            ),
-            PhysicalChange(
-                action=PhysicalAction.REMOVE,
-                path=VfsPath.parse("img.png"),
-                is_directory=False,
-            ),
-        )
-    )
-    batch = FileBatch(
-        files=(
-            FileChange(path=Path("img.png"), before=binary, after=None),
-            FileChange(path=Path("empty.md"), before=b"", after=None),
-            FileChange(path=Path("blank.md"), before=None, after=b""),
-            FileChange(path=Path("noeol.md"), before=b"old", after=b"new"),
-            FileChange(
-                path=Path("docs/a.md"),
-                before=b"See [X](x.md).\n",
-                after=b"See [X](../x.md).\n",
-            ),
-        ),
-        relocations=(
-            FsMove(
-                source=Path("a.md"),
-                destination=Path("docs/a.md"),
-                members=(FsEntry(Path("a.md"), UNTRACKED, False),),
-            ),
-        ),
-    )
-    candidate = CommitCandidate(effects=effects, batch=batch)
-
-    patch = PreviewOptions(diff=DiffMode.FULL, untruncated=True)
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        candidate.render_preview(patch)
-    text_only = FileBatch(files=batch.files[1:], relocations=batch.relocations)
-    full = render_preview(effects, text_only.to_preview(), patch)
-    assert "(empty file removed)" not in full.diff
-    assert "(empty file created)" not in full.diff
-    assert "new file mode 100644" in full.diff
-    assert "deleted file mode 100644" in full.diff
-    assert "\\ No newline at end of file" in full.diff
-    assert "rename from a.md" in full.diff
-    assert "rename to docs/a.md" in full.diff
-
-    bounded_full = candidate.render_preview(
-        PreviewOptions(diff=DiffMode.FULL, untruncated=False)
-    )
-    assert "Binary files a/img.png and /dev/null differ" in bounded_full.diff
-    assert "(empty file removed)" in bounded_full.diff
-    assert "(empty file created)" in bounded_full.diff
-
-    files_view = candidate.render_preview(PreviewOptions(diff=DiffMode.FILES))
-    assert f"img.png (deleted, binary, -{len(binary)} B)" in files_view.summary
-    assert "a.md -> docs/a.md (+1 -1, moved)" in files_view.summary
+def test_merge_ops_describe_the_direction_under_review(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_text("---\nstatus: new\n---\nSource.\n")
+    (tmp_path / "b.md").write_text("---\nstatus: old\n---\nReceiver.\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, move_file(Path("a.md"), Path("b.md")), view=ChangeView.OPS)
+    assert "Overwrite frontmatter keys in b.md: status." in edit.warnings
+    backend.apply(edit.edit_id)
+    inverse = inspect_edit(backend, edit.edit_id, ChangeView.OPS)
+    records = {
+        row["path"]: row["operations"]
+        for row in cast(tuple[dict[str, object], ...], inverse.items)
+    }
+    assert records["a.md"] == ["restore from: b.md"]
+    assert "frontmatter keys: status" in cast(list[str], records["b.md"])
 
 
 @pytest.mark.parametrize(
-    ("endpoints", "shown"),
+    ("view", "select", "expected"),
     [
-        (("old",), 2),
-        (("new",), 2),
-        (("old/a.md",), 1),
-        (("new/a.md",), 1),
-        (("old/a.md", "new/a.md"), 1),
+        (ChangeView.DIFF, ".path", "a.md"),
+        (ChangeView.OPS, "1", 1),
+        (ChangeView.OPS, ".derived", False),
     ],
 )
-def test_filter_keeps_repaired_links_with_a_move(
-    endpoints: tuple[str, ...], shown: int
+def test_summary_projection_skips_notes_and_rendering(
+    tmp_path: Path, view: View, select: str, expected: object
 ) -> None:
-    """Either endpoint selects the same move, including any content changes."""
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        Insert(content="# A\n", destination=VfsDestination(VfsPath.parse("a.md"))),
+    )
+    with (
+        patch("mdrefit.domain.preview._collect_op_notes", return_value={}) as notes,
+        patch("mdrefit.domain.preview._render", return_value={}) as render,
+        patch("mdrefit.domain.preview._count_file_lines") as count,
+    ):
+        page = backend.query(edit.edit_id, query=VfsQuery(view=view, select=select))
+
+    assert page.items == (expected,)
+    assert isinstance(page, EditResult)
+    assert "diff_stats" not in page.to_dict()
+    count.assert_not_called()
+    notes.assert_not_called()
+    render.assert_not_called()
+
+
+def test_jq_filters_before_rendering_and_reuses_the_selected_diff(
+    tmp_path: Path,
+) -> None:
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        *(
+            Insert(
+                content=f"# {name}\n", destination=VfsDestination(VfsPath.parse(name))
+            )
+            for name in ("a.md", "b.md", "c.md")
+        ),
+    )
+    query = VfsQuery(
+        view=ChangeView.FILES,
+        select='select(.path == "b.md") | [.diff, .diff]',
+    )
+    with patch("mdrefit.domain.preview.unified_diff", wraps=unified_diff) as render:
+        page = backend.query(edit.edit_id, query=query)
+
+    (pair,) = cast(tuple[list[str]], page.items)
+    assert pair[0] == pair[1]
+    assert "+# b.md" in pair[0]
+    render.assert_called_once()
+
+
+def test_jq_compares_whole_changes_and_returns_plain_nested_values(
+    tmp_path: Path,
+) -> None:
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        Insert(content="# A\n", destination=VfsDestination(VfsPath.parse("a.md"))),
+    )
+    query = VfsQuery(
+        view=ChangeView.FILES,
+        select="select(. != {}) | [., .] | unique | {rows: sort | group_by(.)}",
+    )
+    page = backend.query(edit.edit_id, query=query)
+    (output,) = cast(tuple[dict[str, list[list[dict[str, object]]]]], page.items)
+    ((row,),) = output["rows"]
+    assert type(row) is dict
+    assert row["path"] == "a.md"
+    assert "+# A" in str(row["diff"])
+    assert row["after"] == "# A\n"
+
+
+def test_whole_record_includes_automatic_repairs_and_counts(tmp_path: Path) -> None:
+    (tmp_path / "guide.md").write_bytes(b"# Guide\n")
+    (tmp_path / "ref.md").write_bytes(b"[guide](guide.md)\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, move_file(Path("guide.md"), Path("new.md")))
+    page = backend.query(
+        edit.edit_id,
+        path=VfsPath.parse("ref.md"),
+        query=VfsQuery(view=ChangeView.FILES, select="."),
+    )
+
+    (row,) = cast(tuple[dict[str, object], ...], page.items)
+    assert row["derived"] is True
+    assert row["added"] == row["removed"] == 1
+    assert row["operations"] == ["repair links (1)"]
+    assert "+[guide](new.md)" in str(row["diff"])
+    assert "+[guide](new.md)" in str(row["trimmed"])
+
+
+def test_diff_stats_count_signs_in_separate_hunks_and_skip_empty_files() -> None:
+    batch = FileBatch(
+        (
+            FileChange(
+                path=Path("a.md"),
+                before=b"-- old\nsame\n+end\n",
+                after=b"++ new\nsame\n",
+            ),
+            FileChange(path=Path("empty.md"), before=None, after=b""),
+        )
+    )
+    assert diff_stats(batch.to_preview()) == "+1 -2"
+
+
+@pytest.mark.parametrize(("ending", "markers"), [("\n", 0), ("", 2)])
+def test_excerpt_limits_do_not_affect_line_counts_or_full_diff(
+    ending: str, markers: int
+) -> None:
+    before = "\n".join(f"old line {i}" for i in range(1, 13)) + ending
+    after = before.replace("old", "new")
+    batch = FileBatch(
+        (FileChange(path=Path("big.md"), before=before.encode(), after=after.encode()),)
+    )
+    review = _review(batch)
+    (row,) = review.records(
+        frozenset({"diff", "trimmed"}), view=ChangeView.TRIMMED, max_lines=40
+    )
+    assert "-... (6 removed lines omitted) ..." in str(row["trimmed"])
+    assert "+... (6 added lines omitted) ..." in str(row["trimmed"])
+    assert str(row["trimmed"]).count("\\ No newline at end of file") == markers
+    assert str(row["diff"]).count("\\ No newline at end of file") == markers
+    assert "-old line 7\n" in str(row["diff"])
+    assert diff_stats(batch.to_preview()) == "+12 -12"
+    (clipped,) = review.records(None, view=ChangeView.TRIMMED, max_lines=1)
+    assert "more lines, use view 'diff'" in str(clipped["trimmed"])
+    assert len(str(clipped["trimmed"]).splitlines()) == 1
+    assert "diff" not in clipped
+
+
+def test_excerpt_character_limit_still_applies_across_short_runs() -> None:
+    before = "".join(f"{i}\n" + ("old" * 100 + "\n") * 7 for i in range(32))
+    after = before.replace("old", "new")
+    change = FileChange(
+        path=Path("many.md"), before=before.encode(), after=after.encode()
+    )
+    batch = FileBatch((change,))
+    (row,) = _review(batch).records(None, view=ChangeView.TRIMMED, max_lines=500)
+    assert len(str(row["trimmed"])) == 40000
+    assert str(row["trimmed"]).endswith("... [truncated, use view 'diff']")
+
+
+def test_long_line_clipped_only_in_trimmed() -> None:
+    batch = FileBatch(
+        (FileChange(path=Path("long.md"), before=b"a", after=b"x" * 50000),)
+    )
+    (row,) = _review(batch).records(
+        frozenset({"diff", "trimmed"}), view=ChangeView.DIFF, max_lines=None
+    )
+    assert "+xxx" in str(row["trimmed"])
+    assert len(str(row["trimmed"])) < 500
+    assert str(row["trimmed"]).count("\\ No newline at end of file") == 2
+    assert "x" * 50000 in str(row["diff"])
+
+
+@pytest.mark.parametrize(
+    ("prefix", "old", "new", "suffix"),
+    [
+        ("hello " * 5000, "here", "there", ""),
+        ("", "there", "here", "hello " * 5000),
+        ("🍀" * 400, "", "插入", "界" * 400),
+        ("a" * 400, "remove", "", "b" * 400),
+        ("a" * 400, "OLD" + "x" * 500 + "END", "NEW" + "x" * 500 + "FIN", "b" * 400),
+    ],
+)
+def test_excerpt_shows_change_edges(
+    prefix: str, old: str, new: str, suffix: str
+) -> None:
+    context = "context" * 100 + "\n"
+    before = context + prefix + old + suffix
+    after = context + prefix + new + suffix
+    batch = FileBatch(
+        (
+            FileChange(
+                path=Path("long.md"), before=before.encode(), after=after.encode()
+            ),
+        )
+    )
+    review = _review(batch)
+    (row,) = review.records(None, view=ChangeView.TRIMMED, max_lines=None)
+    (projected,) = review.records(
+        frozenset({"diff", "trimmed"}), view=ChangeView.DIFF, max_lines=None
+    )
+    assert row["trimmed"] == projected["trimmed"]
+    _, _, hunk, shared, removed, marker, added, again = str(row["trimmed"]).splitlines()
+    assert hunk == "@@ -1,2 +1,2 @@"
+    assert shared.startswith(" context")
+    assert shared.endswith("context")
+    assert marker == again == "\\ No newline at end of file"
+    assert removed.startswith("-")
+    assert added.startswith("+")
+    for line, change in ((removed, old), (added, new)):
+        assert prefix[-6:] + change[:3] in line
+        assert change[-3:] + suffix[:6] in line
+    assert max(map(len, str(row["trimmed"]).splitlines())) <= 201
+    assert f"-{prefix}{old}{suffix}\n" in str(projected["diff"])
+    assert f"+{prefix}{new}{suffix}\n" in str(projected["diff"])
+    assert review.line_totals() == "+1 -1"
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "shown"), [("old", 2), ("new", 2), ("old/a.md", 1), ("new/a.md", 1)]
+)
+def test_filter_keeps_repaired_links_with_a_move(endpoint: str, shown: int) -> None:
     batch = FileBatch(
         files=(
             FileChange(
-                path=Path("new/a.md"),
-                before=b"[X](x.md)\n",
-                after=b"[X](../x.md)\n",
+                path=Path("new/a.md"), before=b"[X](x.md)\n", after=b"[X](../x.md)\n"
             ),
             FileChange(path=Path("other.md"), before=b"old\n", after=b"new\n"),
         ),
@@ -352,253 +364,430 @@ def test_filter_keeps_repaired_links_with_a_move(
             ),
         ),
     )
-    result = render_preview(
-        ChangeSet(write_set=()),
-        batch.to_preview(),
-        PreviewOptions(diff=DiffMode.FULL, files=tuple(map(VfsPath.parse, endpoints))),
-    )
-    expected = ["old/a.md -> new/a.md (+1 -1, moved)", "old/b.md -> new/b.md (moved)"]
-    assert result.summary.splitlines() == expected[:shown]
-    assert result.diff.startswith(
-        "diff --git a/old/a.md b/new/a.md\nrename from old/a.md\nrename to new/a.md\n"
-    )
-    assert result.diff.count("rename from ") == shown
-    assert "+[X](../x.md)" in result.diff
-    assert "other.md" not in result.diff
-    assert result.diff_stats == "+2 -2 lines"
-    assert result.filtered_counts == (shown, 3)
+    review = _review(batch, endpoint)
+    rows = list(review.records(None, view=ChangeView.DIFF, max_lines=None))
+    assert [r["path"] for r in rows] == ["new/a.md", "new/b.md"][:shown]
+    assert all(r["action"] == "move" for r in rows)
+    assert rows[0]["old_path"] == "old/a.md"
+    assert "+[X](../x.md)" in str(rows[0]["diff"])
+    assert review.selected_count == shown
+    assert review.total == 3
+    assert review.patch_error == "Cannot export a partial patch."
+    assert not _review(batch).patch_error
+    assert batch.file_change_counts().to_dict() == {
+        "modified": 1,
+        "moved": 2,
+        "added": 0,
+        "deleted": 0,
+    }
 
 
-def test_file_batch_counts_and_preview_options_validation() -> None:
-    """file_change_counts uses single bucket (moved overrides modified); invalid options raise."""
+def test_deleted_member_of_moved_folder_is_not_a_rename() -> None:
     batch = FileBatch(
-        files=(
-            FileChange(path=Path("new.md"), before=None, after=b"hi\n"),
-            FileChange(path=Path("mod.md"), before=b"a\n", after=b"b\n"),
-            FileChange(path=Path("del.md"), before=b"x\n", after=None),
-            FileChange(path=Path("sub/moved.md"), before=b"1\n", after=b"2\n"),
+        files=(FileChange(path=Path("archive/a.md"), before=b"old\n", after=None),),
+        relocations=(
+            FsMove(
+                source=Path("docs"),
+                destination=Path("archive"),
+                members=(
+                    FsEntry(Path("docs"), UNTRACKED, True),
+                    FsEntry(Path("docs/a.md"), UNTRACKED, False),
+                    FsEntry(Path("docs/b.md"), UNTRACKED, False),
+                ),
+            ),
+        ),
+    )
+    rows = list(_review(batch).records(None, view=ChangeView.DIFF, max_lines=None))
+    assert [(r["path"], r["action"]) for r in rows] == [
+        ("docs/a.md", "delete"),
+        ("archive/b.md", "move"),
+    ]
+    assert "--- a/docs/a.md\n+++ /dev/null" in str(rows[0]["diff"])
+    assert batch.file_change_counts().deleted == batch.file_change_counts().moved == 1
+    workspace = ProjectedWorkspace(
+        FileSystem(
+            Snapshot({Path("docs/a.md"): b"old\n", Path("docs/b.md"): b"keep\n"})
+        ).workspace,
+        batch,
+    )
+    assert [
+        str(entry.path) for entry in workspace.list_children(VfsPath.parse("archive"))
+    ] == ["archive/b.md"]
+
+
+@pytest.mark.parametrize("data", [b"\x00", b"\xff"])
+def test_patch_refuses_binary(data: bytes) -> None:
+    batch = FileBatch((FileChange(path=Path("asset.bin"), before=data, after=None),))
+    reason = _review(batch).patch_error
+    assert reason is not None
+    assert "binary" in reason
+    assert "asset.bin" in reason
+    assert "apply" not in reason.lower()
+
+
+def test_patch_refuses_a_moved_directory_emptied_by_the_edit() -> None:
+    batch = FileBatch(
+        files=(FileChange(path=Path("new/a.md"), before=b"a", after=None),),
+        relocations=(
+            FsMove(
+                source=Path("old"),
+                destination=Path("new"),
+                members=(
+                    FsEntry(Path("old"), UNTRACKED, True),
+                    FsEntry(Path("old/a.md"), UNTRACKED, False),
+                ),
+            ),
+        ),
+    )
+    assert "directory" in str(_review(batch).patch_error)
+
+
+def test_patch_refuses_empty_directories_even_with_files() -> None:
+    batch = FileBatch(
+        files=(FileChange(path=Path("new/a.md"), before=None, after=b"a"),),
+        directories=(
+            DirectoryChange(path=Path("new"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=Path("empty"), action=DirectoryAction.CREATE),
         ),
         relocations=(
             FsMove(
-                source=Path("dir"),
-                destination=Path("sub"),
-                members=(
-                    FsEntry(Path("dir"), UNTRACKED, True),
-                    FsEntry(Path("dir/moved.md"), UNTRACKED, False),
-                ),
+                source=Path("old"),
+                destination=Path("renamed"),
+                members=(FsEntry(Path("old"), UNTRACKED, True),),
             ),
         ),
     )
-    assert batch.file_change_counts() == (1, 1, 1, 1)
-
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        PreviewOptions(diff=DiffMode.STATS, files=(VfsPath.parse("mod.md"),)).validate()
-
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        PreviewOptions(diff=DiffMode.FILES, max_lines=10).validate()
-
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        PreviewOptions(diff=DiffMode.FULL, max_lines=10, untruncated=True).validate()
-
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        render_preview(
-            ChangeSet(write_set=()),
-            batch.to_preview(),
-            PreviewOptions(diff=DiffMode.FILES, files=(VfsPath.parse("missing.md"),)),
-        )
+    review = _review(batch)
+    assert review.patch_error == "Cannot export empty directory changes as a patch."
+    rows = list(review.records(None, view=ChangeView.FILES, max_lines=None))
+    assert [r["path"] for r in rows] == ["new/a.md", "renamed/", "empty/"]
+    assert rows[1]["old_path"] == "old/"
+    (stats,) = review.records(None, view=ChangeView.STATS, max_lines=None)
+    assert stats == {"added": 1, "deleted": 0, "modified": 0, "moved": 0}
 
 
-def test_patch_requires_all_files() -> None:
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        PreviewOptions(
-            diff=DiffMode.FULL, files=(VfsPath.parse("a.md"),), untruncated=True
-        ).validate()
-
-
-def test_patch_refuses_a_file_and_an_explicit_empty_directory() -> None:
+def test_directory_rows_share_view_fields_and_projection() -> None:
     batch = FileBatch(
-        files=(FileChange(path=Path("a.md"), before=None, after=b"hi\n"),),
         directories=(
-            DirectoryChange(path=Path("empty"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=Path("old"), action=DirectoryAction.REMOVE),
+            DirectoryChange(path=Path("new"), action=DirectoryAction.CREATE),
         ),
-    )
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        render_preview(
-            ChangeSet(write_set=()),
-            batch.to_preview(),
-            PreviewOptions(diff=DiffMode.FULL, untruncated=True),
-        )
-
-
-def test_empty_directory_move_preserves_both_directory_endpoints() -> None:
-    move = FsMove(
-        source=Path("old"),
-        destination=Path("new"),
-        members=(FsEntry(Path("old"), UNTRACKED, True),),
-    )
-    batch = FileBatch(relocations=(move,)).to_preview()
-    effects = ChangeSet(write_set=())
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        render_preview(
-            effects, batch, PreviewOptions(diff=DiffMode.FULL, untruncated=True)
-        )
-
-    result = render_preview(
-        effects,
-        batch,
-        PreviewOptions(diff=DiffMode.FULL, files=(VfsPath.parse("old"),)),
-    )
-    assert result.summary == "old/ -> new/ (moved)"
-    assert result.diff == ""
-
-
-def test_patch_accepts_directory_move_implied_by_nested_files() -> None:
-    move = FsMove(
-        source=Path("old"),
-        destination=Path("new"),
-        members=(
-            FsEntry(Path("old"), UNTRACKED, True),
-            FsEntry(Path("old/sub"), UNTRACKED, True),
-            FsEntry(Path("old/sub/a.md"), UNTRACKED, False),
-        ),
-    )
-    result = render_preview(
-        ChangeSet(write_set=()),
-        FileBatch(relocations=(move,)).to_preview(),
-        PreviewOptions(diff=DiffMode.FULL, untruncated=True),
-    )
-    assert "rename from old/sub/a.md\nrename to new/sub/a.md\n" in result.diff
-
-
-def test_line_limits_and_40000_char_ceiling() -> None:
-    """Line caps apply cleanly and 40,000-character inline ceiling marks truncation."""
-    before = "".join(f"old line {i}\n" for i in range(1, 61))
-    after = "".join(f"new line {i}\n" for i in range(1, 61))
-    candidate = CommitCandidate(
-        effects=ChangeSet(write_set=(_text_change("big.md", "old", "new"),)),
-        batch=FileBatch(
-            (
-                FileChange(
-                    path=Path("big.md"),
-                    before=before.encode(),
-                    after=after.encode(),
-                ),
-            )
-        ),
-    )
-
-    capped = candidate.render_preview(PreviewOptions(diff=DiffMode.FULL, max_lines=10))
-    assert "... [truncated at 10 lines]" in capped.diff
-    assert capped.diff_stats == "+60 -60 lines\nPreview truncated."
-
-    huge_before = ("a" * 25_000) + "\n"
-    huge_after = ("b" * 25_000) + "\n"
-    huge = CommitCandidate(
-        effects=ChangeSet(write_set=(_text_change("wide.md", "a", "b"),)),
-        batch=FileBatch(
-            (
-                FileChange(
-                    path=Path("wide.md"),
-                    before=huge_before.encode(),
-                    after=huge_after.encode(),
-                ),
-            )
-        ),
-    )
-    rendered = huge.render_preview(PreviewOptions(diff=DiffMode.FULL, max_lines=100))
-    assert len(rendered.summary) + len(rendered.diff) <= 40_000
-    assert rendered.diff.endswith("... [truncated at 40000 characters]")
-    assert "Preview truncated." in rendered.diff_stats
-
-
-def test_real_engine_extract_and_insert_preview_and_filter() -> None:
-    """Real engine extraction/insertion preview accurately and filter by directory prefix."""
-    _, candidate = plan(
-        Snapshot({Path("g.md"): b"# Guide\n\n## A\n\nBody A.\n\n## B\n\nBody B.\n"}),
-        (
-            Move(
-                source=VfsPath.parse("g.md/# Guide/## B"),
-                destination=VfsDestination(VfsPath.parse("sub/b.md")),
+        relocations=(
+            FsMove(
+                source=Path("src"),
+                destination=Path("dst"),
+                members=(FsEntry(Path("src"), UNTRACKED, True),),
             ),
         ),
-        repair_links=False,
     )
-    ops = candidate.render_preview(PreviewOptions(diff=DiffMode.OPS))
-    assert "move: g.md/# Guide/## B -> sub/b.md/# B" in ops.summary
-    assert "repair links" not in ops.summary
+    review = _review(batch)
+    ops = list(review.records(None, view=ChangeView.OPS, max_lines=None))
+    assert [(r["path"], r["action"], r["operations"]) for r in ops] == [
+        ("dst/", "move", []),
+        ("old/", "delete", []),
+        ("new/", "add", []),
+    ]
+    diffs = list(review.records(None, view=ChangeView.DIFF, max_lines=None))
+    assert [r["diff"] for r in diffs] == ["", "", ""]
+    fields = frozenset({"before", "after", "trimmed"})
+    projected = list(review.records(fields, view=ChangeView.FILES, max_lines=None))
+    assert len(projected) == 3
+    for row in projected:
+        assert all(type(key) is str for key in row)
+        assert row["before"] is row["after"] is None
+        assert row["trimmed"] == ""
+        assert "added" not in row
+        assert "removed" not in row
 
-    filtered = candidate.render_preview(
-        PreviewOptions(diff=DiffMode.FILES, files=(VfsPath.parse("sub"),))
+
+def _apply_patch(directory: Path, page: EditResult) -> None:
+    assert page.patch_error is None
+    diff = "".join(str(cast(dict[str, object], row)["diff"]) for row in page.items)
+    git = shutil.which("git")
+    assert git
+    subprocess.run(
+        [git, "apply", "--whitespace=nowarn", "-"],
+        input=diff.encode(),
+        cwd=directory,
+        check=True,
     )
-    assert "sub/b.md" in filtered.summary
-    assert "g.md" not in filtered.summary
 
-    _, insert_cand = plan(
-        Snapshot({Path("doc.md"): b"# Guide\n\nNo trailing newline"}),
-        (
-            Insert(
-                content="## Added\n\nBody.\n",
-                destination=VfsDestination(VfsPath.parse("doc.md/# Guide")),
+
+def test_patch_quotes_rename_and_rewrite_paths(tmp_path: Path) -> None:
+    source = Path('old "file".md')
+    target = Path("new\tfile.md")
+    batch = FileBatch(
+        files=(FileChange(path=target, before=b"old\n", after=b"new\n"),),
+        relocations=(
+            FsMove(
+                source=source,
+                destination=target,
+                members=(FsEntry(source, UNTRACKED, False),),
             ),
         ),
-        repair_links=False,
     )
-    insert_full = insert_cand.render_preview(PreviewOptions(diff=DiffMode.FULL))
-    assert "+## Added" in insert_full.diff
-
-
-def test_batch_preview_preserves_cleanup_directories_when_created_dirs_exist() -> None:
-    """BatchPreview exposes cleanup directories independently of file writes."""
-    batch = FileBatch(
-        files=(FileChange(path=Path("index.md"), before=b"old\n", after=b"new\n"),),
-        cleanup={Path("empty-dir"): FileIdentity(0, 0)},
+    (row,) = _review(batch).records(None, view=ChangeView.DIFF, max_lines=None)
+    diff = str(row["diff"])
+    assert diff.splitlines()[:5] == [
+        r'diff --git "a/old \"file\".md" "b/new\tfile.md"',
+        r'rename from "old \"file\".md"',
+        r'rename to "new\tfile.md"',
+        r'--- "a/old \"file\".md"',
+        r'+++ "b/new\tfile.md"',
+    ]
+    git = shutil.which("git")
+    assert git
+    result = subprocess.run(
+        [git, "apply", "--numstat", "-z", "-"],
+        input=diff.encode(),
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
     )
-    preview = batch.to_preview()
-    assert preview.cleanup_directories == (VfsPath.parse("empty-dir"),)
-
-
-def test_render_preview_truncates_oversized_summary_with_nonempty_diff() -> None:
-    """Public render_preview truncates summary > 40,000 chars even when diff text is non-empty."""
-    changes = tuple(
-        FileChange(
-            path=Path(f"docs/section_{i:04d}/" + ("sub_" * 18) + "guide.md"),
-            before=b"old\n",
-            after=b"new\n",
+    assert result.stdout == b"1\t1\tnew\tfile.md\0"
+    if os.name == "posix":
+        (tmp_path / source).write_bytes(b"old\n")
+        subprocess.run(
+            [git, "apply", "-"], input=diff.encode(), cwd=tmp_path, check=True
         )
-        for i in range(520)
+        assert not (tmp_path / source).exists()
+        assert (tmp_path / target).read_bytes() == b"new\n"
+
+
+def test_inverse_patch_refuses_an_empty_replacement_directory(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/old.md").write_bytes(b"old")
+    (tmp_path / "template/empty").mkdir(parents=True)
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        move_file(Path("docs"), Path("archive")),
+        Insert(
+            content=VfsPath.parse("template"),
+            destination=VfsDestination(VfsPath.parse("docs")),
+        ),
     )
-    preview = FileBatch(files=changes).to_preview()
-    result = render_preview(
-        ChangeSet(write_set=()),
-        preview,
-        PreviewOptions(diff=DiffMode.FULL),
+    backend.apply(edit.edit_id)
+    inverse = inspect_edit(backend, edit.edit_id, ChangeView.DIFF)
+    rows = cast(tuple[dict[str, object], ...], inverse.items)
+    assert ("docs/empty/", "delete") in [(r["path"], r["action"]) for r in rows]
+    assert inverse.patch_error is not None
+    assert "empty directory" in inverse.patch_error
+
+
+@pytest.mark.parametrize("path", ["guide.md", "docs/sub/guide.md"])
+def test_archive_replacement_patch_tracks_both_sides(tmp_path: Path, path: str) -> None:
+    workspace, mirror = tmp_path / "workspace", tmp_path / "mirror"
+    for folder in (workspace, mirror):
+        (folder / path).parent.mkdir(parents=True)
+        (folder / path).write_bytes(b"old\n")
+    backend = Backend.for_workspace(workspace)
+    edit = prepare(
+        backend,
+        move_file(
+            Path(Path(path).parts[0]),
+            Path("archive.md" if path == "guide.md" else "archive"),
+        ),
+        Insert(content="new\n", destination=VfsDestination(VfsPath.parse(path))),
+        view=ChangeView.DIFF,
     )
-    assert len(result.summary) <= 40_000
-    assert len(result.summary) + len(result.diff) <= 40_000
-    assert result.diff == ""
-    assert "truncated at 40000 characters" in result.summary
-    assert "Preview truncated." in result.diff_stats
+    assert edit.stats.added == edit.stats.moved == 1
+    _apply_patch(mirror, edit)
+    backend.apply(edit.edit_id)
+    assert snapshot_tree(mirror) == snapshot_tree(workspace)
+    inverse = inspect_edit(backend, edit.edit_id, ChangeView.DIFF)
+    rows = cast(tuple[dict[str, object], ...], inverse.items)
+    assert [(row["path"], row["action"]) for row in rows] == [
+        (path, "delete"),
+        (path, "move"),
+    ]
+    assert "-new" in str(rows[0]["diff"])
+    assert "rename to " + path in str(rows[1]["diff"])
+    ops = inspect_edit(backend, edit.edit_id, ChangeView.OPS)
+    removed, moved = cast(tuple[dict[str, object], ...], ops.items)
+    assert removed["operations"] == [f"remove: {path}"]
+    assert moved["operations"] == [f"move: {moved['old_path']} -> {path}"]
+    _apply_patch(mirror, inverse)
+    backend.undo(edit.edit_id)
+    assert snapshot_tree(mirror) == snapshot_tree(workspace) == {path: b"old\n"}
 
 
-def test_preview_options_rejects_empty_root_filter_and_matches_spaced_filenames() -> (
-    None
-):
-    """R06: root VfsPath() filter is rejected and spaced filenames filter accurately."""
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        PreviewOptions(files=(VfsPath(),)).validate()
+def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    mirror = tmp_path / "mirror"
+    original = b"\xef\xbb\xbf# Doc\r\n\r\nold"
+    source = "a file.md"
+    target = "renamed file.md"
+    for folder in (ws, mirror):
+        folder.mkdir()
+        (folder / source).write_bytes(original)
+        (folder / "remove.md").write_bytes(b"bye")
+    backend = Backend.for_workspace(ws)
+    edit = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse(source),
+            scope=UpdateScope.ALL,
+            old="old",
+            new="new",
+        ),
+        move_file(Path(source), Path(target)),
+        Insert(
+            content="# New\n", destination=VfsDestination(VfsPath.parse("added.md"))
+        ),
+        Remove(target=VfsPath.parse("remove.md")),
+        view=ChangeView.DIFF,
+    )
+    path = VfsPath.parse(target)
+    raw = VfsQuery(view=ContentView.RAW, select=".content")
+    assert backend.query(edit.edit_id, path=path, query=raw).items == (
+        original.decode().replace("old", "new"),
+    )
+    _apply_patch(mirror, edit)
+    backend.apply(edit.edit_id)
+    assert backend.query(edit.edit_id, path=path, query=raw).items == (
+        (mirror / target).read_bytes().decode(),
+    )
+    inverse = inspect_edit(backend, edit.edit_id, ChangeView.DIFF)
+    for folder in (ws, mirror):
+        assert {file.name: file.read_bytes() for file in folder.iterdir()} == {
+            target: original.replace(b"old", b"new"),
+            "added.md": b"# New\n",
+        }
+    _apply_patch(mirror, inverse)
+    backend.undo(edit.edit_id)
+    for folder in (ws, mirror):
+        assert {file.name: file.read_bytes() for file in folder.iterdir()} == {
+            source: original,
+            "remove.md": b"bye",
+        }
 
-    spaced = Path("docs/my guide.md")
-    other = Path("docs/other.md")
+
+def test_affected_files_keep_move_order_across_apply_and_undo(tmp_path: Path) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "asset.bin").write_bytes(b"\xff")
+    (docs / "edit.md").write_bytes(b"original\n")
+    (docs / "remove.md").write_bytes(b"obsolete\n")
+    (docs / "untouched.md").write_bytes(b"unchanged\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        move_file(Path("docs"), Path("archive")),
+        Update(
+            target=VfsPath.parse("archive/edit.md"),
+            scope=UpdateScope.BODY,
+            old="original",
+            new="edited",
+        ),
+        Remove(target=VfsPath.parse("archive/remove.md")),
+        Insert(
+            content="added\n",
+            destination=VfsDestination(VfsPath.parse("archive/new.md")),
+        ),
+        Insert(content="first\n", destination=VfsDestination(VfsPath.parse("a.md"))),
+        Insert(
+            content="new\n", destination=VfsDestination(VfsPath.parse("docs/new.md"))
+        ),
+    )
+    query = VfsQuery(view=ContentView.OUTLINE, select=".path")
+    expected = (
+        "archive/asset.bin",
+        "archive/edit.md",
+        "archive/untouched.md",
+        "a.md",
+        "archive/new.md",
+        "docs/new.md",
+    )
+    assert backend.query(edit.edit_id, query=query).items == expected
+    backend.apply(edit.edit_id)
+    assert backend.query(edit.edit_id, query=query).items == expected
+    backend.undo(edit.edit_id)
+    assert backend.query(edit.edit_id, query=query).items == expected
+
+
+def test_projected_workspace_includes_untouched_backlinks_and_skips_removed_files(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# Guide\n")
+    (tmp_path / "future.md").write_bytes(b"[future](docs/b.md)\n")
+    (tmp_path / "ref.md").write_bytes(b"[now](a.md)\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, move_file(Path("a.md"), Path("docs/b.md")))
+    ref = EditRef.parse("-1")
+    path = VfsPath.parse("docs/b.md")
+    links = VfsQuery(view=ContentView.BACKLINKS, select=".document")
+    with patch.object(ProjectedWorkspace, "affected_files") as affected:
+        assert backend.query(ref, path=path, query=links).items == (
+            "future.md",
+            "ref.md",
+        )
+        audit = inspect_edit(backend, edit.edit_id, ContentView.BROKEN_LINKS)
+    affected.assert_not_called()
+    assert audit.meta
+    assert audit.meta.scanned == 3
+    assert audit.items == ()
+    assert not (tmp_path / "docs").exists()
+    assert (
+        backend.query(
+            ref,
+            query=VfsQuery(view=ContentView.RAW, select=".path", limit=1),
+        ).next_skip
+        == 1
+    )
+    backend.apply(edit.edit_id)
+    assert backend.query(ref, path=path, query=links).items == ("future.md", "ref.md")
+
+
+def test_projected_audit_lists_each_exclusion_once_in_discovery_order() -> None:
+    base = FileSystem(Snapshot({Path("z.md"): b"old"}))
     batch = FileBatch(
-        files=(
-            FileChange(path=spaced, before=b"old\n", after=b"new\n"),
-            FileChange(path=other, before=b"a\n", after=b"b\n"),
+        (
+            FileChange(path=Path("b.md"), before=None, after=b""),
+            FileChange(path=Path("a.md"), before=None, after=b"new"),
+            FileChange(path=Path("z.md"), before=b"old", after=b"changed"),
         )
     )
-    filtered = render_preview(
-        ChangeSet(write_set=()),
-        batch.to_preview(),
-        PreviewOptions(diff=DiffMode.FULL, files=(VfsPath.parse("docs/my guide.md"),)),
+    projected = ProjectedWorkspace(base.workspace, batch)
+    listing = projected.list_children(VfsPath())
+    assert [(entry.path.name, entry.size) for entry in listing] == [
+        ("a.md", 3),
+        ("b.md", 0),
+        ("z.md", 7),
+    ]
+
+    audit = query_vfs(
+        projected, VfsQuery(view=ContentView.BROKEN_LINKS, exclude=("*.md",))
     )
-    assert "my guide.md" in filtered.diff
-    assert "other.md" not in filtered.diff
+    assert audit.meta is not None
+    assert audit.meta.scanned == 0
+    assert audit.meta.excluded == (
+        VfsPath.parse("z.md"),
+        VfsPath.parse("a.md"),
+        VfsPath.parse("b.md"),
+    )
+
+
+def test_projected_reads_cannot_recover_deleted_content_from_the_live_tree() -> None:
+    path = Path("removed.md")
+    base = FileSystem(Snapshot({path: b"secret"}))
+    batch = FileBatch((FileChange(path=path, before=b"secret", after=None),))
+    projected = ProjectedWorkspace(base.workspace, batch)
+    removed = VfsPath.parse("removed.md")
+    assert projected.resolve(removed) is None
+    with raises_storage(StorageErrorCode.IO_ERROR):
+        projected.read_bytes(removed)
+    with raises_storage(StorageErrorCode.IO_ERROR):
+        projected.read_text(removed)
+
+
+def test_live_inventory_and_escaped_root() -> None:
+    fs = FileSystem(Snapshot({Path("abc/file.md"): b"# Hello\n"})).workspace
+    assert QueryRoot.parse("abc").ref == "abc"
+    assert QueryRoot.parse("./abc").path == VfsPath.parse("abc")
+    assert query_vfs(fs, VfsQuery(view=ChangeView.STATS)).items == ({"files": 1},)
+    assert query_vfs(
+        fs,
+        VfsQuery(view=ChangeView.OPS, select="[.action,.operations,.before==.after]"),
+    ).items == (["noop", [], True],)
+    assert not query_vfs(fs, VfsQuery(view=ChangeView.DIFF)).items

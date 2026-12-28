@@ -1,11 +1,12 @@
-"""Shared fixtures for CLI unit tests."""
+"""Real workspace fixture for CLI end-to-end tests."""
+
+from pathlib import Path
 
 import pytest
 
-from .helpers import MakeCli, build_cli_harness
+from .helpers import DiskCli
 
 
 @pytest.fixture
-def make_cli() -> MakeCli:
-    """Factory fixture producing in-memory CliHarness instances."""
-    return build_cli_harness
+def atlas_cli(atlas_dir: Path) -> DiskCli:
+    return DiskCli(atlas_dir)

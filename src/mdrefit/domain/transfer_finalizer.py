@@ -1,74 +1,186 @@
-"""Track staged placements, donor tails, extraction runs, and separators."""
+"""Track staged placements, donor tails, and separators."""
 
-from collections.abc import Iterable, Mapping
-from dataclasses import replace
-from itertools import groupby
+from collections.abc import Iterator, Mapping
+from difflib import SequenceMatcher
 
+from ..errors import ConflictError, Reason
 from .changes import (
-    AnchorTarget,
-    ConsumedDocument,
     DerivedKind,
     GapEvidence,
     PlacedSection,
     ReplayMode,
-    SubtreeChange,
-    TextChange,
+    TextSlice,
 )
-from .documents import Fragment, Owner, Section
-from .edits import CharOffset, Edit
-from .paths import VfsPath
-from .restore import separate_section, verify_separator_postimage
-from .vfs import ChangeSlot, VfsDraft
+from .documents import (
+    Document,
+    Fragment,
+    Owner,
+    Section,
+    collect_addresses,
+    heading_separator,
+)
+from .draft import VfsDraft
+from .edits import CharOffset, Edit, shift_offset
+from .markdown import OpenFence
+from .paths import VfsPath, VfsPathPart
+from .text import missing_blank_separator
 
 __all__ = [
     "TransferFinalizer",
+    "section_placement",
 ]
 
 
+def section_placement(
+    parent: Owner, before: VfsPathPart | Section | None, level: int
+) -> tuple[Owner, int]:
+    """Choose a parent and child index matching the sibling or trailing level descent."""
+    if isinstance(before, VfsPathPart):
+        before = parent.children.select(before)
+    if before is not None:
+        if before not in parent.children:
+            raise ConflictError(
+                Reason.MODIFIED, "Reviewed sibling left its destination parent"
+            )
+        index = parent.children.index(before)
+    elif isinstance(parent, Document):
+        while parent.children and parent.children[-1].heading.level < level:
+            parent = parent.children[-1]
+        index = len(parent.children)
+    else:
+        index = len(parent.children)
+    return parent, index
+
+
+def fit_section(
+    draft: VfsDraft, parent: Owner, index: int, node: Section, destination: VfsPath
+) -> None:
+    """Keep the original depth when both siblings still parse as direct children."""
+    lower = parent.heading.level + 1 if isinstance(parent, Section) else 1
+    if index < len(parent.children):
+        lower = max(lower, parent.children[index].heading.level)
+    upper = parent.children[index - 1].heading.level if index else 6
+    level = min(max(node.heading.level, lower), upper)
+    if level != node.heading.level:
+        previous = node.heading.level
+        _normalize_subtree(draft, node, level)
+        draft.step.warn(
+            f"Shift heading {node.heading.title!r} and its subtree from H{previous} to H{level} in {destination}."
+        )
+
+
+def _normalize_subtree(draft: VfsDraft, node: Section, level: int) -> None:
+    """Relevel a non-list subtree root and record diffed heading splices for each change."""
+    if node.in_list:
+        raise ConflictError(Reason.CONSTRAINT, "Cannot normalize a list-owned root")
+    headings = [(section, section.heading.source) for section in node.walk()]
+    node.normalize_levels(level)
+    for section, before in headings:
+        after = section.heading.source
+        if after == before:
+            continue
+        edits = tuple(
+            Edit(start=CharOffset(start), end=CharOffset(end), text=after[first:last])
+            for tag, start, end, first, last in SequenceMatcher(
+                None, before, after, autojunk=False
+            ).get_opcodes()
+            if tag != "equal"
+        )
+        draft.step.record_splice(section, Fragment.HEADING, edits)
+
+
+def _separator_edits(
+    fragment: Fragment,
+    text: str,
+    fence: OpenFence | None,
+    *,
+    blank_before: bool,
+) -> Iterator[tuple[Fragment, Edit]]:
+    """Keep the heading terminator on the heading and any blank line in its body."""
+    suffix = (
+        "\n" if fragment == Fragment.FRONTMATTER else heading_separator(text, fence)
+    )
+    if blank_before and fence is None and text.strip():
+        suffix = missing_blank_separator(text)
+    if not suffix:
+        return
+    end = CharOffset(len(text))
+    if fragment != Fragment.HEADING:
+        yield fragment, Edit(start=end, end=end, text=suffix)
+        return
+    if not text.endswith("\n"):
+        yield fragment, Edit(start=end, end=end, text="\n")
+        suffix = suffix[1:]
+    if suffix:
+        yield Fragment.BODY, Edit(start=CharOffset(0), end=CharOffset(0), text=suffix)
+
+
+def _verify_separator_postimage(
+    draft: VfsDraft, after: TextSlice, owner: Owner, first_splice: int
+) -> None:
+    """Shift a derived separator through later splices, rejecting overlaps or drift."""
+    start = after.start
+    for edited, fragment, edits in draft.step.splices[first_splice:]:
+        if edited is not owner or fragment != after.fragment:
+            continue
+        end = start + len(after.value)
+        if any(edit.start < end and start < edit.end for edit in edits):
+            raise ConflictError(
+                Reason.CONSTRAINT, "A later edit overlaps the move separator"
+            )
+        start = shift_offset(edits, start)
+    source = draft.fragment_text(owner, after.fragment)
+    if source[start : start + len(after.value)] != after.value:
+        raise ConflictError(Reason.CONSTRAINT, "Cannot prove the final move separator")
+
+
 class TransferFinalizer:
-    """Track placed subtrees, donor cleanups, extraction runs and separator finalization."""
+    """Track placed subtrees, donor cleanups, separator finalization."""
 
     def __init__(self, draft: VfsDraft) -> None:
-        """Initialize empty placement, donor, extraction and separator tracking registries."""
+        """Initialize empty placement, donor, separator tracking registries."""
         self._draft = draft
-        self._placed: list[tuple[ChangeSlot, Section]] = []
-        self._move_donors: dict[Section, Owner] = {}
-        self._move_separators: list[tuple[ChangeSlot, Owner, int]] = []
-        self._donor_order: dict[Owner, tuple[Section, ...]] = {}
+        self._move_separators: list[tuple[TextSlice, Owner, int]] = []
         self._donor_tails: dict[Owner, tuple[VfsPath, Section, Fragment]] = {}
-        self._extractions: dict[Section, ChangeSlot] = {}
 
-    def register_placed(self, slot: ChangeSlot, node: Section) -> None:
-        """Record a staged subtree slot locally and in the draft's live placement registry."""
-        self._placed.append((slot, node))
-        self._draft.register_placed(slot, node)
-
-    def record_move_donor(self, node: Section, old_parent: Owner) -> None:
-        """Associate a moved section with its original donor parent for finalization."""
-        self._move_donors[node] = old_parent
-
-    def record_extraction(self, node: Section, slot: ChangeSlot) -> None:
-        """Record a section's extraction or removal slot for shared-gap run grouping."""
-        self._extractions[node] = slot
-
-    def record_extraction_if_ordered(
-        self, parent: Owner, node: Section, slot: ChangeSlot
-    ) -> None:
-        """Record a removed section's slot when its parent participates in grouped order tracking."""
-        if parent in self._donor_order:
-            self._extractions[node] = slot
-
-    def register_separators(
-        self, separated: tuple[tuple[ChangeSlot, ...], Owner] | None
-    ) -> None:
-        """Track derived separator slots so final post-mutation owner addresses propagate."""
-        if separated is None:
-            return
-        sep_slots, sep_owner = separated
-        first_splice = len(self._draft.splices)
-        self._move_separators.extend(
-            (sep_slot, sep_owner, first_splice) for sep_slot in sep_slots
+    def close_preceding(
+        self,
+        doc: Document,
+        parent: Owner,
+        index: int,
+        addresses: Mapping[Owner, VfsPath],
+        *,
+        blank_before: bool,
+        incoming: Section | None = None,
+    ) -> Owner:
+        """Close the preceding fragment and retain each separately owned separator."""
+        boundary = doc.insertion_offset(parent, index)
+        fence = doc.open_fence(boundary)
+        if incoming is not None and boundary < len(doc.markdown()):
+            incoming.separate_from_next()
+        previous, fragment = (
+            parent.children[index - 1].tail_fragment()
+            if index
+            else parent.direct_tail()
         )
+        draft = self._draft
+        path = addresses[previous]
+        text = draft.fragment_text(previous, fragment)
+        for part, edit in _separator_edits(
+            fragment, text, fence, blank_before=blank_before
+        ):
+            change = draft.splice(
+                path,
+                part,
+                (edit,),
+                owner=previous,
+                replay_mode=ReplayMode.EXACT,
+                derived_kind=DerivedKind.SEPARATOR,
+            )
+            if change is not None:
+                ((_, after),) = change.after_slices()
+                self._move_separators.append((after, previous, len(draft.step.splices)))
+        return previous
 
     def record_donor_tail(
         self, parent: Owner, file: VfsPath, owner: Section, fragment: Fragment
@@ -78,56 +190,50 @@ class TransferFinalizer:
 
     def place_transfer(
         self,
+        file: VfsPath,
         parent: Owner,
         index: int,
         node: Section,
-        before: PlacedSection | GapEvidence | None = None,
+        before: PlacedSection | None = None,
         *,
-        consumed: ConsumedDocument | None = None,
         restore_gap: GapEvidence | None = None,
-        blank_before: bool = False,
-        leading: str = "",
-    ) -> ChangeSlot:
+        donor: Owner | None = None,
+    ) -> None:
         """Separate, insert and register a moved or merged section with its undo origin."""
-        separated = separate_section(
-            self._draft, parent, index, node, blank_before=blank_before, leading=leading
+        doc = self._draft.documents[file]
+        addresses = collect_addresses({file: doc})
+        fit_section(self._draft, parent, index, node, file)
+        origin = before or GapEvidence.capture(parent, index, addresses)
+        self.close_preceding(
+            doc,
+            parent,
+            index,
+            addresses,
+            blank_before="\n" in node.heading.source.removesuffix("\n"),
+            incoming=node,
         )
-        self.register_separators(separated)
-        parent.children.insert(
-            node,
-            before=parent.children[index] if index < len(parent.children) else None,
+        parent.children.insert(index, node)
+        self._draft.step.record_placement(
+            file, parent, node, origin, restore_gap, donor
         )
-        origin_before = consumed if consumed is not None else before
-        assert origin_before is not None
-        change_slot = self._draft.record_change(
-            SubtreeChange(
-                before=origin_before,
-                after=self._draft.placed(node),
-                restore_gap=restore_gap,
-            )
-        )
-        self.register_placed(change_slot, node)
-        return change_slot
 
     def trim_donor_tails(self) -> None:
         """Trim excess trailing newlines left on donor tails after cross-file moves."""
-        if not self._donor_tails:
-            return
-        addresses = self._draft.addresses()
         # The cleanup owns the final boundary, including any repaired link on its last line.
         for parent, (file, owner, fragment) in self._donor_tails.items():
-            path = addresses.get(owner)
+            doc = self._draft.documents[file]
+            path = collect_addresses({file: doc}).get(owner)
             if (
                 path is None
-                or self._draft.physical_file(path) != file
                 or not parent.children
                 or parent.children[-1].tail_fragment() != (owner, fragment)
             ):
                 continue
-            text = self._draft.text(path, fragment)
+            text = self._draft.fragment_text(owner, fragment)
             if not text.endswith("\n\n"):
                 continue
-            doc = self._draft.documents[file]
+            if doc.references:
+                continue
             if (
                 doc.open_fence(doc.insertion_offset(parent, len(parent.children)))
                 is not None
@@ -139,107 +245,12 @@ class TransferFinalizer:
                 path,
                 fragment,
                 (Edit(start=start, end=end, text=""),),
+                owner=owner,
                 replay_mode=ReplayMode.EXACT,
                 derived_kind=DerivedKind.SEPARATOR,
             )
 
-    def remember_donor_order(self, donors: Iterable[Section]) -> None:
-        """Snapshot each donor parent's initial child order once before multi-section extraction."""
-        for node in donors:
-            parent = self._draft.parent(node)
-            if parent not in self._donor_order:
-                self._donor_order[parent] = tuple(parent.children)
-
-    def finalize_extraction_runs(self) -> None:
-        """Group contiguous same-owner extractions so undo restores them into one shared gap."""
-        for parent, siblings in self._donor_order.items():
-            indexed = enumerate(siblings)
-            for (extracted, _owners), items in groupby(
-                indexed,
-                lambda entry: (entry[1] in self._extractions, entry[1].in_list),
-            ):
-                if not extracted:
-                    continue
-                run = tuple(items)
-                if len(run) > 1:
-                    self._record_extraction_run(parent, siblings, run)
-
-    def _record_extraction_run(
-        self,
-        parent: Owner,
-        siblings: tuple[Section, ...],
-        run: tuple[tuple[int, Section], ...],
-    ) -> None:
-        """Assign shared gap evidence and ranks when surrounding neighbors still bound the run."""
-        first, last = run[0][0], run[-1][0]
-        left = siblings[first - 1] if first else None
-        right = siblings[last + 1] if last + 1 < len(siblings) else None
-        children = tuple(parent.children)
-        if (left is not None and left not in children) or (
-            right is not None and right not in children
-        ):
-            return  # A mixed group may need its existing per-step inverse.
-        index = children.index(left) + 1 if left is not None else 0
-        if index != (children.index(right) if right is not None else len(children)):
-            return
-        first_slot = self._extractions[run[0][1]]
-        assert isinstance(first_slot.change, SubtreeChange)
-        gap = self._draft.gap(parent, index)
-        for _rank, node in run:
-            slot = self._extractions[node]
-            assert isinstance(slot.change, SubtreeChange)
-            slot.change = replace(slot.change, restore_gap=gap)
-
-    def _finalize_placed_slot(
-        self,
-        slot: ChangeSlot,
-        node: Section,
-        addresses: Mapping[Owner, VfsPath],
-        merged_anchors: Mapping[VfsPath, tuple[AnchorTarget, ...]],
-    ) -> None:
-        """Refresh a placed change's postimage, final donor address and merged anchors."""
-        change = slot.change
-        if not isinstance(change, SubtreeChange) or not isinstance(
-            change.after, PlacedSection
-        ):
-            return
-        donor = self._move_donors.get(node)
-        anchors = (
-            merged_anchors.get(change.before.path, ())
-            if isinstance(change.before, ConsumedDocument)
-            else ()
-        )
-        slot.change = replace(
-            change,
-            after=self._draft.placed(node, addresses=addresses),
-            final_donor=addresses[donor] if donor is not None else None,
-            merged_anchors=anchors,
-        )
-
-    def _finalize_separators(self, addresses: Mapping[Owner, VfsPath]) -> None:
-        """Recompute non-cancelled derived separator postimages against final draft offsets."""
-        for slot, owner, first_splice in self._move_separators:
-            if slot.cancelled:
-                continue
-            change = slot.change
-            assert isinstance(change, TextChange)
-            final_owner = addresses[owner]
-            verify_separator_postimage(
-                self._draft, change.after, owner, final_owner, first_splice
-            )
-            if final_owner != change.after.owner:
-                slot.change = replace(change, retry_owner=final_owner)
-
-    def finalize(
-        self, merged_anchors: Mapping[VfsPath, tuple[AnchorTarget, ...]]
-    ) -> None:
-        """Finalize placed subtree postimages and separators."""
-        addresses = (
-            self._draft.addresses()
-            if self._placed or self._move_donors or self._move_separators
-            else {}
-        )
-        for slot, node in self._placed:
-            if not slot.cancelled:
-                self._finalize_placed_slot(slot, node, addresses, merged_anchors)
-        self._finalize_separators(addresses)
+    def finalize(self) -> None:
+        """Check that later edits preserved every derived separator."""
+        for after, owner, first_splice in self._move_separators:
+            _verify_separator_postimage(self._draft, after, owner, first_splice)

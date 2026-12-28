@@ -12,35 +12,27 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import plan
-from mdrefit.errors import ConflictError, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
 from tests.assertions import raises_conflict
 
-from .support import commit, publish
-
-
-def snapshot(text: str) -> Snapshot:
-    return Snapshot({Path("guide.md"): text.encode()})
+from .support import commit, move_file, plan, publish
+from .support import guide_snapshot as snapshot
 
 
 def test_all_scope_updates_heading_and_its_body() -> None:
     path = Path("guide.md")
     base = snapshot("# SQLite\n\nSQLite\n")
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=path_to_vfs(path),
-                scope=UpdateScope.ALL,
-                old="SQLite",
-                new="PostgreSQL",
-            ),
-        ),
+    operation = Update(
+        target=path_to_vfs(path),
+        scope=UpdateScope.ALL,
+        old="SQLite",
+        new="PostgreSQL",
     )
+    tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert live.files[path] == b"# PostgreSQL\n\nPostgreSQL\n"
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
@@ -108,17 +100,13 @@ def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
     base = Snapshot(
         {guide: b"---\ntitle: Old\n---\n\n# Guide\n\nBody text.\n\n## Sub\n"}
     )
-    tx, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse("guide.md/# Guide"),
-                scope=UpdateScope.BODY,
-                old=None,
-                new="\nReplaced body.\n\n",
-            ),
-        ),
+    operation = Update(
+        target=VfsPath.parse("guide.md/# Guide"),
+        scope=UpdateScope.BODY,
+        old=None,
+        new="\nReplaced body.\n\n",
     )
+    tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert (
         live.files[guide]
@@ -202,52 +190,21 @@ def test_full_document_insert_into_vacant_path_and_undo() -> None:
     assert publish(ins_live, committed.prepare_undo(ins_live).inverse) == base
 
 
-@pytest.mark.parametrize(
-    ("operation", "warning"),
-    [
-        (Move, "Merge guide.md into manual.md and remove guide.md on apply."),
-        (Insert, "Copy guide.md into manual.md and keep guide.md."),
-    ],
-)
-def test_document_merge_preview_identifies_both_files_and_source_fate(
-    operation: type[Move] | type[Insert], warning: str
-) -> None:
-    base = Snapshot({Path("guide.md"): b"# Guide\n", Path("manual.md"): b"# Manual\n"})
-    source = VfsPath.parse("guide.md")
-    destination = VfsDestination(VfsPath.parse("manual.md"))
-    step = (
-        Move(source=source, destination=destination)
-        if operation is Move
-        else Insert(content=source, destination=destination)
-    )
-
-    _, candidate = plan(base, (step,))
-
-    assert warning in candidate.effects.warnings
-
-
-def test_move_drop_donor_frontmatter_strips_on_apply_and_restores_on_undo() -> None:
+def test_move_merges_donor_frontmatter_and_restores_on_undo() -> None:
     donor, recv = Path("donor.md"), Path("recv.md")
     merge_base = Snapshot(
         {
-            donor: b"---\ntitle: DropMe\n---\n\n# Donor\n\nPayload.\n",
+            donor: b"---\ntitle: Guide\n---\n\n# Donor\n\nPayload.\n",
             recv: b"# Recv\n",
         }
     )
-    drop_tx, _ = plan(
-        merge_base,
-        (
-            Move(
-                source=path_to_vfs(donor),
-                destination=VfsDestination(path_to_vfs(recv)),
-                drop_donor_frontmatter=True,
-            ),
-        ),
+    tx, _ = plan(merge_base, (move_file(donor, recv),))
+    committed, merged = commit(merge_base, tx)
+    assert (
+        merged.files[recv] == b"---\ntitle: Guide\n---\n# Recv\n\n# Donor\n\nPayload.\n"
     )
-    committed, merged = commit(merge_base, drop_tx)
-    assert merged.files[recv] == b"# Recv\n## Donor\n\nPayload.\n"
     restored = publish(merged, committed.prepare_undo(merged).inverse)
-    assert restored.files[donor] == merge_base.files[donor]
+    assert restored.files == merge_base.files
 
 
 def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
@@ -260,7 +217,7 @@ def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
             base,
             (
                 Update(
-                    target=VfsPath.parse("guide.md/# Guide/## Missing Note"),
+                    target=VfsPath.parse("guide.md/# Guide/## Note"),
                     scope=UpdateScope.BODY,
                     old="Body",
                     new="Other",
@@ -411,8 +368,8 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
             Update(
                 target=VfsPath.parse("doc.md"),
                 scope=UpdateScope.ALL,
-                old="Alpha",
-                new="Alpha",
+                old="Old text",
+                new="Old text",
             ),
             Update(
                 target=VfsPath.parse("other.md"),
@@ -425,16 +382,9 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     assert mixed_cand.effects.replacements == 2
 
 
-def test_update_scope_and_metadata_constraint_errors() -> None:
-    """Reject invalid scopes, empty old without context, opaque files, and absent frontmatter."""
-    base = Snapshot(
-        {
-            Path("doc.md"): b"# Guide\n\nBody.\n",
-            Path("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
-            Path("data.bin"): b"\x00\x01",
-        }
-    )
-    invalid_cases: list[tuple[Update, Reason]] = [
+@pytest.mark.parametrize(
+    ("operation", "expected_reason"),
+    [
         (
             Update(
                 target=VfsPath.parse("doc.md/# Guide"),
@@ -480,10 +430,27 @@ def test_update_scope_and_metadata_constraint_errors() -> None:
             ),
             Reason.MISSING,
         ),
-    ]
-    for op, expected_reason in invalid_cases:
-        with raises_conflict(expected_reason):
-            plan(base, (op,))
+    ],
+    ids=[
+        "empty-old",
+        "metadata-prose",
+        "absent-metadata",
+        "opaque-file",
+        "missing-link",
+    ],
+)
+def test_update_scope_and_metadata_constraint_errors(
+    operation: Update, expected_reason: Reason
+) -> None:
+    base = Snapshot(
+        {
+            Path("doc.md"): b"# Guide\n\nBody.\n",
+            Path("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
+            Path("data.bin"): b"\x00\x01",
+        }
+    )
+    with raises_conflict(expected_reason):
+        plan(base, (operation,))
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.PROSE, UpdateScope.ALL])
@@ -532,12 +499,12 @@ def test_c10_multi_document_update_lifecycle_counts_and_scoped_undo(
     ("target_a", "target_b", "scope"),
     [
         ("a.md", "a.md", UpdateScope.PROSE),
-        ("a.md", "b.md", UpdateScope.BODY),
+        ("a.md/# A", "b.md/# B", UpdateScope.BODY),
         ("a.md/# A", "b.md", UpdateScope.PROSE),
     ],
-    ids=["duplicate-doc", "disallowed-body-scope", "section-target"],
+    ids=["duplicate-doc", "body-scope", "section-target"],
 )
-def test_c10_multi_document_update_rejects_duplicates_bad_targets_and_scopes(
+def test_ordered_updates_resolve_each_scope_and_own_each_match(
     target_a: str, target_b: str, scope: UpdateScope
 ) -> None:
     base = Snapshot(
@@ -546,59 +513,63 @@ def test_c10_multi_document_update_rejects_duplicates_bad_targets_and_scopes(
             Path("b.md"): b"# B\n\nOld.\n",
         }
     )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (
-                Update(
-                    target=VfsPath.parse(target_a), scope=scope, old="Old", new="New"
-                ),
-                Update(
-                    target=VfsPath.parse(target_b), scope=scope, old="Old", new="New"
-                ),
-            ),
-        )
+    if target_a == target_b:
+        with raises_conflict(Reason.MISSING):
+            plan(
+                base,
+                (
+                    Update(
+                        target=VfsPath.parse(target_a),
+                        scope=scope,
+                        old="Old",
+                        new="New",
+                    ),
+                )
+                * 2,
+            )
+        return
+    tx, _ = plan(
+        base,
+        (
+            Update(target=VfsPath.parse(target_a), scope=scope, old="Old", new="New"),
+            Update(target=VfsPath.parse(target_b), scope=scope, old="Old", new="New"),
+        ),
+    )
+    _, updated = commit(base, tx)
+    assert updated.files == {
+        Path("a.md"): b"# A\n\nNew.\n",
+        Path("b.md"): b"# B\n\nNew.\n",
+    }
 
 
 def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
     doc = Path("guide.md")
     base = Snapshot({doc: b"# Old\n\nBody.\n"})
-    tx_all, _ = plan(
-        base,
-        (
-            Update(
-                target=VfsPath.parse("guide.md"),
-                scope=UpdateScope.ALL,
-                old=None,
-                new="# Old\n\nReplaced.\n",
-            ),
-        ),
+    operation = Update(
+        target=VfsPath.parse("guide.md"),
+        scope=UpdateScope.ALL,
+        old=None,
+        new="# Old\n\nReplaced.\n",
     )
-    committed_all, live_all = commit(base, tx_all)
-    assert live_all.files[doc] == b"# Old\n\nReplaced.\n"
-    assert publish(live_all, committed_all.prepare_undo(live_all).inverse) == base
+    tx, _ = plan(base, (operation,))
+    committed, live = commit(base, tx)
+    assert live.files[doc] == b"# Old\n\nReplaced.\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
     multi_base = Snapshot({Path("a.md"): b"# A\n\nhello\n"})
-    with raises_conflict(Reason.MISSING):
-        plan(
-            multi_base,
-            (
-                Update(
-                    target=VfsPath.parse("a.md"),
-                    scope=UpdateScope.PROSE,
-                    old="hello",
-                    new="world",
-                ),
-                Update(
-                    target=VfsPath.parse("missing.md"),
-                    scope=UpdateScope.PROSE,
-                    old="hello",
-                    new="world",
-                ),
-            ),
+    operations = tuple(
+        Update(
+            target=VfsPath.parse(name),
+            scope=UpdateScope.PROSE,
+            old="hello",
+            new="world",
         )
+        for name in ("a.md", "missing.md")
+    )
+    with raises_conflict(Reason.MISSING):
+        plan(multi_base, operations)
 
 
 def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
@@ -615,6 +586,17 @@ def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
                 ),
             ),
         )
+
+
+def test_move_suggests_a_missing_parent_without_making_the_source_optional() -> None:
+    base = snapshot("# Guide\n\n## Installation\n\nSteps.\n")
+    move = Move(
+        source=VfsPath.parse("guide.md/## Installation"),
+        destination=VfsDestination(VfsPath.parse("install.md")),
+    )
+    with raises_conflict(Reason.MISSING) as error:
+        plan(base, (move,))
+    assert "Did you mean: guide.md/# Guide/## Installation?" in str(error.value)
 
 
 def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices() -> (
@@ -641,11 +623,9 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
             ),
         )
     assert "doc.md/# Guide/## Installation" in str(typo_err.value)
-    assert str(typo_err.value).index("## Installation") < str(typo_err.value).index(
-        "## Changelog"
-    )
+    assert "## Changelog" not in str(typo_err.value)
 
-    with pytest.raises(ConflictError) as dup_err:
+    with raises_conflict(Reason.MISSING) as dup_err:
         plan(
             base,
             (

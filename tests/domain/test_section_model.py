@@ -9,21 +9,14 @@ from mdrefit.domain.documents import (
     Document,
     Fragment,
     Heading,
-    MarkdownText,
-    replace_document,
+    Section,
 )
+from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.edits import CharOffset
-from mdrefit.domain.intents import Move
+from mdrefit.domain.intents import MoveKind
 from mdrefit.domain.markdown import LineNumber, OpenFence
-from mdrefit.domain.paths import (
-    VacantDestination,
-    VfsDestination,
-    VfsEntry,
-    VfsEntryKind,
-    VfsPath,
-    VfsPathPart,
-)
-from mdrefit.domain.vfs import VfsDraft
+from mdrefit.domain.paths import VfsPath, VfsPathPart
+from mdrefit.domain.workspace import VacantDestination, VfsEntry, VfsEntryKind
 from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
@@ -35,7 +28,7 @@ def test_section_model_preserves_spelling_and_clone_independence() -> None:
     guide = doc.children.select(VfsPathPart.heading("Guide", 1))
     first = guide.children.select(VfsPathPart.heading("Notes", 2, occurrence=1))
     second = guide.children.select(VfsPathPart.heading("Notes", 2, occurrence=2))
-    assert doc.body.source == "Intro.\n\n"
+    assert doc.body == "Intro.\n\n"
     assert guide.heading.source == "Guide\n=====\n"
     assert guide.heading.name == "# Guide"
     assert first.heading.source == "## Notes ##\n"
@@ -44,16 +37,107 @@ def test_section_model_preserves_spelling_and_clone_independence() -> None:
 
     clone = guide.clone()
     clone_first = clone.children.select(VfsPathPart.heading("Notes", 2, occurrence=1))
-    clone_first.body = MarkdownText("\nIndependent.\n")
-    assert first.body.source == "\nOne.\n\n"
-    assert clone_first.body.source == "\nIndependent.\n"
+    clone_first.body = "\nIndependent.\n"
+    assert first.body == "\nOne.\n\n"
+    assert clone_first.body == "\nIndependent.\n"
 
     guide.children.remove(second)
-    guide.children.insert(second, before=first)
+    guide.children.insert(0, second)
     assert list(guide.children.addressed()) == [
         (VfsPathPart.heading("Notes", 2, occurrence=1), second),
         (VfsPathPart.heading("Notes", 2, occurrence=2), first),
     ]
+
+
+def test_document_clone_shares_syntax_and_keeps_owners_independent() -> None:
+    source = (
+        "---\ntitle: Guide\n---\nIntro.\n\n# A\n\n## B\n\n[see][ref]\n\n[ref]: x.md\n"
+    )
+    original = Document.parse(source)
+    copied = original.clone()
+
+    assert copied.render() == source
+    assert copied.analysis() is original.analysis()
+    copied.children[0].children[0].body = "\nChanged.\n\n"
+    copied.references = "[ref]: other.md\n"
+    assert copied.analysis().source.text.endswith(
+        "## B\n\nChanged.\n\n[ref]: other.md\n"
+    )
+    assert original.render() == source
+    original.children.remove(original.children[0])
+    assert copied.children[0].heading.title == "A"
+
+
+def test_fragment_offsets_include_empty_bodies_and_exclude_frontmatter() -> None:
+    doc = Document.parse("---\nk: v\n---\n# A\n## B\n\n[ref]: x.md")
+    parent = doc.children[0]
+    child = parent.children[0]
+    assert list(doc.fragment_offsets()) == [
+        (doc, Fragment.PREAMBLE, "", 0),
+        (parent, Fragment.HEADING, "# A\n", 0),
+        (parent, Fragment.BODY, "", 4),
+        (child, Fragment.HEADING, "## B\n", 4),
+        (child, Fragment.BODY, "\n", 9),
+        (doc, Fragment.REFERENCES, "[ref]: x.md", 10),
+    ]
+
+
+def test_reparse_reuses_exact_body_analysis_but_rechecks_frontmatter() -> None:
+    body = "# Guide\n\n[link](one.md)\n\n[asset]: icon.png"
+    doc = Document.parse("---\ntitle: Old\n---\n" + body)
+    original = doc.analysis()
+
+    refreshed = doc.reparse("---\ntitle: New\n---\n" + body)
+    assert refreshed.analysis() is original
+    assert refreshed.frontmatter is not None
+    assert refreshed.frontmatter.interior == "title: New\n"
+    assert doc.frontmatter is not None
+    assert doc.frontmatter.interior == "title: Old\n"
+
+    doc.children[0].body = "\n[link](two.md)\n\n"
+    changed = doc.reparse(doc.render())
+    assert changed.analysis() is not original
+    assert [link.spelling for link in changed.analysis().links] == [
+        "two.md",
+        "icon.png",
+    ]
+
+
+def test_reparse_detects_frontmatter_in_cached_markdown() -> None:
+    text = "---\ntitle: Main\n---\n# Guide\n"
+    draft = Document.from_markdown(text)
+    validated = draft.reparse(text)
+    assert validated.frontmatter is not None
+    assert validated.frontmatter.interior == "title: Main\n"
+    assert validated.analysis().source.text == "# Guide\n"
+
+
+def test_replacing_document_preserves_nodes_and_reuses_the_checked_revision() -> None:
+    doc = Document.parse("# Title\nOld\n")
+    node = doc.children[0]
+    changed = "# Title\nUpdated\n\n[ref]: image.png"
+    doc.replace_markdown(changed)
+    assert doc.children[0] is node
+    revision = doc.analysis()
+    doc.replace_markdown(changed)
+    assert doc.reparse(changed).analysis() is revision
+
+
+def test_saved_subtree_keeps_nested_definitions_without_a_final_lf() -> None:
+    source = '## Guide\n\nIntro\n\n#### Note\n\n[see][a]\n\n[a]: <asset.md>\n  "title"'
+    saved = Section.parse(source)
+    assert saved.body == "\nIntro\n\n"
+    assert saved.children[0].body == '\n[see][a]\n\n[a]: <asset.md>\n  "title"'
+    assert saved.render() == source
+    assert Document.parse(source).references == '[a]: <asset.md>\n  "title"'
+
+
+@pytest.mark.parametrize(
+    "source", ["Plain text\n", "Preface\n\n# Main\n", "# Main\n\n# More\n"]
+)
+def test_saved_subtree_rejects_source_outside_one_root(source: str) -> None:
+    with raises_conflict(Reason.CONSTRAINT):
+        Section.parse(source)
 
 
 def test_extended_headings_are_treated_as_body_text() -> None:
@@ -66,7 +150,7 @@ def test_extended_headings_are_treated_as_body_text() -> None:
     doc = Document.parse(raw.decode())
     guide = doc.children.select(VfsPathPart.heading("Guide", 1))
     assert not guide.children
-    assert doc.parsed_markdown().slugs == ("guide",)
+    assert doc.analysis().source.slugs == ("guide",)
     assert doc.render() == raw.decode()
 
 
@@ -115,7 +199,7 @@ def test_section_model_rejects_cycles_without_mutating_subtrees() -> None:
     guide = document.children.select(VfsPathPart.heading("Guide", 1))
     notes = guide.children.select(VfsPathPart.heading("Notes", 2))
     with raises_conflict(Reason.CONSTRAINT):
-        notes.children.insert(guide)
+        notes.children.insert(0, guide)
     assert document.render() == raw.decode()
 
 
@@ -123,24 +207,20 @@ def test_join_assigns_the_blank_separator_to_the_section_body() -> None:
     section = Document.parse("# Guide").children[0]
     section.separate_from_next()
     assert section.heading.source == "# Guide\n"
-    assert section.body.source == "\n"
+    assert section.body == "\n"
     assert section.render() == "# Guide\n\n"
 
 
 def test_document_edit_preserves_list_heading_text_edits() -> None:
     original = "- Entry\n  ## Task\n\n  Details.\n"
     doc = Document.parse(original)
-    replace_document(doc, original.replace("Entry", "Other"))
+    doc.replace_markdown(original.replace("Entry", "Other"))
     assert doc.markdown() == original.replace("Entry", "Other")
 
 
 def test_model_and_classify_invariants_reject_invalid_states() -> None:
-    move = Move(
-        source=VfsPath.parse("a.md/# A"),
-        destination=VfsDestination(path_to_vfs(Path("newdir"))),
-    )
     with raises_conflict(Reason.CONSTRAINT):
-        move.classify(
+        MoveKind.for_endpoints(
             source=VfsEntry(VfsPath.parse("a.md/# A"), VfsEntryKind.SECTION),
             destination=VacantDestination(
                 path_to_vfs(Path("newdir")),
@@ -159,18 +239,13 @@ def test_model_and_classify_invariants_reject_invalid_states() -> None:
         )
 
     doc = Document.parse("# Plain\n\nbody\n")
-    with raises_conflict(Reason.MISSING):
-        doc.metadata_lines()
-
     with raises_conflict(Reason.CONSTRAINT):
-        doc.set_heading(
-            doc.children[0], doc.children[0].heading.with_source("- # Plain\n")
-        )
+        doc.children[0].set_heading(doc.children[0].heading.with_source("- # Plain\n"))
 
     listed = Document.parse("- # Outer\n\n  body\n")
     with raises_conflict(Reason.CONSTRAINT):
-        listed.set_heading(
-            listed.children[0], Heading(source="# Outer\n", title="Outer", level=1)
+        listed.children[0].set_heading(
+            Heading(source="# Outer\n", title="Outer", level=1)
         )
 
 
@@ -230,10 +305,49 @@ def test_document_open_fence_tracks_closure_prefix_end_and_frontmatter() -> None
     )
 
 
+def test_draft_recreates_removed_raw_file_as_a_step_owned_document() -> None:
+    draft = VfsDraft(FileSystem(Snapshot({})).workspace)
+    path = VfsPath.parse("guide.md")
+    draft.restore_physical_file(path, b"# Original\r\n")
+    assert draft.view.read_bytes(path) == b"# Original\r\n"
+    draft.remove_physical_file(path)
+    assert draft.view.resolve(path) is None
+
+    draft.begin_step(include_ignored_glob=None)
+    draft.create_document(path, "# Replacement\n")
+    assert draft.resolve_physical(path) is not None
+    assert draft.created_receivers == (path,)
+    assert draft.read_physical_bytes(path) == b"# Replacement\n"
+    assert path not in draft.outputs().removed_files
+
+    draft.begin_step(include_ignored_glob=None)
+    assert draft.created_receivers == ()
+    assert draft.resolve_physical(path) is not None
+
+
+def test_draft_exports_only_net_text_writes_after_each_step() -> None:
+    guide, other, empty = map(VfsPath.parse, ("guide.md", "other.md", "new.md"))
+    base = Snapshot(
+        {Path("guide.md"): b"Original\n", Path("other.md"): b"[link](guide.md)\n"}
+    )
+    draft = VfsDraft(FileSystem(base).workspace)
+    draft.load_documents((guide, other), discover_links=False)
+    draft.documents[guide].body = "Changed\n"
+    draft.changes()
+    assert draft.outputs().documents == {guide: "Changed\n"}
+
+    draft.begin_step(include_ignored_glob=None)
+    draft.documents[guide].body = "Original\n"
+    draft.create_document(empty)
+    draft.changes()
+    assert draft.read_text(other) == "[link](guide.md)\n"
+    assert draft.outputs().documents == {empty: ""}
+
+
 def test_vfs_draft_outputs_excludes_cleaned_directories_from_removed_files() -> None:
     """Cleaned empty parent directories stay out of DraftOutputs.removed_files."""
     base = Snapshot({Path("dir/a.md"): b"# A\n"})
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     draft.remove_physical_file(VfsPath.parse("dir/a.md"))
     draft.cleanup_empty_removed_dirs((VfsPath.parse("dir"),))
     out = draft.outputs()
@@ -244,7 +358,7 @@ def test_vfs_draft_outputs_excludes_cleaned_directories_from_removed_files() -> 
 def test_missing_intermediate_heading_suggests_intermediate_segment() -> None:
     """Missing intermediate heading hints match the missing segment, not the leaf."""
     base = Snapshot({Path("doc.md"): b"# Alpha\n\n## Leaf\n\nBody.\n"})
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     with raises_conflict(Reason.MISSING) as exc:
         draft.resolve(VfsPath.parse("doc.md/# Alpa/## Leaf"))
     assert "doc.md/# Alpha" in str(exc.value)

@@ -1,11 +1,13 @@
 """Tests for VFS addressing, path helpers, globs, and overlay resolution."""
 
+import sys
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from mdrefit.domain.changes import ChangeSet, Relocation
+from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.frontmatter import FrontmatterFormat
 from mdrefit.domain.intents import (
     MoveKind,
@@ -14,18 +16,22 @@ from mdrefit.domain.intents import (
     UpdateContext,
     UpdateScope,
 )
-from mdrefit.domain.paths import (
-    VfsDestination,
-    VfsEntryKind,
-    VfsPath,
-    VfsPathPart,
-    VirtualTail,
-)
-from mdrefit.domain.vfs import VfsDraft
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart, VirtualTail
 from mdrefit.domain.virtual_overlay import VirtualOverlay
+from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.errors import InputErrorCode, Reason
+from mdrefit.query import QueryRoot, walk_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_input
+
+
+@pytest.mark.skipif(
+    not sys.get_int_max_str_digits(), reason="integer conversion limit disabled"
+)
+def test_oversized_heading_occurrence_reports_invalid_path() -> None:
+    digits = "1" * (sys.get_int_max_str_digits() + 1)
+    with raises_input(InputErrorCode.INVALID_PATH, match="Guide"):
+        QueryRoot.parse(f"doc.md/# Guide[{digits}]")
 
 
 def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> None:
@@ -34,10 +40,12 @@ def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> No
         r"docs/archive.md/guide.md/# Guide/#### Input\/Output \[label\] \\ Source"
     )
     assert VfsPath.parse(str(path)) == path
-    draft = VfsDraft(FileSystem(Snapshot({Path("docs/archive.md/guide.md"): source})))
-    (docs,) = draft.list_children(VfsPath.parse(""), include_ignored=True)
+    draft = VfsDraft(
+        FileSystem(Snapshot({Path("docs/archive.md/guide.md"): source})).workspace
+    )
+    (docs,) = draft.view.list_children(VfsPath())
     assert docs.kind is VfsEntryKind.DIRECTORY
-    (archive,) = draft.list_children(docs.path, include_ignored=True)
+    (archive,) = draft.view.list_children(docs.path)
     assert archive.kind is VfsEntryKind.DIRECTORY
     assert draft.read_text(path).endswith("\n\nDetails.\n")
 
@@ -52,8 +60,65 @@ def test_virtual_addresses_refuse_invalid_components(address: str) -> None:
         VfsPath.parse(address)
 
 
+@pytest.mark.parametrize(
+    ("address", "components"),
+    [
+        ("..", ("..",)),
+        ("../../guide.md", ("..", "..", "guide.md")),
+        ("/", ("/",)),
+        ("/docs/guide.md", ("/", "docs", "guide.md")),
+        ("C:/", ("C:/",)),
+        ("C:/docs/guide.md", ("C:/", "docs", "guide.md")),
+    ],
+)
+def test_external_read_addresses_preserve_the_anchor(
+    address: str, components: tuple[str, ...]
+) -> None:
+    path = VfsPath.parse_read(address)
+    assert path.is_external
+    assert path.physical_parts() == components
+    assert path.as_posix() == str(path) == address
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsPath.parse(address)
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsPath.from_posix(address)
+
+
+@pytest.mark.parametrize(
+    "address", ["../guide.md", "/docs/guide.md", "C:/docs/guide.md"]
+)
+def test_external_sections_keep_escaped_titles_and_occurrences(address: str) -> None:
+    section = address + r"/# Input\/Output[2]"
+    selected = VfsPath.parse_read(section)
+    assert str(selected) == section
+    physical, tail = selected.split_virtual()
+    assert str(physical) == address
+    assert tail == VirtualTail((VfsPathPart("# Input/Output", 2),))
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "../a/../b",
+        "/a/..",
+        "C:/../a",
+        "C:foo",
+        "//a",
+        "..//a",
+        ".././b",
+        "../a.md/# H/",
+        r"\/a",
+        r"C:\/a",
+        r"../a\/b",
+    ],
+)
+def test_external_reads_reject_malformed_components(address: str) -> None:
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsPath.parse_read(address)
+
+
 def test_vfs_resolve_raises_for_missing_intermediate_heading() -> None:
-    draft = VfsDraft(FileSystem(Snapshot({Path("a.md"): b"# A\n"})))
+    draft = VfsDraft(FileSystem(Snapshot({Path("a.md"): b"# A\n"})).workspace)
     with raises_conflict(Reason.MISSING):
         draft.resolve(VfsPath.parse("a.md/# Missing/## Sub"))
     assert draft.resolve(VfsPath.parse("a.md/# Missing")) is None
@@ -80,7 +145,7 @@ def test_unified_vfspath_handles_multiline_setext_special_disk_names_and_case() 
             multiline_doc: b"Line1\nLine2\n=====\n\nOld.\n",
         }
     )
-    draft = VfsDraft(FileSystem(base))
+    draft = VfsDraft(FileSystem(base).workspace)
     hash_addr = VfsPath.parse("docs/# notes/a.md")
     assert draft.resolve(hash_addr) is not None
     assert draft.read_text(hash_addr) == "# Title\n\nBody.\n"
@@ -89,10 +154,9 @@ def test_unified_vfspath_handles_multiline_setext_special_disk_names_and_case() 
     assert fm_entry.kind is VfsEntryKind.FILE
 
     # Multiline Setext headings normalize internal newlines in heading_key for read-only listing.
-    multi_children = draft.list_children(
-        VfsPath.parse("multi.md"), include_ignored=True
-    )
-    assert [c.path.name for c in multi_children] == ["# Line1 Line2"]
+    document, heading = walk_vfs(draft.view, roots=(VfsPath.parse("multi.md"),))
+    assert heading.parent == document.path
+    assert heading.path.name == "# Line1 Line2"
 
 
 def test_vfspath_part_and_virtual_tail_classification() -> None:
@@ -109,20 +173,13 @@ def test_vfspath_part_and_virtual_tail_classification() -> None:
     meta_tail = VirtualTail((meta,))
     assert meta_tail.metadata_format is FrontmatterFormat.YAML
     assert meta_tail.is_metadata
-    assert meta_tail.is_valid
     assert bool(meta_tail)
-    assert len(meta_tail) == 1
-    assert meta_tail[0] == meta
 
     heading_tail = VirtualTail((heading, VfsPathPart.heading("Sub", 3)))
     assert heading_tail.metadata_format is None
-    assert heading_tail.is_valid
-    assert heading_tail.has_prefix(VirtualTail((heading,)))
-    assert heading_tail.overlaps(VirtualTail((heading,)))
-    assert heading_tail[:-1] == VirtualTail((heading,))
-    assert str(heading_tail) == "## Notes[2]/### Sub"
-    assert not VirtualTail((meta, heading)).is_valid
-    assert not VirtualTail((VfsPathPart("plain", 2),)).is_valid
+    assert not heading_tail.is_references
+    assert VirtualTail((VfsPathPart("@references"),)).is_references
+    assert not VirtualTail()
 
 
 def test_vfspath_split_virtual_and_file_kind() -> None:
@@ -130,8 +187,8 @@ def test_vfspath_split_virtual_and_file_kind() -> None:
     physical, tail = path.split_virtual(start=1)
     assert physical == VfsPath.parse("docs/guide.md")
     assert physical.physical_parts() == ("docs", "guide.md")
-    assert physical.file_kind is VfsEntryKind.DOCUMENT
-    assert VfsPath.parse("docs/logo.png").file_kind is VfsEntryKind.FILE
+    assert VfsEntryKind.for_file(physical) is VfsEntryKind.DOCUMENT
+    assert VfsEntryKind.for_file(VfsPath.parse("docs/logo.png")) is VfsEntryKind.FILE
     assert tail == VirtualTail(
         (VfsPathPart.heading("Guide", 1), VfsPathPart.heading("Notes", 2, occurrence=2))
     )
@@ -206,7 +263,9 @@ def test_changeset_snapshots_reviewed_match_counts() -> None:
 
 def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     """VfsDraft.relocate does not leak pre-move text at the old path."""
-    draft = VfsDraft(FileSystem(Snapshot({Path("old.md"): b"# Old\n\nBody.\n"})))
+    draft = VfsDraft(
+        FileSystem(Snapshot({Path("old.md"): b"# Old\n\nBody.\n"})).workspace
+    )
     old_path = VfsPath.parse("old.md")
     new_path = VfsPath.parse("new.md")
     assert draft.read_text(old_path) == "# Old\n\nBody.\n"
@@ -226,7 +285,7 @@ def test_virtual_overlay_remaps_case_alias_under_relocated_dir() -> None:
             Path("old/sub/Guide.md"): b"# Sub\n",
         }
     )
-    overlay = VirtualOverlay(FileSystem(base))
+    overlay = VirtualOverlay(FileSystem(base).workspace)
     overlay.relocations.append(
         Relocation(source=VfsPath.parse("old"), destination=VfsPath.parse("new"))
     )
@@ -235,7 +294,7 @@ def test_virtual_overlay_remaps_case_alias_under_relocated_dir() -> None:
     assert entry.path == VfsPath.parse("new/Guide.md")
 
     # Unrelated case-mismatched chained move must not alter projection.
-    chained = VirtualOverlay(FileSystem(base))
+    chained = VirtualOverlay(FileSystem(base).workspace)
     chained.relocations.extend(
         (
             Relocation(source=VfsPath.parse("old"), destination=VfsPath.parse("new")),

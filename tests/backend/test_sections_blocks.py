@@ -13,15 +13,15 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
 from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
 from tests.assertions import raises_conflict
+from tests.backend.support import plan
 
-from .support import commit, publish, snapshot_evidence
+from .support import commit, publish
 
 
 @pytest.mark.parametrize(
@@ -148,10 +148,8 @@ def test_list_text_edits_tolerate_enclosing_opener_drift(
     tx, _ = plan(base, (operation,))
     intro = b"Unrelated introduction.\n\n"
     safe = Snapshot({path: intro + original})
-    validated = tx.revalidate(safe)
-    committed = validated.commit(snapshot_evidence(safe, validated.candidate))
+    committed, applied = commit(safe, tx)
     expected = (intro + original).replace(old.encode(), new.encode())
-    applied = publish(safe, validated.candidate)
     assert applied.files[path] == expected
     committed.verify_applied(applied)
     drifted_postimage = Snapshot({path: expected.replace(b"- First\n", opener)})

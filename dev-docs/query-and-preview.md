@@ -1,10 +1,18 @@
 # Query data and preview output
 
-This reference describes the target interface. For the running program, see [CLI help](./cli-reference.md) and the [MCP tools](../docs/src/content/docs/reference/mcp-tools.md). Examples use a copy of the [sample workspace](../tests/fixtures/workspace/) unless noted. Output omits colors and padding.
+Use `query` to read the workspace or inspect a saved edit. **Filtering the preview never limits what apply or undo changes.** Review the whole edit before publishing it.
 
-Start with [views and scope](#views-and-scope). For jq, look up [node fields](#node-fields), [link fields](#link-fields) or [file changes](#file-change-fields). Compare [CLI and MCP results](#from-a-query-to-a-result), [build an edit from a query](#using-query-results) or inspect a [preview and patch](#preview-and-diff-formats).
+Start with [views and scope](#views-and-scope) or [compare CLI and MCP results](#from-a-query-to-a-result). Look up [record fields](#query-record-reference), [build an edit from a query](#using-query-results), [review a diff](#preview-and-diff-formats) or [read a structured response](#structured-preview).
+
+Run each example from the root of a fresh copy of the [sample workspace](../tests/fixtures/workspace/) unless a separate setup is given. Pipelines use POSIX shell syntax. Output omits colors and padding. Substitute the full ID from your run for illustrative IDs. See [CLI help](./cli-reference.md) and [MCP tools](../docs/src/content/docs/reference/mcp-tools.md) for syntax.
 
 ## Views and scope
+
+### Choose a root
+
+Use a workspace path, a parent-relative path such as `../shared/guide.md` or a native absolute path with forward slashes. Query, generated inputs and copy sources can read outside the workspace. A scan follows readable links under their listed names. Exclude folders you do not want included.
+
+Read a live document, prepare a move, then inspect the staged destination and audit the resulting workspace. The move stays pending.
 
 ```sh
 mdrefit query docs/setup.md
@@ -13,11 +21,21 @@ mdrefit query -1/docs/install.md --view raw
 mdrefit query -1 --view broken-links
 ```
 
-`query` defaults to `outline`. Preparation defaults to `files`. Choose the same `view` on a new edit and its first query to get the same data. The [root](./cli-mcp-design.md#read-and-inspection) is a live path, an edit reference or an edit reference followed by a path. `./abc` always means a live path. Use the full returned ID for reliable retries.
+| [Root](./cli-mcp-design.md#read-and-inspection) | Default view | What it selects |
+| - | - | - |
+| Live path or no argument | `outline` | Current path or workspace root. Prefix a path with `./` to force a live lookup, as in `./abc`. |
+| Preparation or bare edit ID | `files` | The whole edit, including deleted paths. |
+| `EDIT_ID/PATH` | `outline` | A path within the edit, even an unchanged document. |
+
+`-1` refers to the newest edit. Use the full ID for retries and pagination. With an unchanged workspace, the same view on preparation and the first query returns the same items.
+
+### Choose a view
+
+Use `broken-links` on the CLI and `broken_links` in MCP requests. The table uses MCP names.
 
 | View | Live path | Bare edit ID or preparation |
 | - | - | - |
-| `outline` | Files, headings and frontmatter nodes | Surviving affected files, including automatic repairs, with their structure |
+| `outline` | Files, headings and document blocks | Surviving affected files, including automatic repairs, with their structure |
 | `raw` | Literal content of the selected text | Content of those surviving files |
 | `frontmatter` | Parsed mappings in scope | Mappings in surviving affected documents |
 | `links` | Outgoing links in scope | Outgoing links in surviving affected documents |
@@ -29,9 +47,19 @@ mdrefit query -1 --view broken-links
 | `trimmed` | No changes | Diff excerpts with explicit omissions |
 | `diff` | No changes | Complete diffs |
 
-**Content views** (the first six rows) always describe the result of applying the edit (`mode="preview"`). For a pending or undone edit, read the staged result over the current workspace. For a committed edit, verify the applied effects and read the current files. A suffix such as `-1/README.md` can reach unchanged content. A deleted file has no resulting content. A bare ID with only deletions yields an empty outline.
+### Content and change views
 
-**Change views** (the last five rows) show the next action. Pending and undone edits show the forward change (`preview`). A committed edit shows the verified reversal (`undo_preview`). Match either endpoint of a move, including a removed path. A path filter never narrows apply or undo. To see the text removed from a file, select `.before` in a forward `files` query.
+Content views (`outline`, `raw`, `frontmatter`, `links`, `backlinks`, `broken_links`) describe the applied result. Change views (`stats`, `files`, `ops`, `trimmed`, `diff`) describe the next action.
+
+| Edit state | Content views (`preview`) | Change views |
+| - | - | - |
+| Pending | Staged result over the current workspace | Changes to apply (`preview`) |
+| Applied | Current files after verifying the applied effects | Changes to undo (`undo_preview`) |
+| Undone | Result of reapplying over the current workspace | Changes to reapply (`preview`) |
+
+### Filtering an edit
+
+For a move, either endpoint selects the change. Only the surviving path has content. A deletion-only edit has an empty outline. To read deleted text, select `.before` in a forward `files` query.
 
 **Backlinks before publication.** In a separate workspace, `guide.md` has a `## Setup` heading. `readme.md` links to `guide.md#setup`. An untouched `future.md` already links to `docs/guide.md#setup`. The `docs` directory is empty. Moving the guide repairs the first link and makes the second valid without changing `future.md`.
 
@@ -51,100 +79,7 @@ readme.md
 
 ## Query return formats and examples
 
-`view` chooses the data passed to `select`. A jq expression filters or projects those records. CLI `--slurp` feeds the entire input array to the expression. Apply `limit` and MCP `skip` to the emitted values, then format the result. Folder traversal (`max_depth`) and heading ancestry (`heading_depth`) are independent.
-
-| View | Data available to jq and in structured output |
-| - | - |
-| `outline` | [Node fields](#node-fields). The default output is a summary. |
-| `links`, `backlinks`, `broken_links` | One [link record](#link-fields) per occurrence. |
-| `frontmatter` | `{path, frontmatter}` for each document with a parsed mapping. |
-| `raw` | `{path, content}` once per text file or selected fragment. Plain output writes just the content. |
-| `stats` | One record for the scope. A live inventory gives `{files}` with the file count. An edit gives `{modified, added, deleted, moved}`. The page's `stats` always covers the whole edit. |
-| `files`, `ops` | [File change fields](#file-change-fields). `ops` includes the operation list by default. |
-| `trimmed`, `diff` | File summary and excerpt (`.trimmed`) or complete patch text (`.diff`). Select `.diff` for the full text of a change, even when reviewing excerpts. |
-
-### Node fields
-
-With `outline` and no selection you get a summary. Directories return `path` and `kind`. Files and unopened documents add `size`. Open documents, sections and frontmatter add `line` and `end_line` instead.
-
-The table lists the 22 fields available across node kinds. Use `.` to return [the complete record](#reading-a-section-record) or name the fields you need. With `--arg field content`, `.[$field]` returns the same value as `.content`. Missing keys evaluate to `null` in `jq`.
-
-| Field | Type | Meaning and availability |
-| - | - | - |
-| `path` | string | Workspace-relative address with escaping already applied. The workspace root is `""`. You can query it, but cannot move, copy or remove it. |
-| `kind` | string | `directory`, `document`, `file` (non-Markdown), `section` or `frontmatter`. |
-| `name` | string | Last address component, including heading markers for sections. Empty at the workspace root. |
-| `parent` | string | Actual parent address, even for a subtree query. Absent at the workspace root. |
-| `fs_depth` | integer | Filesystem steps from the query root. Virtual children inherit their document's depth. |
-| `heading_depth` | integer | Virtual steps from the document or selected virtual root. Top-level headings and frontmatter are one step below a document. |
-| `stem` | string | File or document name without its last extension. |
-| `suffix` | string | File or document extension, including the dot when present. |
-| `size` | integer | File or document size in bytes in the selected workspace. |
-| `document` | string | Owning Markdown file for a document, section or frontmatter block. |
-| `title` | string | Section heading text without the heading markers. |
-| `level` | integer | Section heading level, 1–6. An H3 directly under an H1 has level 3 but heading depth 2 from the document. |
-| `slug` | string | Section anchor without `#`. Duplicate anchors gain suffixes such as `-1`. |
-| `occurrence` | integer | One-based position among siblings with the same title and level. Omitted for a unique heading. |
-| `line`, `end_line` | integers | First and last document lines of the node, including descendants. |
-| `body_start`, `body_end` | integers | First and last lines of direct text. Absent for an empty body. All line spans are one-based and inclusive. |
-| `frontmatter` | object | Parsed YAML or TOML mapping on the document or frontmatter node, when available. |
-| `content` | string | Whole document, section including heading and descendants, or frontmatter interior. |
-| `body` | string | Document preamble, direct section text before child headings, or frontmatter interior. |
-| `links` | array | [Resolved links](#link-fields) in a document or section subtree. Excludes frontmatter. |
-
-### Link fields
-
-`mdrefit query docs/setup.md --view links -F ndjson` emits one object per link. Here is the single result, expanded for readability.
-
-```json
-{
-  "source": "docs/setup.md",
-  "document": "docs/setup.md",
-  "target": "../notes/environment.txt",
-  "resolved": "notes/environment.txt",
-  "fragment": null,
-  "kind": "link",
-  "status": "ok",
-  "line": 18
-}
-```
-
-| Field | Meaning |
-| - | - |
-| `source`, `document` | Node whose links were requested and the file containing it. These differ for a section. |
-| `target`, `resolved` | Written destination and resolved workspace path. `resolved` is `null` for `external` and `broken_file`. A `broken_fragment` keeps the file path. |
-| `fragment` | Anchor without `#`, or `null` when absent. |
-| `kind` | `link`, `image` or `definition`. |
-| `status` | `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked. |
-| `line` | One-based line in the original document. |
-
-An ordinary query fails if it cannot read required content. A broken-link audit continues and reports skipped paths. For example, `mdrefit query docs/setup.md --view broken-links` finds no broken links and prints the following scan report to stderr.
-
-```text
-meta: scanned=1 excluded=0 skipped=0 total=0
-```
-
-MCP returns `items`, `truncated`, `next_skip` and `meta`. When more results exist, repeat the query with `skip=next_skip`. Otherwise `next_skip` is `null`. The `broken_links` view enables `meta` automatically. Other MCP queries return `meta: null`.
-
-| Metadata field | Value |
-| - | - |
-| `scanned` | Number of Markdown documents scanned. |
-| `excluded` | Array of paths omitted by ignore rules or exclusions. |
-| `skipped` | Array of paths with reasons, such as a file too large to read. |
-| `total` | Number of output values before pagination, after aggregation if used. |
-
-For example, MCP `query(root="docs/setup.md", view="broken_links")` reports a completed scan with no broken links.
-
-```json
-{
-  "items": [],
-  "truncated": false,
-  "next_skip": null,
-  "meta": { "scanned": 1, "excluded": [], "skipped": [], "total": 0 }
-}
-```
-
-An empty result can also mean some files went unchecked. See [an audit with skipped paths](./architecture-scenarios.md#comparing-query-results).
+A view is a query template. Content templates select workspace records. Change templates select edit records. A jq expression filters or reshapes those records. The CLI format controls how to print the result. For example, `--view diff -F ndjson` emits JSON records containing hunks. `-F patch` writes the complete patch.
 
 ### From a query to a result
 
@@ -153,11 +88,7 @@ For ordinary outline queries the CLI defaults to [a tree](#reading-a-section-rec
 With [the sample workspace](../tests/fixtures/workspace/) as the root, these MCP `query` arguments select second-level headings and return just their addresses and starting lines.
 
 ```json
-{
-  "root": "docs/setup.md",
-  "select": "select(.kind == \"section\" and .level == 2) | {path, line}",
-  "limit": 1
-}
+{ "root": "docs/setup.md", "select": "select(.kind == \"section\" and .level == 2) | {path, line}", "limit": 1 }
 ```
 
 ```json
@@ -180,19 +111,13 @@ mdrefit query docs/setup.md -s 'select(.kind == "section" and .level == 2) | {pa
 {"path": "docs/setup.md/# Setup/## Install", "line": 28}
 ```
 
-The same live selection in `json` produces a single array. In `table` the keys become column headings. An edit-root JSON query also carries [review metadata](#structured-preview).
-
-```sh
-mdrefit query docs/setup.md -s 'select(.level == 2) | {path, line}' -F json
-```
+For the same results as a single array, change `-F ndjson` to `-F json`. An edit-root JSON query also carries [review metadata](#structured-preview).
 
 ```text
 [{"path": "docs/setup.md/# Setup/## Requirements", "line": 5}, {"path": "docs/setup.md/# Setup/## Install", "line": 28}]
 ```
 
-```sh
-mdrefit query docs/setup.md -s 'select(.level == 2) | {path, line}' -F table
-```
+With `-F table`, the keys become column headings.
 
 ```text
 path                                   line
@@ -200,11 +125,9 @@ docs/setup.md/# Setup/## Requirements  5
 docs/setup.md/# Setup/## Install       28
 ```
 
-To count the H2 headings, run `mdrefit query docs/setup.md --slurp -s 'map(select(.level == 2) | .path) | length' -F json`. It prints `[2]` because the filter emits one number and JSON output wraps all values in an array.
-
 ### Reading a section record
 
-Run `mdrefit query docs/setup.md -F tree` in [the sample workspace](../tests/fixtures/workspace/). The parent spans lines 1–34, but its own body ends before Requirements.
+Run `mdrefit query docs/setup.md -F text` in [the sample workspace](../tests/fixtures/workspace/). The parent spans lines 1-34, but its own body ends before Requirements.
 
 ```text
 docs/setup.md (34 lines)
@@ -239,7 +162,8 @@ The single result is expanded here for readability.
   "body_end": 34,
   "content": "## Install\n\nRun the installation command from the repository root.\n\n```sh\nuv sync\n```\n",
   "body": "\nRun the installation command from the repository root.\n\n```sh\nuv sync\n```\n",
-  "links": []
+  "links": [],
+  "resolved_links": []
 }
 ````
 
@@ -255,32 +179,155 @@ uv sync
 ```
 ````
 
-### Link and metadata views
+### Selection and aggregation
 
-Use `view="links"` with `select=".target"` to return the original link destinations. Omit `--heading-depth` for all four views below. For `backlinks`, supply a target or edit ID and omit `--max-depth` because the search covers the workspace. These jq expressions illustrate the [selection rules](./architecture-contracts.md#query-views-and-scan-metadata).
+1. Choose a root and view. `max_depth` limits folder traversal and `heading_depth` limits heading ancestry independently.
+2. Select from each record, or use `--slurp` to pass the entire array to jq.
+3. Use `skip` in MCP to resume at a page offset. Both adapters apply `limit` to the remaining values.
+4. The CLI formats the output. MCP returns a page of items.
 
-```jq
-# links
-.links[]
+To count the H2 headings, run `mdrefit query docs/setup.md --slurp -s 'map(select(.level == 2) | .path) | length' -F json`. It prints `[2]` because the filter emits one number and JSON output wraps all values in an array.
 
-# broken_links
-.links[] | select(.status == "broken_file" or .status == "broken_fragment")
+Use `empty` to skip a record. `halt` and `halt_error` stop the query with `INVALID_QUERY`, even for code zero. JSON results must contain only finite numbers. If metadata contains NaN or infinity, use a filter such as `.frontmatter.score | if isnan or isinfinite then null else . end` to choose a replacement.
 
-# frontmatter
-select(.frontmatter != null) | {path, frontmatter}
+## Query record reference
 
-# backlinks to a file
-.links[] | select(.resolved == $path)
+The default summary can omit fields available to jq. Select the fields you need. See [lazy field access with purejq](./purejq-lazy-fields.md) for loading rules.
 
-# backlinks to a directory or its descendants
-.links[] | select(.resolved != null and
-  (.resolved == $path or (.resolved | startswith($path + "/"))))
+| View | Data available to jq and in structured output |
+| - | - |
+| `outline` | [Node fields](#node-fields). The default output is a summary. |
+| `links`, `backlinks`, `broken_links` | One [link record](#link-fields) per occurrence. |
+| `frontmatter` | `{path, frontmatter}` for each document with a parsed mapping. |
+| `raw` | `{path, content}` once per text file or selected fragment. Plain output writes just the content. |
+| `stats` | One record for the scope. A live inventory gives `{files}` with the file count. An edit gives `{modified, added, deleted, moved}`. The preparation's `stats` always covers the whole edit. |
+| `files`, `ops` | [File change fields](#file-change-fields). `ops` includes the operation list by default. |
+| `trimmed`, `diff` | File summary and excerpt (`.trimmed`) or complete patch text (`.diff`). Select `.diff` for the full text of a change, even when reviewing excerpts. |
 
-# backlinks to a section, including any duplicate-heading suffix in the slug
-.links[] | select(.resolved == $document and .fragment == $slug)
+### Node fields
+
+With `outline` and no selection you get a summary. Directories return `path` and `kind`. Files and unopened documents add `size`. Open documents, sections, frontmatter and reference blocks add `line` and `end_line` instead.
+
+An untitled heading has no address. The outline omits its branch, but the document's `content` still includes it. Named siblings keep their usual paths.
+
+The table lists the fields available across node kinds. Use `.` to return [the complete record](#reading-a-section-record) or name the fields you need. With `--arg field content`, `.[$field]` returns the same value as `.content`. Missing keys evaluate to `null` in `jq`.
+
+| Field | Type | Meaning and availability |
+| - | - | - |
+| `path` | string | Workspace-relative address with escaping already applied. The workspace root is `""`. You can query it, but cannot move, copy or remove it. |
+| `kind` | string | `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`. |
+| `name` | string | Last address component, including heading markers for sections. Empty at the workspace root. |
+| `parent` | string | Actual parent address, even for a subtree query. Absent at the workspace root. |
+| `fs_depth` | integer | Filesystem steps from the query root. Virtual children inherit their document's depth. |
+| `heading_depth` | integer | Virtual steps from the document or selected virtual root. Top-level headings, frontmatter and closing references are one step below a document. |
+| `stem` | string | File or document name without its last extension. |
+| `suffix` | string | File or document extension, including the dot when present. |
+| `size` | integer | File or document size in bytes in the selected workspace. |
+| `document` | string | Owning Markdown file for a document, section, frontmatter or references block. |
+| `title` | string | Section heading text without the heading markers. |
+| `level` | integer | Section heading level, 1-6. An H3 directly under an H1 has level 3 but heading depth 2 from the document. |
+| `slug` | string | Section anchor without `#`. Duplicate anchors gain suffixes such as `-1`. |
+| `occurrence` | integer | One-based position among siblings with the same title and level. Omitted for a unique heading. |
+| `line`, `end_line` | integers | First and last document lines of the node, including descendants. |
+| `body_start`, `body_end` | integers | First and last lines of direct text. Absent for an empty body. All line spans are one-based and inclusive. |
+| `frontmatter` | object | Parsed YAML or TOML mapping on the document or frontmatter node, when available. |
+| `content` | string | Whole document, section including heading and descendants, frontmatter interior or closing definitions. |
+| `body` | string | Document preamble, direct section text before child headings, frontmatter interior or closing definitions. |
+| `links` | array | Written links in the selected subtree. Read labels, destinations and locations without opening targets. |
+| `resolved_links` | array | The same occurrences with workspace resolution and status. |
+
+### Reference definitions
+
+`guide.md/@references` addresses the closing block of top-level reference definitions. Read its exact source with `--view raw`. The outline lists it alongside frontmatter and headings. Replacing the last section's body leaves the block intact. A document's full content includes it once.
+
+In a separate workspace with a closing definition in `guide.md` and an **existing** `manual.md`, run `mdrefit prepare copy guide.md/@references --to manual.md` to share definitions. To remove the original block, use `mdrefit prepare remove guide.md/@references`.
+
+Transfers rebase relative destinations. Inserting or merging definitions skips equivalent labels and rejects conflicting targets. Use `update` to change a definition explicitly. mdrefit warns when a use loses its definition. A definition that becomes the last block after an edit belongs to `@references`.
+
+### Link fields
+
+Select `.links[]` for source syntax (`source`, `document`, `label`, `target`, `fragment`, `kind`, `line`) and `.resolved_links[]` for checked targets. The `links`, `backlinks` and `broken_links` views return resolved occurrences.
+
+`mdrefit query docs/setup.md --view links -F ndjson` emits one object per link. Here is the single result, expanded for readability.
+
+```json
+{
+  "source": "docs/setup.md",
+  "document": "docs/setup.md",
+  "target": "../notes/environment.txt",
+  "resolved": "notes/environment.txt",
+  "fragment": null,
+  "kind": "link",
+  "status": "ok",
+  "line": 18
+}
 ```
 
-Backlinks include self-links. Use `select(.document != .resolved)` to exclude them for a document. `frontmatter` returns one mapping per matching document. For example, `mdrefit query docs --view frontmatter -F ndjson --limit 1` prints the following record.
+| Field | Meaning |
+| - | - |
+| `source`, `document` | Node whose links were requested and the file containing it. These differ for a section. |
+| `target`, `resolved` | Written destination and resolved workspace path. `resolved` is `null` for `external` and `broken_file`. A `broken_fragment` keeps the file path. |
+| `fragment` | Anchor without `#`, or `null` when absent. |
+| `kind` | `link`, `image` or `definition`. |
+| `status` | `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked. |
+| `line` | One-based line in the original document. |
+
+#### Pagination and scan metadata
+
+An ordinary query fails if it cannot read required content. A UTF-8 decoding error identifies the affected workspace path, even when a link led to it. A broken-link audit continues and reports each skipped path once with its reason. For example, `mdrefit query docs/setup.md --view broken-links` finds no broken links and prints the following scan report to stderr.
+
+```text
+meta: scanned=1 excluded=0 skipped=0 total=0
+```
+
+MCP returns `items`, `truncated`, `next_skip` and `meta`. When more results exist, repeat the query with `skip=next_skip`. Otherwise `next_skip` is `null`. The `broken_links` view enables `meta` automatically. Other MCP queries return `meta: null`.
+
+| Metadata field | Value |
+| - | - |
+| `scanned` | Number of Markdown documents scanned. |
+| `excluded` | Array of paths omitted by ignore rules or exclusions. |
+| `skipped` | Array of paths with reasons, such as a file too large to read. |
+| `total` | Number of output values before pagination, after aggregation if used. |
+
+MCP shows up to five examples in each diagnostic list. If it shortens a list, `excluded_count` or `skipped_count` gives the full count. A nonempty `skipped` list means the scan was incomplete, even with zero results. Narrow the root or use the CLI for all diagnostics.
+
+For example, MCP `query(root="docs/setup.md", view="broken_links")` reports a completed scan with no broken links.
+
+```json
+{
+  "items": [],
+  "truncated": false,
+  "next_skip": null,
+  "meta": { "scanned": 1, "excluded": [], "skipped": [], "total": 0 }
+}
+```
+
+An empty result can also mean some files went unchecked. See [an audit with skipped paths](./architecture-scenarios.md#comparing-query-results).
+
+### Link and metadata views
+
+With `--view links`, the input is already a resolved occurrence. Select `.target` directly. With `outline`, the input is a node that can contain many links. The same link can appear in several subtrees.
+
+For example, `mdrefit query docs/setup.md -s '.resolved_links[] | .line'` prints `18` three times, once for the document, Setup and Requirements. Use `mdrefit query docs/setup.md --view links -s .line` to get `18` once.
+
+| View | jq selection | Result |
+| - | - | - |
+| `outline` | `.links[]` | Written links in the node's subtree |
+| `outline` | `.resolved_links[]` | The same links with target status |
+| `links` | `.` | One resolved occurrence |
+| `broken_links` | `.document` | Source document for each broken file or fragment |
+| `backlinks` | `.document` | Source document for each reference to the target |
+| `frontmatter` | `.frontmatter` | Parsed mapping |
+
+Omit `--heading-depth` for the four non-outline views above. For `backlinks`, supply a target or edit ID and omit `--max-depth` because the search covers the workspace.
+
+To filter `links` records yourself, bind variables with `--arg` and choose the matching expression.
+
+- **File.** `select(.resolved == $path)`
+- **Directory and descendants.** `select(.resolved != null and (.resolved == $path or (.resolved | startswith($path + "/"))))`
+- **Section.** `select(.resolved == $document and .fragment == $slug)` including any duplicate-heading suffix.
+
+Backlinks include self-links. Use `select(.document != .resolved)` to exclude them for a document. `frontmatter` returns one mapping per matching document. Starting at `guide.md/@frontmatter.yaml` returns the same mapping under `guide.md`. For example, `mdrefit query docs --view frontmatter -F ndjson --limit 1` prints the following record.
 
 ```text
 {"path": "docs/operations.md", "frontmatter": {"status": "reviewed", "owners": ["documentation", "operations"]}}
@@ -288,13 +335,35 @@ Backlinks include self-links. Use `select(.document != .resolved)` to exclude th
 
 See the [query contract](./architecture-contracts.md#read-only-vfs-query-layer), [adapter formats](./cli-mcp-design.md#read-and-inspection) and [worked queries](./architecture-scenarios.md#s20-query-workspace-structure-aggregate-read-slices-and-check-links).
 
-### Using query results
+### File change fields
+
+Use `files` to filter changes, including deletions. The default summary ends at the line counts. `ops` adds operations, `trimmed` adds an excerpt and `diff` adds the complete patch.
+
+Empty directories can appear as `backup/ (new dir)` or `old/empty/ -> new/empty/ (moved)`. Parents implied by children are omitted. Filter warnings count visible directory entries, while `stats` counts only files. Directory rows support the same projections as file rows. A directory has no text to diff.
+
+| Field | Type and meaning |
+| - | - |
+| `path` | Workspace-relative result path, or the original path for a deletion. |
+| `old_path` | Original address of a moved file. Omitted otherwise. |
+| `action` | `add`, `modify`, `delete`, `move` or `noop`. A move with repairs counts once as a move. |
+| `derived` | Boolean. True when all changes to this file are automatic. |
+| `added`, `removed` | Line counts before any clipping. |
+| `operations` | Ordered descriptions of changes to this file, including placement shifts, merged keys and link repairs. |
+| `trimmed` | A [bounded excerpt](#trimmed-and-full-diffs) computed only for the `trimmed` view or an explicit field request. |
+| `before`, `after` | Text on either side of the change in the selected direction. A missing side is `null`. |
+| `diff` | Complete textual diff in that direction. |
+
+An explicit selection overrides preset fields. Use `-s '.'` for the complete record. Selecting only `.path` with `--view diff` avoids rendering diffs.
+
+A live file has `action="noop"`, `operations=[]`, equal text on both sides, zero changed lines and an empty diff. Its `ops` view lists it once. Live `diff` and `trimmed` emit no records.
+
+## Using query results
 
 The CLI accepts [an array of operations or a list of paths](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows). Stop if the query or preparation fails. Review the preview and warnings before deciding whether to apply the returned ID.
 
 Project just the fields the edit needs. For a workspace-wide query, `select(.path != "")` excludes the root. Check the order. Moving a directory first can invalidate later paths to its children.
 
-#### Copy examples into a parallel directory
+### Copy examples into a parallel directory
 
 Collect every section titled Example at any level. Keep the source directory in each destination so equal filenames in different folders stay distinct.
 
@@ -312,13 +381,12 @@ examples/docs/concepts/projects.md (+13 -0, new)
   - insert: examples/docs/concepts/projects.md/## Example
 examples/docs/reference/configuration.md (+9 -0, new)
   - insert: examples/docs/reference/configuration.md/## Example
-Stats: +22 -0 lines
-Apply preview · Edit ID: 76c5f9f3
+Prepared 76c5f9f3 · 2 files · +22 -0
 ```
 
 For a shared destination, emit only the path strings and pass them to `mdrefit prepare copy --from-json - --to examples.md`. Each copy sees the previous result.
 
-#### Use backlinks to select pages for an update
+### Use backlinks to select pages for an update
 
 Find each page that links to the environment sample. Several links from one document should select it only once.
 
@@ -340,7 +408,7 @@ printf '%s\n' "$pages" | mdrefit prepare update --from-json - \
   --scope prose --old workspace --new 'working directory' --view files
 ```
 
-#### Compare repeated headings
+### Compare repeated headings
 
 Group by title to find sections worth comparing. Equal titles alone do not imply duplicate content.
 
@@ -362,27 +430,54 @@ The query finds five repeated titles. Here is one result.
 }
 ```
 
-For a selection you can pass directly to an edit, emit one `{path, line, end_line}` record per match. The line numbers help you inspect the result. The edit uses only `path`.
+For inspection, project `{path, line, end_line}` per section. For an edit, emit path strings. For example, `mdrefit query docs -s 'select(.title == "Before") | .path' -F ndjson` selects the two paths above for `prepare <op> --from-json -`.
 
-#### Generate a contents list
+### Generate a contents list
 
-Use the parsed slug of each H2 to write links for the same document. `-F plain` prints selected strings without JSON quotes.
+The following jq functions emit strings. Use `-F plain` for Markdown and `-F json` for an array of the same strings. jq variables keep their ordinary meaning.
+
+| Expression | Result |
+| - | - |
+| `md_link` | Link to the current node. Sections use their own document's anchor. Files use workspace-relative paths. |
+| `md_link("docs/index.md")` | Link relative to the named output document. Use this form when assembling a cross-document index. |
+| `toc` | One indented list item per section, using the parsed slug including duplicate suffixes. |
+| `toc(3)` | As above through H3. |
+
+In the sample workspace, exclude the contents section and select just the chapters. Keep a dedicated section because refresh replaces its entire direct body.
 
 ```sh
-mdrefit query docs/setup.md -F plain \
-  -s 'select(.kind == "section" and .level == 2) | "- [" + .title + "](#" + .slug + ")"'
+chapters='select(.level == 2 and .title != "Contents") | "- " + md_link'
+mdrefit query docs/setup.md -s "$chapters" -F plain
+mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
+  update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s "$chapters" --view diff
 ```
+
+The query produces these two lines.
 
 ```text
 - [Requirements](#requirements)
 - [Install](#install)
 ```
 
-Check link labels for Markdown punctuation before pasting. The list is a snapshot of the current headings.
+After applying the reviewed edit, run just the update to refresh it. The same headings produce a no-op. To use a pipe, send the plain query output to `mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --new-file -`. The pipe terminates each record with LF. Only the in-edit form sees changes made by earlier steps.
+
+To build a cross-document index instead, generate links relative to the new file.
+
+```sh
+mdrefit prepare copy docs --to index.md -s 'select(.level == 1) | md_link("index.md")'
+```
+
+For a nested contents list, an MCP update can use `"new": {"root": "docs/setup.md", "select": "select(.title != \"Contents\") | toc"}`.
+
+Each source runs an outline query over the current draft. Every emitted value must be a string. One string passes through unchanged. Multiple strings get one LF between values. Normal Markdown placement rules still apply.
+
+An update that produces no results fails before writing. Emit `""` to clear a body intentionally. A later apply must reproduce the reviewed text.
 
 ## Preview and diff formats
 
-Rename Install in the sample workspace. The default `files` preview shows one replacement and two automatic link repairs. No workspace files change. Use the ID from your run in subsequent queries.
+### Reading a preview
+
+Rename Install in the sample workspace. The default `files` preview shows one replacement and two automatic link repairs. No workspace files change. Use the ID from your run in subsequent queries. Start with a fresh copy if you applied the contents-list example.
 
 ```sh
 mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope heading --old Install --new Installation
@@ -392,33 +487,38 @@ mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope heading --old 
 docs/guide.md (+1 -1, derived)
 docs/setup.md (+1 -1)
 README.md (+1 -1, derived)
-replacements: 1
-Stats: +3 -3 lines
-Apply preview · Edit ID: d0bc463f
+Prepared d0bc463f · 3 files · +3 -3 · 1 replacement
 ```
 
-After apply, the same `files` query labels the reversal `Undo preview · Edit ID: d0bc463f`. For transfers, show how the destination resolved. These are separate examples, each with a different starting workspace.
+To list just the repairs, run `mdrefit query d0bc463f --view files -s 'select(.derived) | .path' -F plain`. It prints `docs/guide.md` and `README.md` on separate lines. After apply, the same `files` query describes the reversal. Text queries send the direction and full edit ID to stderr.
 
-| Request | What to show in the review |
+For transfers, check where the content will land. Each row assumes a separate starting workspace.
+
+| Request | Expected result |
 | - | - |
 | `move a.md --to b.md`, vacant `b.md` | Rename `a.md` to `b.md`. |
 | `move a.md --to docs`, existing directory | Move `a.md` into `docs/a.md`. |
 | `move a.md --to b.md`, existing page | Append `a.md` to `b.md`, merge frontmatter and remove `a.md`. List any overwritten keys. |
 | `copy a.md --to b.md`, existing page | Append and merge as above. Keep `a.md`. |
+| Undo an archive and replacement at `a.md` | Show deletion of the replacement and the move back to `a.md` separately. Both rows have the same `path`, each with its own operation notes. |
 | Extract an H2 followed by an H3 into a new `faq.md` | Show both levels unchanged. Use `--view outline` to see the H3 under the H2. |
 
 See [transfer rules](./architecture-contracts.md#move-endpoints) for explicit placement. The [S03 merge](./architecture-scenarios.md#s03-merge-sections-with-duplicate-titles) includes these warnings alongside the file counts.
 
 ```text
+Overwrite frontmatter keys in b.md: status, tags, build.
 Append a.md to b.md and remove a.md on apply.
-Frontmatter in b.md will be overwritten for status, tags and build.
 ```
 
 ### Skipped steps
 
-Suppose `a.md` is absent and `b.md` exists. Run `mdrefit prepare remove a.md b.md`. The CLI writes `a.md (noop)` to stderr and shows only the removal of `b.md` in the preview. MCP and CLI JSON include `"warnings": ["a.md (noop)"]` alongside the usual preview fields.
+Moving or copying an existing file, frontmatter block or reference block onto itself leaves it unchanged. The source must still exist and the placement must be valid.
 
-Report skipped paths in request order during preparation only. They add no change records, counts or patch hunks. Later queries show the saved edit. If `a.md` appears before apply, it survives. A live query's `action="noop"` describes an existing file and is independent of these warnings.
+Suppose `a.md` is absent and `b.md` exists. Run `mdrefit prepare remove a.md b.md`. The CLI writes `warning: a.md (noop)` to stderr and shows only the removal of `b.md` in the preview. MCP and CLI JSON include `"warnings": ["a.md (noop)"]` alongside the usual preview fields.
+
+Preparation lists skipped paths in request order. The CLI lists them all. MCP shows the first five and adds the total if it omits any. Other warnings remain intact.
+
+Skipped steps add no change records, counts or patch hunks. Later queries show the saved edit without the skipped steps. If `a.md` appears before apply, it survives. A live query's `action="noop"` describes an existing file and is independent of these warnings.
 
 If both files are absent, MCP and CLI JSON return this entire result for any valid view.
 
@@ -428,33 +528,12 @@ If both files are absent, MCP and CLI JSON return this entire result for any val
 
 The CLI exits successfully. Outside JSON, it sends the warnings to stderr and leaves stdout empty, including for patch and raw output. No review was created. Only proceed to apply when preparation returned an `edit_id`.
 
-### File change fields
-
-Query `files` to filter by change, even after a deletion. `ops` adds the operation list to the default summary. For example, `mdrefit query d0bc463f --view files -s 'select(.derived) | .path' -F plain` prints `docs/guide.md` and `README.md` on separate lines.
-
-An empty directory can be the entire change. Show `backup/ (new dir)` for creation or restoration and `old/empty/ -> new/empty/ (moved)` for a moved empty directory. Omit parents implied by their children. Count visible directory entries in filter warnings. Keep `stats` limited to files.
-
-| Field | Type and meaning |
-| - | - |
-| `path` | Workspace-relative result path, or the original path for a deletion. |
-| `old_path` | Original address of a moved file. Omitted otherwise. |
-| `action` | `add`, `modify`, `delete`, `move` or `noop`. A move with repairs counts once as a move. |
-| `derived` | Boolean. True when all changes to this file are automatic. |
-| `added`, `removed` | Line counts before any clipping. |
-| `operations` | Ordered descriptions of changes to this file, including placement shifts, merged keys and link repairs. |
-| `trimmed` | String. Compute the [bounded excerpt](#trimmed-and-full-diffs) only for the `trimmed` view or an explicit field request. |
-| `before`, `after` | Text on either side of the change in the selected direction. A missing side is `null`. |
-| `diff` | Complete textual diff in that direction. |
-
-The default `files` summary ends at the line counts. Request expensive text fields explicitly or use `-s '.'` to expand the record. A live file has `action="noop"`, `operations=[]`, equal text on both sides, zero changed lines and an empty diff. Its `ops` view lists it once. Live `diff` and `trimmed` views emit no change records.
-
 ### Stats and operations
 
-`mdrefit query d0bc463f --view stats` prints the totals and ID.
+`mdrefit query d0bc463f --view stats` prints scoped totals.
 
 ```text
-Stats: +3 -3 lines
-Apply preview · Edit ID: d0bc463f
+3 files · 3 modified
 ```
 
 `mdrefit query d0bc463f --view ops` explains why the files changed.
@@ -466,50 +545,40 @@ docs/setup.md (+1 -1)
   - rename heading: docs/setup.md/# Setup/## Install -> docs/setup.md/# Setup/## Installation
 README.md (+1 -1, derived)
   - repair links (1)
-replacements: 1
-Stats: +3 -3 lines
-Apply preview · Edit ID: d0bc463f
 ```
 
 ### Trimmed and full diffs
 
-Focus on the repaired link in `docs/guide.md`. Both commands show one file. Each sends this warning to stderr, or includes it in `warnings` for a structured edit page.
+Focus on the repaired link in `docs/guide.md`. Both commands show one file. Each sends this warning to stderr. Structured responses include the message without the `warning:` prefix in `warnings`.
 
 ```text
-Showing 1 of 3 files. Applying this edit changes all 3.
+warning: Showing 1 of 3 files. Applying this edit changes all 3.
 ```
 
-Count distinct matching files before paging. Filtering by either endpoint of a move must show the same rename and any changes inside that file. Refer to undo for a reversal. If a jq projection discards file identity, show only the known whole-edit count. Never infer a file count from the number of emitted values.
+The warning compares the number of files on the current page with the total affected by the entire edit. Either endpoint selects the same move, including repairs. After apply, the warning describes undo. For a jq projection, the warning gives only the whole-edit count.
+
+Both text previews start with `docs/guide.md (+1 -1, derived)`. The diff portions follow.
 
 ```sh
 mdrefit query d0bc463f/docs/guide.md --view trimmed
 ```
 
 ```diff
-docs/guide.md (+1 -1, derived)
-replacements: 1
-
 --- docs/guide.md
 +++ docs/guide.md
 @@ -6,3 +6,3 @@
 
 -Complete [Setup](setup.md#install).
 +Complete [Setup](setup.md#installation).
-
-Stats: +3 -3 lines
-Apply preview · Edit ID: d0bc463f
 ```
 
-`trimmed` uses one context line. For a run of eight or more changed lines, keep three at each edge and label the omitted count. Limit the excerpt to 40 lines by default (`--max-lines 1` through `500`) and 40,000 characters, including headers and separators. Mark any further omissions and point to `--view diff`.
+`trimmed` uses one context line. It marks omissions within long lines and shows the changed region of a single-line replacement with nearby context. For a run of eight or more changed lines, it keeps three at each edge and reports how many it omitted. Excerpts default to 40 lines (`--max-lines 1` through `500`) and have a 40,000-character cap including headers and separators. Use `--view diff` for the full change.
 
 ```sh
 mdrefit query d0bc463f/docs/guide.md --view diff
 ```
 
 ```diff
-docs/guide.md (+1 -1, derived)
-replacements: 1
-
 diff --git a/docs/guide.md b/docs/guide.md
 --- a/docs/guide.md
 +++ b/docs/guide.md
@@ -521,25 +590,30 @@ diff --git a/docs/guide.md b/docs/guide.md
 +Complete [Setup](setup.md#installation).
 
  ## Next steps
-
-Stats: +3 -3 lines
-Apply preview · Edit ID: d0bc463f
 ```
 
-`diff` keeps all changes and three context lines. For a move, include `rename from` and `rename to` plus any repair hunks. To save only the patch and compare the resulting file, run these **before applying**.
+`diff` keeps all changes and three context lines. Moves include `rename from` and `rename to` plus any repair hunks.
+
+### Exporting patches and raw content
+
+Export **before applying** for the forward patch. After apply, the patch describes undo. Use fresh output filenames outside the workspace.
 
 ```sh
-mdrefit query d0bc463f --view diff -F patch > edit.patch
-mdrefit query d0bc463f/docs/guide.md --view raw > expected.md
+mdrefit query d0bc463f --view diff -F patch > ../edit.patch
+mdrefit query d0bc463f/docs/guide.md --view raw > ../expected.md
 ```
 
-- **Patch.** `-F patch` implies `diff`. Applying the patch to an identical base must reproduce the result byte for byte, including names, BOM, CRLF and missing final newlines. After commit, the patch describes undo. Before writing any bytes, reject partial selection, paging, clipping, unsupported binary additions and changes to empty leaf directories, even when moving a tree that also contains files. Show those directories in the preview and use the saved ID to publish the complete edit. MCP accepts [V4A hunks](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch) as input. CLI patch export uses unified diff.
-- **Raw.** Print one text file or section exactly once without decoration or an added newline. Preserve the file's BOM and line endings for a whole-file export, including staged content. Use JSON for multiple results so file boundaries remain visible. Opaque bytes need a byte-preserving transfer.
-- **Streams.** Keep warnings and the resolved ID on stderr for plain and patch output. Disable color, wrapping and summaries on stdout. Arbitrary jq strings use `-F plain`, which adds a line ending per value.
+- **Patch.** `-F patch` implies `diff` and exports a unified diff. On an identical base the patch reproduces names, BOM, CRLF and missing final newlines. Use Git quoting consistently in file and rename headers when a filename contains a tab or quote. MCP accepts [V4A hunks](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch) as input.
+- **Raw.** Export one text file or section without decoration or an added newline. A whole-file export preserves BOM and line endings, including staged content. Use JSON for multiple results and a byte-preserving transfer for opaque files.
+- **Streams.** Plain and patch output keep warnings and the resolved ID on stderr. Stdout has no color, wrapping or summaries. For arbitrary jq strings, `-F plain` adds a line ending per value.
 
-### Structured preview
+Patch export fails before emitting any bytes for partial selection, paging, clipping, binary content changes (including additions and deletions) or changes to empty leaf directories, even within a larger tree move. Check the directory entries in the preview and use the saved ID to publish the complete edit.
 
-`mdrefit query d0bc463f --view files -F json` returns the same fields as the original `prepare_edit` response. The file summaries are data that either client can render or filter.
+## Structured preview
+
+### Preparation and query responses
+
+The [heading rename](#reading-a-preview) with `-F json` returns the following preparation result. A subsequent `query` includes the ID, mode, items, paging, metadata and warnings. It omits the preparation fields `stats`, `replacements` and `diff_stats`. Use `--view stats` for scoped counts.
 
 ```json
 {
@@ -555,30 +629,26 @@ mdrefit query d0bc463f/docs/guide.md --view raw > expected.md
   "meta": null,
   "stats": { "modified": 3, "added": 0, "deleted": 0, "moved": 0 },
   "replacements": 1,
-  "diff_stats": "+3 -3 lines",
+  "diff_stats": "+3 -3",
   "warnings": []
 }
 ```
 
 `truncated` means there are more **records**. Continue with `query` using the full ID, the same view and `skip=next_skip`. Omission markers inside `trimmed` describe shortened text.
 
-Each MCP item must fit intact within `MAX_FILE_BYTES` (5 MiB), measured as compact UTF-8 JSON before transport. This limit applies independently of excerpt clipping. For an oversized item, raise `InputError(INVALID_QUERY)`, report the limit and suggest a narrower selection or the CLI.
+MCP pages stop at the record limit or 32 KiB of compact UTF-8 JSON for the selected `items` array, whichever comes first. The byte count includes brackets, commas and escapes. Metadata, warnings and transport overhead are separate. Continue with the same selection and `skip=next_skip`. A record never spans pages.
 
-On every page, `stats` counts each file once, `diff_stats` gives the line delta before clipping and `replacements` counts substitutions, or is `null` for operations without substitutions. These totals and warnings cover the entire edit, including files hidden by a filter. For committed edits, content views report actual forward totals from publication. Change views report the verified inverse totals.
+If the first requested record cannot fit, MCP returns `INVALID_QUERY` even with `limit=1`. Read a section, select fewer fields, review `trimmed` or use the CLI for complete output. A failed preparation saves no edit. A successful partial preview retains the whole edit.
+
+On preparation, `stats` counts each file once, `diff_stats` gives the line delta before clipping and `replacements` counts substitutions when applicable. Totals and warnings cover the entire edit. Shortened lists indicate how many entries are hidden. Warnings remain visible even when the affected rows are outside the page.
 
 ### MCP request and response for a move
 
-This example uses [S01's workspace](./architecture-scenarios.md#s01-move-one-section-to-another-document). The CLI accepts the `operations` array through `prepare --from-json`. MCP `prepare_edit` takes the whole request.
+This example uses [S01's workspace](./architecture-scenarios.md#s01-move-one-section-to-another-document). Assume an 18-line Installation subtree under `# Guide`, a README link to `guide.md#linux` and a vacant destination. The CLI accepts the `operations` array through `prepare --from-json`. MCP `prepare_edit` takes the whole request.
 
 ```json
 {
-  "operations": [
-    {
-      "op": "move",
-      "paths": ["guide.md/# Guide/## Installation"],
-      "destination": "tutorials/setup.md"
-    }
-  ],
+  "operations": [{ "op": "move", "paths": ["guide.md/# Guide/## Installation"], "destination": "tutorials/setup.md" }],
   "view": "files"
 }
 ```
@@ -598,7 +668,7 @@ The section becomes a new file and a README link follows it. The ID is illustrat
   "next_skip": null,
   "meta": null,
   "stats": { "modified": 2, "added": 1, "deleted": 0, "moved": 0 },
-  "diff_stats": "+19 -19 lines",
+  "diff_stats": "+19 -19",
   "replacements": null,
   "warnings": []
 }
@@ -606,7 +676,9 @@ The section becomes a new file and a README link follows it. The ID is illustrat
 
 Send `{"root":"abc12345","view":"trimmed"}` to `query` for a shorter diff or `{"root":"abc12345/tutorials/setup.md","view":"outline"}` to check the resulting headings.
 
-**Successful apply.** After review, send `{"edit_id":"abc12345"}` to `apply_edit`. The result counts the files written. Use the same ID with `undo_edit` to reverse the move.
+#### Successful apply
+
+After review, send `{"edit_id":"abc12345"}` to `apply_edit`. The result counts the files written. Use the same ID with `undo_edit` to reverse the move.
 
 ```json
 {
@@ -618,7 +690,9 @@ Send `{"root":"abc12345","view":"trimmed"}` to `query` for a shorter diff or `{"
 }
 ```
 
-**Conflict before apply.** In a separate run, suppose someone changes the Installation section after review. Re-previewing `abc12345` can return this [tool error](./cli-mcp-design.md#error-formatting-and-exit-codes). The CLI sends the same payload to stderr with `--error-format json` and exits with code `3`.
+#### Conflict before apply
+
+In a separate run, suppose someone changes the Installation section after review. Re-previewing `abc12345` can return this [tool error](./cli-mcp-design.md#error-formatting-and-exit-codes). The CLI sends the same payload to stderr with `--error-format json` and exits with code `3`.
 
 ```json
 {

@@ -29,6 +29,8 @@ classifiers = [
 ]
 dependencies = [
   "anyio>=4.16.0",
+  "attrs>=26.1.0",
+  "cachetools>=8.0.5",
   "cyclopts>=5.10.0",
   "fastmcp>=4.2.11",
   "filelock>=4.7.0",
@@ -41,6 +43,7 @@ dependencies = [
   "pydantic>=2.14.4",
   "rich>=15.0.0",
   "ruamel-yaml>=0.19.1",
+  "tomlkit>=0.15.3",
 ]
 
 [project.urls]
@@ -57,8 +60,13 @@ dev = [
   "basedpyright>=1.40.3",
   "complexipy>=9.0.0",
   "deptry>=0.25.1",
+  "jscpd>=5.5.0",
+  "pngquant>=3.0.3",
+  "psutil>=7.2.2",
   "pyscn>=1.35.0",
   "ruff>=0.17.8",
+  "types-psutil>=7.2.2",
+  "types-ruamel-yaml>=0.19.0",
   "vulture>=2.16",
 ]
 fuzz = [
@@ -68,6 +76,7 @@ fuzz = [
 ]
 test = [
   "hypothesis>=6.179.0",
+  "inline-snapshot[dirty-equals]>=0.38.0",
   "mutmut>=3.10.0",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",
@@ -93,6 +102,10 @@ cache-dir = ".cache/complexipy"
 [tool.deptry]
 known_first_party = ["mdrefit"]
 
+[tool.inline-snapshot]
+# Keep interactive runs read-only unless explicitly asked to update expectations.
+default-flags-tui = ["report"]
+
 [tool.mutmut]
 source_paths = ["src/mdrefit"]
 mutants_dir = "work/tmp/mutants"
@@ -108,6 +121,8 @@ cache_invalidation_files = [
   "tests/backend/*_helpers.py",
   "tests/cli/helpers.py",
   "tests/mcp/helpers.py",
+  "tests/mcp/integration/dependencies.py",
+  "tests/**/conftest.py",
 ]
 pytest_add_cli_args_test_selection = ["tests/domain", "tests/backend", "tests/cli", "tests/mcp"]
 # Only these phases support xdist. Mutmut schedules the individual mutants itself.
@@ -205,6 +220,8 @@ extend-select = ["C901"]
 # Async MCP tests use local temporary files for setup and byte assertions.
 "tests/**/*.py" = ["ASYNC240"]
 # These command-line entry points intentionally print diagnostics and reports.
+"scripts/check_all.py" = ["T201"]
+"scripts/mutate_status.py" = ["T201"]
 "tests/benchmarks/hotspots.py" = ["T201"]
 
 [tool.ruff.lint.mccabe]

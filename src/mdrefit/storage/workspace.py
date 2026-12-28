@@ -9,15 +9,19 @@ import re
 import stat
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import cached_property
 from ntpath import isreserved
+from operator import attrgetter
 from pathlib import Path
-from typing import NamedTuple, NewType
+from typing import Literal, NewType
 
+from cachetools import cachedmethod
 from igittigitt import IgnoreParser
 from more_itertools import unique_everseen
 
-from ..common import MAX_FILE_BYTES, MAX_FILE_SIZE_MESSAGE
+from ..common import check_file_size
 from ..domain.paths import VfsPath, VfsPathPart
+from ..domain.workspace import VfsEntryKind, VirtualWorkspace
 from ..errors import (
     ConflictError,
     Reason,
@@ -34,23 +38,27 @@ __all__ = [
     "FilePermissions",
     "FileRevision",
     "IgnoreCache",
+    "McpWorkspace",
+    "WorkspaceInfo",
     "canonical_workspace_key",
-    "case_insensitive_fs",
     "case_only_name_change",
+    "directory_names",
+    "disk_spelling",
     "ensure_real_directory",
     "global_state_dir",
+    "has_exact_prefix",
+    "is_symlink_or_junction",
     "lock_file_path",
     "lstat_rename_endpoint",
     "matches_disk_casing",
+    "matches_read_spelling",
     "path_to_vfs",
     "read_current",
     "read_optional_current",
     "read_revision",
     "reject_symlink",
-    "resolve_path",
+    "resolve_cli_workspace",
     "resolve_rename_path",
-    "resolve_workspace_detail",
-    "resolve_workspace_root",
     "state_db_path",
     "vfs_to_path",
 ]
@@ -150,77 +158,88 @@ def _resolve_explicit_dir(
     return _checked_workspace_dir(_safe_resolve(expanded), explicit=explicit)
 
 
-def _resolve_client_roots(
-    client: str | Sequence[str], *, client_source: str = "client"
-) -> tuple[Path, str]:
-    """Select one valid workspace directory and source tag from MCP client-reported roots."""
-    raw_roots = (client,) if isinstance(client, str) else tuple(client)
-    paths = [_normalize_client_root(root) for root in raw_roots]
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WorkspaceInfo:
+    """An existing canonical directory and the selection rule shown by MCP."""
+
+    root: Path
+    source: Literal[
+        "argument", "override", "server", "env", "client", "client_cwd", "cwd"
+    ]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class McpWorkspace:
+    """Unvalidated workspace choices for one tool call, in priority order.
+
+    The tool argument and scoped override must be absolute after expanding ~.
+    The server startup option may be relative. Client roots are paths or file
+    URIs from request metadata, used only when the environment has no override.
+    """
+
+    argument: str | None = None
+    override: str | None = None
+    server: str | None = None
+    client_roots: tuple[str, ...] = ()
+
+    def resolve(self) -> WorkspaceInfo:
+        """Validate only the winning candidate. An invalid choice never falls through."""
+        if self.argument is not None:
+            return WorkspaceInfo(
+                root=_resolve_explicit_dir(
+                    self.argument, explicit=True, require_absolute=True
+                ),
+                source="argument",
+            )
+        if self.override is not None:
+            return WorkspaceInfo(
+                root=_resolve_explicit_dir(
+                    self.override, explicit=True, require_absolute=True
+                ),
+                source="override",
+            )
+        if self.server is not None:
+            return WorkspaceInfo(
+                root=_resolve_explicit_dir(self.server, explicit=True), source="server"
+            )
+        return _default_workspace(self.client_roots)
+
+
+def resolve_cli_workspace(argument: str | None) -> WorkspaceInfo:
+    """Prefer --workspace, including relative paths, over the environment and cwd."""
+    if argument is not None:
+        return WorkspaceInfo(
+            root=_resolve_explicit_dir(argument, explicit=True), source="argument"
+        )
+    return _default_workspace(())
+
+
+def _default_workspace(client_roots: tuple[str, ...]) -> WorkspaceInfo:
+    if override := os.environ.get(WORKSPACE_ROOT_ENV):
+        return WorkspaceInfo(
+            root=_resolve_explicit_dir(override, explicit=False), source="env"
+        )
+    if not client_roots:
+        return WorkspaceInfo(
+            root=_checked_workspace_dir(_safe_resolve(Path.cwd())), source="cwd"
+        )
+    paths = [_normalize_client_root(root) for root in client_roots]
     if any(not path.is_absolute() or "\0" in str(path) for path in paths):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
             "Client workspace paths must be absolute directories.",
         )
     if len(paths) == 1:
-        return _checked_workspace_dir(_safe_resolve(paths[0])), client_source
+        return WorkspaceInfo(
+            root=_checked_workspace_dir(_safe_resolve(paths[0])), source="client"
+        )
     cwd = _safe_resolve(Path.cwd())
     if any(_safe_resolve(path) == cwd for path in paths):
-        return _checked_workspace_dir(cwd), "client_cwd"
+        return WorkspaceInfo(root=_checked_workspace_dir(cwd), source="client_cwd")
     raise StorageError(
         StorageErrorCode.INVALID_WORKSPACE,
         f"Multiple client workspaces. Set {WORKSPACE_ROOT_ENV} to select one.",
     )
-
-
-def resolve_workspace_detail(
-    client_roots: Sequence[str] = (),
-    *,
-    explicit: Path | str | None = None,
-    explicit_source: str = "argument",
-    client: str | Sequence[str] | None = None,
-    client_source: str = "client",
-    cwd: Path | str | None = None,
-    require_absolute: bool = False,
-) -> tuple[Path, str]:
-    """Select an existing workspace directory and return `(resolved_path, source)`."""
-    if explicit is not None:
-        return (
-            _resolve_explicit_dir(
-                explicit, explicit=True, require_absolute=require_absolute
-            ),
-            explicit_source,
-        )
-    if override := os.environ.get(WORKSPACE_ROOT_ENV):
-        return _resolve_explicit_dir(override, explicit=False), "env"
-    effective_client = client if client is not None else client_roots
-    if effective_client:
-        return _resolve_client_roots(effective_client, client_source=client_source)
-    fallback = (
-        _safe_resolve(Path(cwd)) if cwd is not None else _safe_resolve(Path.cwd())
-    )
-    return _checked_workspace_dir(fallback), "cwd"
-
-
-def resolve_workspace_root(
-    client_roots: Sequence[str] = (),
-    *,
-    explicit: Path | str | None = None,
-    explicit_source: str = "argument",
-    client: str | Sequence[str] | None = None,
-    client_source: str = "client",
-    cwd: Path | str | None = None,
-    require_absolute: bool = False,
-) -> Path:
-    """Select an existing workspace directory from explicit path, env var, client roots, or cwd."""
-    return resolve_workspace_detail(
-        client_roots,
-        explicit=explicit,
-        explicit_source=explicit_source,
-        client=client,
-        client_source=client_source,
-        cwd=cwd,
-        require_absolute=require_absolute,
-    )[0]
 
 
 def canonical_workspace_key(root: Path) -> str:
@@ -256,6 +275,11 @@ def path_to_vfs(path: Path) -> VfsPath:
 
 def vfs_to_path(vfs: VfsPath) -> Path:
     """Convert a physical VfsPath into a workspace-relative Path."""
+    if vfs.is_external:
+        raise StorageError(
+            StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
+            f"Cannot modify outside the workspace: {vfs}",
+        )
     return Path(*vfs.physical_parts())
 
 
@@ -271,9 +295,14 @@ def _reject_reserved_component(parts: Sequence[str], raw_path: str) -> None:
             )
 
 
+def is_symlink_or_junction(path: Path) -> bool:
+    """Identify redirecting entries without treating hard links as redirects."""
+    return path.is_symlink() or path.is_junction()
+
+
 def reject_symlink(path: Path, label: str) -> None:
     """Raise StorageError if path is a symlink or Windows junction."""
-    if path.is_symlink() or path.is_junction():
+    if is_symlink_or_junction(path):
         raise StorageError(
             StorageErrorCode.SYMLINK_UNSUPPORTED,
             f"'{label}' cannot be a symlink or junction.",
@@ -299,21 +328,6 @@ def ensure_real_directory(
         )
 
 
-def resolve_path(root: Path, path: str) -> Path:
-    """Resolve within the canonical root, allowing absent entries and rejecting reserved names."""
-    candidate = root / path
-    resolved = candidate.resolve()
-    if not resolved.is_relative_to(root):
-        raise StorageError(
-            StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
-            f"path '{path}' is outside workspace.",
-        )
-    raw_non_parent = tuple(p for p in Path(path).parts if p not in ("..", "."))
-    _reject_reserved_component(raw_non_parent, path)
-    _reject_reserved_component(resolved.relative_to(root).parts, path)
-    return resolved
-
-
 def resolve_rename_path(root: Path, path: str) -> Path:
     """Check the named entry and retain the requested final component spelling."""
     candidate = root / path
@@ -331,7 +345,7 @@ def resolve_rename_path(root: Path, path: str) -> Path:
     current = root
     for part in rel_parts:
         current /= part
-        if current.is_symlink() or current.is_junction():
+        if is_symlink_or_junction(current):
             raise StorageError(
                 StorageErrorCode.SYMLINK_UNSUPPORTED,
                 f"cannot rename through '{current}'.",
@@ -362,11 +376,14 @@ def _parse_ignore_lines(raw: bytes, path: Path) -> tuple[str, ...]:
 
 
 def _read_ignore_file(base: Path) -> tuple[str, ...]:
-    """Read and validate a non-symlink .gitignore file under base if present."""
+    """Follow a readable .gitignore just as projected views do."""
     path = base / ".gitignore"
-    if path.is_symlink() or not path.is_file():
+    if not path.is_file():
         return ()
     try:
+        if not matches_read_spelling(base, Path(path.name)):
+            return ()
+        check_file_size(path.stat().st_size)
         raw = path.read_bytes()
     except OSError as error:
         raise StorageError(
@@ -391,27 +408,37 @@ def _apply_ignore_rules(
 class IgnoreCache:
     """Cache ancestor and per-directory .gitignore parsers for one storage session."""
 
-    def __init__(self, source: Path | Mapping[Path, bytes]) -> None:
+    def __init__(
+        self,
+        source: Path | Mapping[Path, bytes],
+        *,
+        view: VirtualWorkspace | None = None,
+    ) -> None:
         """Bind the cache to a canonical disk root or snapshot file mapping."""
         self._root = source if isinstance(source, Path) else None
         self._snapshot_files = None if isinstance(source, Path) else source
-        self._root_state: (
-            tuple[bool, tuple[tuple[Path, tuple[str, ...]], ...]] | None
-        ) = None
+        self._view = view
         self._dir_rules: dict[tuple[str, ...], tuple[str, ...]] = {}
-        self._parsers: dict[tuple[str, ...], IgnoreParser | None] = {}
-        self._sub_parsers: dict[
-            tuple[tuple[str, ...], tuple[str, ...]], IgnoreParser | None
+        self._parsers: dict[
+            tuple[tuple[str, ...], tuple[str, ...] | None], IgnoreParser | None
         ] = {}
 
+    @cached_property
+    def _snapshot_rules(self) -> dict[tuple[str, ...], bytes]:
+        assert self._snapshot_files is not None
+        return {
+            path.parts: raw
+            for path, raw in self._snapshot_files.items()
+            if path.name == ".gitignore"
+        }
+
+    @cached_property
     def _ancestor_state(
         self,
     ) -> tuple[bool, tuple[tuple[Path, tuple[str, ...]], ...]]:
         """Evaluate and cache repository ancestor ignore rules above the workspace root."""
         if self._root is None:
             return False, ()
-        if self._root_state is not None:
-            return self._root_state
         ancestors: list[Path] = []
         current = self._root
         while current != current.parent and not (current / ".git").exists():
@@ -421,31 +448,31 @@ class IgnoreCache:
         loaded: list[tuple[Path, tuple[str, ...]]] = []
         for parent in reversed(ancestors):
             if parser.match(parent, is_dir=True):
-                self._root_state = (True, ())
-                return self._root_state
+                return True, ()
             lines = _read_ignore_file(parent)
             if lines:
                 _apply_ignore_rules(parser, lines, parent, parent / ".gitignore")
                 loaded.append((parent, lines))
-        self._root_state = (parser.match(self._root, is_dir=True), tuple(loaded))
-        return self._root_state
+        return parser.match(self._root, is_dir=True), tuple(loaded)
 
-    def _rules_for_dir(self, ancestor: Path, directory: Path) -> tuple[str, ...]:
+    @cachedmethod(attrgetter("_dir_rules"))
+    def _rules_for_dir(self, *parts: str) -> tuple[str, ...]:
         """Return cached validated .gitignore lines for one workspace directory."""
-        key = ancestor.parts
-        if key in self._dir_rules:
-            return self._dir_rules[key]
+        path = Path(*parts) / ".gitignore"
+        if self._view is not None:
+            target = path_to_vfs(path)
+            entry = self._view.resolve(target, on_skipped=lambda _path, _reason: None)
+            if (
+                entry is None
+                or entry.path != target
+                or entry.kind is VfsEntryKind.DIRECTORY
+            ):
+                return ()
+            return _parse_ignore_lines(self._view.read_bytes(entry.path), path)
         if self._root is not None:
-            lines = _read_ignore_file(directory)
-        elif (
-            self._snapshot_files is not None
-            and (raw := self._snapshot_files.get(ancestor / ".gitignore")) is not None
-        ):
-            lines = _parse_ignore_lines(raw, ancestor / ".gitignore")
-        else:
-            lines = ()
-        self._dir_rules[key] = lines
-        return lines
+            return _read_ignore_file(self._root.joinpath(*parts))
+        raw = self._snapshot_rules.get(path.parts)
+        return () if raw is None else _parse_ignore_lines(raw, path)
 
     def _build_parser(
         self,
@@ -463,7 +490,7 @@ class IgnoreCache:
             directory = base / ancestor
             if ancestor != skip_match_on and parser.match(directory, is_dir=True):
                 return None
-            lines = self._rules_for_dir(ancestor, directory)
+            lines = self._rules_for_dir(*ancestor.parts)
             if lines:
                 source_path = (
                     directory / ".gitignore"
@@ -473,43 +500,29 @@ class IgnoreCache:
                 _apply_ignore_rules(parser, lines, directory, source_path)
         return parser
 
-    def _parser_for_parent(self, parent: Path) -> IgnoreParser | None:
-        """Build or reuse the IgnoreParser covering rules up through parent, or None if ignored."""
-        key = parent.parts
-        if key in self._parsers:
-            return self._parsers[key]
-        root_ignored, ancestor_rules = self._ancestor_state()
-        if root_ignored:
-            self._parsers[key] = None
-            return None
-        ancestors = unique_everseen((*reversed(parent.parents), parent))
-        parser = self._build_parser(ancestors, seed_rules=ancestor_rules)
-        self._parsers[key] = parser
-        return parser
-
-    def _parser_from(self, root: Path, parent: Path) -> IgnoreParser | None:
-        """Build or reuse an IgnoreParser scoped strictly from `root` down through `parent`."""
-        key = (root.parts, parent.parts)
-        if key in self._sub_parsers:
-            return self._sub_parsers[key]
-        depth = len(root.parts)
-        ancestors = (
-            ancestor
-            for ancestor in unique_everseen((*reversed(parent.parents), parent))
-            if len(ancestor.parts) >= depth
+    @cachedmethod(attrgetter("_parsers"))
+    def _parser_for_parent(
+        self, parent: tuple[str, ...], opt_in: tuple[str, ...] | None
+    ) -> IgnoreParser | None:
+        """Cache by exact spelling even where Path equality folds case."""
+        directory = Path(*parent)
+        ancestors = unique_everseen((*reversed(directory.parents), directory))
+        if opt_in is None:
+            root_ignored, ancestor_rules = self._ancestor_state
+            if root_ignored:
+                return None
+            return self._build_parser(ancestors, seed_rules=ancestor_rules)
+        subtree = (
+            ancestor for ancestor in ancestors if len(ancestor.parts) >= len(opt_in)
         )
-        parser = self._build_parser(ancestors, skip_match_on=root)
-        self._sub_parsers[key] = parser
-        return parser
+        return self._build_parser(subtree, skip_match_on=Path(*opt_in))
 
     def is_ignored(
         self, path: Path, *, is_dir: bool, opt_in: Path | None = None
     ) -> bool:
         """Apply inherited ignore rules unless an explicit root limits them to its subtree."""
-        parser = (
-            self._parser_for_parent(path.parent)
-            if opt_in is None
-            else self._parser_from(opt_in, path.parent)
+        parser = self._parser_for_parent(
+            path.parent.parts, None if opt_in is None else opt_in.parts
         )
         if parser is None:
             return True
@@ -517,7 +530,8 @@ class IgnoreCache:
         return parser.match(base / path, is_dir=is_dir)
 
 
-class FileIdentity(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class FileIdentity:
     """Use device and inode to guard ownership independently of a path or its bytes."""
 
     device: int
@@ -561,8 +575,7 @@ def read_revision(path: Path) -> FileRevision:
                 StorageErrorCode.INVALID_WORKSPACE,
                 f"path '{path.name}' is not a regular file.",
             )
-        if info.st_size > MAX_FILE_BYTES:
-            raise StorageError(StorageErrorCode.FILE_TOO_LARGE, MAX_FILE_SIZE_MESSAGE)
+        check_file_size(info.st_size)
         with path.open("rb") as source:
             opened = os.fstat(source.fileno())
             if (
@@ -575,8 +588,7 @@ def read_revision(path: Path) -> FileRevision:
                     f"path '{path.name}' changed while reading.",
                 )
             raw = source.read(info.st_size + 1)
-        if len(raw) > MAX_FILE_BYTES:
-            raise StorageError(StorageErrorCode.FILE_TOO_LARGE, MAX_FILE_SIZE_MESSAGE)
+        check_file_size(len(raw))
         if len(raw) != info.st_size:
             raise StorageError(
                 StorageErrorCode.INVALID_WORKSPACE,
@@ -601,37 +613,102 @@ def read_revision(path: Path) -> FileRevision:
         ) from error
 
 
+def has_exact_prefix(path: Path, prefix: Path) -> bool:
+    """Include the prefix itself and preserve spelling even on case-insensitive hosts."""
+    return path.parts[: len(prefix.parts)] == prefix.parts
+
+
 def case_only_name_change(source: Path, destination: Path) -> bool:
     """Detect a spelling change within one parent, independently of aliasing."""
     return (
-        source.parent == destination.parent
+        source.parent.parts == destination.parent.parts
         and source.name != destination.name
         and source.name.casefold() == destination.name.casefold()
     )
 
 
-def lstat_rename_endpoint(path: Path, other: Path) -> os.stat_result | None:
+def lstat_rename_endpoint(
+    path: Path, other: Path | None = None
+) -> os.stat_result | None:
     """Return lstat info for path, or None if absent or case-aliased to other in a case-only rename."""
     try:
         info = path.lstat()
     except FileNotFoundError, NotADirectoryError:
         return None
-    if not case_only_name_change(path, other) or any(
-        entry.name == path.name for entry in path.parent.iterdir()
+    if (
+        other is None
+        or not case_only_name_change(path, other)
+        or path.name in directory_names(path.parent)
     ):
         return info
     return None
 
 
-def case_insensitive_fs() -> bool:
-    """Report whether host Path rules fold ASCII casing, without probing volumes."""
-    return Path("A") == Path("a")
+def directory_names(
+    directory: Path, cache: dict[tuple[str, ...], set[str]] | None = None
+) -> set[str]:
+    """List actual names without statting siblings or following links."""
+    if cache is not None and directory.parts in cache:
+        return cache[directory.parts]
+    with os.scandir(directory) as entries:
+        names = {entry.name for entry in entries}
+    if cache is not None:
+        cache[directory.parts] = names
+    return names
 
 
-def matches_disk_casing(actual: Path, expected: Path | None = None) -> bool:
-    """Return True when non-Windows or when actual resolves to expected's exact casing."""
-    target = actual if expected is None else expected
-    return os.name != "nt" or actual.resolve().parts == target.parts
+def matches_read_spelling(
+    root: Path, path: Path, cache: dict[tuple[str, ...], set[str]] | None = None
+) -> bool:
+    """Check a known input's spelling wherever its parent permits enumeration."""
+    parent = root
+    for name in path.parts:
+        if name == "..":
+            parent = parent.parent
+            continue
+        if name != path.anchor:
+            try:
+                if name not in directory_names(parent, cache):
+                    return False
+            except PermissionError:
+                # Traversal can be permitted even when listing is denied.
+                pass
+        parent /= name
+    return True
+
+
+def disk_spelling(
+    root: Path, path: Path, cache: dict[tuple[str, ...], set[str]] | None = None
+) -> Path:
+    """Recover the directory spelling of an existing, symlink-checked relative path."""
+    parent = Path()
+    for part in path.parts:
+        directory = root / parent
+        siblings = directory_names(directory, cache)
+        parent /= part if part in siblings else _alias_name(directory, part, siblings)
+    return parent
+
+
+def _alias_name(parent: Path, name: str, siblings: set[str]) -> str:
+    """A folded match is only a candidate. Confirm it names the entry observed on disk."""
+    target = (parent / name).lstat()
+    for sibling in siblings:
+        if sibling.casefold() == name.casefold() and os.path.samestat(
+            target, (parent / sibling).lstat()
+        ):
+            return sibling
+    raise StorageError(
+        StorageErrorCode.INVALID_WORKSPACE,
+        f"Cannot determine the spelling of '{parent / name}'.",
+    )
+
+
+def matches_disk_casing(
+    root: Path, path: Path, *, names: dict[tuple[str, ...], set[str]] | None = None
+) -> bool:
+    """Check disk spelling, optionally sharing names within one preflight."""
+    relative = path.relative_to(root)
+    return disk_spelling(root, relative, names).parts == relative.parts
 
 
 def _check_current_path(root: Path, path: Path) -> None:
@@ -642,37 +719,40 @@ def _check_current_path(root: Path, path: Path) -> None:
         )
     # pathlib joins root / abs_path as abs_path, validating containment and casing in one pass.
     resolved = resolve_rename_path(root, str(path))
-    if resolved != path or (os.name == "nt" and resolved.parts != path.parts):
+    if resolved.parts != path.parts:
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE, "Workspace or file path changed."
         )
 
 
-def read_current(root: Path, path: Path) -> FileRevision:
-    """Read the revision of a path that still resolves safely within the workspace."""
-    _check_current_path(root, path)
+def _read_exact_revision(
+    root: Path, path: Path, names: dict[tuple[str, ...], set[str]] | None = None
+) -> FileRevision:
+    """Verify spelling after reading so a case-only rename cannot pass unnoticed."""
     revision = read_revision(path)
-    if not matches_disk_casing(path):
+    if not matches_disk_casing(root, path, names=names):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
             f"path '{path.name}' casing does not match disk.",
         )
     return revision
+
+
+def read_current(
+    root: Path, path: Path, *, names: dict[tuple[str, ...], set[str]] | None = None
+) -> FileRevision:
+    """Read the revision of a path that still resolves safely within the workspace."""
+    _check_current_path(root, path)
+    return _read_exact_revision(root, path, names)
 
 
 def read_optional_current(
     root: Path, path: Path, *, check_casing: bool = False
 ) -> FileRevision | None:
-    """Read a safe workspace path, returning None when absent; optionally enforce Windows casing."""
+    """Read a safe workspace path, optionally requiring exact spelling."""
     _check_current_path(root, path)
     try:
         path.lstat()
     except FileNotFoundError, NotADirectoryError:
         return None
-    revision = read_revision(path)
-    if check_casing and not matches_disk_casing(path):
-        raise StorageError(
-            StorageErrorCode.INVALID_WORKSPACE,
-            f"path '{path.name}' casing does not match disk.",
-        )
-    return revision
+    return _read_exact_revision(root, path) if check_casing else read_revision(path)

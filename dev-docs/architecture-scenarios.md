@@ -1,10 +1,10 @@
 # Architecture scenarios
 
-Use the [scenario index](#scenario-index) to find a worked example. S01–S19 trace the [engine](./architecture.md) through a change or refusal. S20–S30 show CLI and MCP workflows and their expected results.
+Use the [scenario index](#scenario-index) to find a worked example. S01--S19 trace the [engine](./architecture.md) through a change or refusal. S20--S30 show CLI and MCP workflows and their expected results.
 
 ## Conventions
 
-Each scenario starts in its own workspace and uses the target [CLI and MCP design](./cli-mcp-design.md). The [current CLI reference](./cli-reference.md) describes the shipped commands.
+Each scenario starts in its own workspace and uses the [CLI and MCP design](./cli-mcp-design.md). The [current CLI reference](./cli-reference.md) describes the shipped commands.
 
 - **Read the examples.** Python snippets use MCP pseudocode. `.edit_id` stands for the full ID in the returned edit page. See the [tool signatures](./cli-mcp-design.md#tool-signatures-and-response-types) for wire types.
 - **Select targets.** Query first. Pass a nonempty `paths` array of strings for each `move`, `copy`, `remove` or `update`, even for one path. Expand each list in order into single-path steps with the same options, including the shared `destination` and optional `before` for transfers. Each step reads the previous result. A failure rejects the entire edit. Unique headings omit `[1]`. Duplicate siblings use `[1]`, `[2]` and so on. The CLI also accepts [JSON and line input](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows).
@@ -59,7 +59,7 @@ Examples use MCP unless marked CLI or both. Each row links to the scenario and t
 
 ## Successful workflows
 
-Preparation defaults to `files`. Query defaults to `outline`. [S01](#reviewing-the-move-before-publication) shows how to inspect the same edit from both directions.
+Preparation and bare edit IDs default to `files`. Paths default to `outline`. [S01](#reviewing-the-move-before-publication) shows how to inspect the same edit from both directions.
 
 ### S01. Move one section to another document
 
@@ -80,7 +80,7 @@ e1 = review.edit_id
 
 #### Reviewing the move before publication
 
-Suppose the extraction removes 18 lines, adds 18 and repairs one README line. `query(root=e1, view="files")` returns the same records as preparation while the workspace is unchanged. The page carries `edit_id`, `mode`, `stats`, `diff_stats`, `replacements` and `warnings` alongside `items`, `truncated`, `next_skip` and `meta`. The CLI renders the three files as follows.
+Suppose the extraction removes 18 lines, adds 18 and repairs one README line. `query(root=e1, view="files")` returns the same records as preparation while the workspace is unchanged. The query page carries `edit_id`, `mode` and `warnings` alongside `items`, `truncated`, `next_skip` and `meta`. Preparation also returns `stats`, `diff_stats` and `replacements`. The CLI renders the three files as follows.
 
 ```text
 guide.md (+0 -18)
@@ -88,7 +88,7 @@ README.md (+1 -1, derived)
 tutorials/setup.md (+18 -0, new)
 ```
 
-`query(root=e1, view="stats")` reports `+19 -19 lines` for the whole edit. Use `query(root=f"{e1}/README.md", view="ops")` to isolate the repair. Filtering changes the page items while the totals still cover all three files.
+`query(root=e1, view="stats")` counts affected files by action. Preparation reports `+19 -19` for the whole edit. Use `query(root=f"{e1}/README.md", view="ops")` to isolate the repair.
 
 ```text
 README.md (+1 -1, derived)
@@ -130,7 +130,7 @@ mdrefit prepare move "guide.md/# Guide/## Installation" --to tutorials/setup.md 
   update "tutorials/setup.md/## Installation" --scope heading --new "# Installation" --view diff
 ```
 
-`Move` transfers the original subtree inside `VfsDraft`. `ReferenceIndex` computes repairs from final virtual addresses. The engine builds a `BatchSpec` and `StorageSession.compile` produces a `FileBatch` that writes the receiver before the donor. Undo restores the subtree in its proven gap and removes the newly created file and directory if empty.
+`Move` transfers the original subtree inside `VfsDraft`. `ReferenceIndex` computes repairs from final virtual addresses. The engine builds a `BatchSpec` and `FileSystem.compile` produces a `FileBatch` that writes the receiver before the donor. Undo restores the subtree in its proven gap and removes the newly created file and directory if empty.
 
 Extracting into an existing directory (`"destination": "tutorials"`) derives `tutorials/installation.md` from the original slug, including any duplicate suffix. An explicit vacant filename (`"destination": "new/tutorials/setup.md"`) creates missing parent directories after checking vacancy. A missing path without a `.md` suffix is invalid.
 
@@ -152,7 +152,7 @@ sequenceDiagram
     participant Store as TransactionStore
     participant T as Transaction
     participant V as VfsDraft
-    participant S as StorageSession
+    participant S as FileSystem
     C->>M: Preview move
     M->>M: Validate nonempty operations array
     M->>B: prepare(steps)
@@ -206,6 +206,8 @@ sequenceDiagram
     M->>B: undo(e1)
     B->>B: Acquire WorkspaceLock
     B->>B: Resolve reference once
+    B->>Store: begin_undo(e1)
+    Store-->>B: COMMITTED
     B->>Store: get_if_present(e1)
     B->>T: committed.prepare_undo(session)
     T->>V: Stage inverse on live workspace
@@ -252,7 +254,7 @@ undo_edit(e2)
 
 The second move resolves its path in the draft left by the first. Check that the final links point to `split.md#split-a-checklist` and `move.md#move-a-guide`. If a moved paragraph uses `[setup][install]` and the definition `[install]: setup.md` stays behind, the preview warns that moving sections may separate reference definitions from their uses. Check the definition in the receiving document.
 
-`StorageSession.compile` orders writes to both receivers and external referrers before changes to `docs/operations.md`. Undo reverses the second move first and checks both receivers and all committed link effects before publishing. An independent introduction added to the donor survives both apply and undo.
+`FileSystem.compile` orders writes to both receivers and external referrers before changes to `docs/operations.md`. Undo reverses the second move first and checks both receivers and all committed link effects before publishing. An independent introduction added to the donor survives both apply and undo.
 
 **Order matters.** Move a section first and its old child path disappears. Selecting that old path next fails with `MISSING` and discards both steps. Move the child first to extract it separately.
 
@@ -280,7 +282,7 @@ apply_edit(e3)
 
 Assuming `handbook.md` has no prior `Examples` heading, final anchors become `handbook.md#examples` and `handbook.md#examples-1` in destination order. Reference repair resolves each link to its exact original section object and checks the next source against the updated draft.
 
-**Document merge.** In a separate workspace, `b.md` already contains “Read this first.” and `a.md` contains “Install the package.” Both start with YAML. Use the existing file as the receiver.
+**Document merge.** In a separate workspace, `b.md` already contains "Read this first." and `a.md` contains "Install the package." Both start with YAML. Use the existing file as the receiver.
 
 ```sh
 mdrefit prepare move a.md --to b.md
@@ -397,7 +399,10 @@ e5b = prepare_edit(
     [
         {
             "op": "copy",
-            "paths": ["guide.md/# Guide/## Setup", "guide.md/# Guide/## Troubleshooting"],
+            "paths": [
+                "guide.md/# Guide/## Setup",
+                "guide.md/# Guide/## Troubleshooting",
+            ],
             "destination": "support/quickstart.md",
         }
     ],
@@ -460,7 +465,7 @@ apply_edit(e6)
 undo_edit(e6)
 ```
 
-`Remove` detaches `## Legacy` and its descendants. `ReferenceIndex.check_safety` warns about the dangling README link while preserving its spelling (`remove` has no `repair_links` flag) and rejects any silent redirection to a duplicate sibling. Undo restores the subtree in the proven gap between `## Quickstart` and `## Reference`.
+`Remove` detaches `## Legacy` and its descendants. `ReferenceIndex.evaluate` warns about the dangling README link while preserving its spelling (`remove` has no `repair_links` flag) and rejects any silent redirection to a duplicate sibling. Undo restores the subtree in the proven gap between `## Quickstart` and `## Reference`.
 
 Inserting a section uses the same placement model: `{"op": "insert", "destination": "guide.md/# Guide", "before": "## Reference", "content": "## FAQ\n\nCommon questions.\n"}`.
 
@@ -490,10 +495,23 @@ undo_edit(e7)
 
 ### S08. Relocate a directory with assets and reject unreviewed late links
 
-Move `docs/tutorials` to `learning`. The subtree contains Markdown files, an opaque image, and an empty directory. Moving a directory to a vacant path covers both in-place directory renames (`"docs/tutorials"` -> `"docs/guides"`) and cross-path relocations (`"docs/tutorials"` -> `"learning"`):
+**Discovery after a move.** Suppose `.gitignore` excludes `hidden/` and `hidden/r.md` links to `../guide.md#install`. Move the directory to `visible`, then rename the heading in the same edit.
+
+```sh
+mdrefit prepare move hidden --to visible + update "guide.md/# Install" --scope heading --old Install --new Setup
+mdrefit query -1 --view broken-links
+```
+
+The second step repairs the visible link to `#setup`. Undo restores the original path and fragment. In the opposite direction the second step skips the newly ignored file unless explicitly included.
+
+**Folder merge after a move.** Move `old/docs` to ignored `hidden`, then copy `hidden` into an existing `manual.md`. The named folder opts in at `hidden`. If its own `.gitignore` excludes `private.md`, only eligible siblings are appended. Moving the donors instead of copying them leaves `hidden/private.md` intact.
+
+**Intermediate names.** Move `docs/a.md` to `docs/temp/a.md`, then to `docs/b.md`. A subsequent generated listing and the saved preview both omit `docs/temp` unless another entry or an existing directory keeps it present.
+
+**Directory inventory.** Move `docs/tutorials` to `learning`. The subtree contains Markdown files, an opaque image and an empty directory. The following rules also apply to a rename within the same parent, such as `docs/tutorials` to `docs/guides`.
 
 - Updates workspace backlinks targeting the directory itself, nested documents/`#fragment` anchors, and opaque assets.
-- Rebases outbound relative links inside moved Markdown files.
+- Rebases outbound relative links inside selected Markdown files. Include ignored sources when changing depth if their relative links should follow the move.
 - Targeting an existing directory (such as `"archive"`) relocates under `"archive/tutorials"`.
 
 In this sequence, another file introduces a new inbound link after preview; after a fresh preview and apply, a third note links to the relocated files before undo.
@@ -545,9 +563,11 @@ query(root=e8, view="broken_links")
 
 The outline shows the surviving affected documents. The moved page keeps its metadata and now links to `../docs/intro.md`. The explicit root can read the unchanged introduction. Looking up `docs/tutorials/start.md` under the ID fails with `MISSING`. A live query still finds the source there. Both the repaired README and the untouched note point to the new page. Bare-ID backlinks search the workspace for links to surviving affected files. A bare-ID audit scans the whole result, including untouched pages. Check scan coverage for skipped files.
 
-**Late links.** While pending, the new inbound link makes both `query(root=e8)` and apply fail with `FILE_CHANGED`. After commit, a link requiring an extra repair during reversal makes both the diff query and undo fail with `UNDO_FILE_CHANGED`. A forward outline can still succeed when all applied effects verify. Remove the late link or review a separate reverse move. In [S28](#s28-undo-extraction-consistently-with-forward-removal), a file-level reference only needs a warning.
+**Undo the inspected move.** The README originally used `[Start](./docs/tutorials/start.md)`. If you change its label to `Begin` after applying the move, undo restores `[Begin](./docs/tutorials/start.md)`. The untouched note keeps `learning/start.md` and becomes unresolved again. Undo also restores the moved page's link to `../intro.md`.
 
-**Inventory.** `StorageSession` records ignored entries, opaque assets and empty directories without reading opaque bytes. Publication refreshes the identities of moved files it rewrites in `PhysicalEvidence`. Undo can then distinguish those writes from later external replacements.
+**Late links.** In the first run, the new inbound link makes both `query(root=e8)` and apply fail with `FILE_CHANGED`. After commit, a new link to the relocated page or a new relative link inside it that would need rebasing makes both the diff query and undo fail with `UNDO_FILE_CHANGED`. Moving a repaired link to another section also loses proof of ownership. A forward outline can still succeed when all applied effects verify. Remove the late link or review a separate reverse move. In [S28](#s28-undo-extraction-consistently-with-forward-removal), a file-level reference only needs a warning.
+
+**Inventory.** Capture donor membership once when staging a relocation, before changing the draft. Include ignored entries, opaque assets and empty directories without reading opaque bytes. Revalidate membership on replay and check live identities before publication. Publication refreshes the identities of moved files it rewrites in `PhysicalEvidence`. Undo can then distinguish those writes from later external replacements.
 
 ```mermaid
 ---
@@ -564,7 +584,7 @@ sequenceDiagram
     participant B as Backend
     participant T as Transaction
     participant V as VfsDraft
-    participant S as StorageSession
+    participant S as FileSystem
     C->>M: Preview directory relocation
     M->>B: prepare(steps, view=diff)
     B->>B: Acquire workspace lock
@@ -623,6 +643,12 @@ apply_edit(e9)
 Move `docs/setup.md` first. The second move reads `docs/usage.md` with the first move's repairs already in place. Check that the final files still link to each other and that both image links read `../docs/assets/logo.png`. Repeat with `docs/usage.md` missing. The second move fails and the first stays unpublished.
 
 **Same file.** Run `mdrefit prepare move docs/setup.md --to docs/setup.md` with the source present. Repeat with `copy`. After validation each skips the transfer before document merging, so the body appears once. A missing source fails for either command, even when both addresses have the same spelling.
+
+**Reusing a destination.** Start with `a.md` and `c.md` present and `b.md` vacant. Prepare `move a.md --to b.md + remove b.md + move c.md --to b.md`. The preview shows deletion of `a.md` and a rename from `c.md` to `b.md`. Apply leaves only `b.md` with the contents of `c.md`. Undo restores both originals. The same rule applies to directories, even if they contain children with identical names.
+
+**Archive and replace.** `move d --to archive + insert d/new.md --content "Start here"` leaves the original tree under `archive` and only `new.md` under `d`. The same ordering supports a new file at a moved file's old name. Undo removes the verified replacement before restoring the archive. A foreign child blocks restoration. With `remove d` as the first step, keep the parent for the new child and restore the old children on undo.
+
+**Reusing an occupied source.** With the same inputs, `move a.md --to b.md + move c.md --to a.md + remove b.md` would rename `c.md` onto the original `a.md`. Preparation rejects the overlap with `CONSTRAINT`. Delete the original in a separate edit before renaming.
 
 ### S10. Replace matching text inside a direct body
 
@@ -728,6 +754,8 @@ mdrefit apply "$e12"  # ExitCode.CONFLICT (3): TransactionError(FILE_CHANGED, re
 
 The second hunk can no longer find its original text. `PendingTransaction.revalidate` discards the draft without writing. `Backend.apply` translates `ConflictError(MISSING)` into `TransactionError(FILE_CHANGED, reason=Reason.MISSING)` and leaves `e12` pending.
 
+**A match in another section.** Prepare a document patch replacing `old` under `# Intro`. Before apply, replace that line externally and put `old` under `# Other`. Both `@@ # Intro` and a bare `@@` must fail with `FILE_CHANGED`. The workspace keeps the external edits and the review stays pending.
+
 ### S14. Undo fails before publication
 
 Follow [S02](#s02-split-mutually-linked-sections) through `apply_edit(e2)`. Before undoing the split, change a paragraph under `# Split a checklist` in `docs/tutorials/split.md` and save the file. Use the ID from the split preview.
@@ -740,7 +768,7 @@ undo_edit(e2)  # TransactionError(UNDO_FILE_CHANGED, reason=Reason.MODIFIED), no
 
 ### S15. Publication fails after a receiver write
 
-Apply `S01` with a missing `tutorials` directory. After `revalidate()` returns `ValidatedCommit`, `Backend.apply` enters `store.publication(e1)` (persisting `busy=1` before any workspace write) and calls `StorageSession.publish(batch)`. The receiver file publishes, then the donor write fails (or `KeyboardInterrupt`/`anyio` cancellation fires).
+Apply `S01` with a missing `tutorials` directory. After `revalidate()` returns `ValidatedCommit`, `Backend.apply` enters `store.publication(e1)` (persisting `busy=1` before any workspace write) and calls `FileSystem.publish(batch)`. The receiver file publishes, then the donor write fails (or `KeyboardInterrupt`/`anyio` cancellation fires).
 
 ```py
 e1 = prepare_edit(operations=installation_move).edit_id  # S01
@@ -750,7 +778,8 @@ apply_edit(e1)  # CommitError (compensated) or TransactionError(EDIT_INCOMPLETE)
 Storage writes receivers before donors, verifies each replacement and rolls back completed steps in reverse order on failure. Exercise these outcomes separately.
 
 - **Verified rollback.** Storage restores the prior state and removes only verified empty directories created by the edit. The guard clears the flag and leaves `e1` pending. A write failure reports `CommitError`.
-- **Uncertain rollback.** Storage cannot prove ownership or restoration. The guard leaves `busy=1` and reports `EDIT_INCOMPLETE` with known `uncertain_paths`.
+- **Failure inside a moved tree.** Move `docs` to `archive`, then remove `archive/sub` or insert `archive/new.md`. If publication fails after that step, restore the removed subtree or unlink the new file before moving `archive` back. Verify the original tree under `docs` and leave the edit pending.
+- **Uncertain rollback.** Storage cannot prove ownership or restoration. The guard leaves `busy=1` and reports `EDIT_INCOMPLETE` with known `uncertain_paths`. For example, another writer may add a file to a directory just after a rename. Leave the directory and new file at the destination, reverse earlier verified writes and report the uncertain rename.
 - **Publication succeeded but recording failed.** After `guard.mark_published()`, a failed `guard.complete_commit(committed)` or cancellation before recording also leaves the flag set and reports `EDIT_INCOMPLETE`.
 
 **Test the flagged cases.** Pause the simulated writer while it holds the lock. The table shows `busy` and competing calls that time out report `WORKSPACE_BUSY`. Once the writer exits with the flag still set, the table shows `incomplete`. JSON keeps `status="pending"` and `busy=true` for this interrupted first apply. Only `incomplete` changes from false to true. Inspection, apply and undo of `e1` now report `EDIT_INCOMPLETE`. See [Incomplete edits](../docs/src/content/docs/concepts/safety-and-transactions.md#incomplete-edits) before GC removes the diagnostics.
@@ -758,20 +787,18 @@ Storage writes receivers before donors, verifies each replacement and rolls back
 For example, suppose the receiver was written but its removal could not be verified. Under the [status format](./cli-mcp-design.md#maintenance-and-server-commands-cli-only), `mdrefit -W /work/book status -F json` could show this single record after the writer exits.
 
 ```json
-[
-  {
-    "ref": "-1",
-    "edit_id": "abc12345",
-    "workspace_root": "/work/book",
-    "status": "pending",
-    "busy": true,
-    "incomplete": true,
-    "diff_stats": "+19 -19",
-    "created_at": "2026-12-25T19:00:00+00:00",
-    "updated_at": "2026-12-25T19:00:00+00:00",
-    "uncertain_paths": ["tutorials/setup.md"]
-  }
-]
+[{
+  "ref": "-1",
+  "edit_id": "abc12345",
+  "workspace_root": "/work/book",
+  "status": "pending",
+  "busy": true,
+  "incomplete": true,
+  "diff_stats": "+19 -19",
+  "created_at": "2026-12-25T19:00:00+00:00",
+  "updated_at": "2026-12-25T19:00:00+00:00",
+  "uncertain_paths": ["tutorials/setup.md"]
+}]
 ```
 
 The counts describe the preview. Check whether Installation is still in `guide.md`, whether a second copy exists in `tutorials/setup.md` and where the README link points.
@@ -790,7 +817,7 @@ sequenceDiagram
     participant M as MCP
     participant B as Backend
     participant Store as TransactionStore
-    participant S as StorageSession
+    participant S as FileSystem
     C->>M: Apply e1
     M->>B: apply(e1)
     B->>Store: Enter publication(e1) (busy=1)
@@ -875,7 +902,7 @@ undo_edit(e17)
 
 The `files` preview lists both donor removals and the changed receiver. The outline shows `handbook.md/# Install` followed by `handbook.md/# Configure`. Both remain H1.
 
-Undo verifies both inserted sections and both vacant donor paths before writing. It restores each file from `ConsumedDocument` and the original format in `PhysicalEvidence.restore_formats`. Removing the owned text and separators leaves `handbook.md` empty. The file existed before the merge, so undo keeps it.
+Undo verifies both inserted sections and both vacant donor paths before writing. It restores each file from `ConsumedDocument` and the original format in `CommittedFile.format`. Removing the owned text and separators leaves `handbook.md` empty. The file existed before the merge, so undo keeps it.
 
 ### S18. Reject undo after a merged section gains content
 
@@ -979,10 +1006,10 @@ query(
     view="links",
     select='select(.kind == "image") | {source, target}',
 )
-# Section-scoped lazy .links (auto-enabled by select AST)
+# Section-scoped lazy .resolved_links (auto-enabled by select AST)
 query(
     root="docs/guide.md",
-    select='select(.kind == "section" and .title == "Setup") | .links[]',
+    select='select(.kind == "section" and .title == "Setup") | .resolved_links[]',
 )
 ````
 
@@ -1006,12 +1033,7 @@ mdrefit query "docs/setup.md/# Setup" --max-depth 0 --heading-depth 1 \
 Suppose `docs/guide.md` has two subsections under `# Guide`. Run `query(root="docs/guide.md", select='select(.kind == "section" and .level == 2) | .path', limit=1)` to read the first match.
 
 ```json
-{
-  "items": ["docs/guide.md/# Guide/## Setup"],
-  "truncated": true,
-  "next_skip": 1,
-  "meta": null
-}
+{ "items": ["docs/guide.md/# Guide/## Setup"], "truncated": true, "next_skip": 1, "meta": null }
 ```
 
 Repeat with `skip=1` for the second match. On the CLI, project the path and line span of both headings with `mdrefit query docs/guide.md -s 'select(.kind == "section" and .level == 2) | {path, line, end_line}' -F ndjson`. Each line is a separate result.
@@ -1022,6 +1044,21 @@ Repeat with `skip=1` for the second match. On the CLI, project the path and line
 ```
 
 To read Setup alone, run `mdrefit query "docs/guide.md/# Guide/## Setup" --view raw -F plain`. The heading and body appear once. To inspect the target of its first link, use `select=".links[0].target"` on the same section in MCP. See [query contracts](./architecture-contracts.md#read-only-vfs-query-layer) for the node and link fields.
+
+**Refresh navigation after editing.** In a guide with one H1, insert a Contents section and [generate its body](./query-and-preview.md#generate-a-contents-list). Rename a chapter and refresh again within one edit. The preview links to the new slug and omits Contents itself. Applying and refreshing again yields `noop`. An intervening heading change that alters the generated list must fail forward verification. Undo restores the previous list and heading.
+
+**Replace the last chapter.** End the page with two shared link definitions used by an earlier chapter. Replace the last chapter's body, append another heading and inspect `@references`. Both definitions survive below the new chapter. Undo restores the exact source.
+
+**Expose earlier definitions.** Remove chapter B from each layout below. Both results end with the same `@references` block. Undo uses the saved boundary to restore B, even if the user has since changed the target of `[y]`.
+
+| Before removal | After removal | Where undo restores B |
+| - | - | - |
+| A, `[x]`, B, `[y]` | A, `[x]`, `[y]` | Between the definitions |
+| A, B, `[x]`, `[y]` | A, `[x]`, `[y]` | Before both definitions |
+
+**Return to the original text.** Start with A followed by `[x]`. Insert B, replace the document text to put B after `[x]`, then remove B. The next step can update `[x]` through `@references` or replace A's body without losing the definition.
+
+**Generate a replacement.** Use a query returning `"Install"` to rename a heading. The replacement has no added newline. A filter that returns no rows cannot clear a body. An explicit empty string can.
 
 Now let `docs/install.md` be missing. The call `query(root="docs", view="broken_links")` reports the broken destination and scan coverage together.
 
@@ -1159,7 +1196,7 @@ e23d = prepare_edit(
             "op": "update",
             "paths": ["guide.md/# Guide/## Setup/### Tips"],
             "scope": "heading",
-            "new": "#### Tips",  # Relevels within H1--H6 preserving hierarchy (ATX on re-level)
+            "new": "#### Tips",  # Relevels within H1-H6 preserving hierarchy (ATX on re-level)
         }
     ],
     view="diff",
@@ -1231,7 +1268,14 @@ apply_edit(e24b)
 undo_edit(e24b)
 ```
 
-With `repair_links=False`, pure physical relocations stay metadata-only. `EditWorkspace.is_same_entry` / `validate_relocations` allow `Readme.md` -> `readme.md` even on case-insensitive filesystems while rejecting other same-inode or case-folded aliases and collisions.
+With `repair_links=False`, pure physical relocations stay metadata-only. Start each example with only `Readme.md` present.
+
+| Request | Expected result |
+| - | - |
+| Query or update `readme.md` | Report `MISSING` and suggest `Readme.md`. |
+| Remove `readme.md` | Skip the step. The original survives. |
+| Copy `Readme.md` to `readme.md` | Reject an occupied alias. If the names are independent, create a second file. |
+| Move `Readme.md` to `readme.md`, apply and undo | After apply only `readme.md` is listed. Undo restores only `Readme.md`. The renamed entry itself does not block undo. |
 
 ### S25. Create, update, and remove YAML frontmatter
 
@@ -1458,7 +1502,7 @@ Key removal rules:
 
 - **Uniform across VFS kinds:** `Remove` applies to every `VfsEntryKind` (`SECTION`, `FRONTMATTER`, `DOCUMENT`, `FILE`, `DIRECTORY`). Deleting a Markdown file or directory warns on newly dangling inbound links (`remove` has no `repair_links` flag) and captures exact bytes and directory inventory for `PhysicalChange(action=PhysicalAction.RESTORE)` on undo.
 - **Directory scan order:** `Remove(directory)` scans with `include_ignored=True, on_skipped=None` _before_ `.gitignore` refusal, byte capture, and size caps.
-  - Symlinks and junctions (even `.gitignore`d ones) are refused unconditionally with `StorageError(SYMLINK_UNSUPPORTED)` (CLI exit `1`; never bypassed by CLI `--include-ignored`).
+  - Removal refuses symlinks and junctions, including ignored ones, with `StorageError(SYMLINK_UNSUPPORTED)` (CLI exit `1`). Query and copy can still read their targets.
   - `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless CLI `--include-ignored GLOB` matches the ignored directory or all entries inside it.
 - **Ordered removal.** `mdrefit prepare remove a.md b.md` and `mdrefit prepare remove a.md + remove b.md` produce the same review. Removing a directory first skips a subsequent removal of its now-missing child. Repeating a file path likewise skips the second removal.
 

@@ -11,11 +11,45 @@ from mdrefit.errors import Reason
 from tests.assertions import raises_conflict
 
 
+@pytest.mark.parametrize(
+    ("fmt", "base", "donor", "expected"),
+    [
+        (
+            FrontmatterFormat.YAML,
+            "# No settings yet\n",
+            "added: 42\n",
+            "# No settings yet\nadded: 42\n",
+        ),
+        (
+            FrontmatterFormat.YAML,
+            "# Keep\ntitle: old # inline\nprivate: 'yes'\n",
+            "title: longer\nnew: null\n",
+            "# Keep\ntitle: longer # inline\nprivate: 'yes'\nnew: null\n",
+        ),
+        (
+            FrontmatterFormat.TOML,
+            '# Keep\ntitle = "old" # inline\n[meta]\nx = 1\n',
+            'title = "longer"\n[meta]\ny = 2\n',
+            '# Keep\ntitle = "longer" # inline\n[meta]\ny = 2\n',
+        ),
+    ],
+)
+def test_merge_preserves_receiver_comments_and_replaces_keys(
+    fmt: FrontmatterFormat,
+    base: str,
+    donor: str,
+    expected: str,
+) -> None:
+    merged = Frontmatter.create(fmt, donor).merge_into(Frontmatter.create(fmt, base))
+    assert merged.block.interior == expected
+
+
 def test_yaml_data_uses_yaml_12_and_freezes_nested_structures() -> None:
     """YAML 1.2 keeps yes/no/on/off as strings and freezes nested mappings and lists."""
     fm = Frontmatter.create(
         FrontmatterFormat.YAML,
-        "country: NO\nflag: yes\nmode: off\ntags:\n  - docs\n  - nested:\n      key: 1\n",
+        "country: NO\nflag: yes\nmode: off\ntags:\n  - docs\n  - nested:\n      key: 1\n"
+        "pairs: !!pairs [{steps: [build, test]}]\n",
     )
     parsed = fm.data()
     assert isinstance(parsed, frozendict)
@@ -23,18 +57,27 @@ def test_yaml_data_uses_yaml_12_and_freezes_nested_structures() -> None:
     assert parsed["flag"] == "yes"
     assert parsed["mode"] == "off"
     assert parsed["tags"] == ("docs", freeze({"nested": freeze({"key": 1})}))
+    assert parsed["pairs"] == (("steps", ("build", "test")),)
 
 
-def test_yaml_data_rejects_non_mapping_and_unsafe_tags() -> None:
-    """Reject scalar/sequence roots and arbitrary Python object tags cleanly."""
-    assert Frontmatter.create(FrontmatterFormat.YAML, "- one\n- two\n").data() is None
-    assert (
-        Frontmatter.create(
-            FrontmatterFormat.YAML,
-            "bad: !!python/object/apply:os.system ['echo hi']\n",
-        ).data()
-        is None
-    )
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("- one\n- two\n", id="sequence-root"),
+        pytest.param("null\n", id="explicit-null-root"),
+        pytest.param(
+            "bad: !!python/object/apply:os.system ['echo hi']\n", id="unsafe-tag"
+        ),
+        pytest.param("broken: [unclosed\n", id="invalid-syntax"),
+        pytest.param("a: &x\n  - *x\n", id="cyclic-anchor"),
+        pytest.param('1: one\n"1": str_one\n', id="key-collision"),
+        pytest.param("true: yes\n", id="boolean-key"),
+    ],
+)
+def test_unreadable_yaml_remains_editable_as_text(source: str) -> None:
+    fm = Frontmatter.create(FrontmatterFormat.YAML, source)
+    assert fm.data() is None
+    assert fm.interior == source
 
 
 def test_toml_data_decodes_and_freezes_nested_tables() -> None:
@@ -81,12 +124,6 @@ def test_with_interior_normalizes_lf_and_rejects_premature_closure() -> None:
         fm.with_interior("title: ok\n---\n# Injected\n")
 
 
-def test_malformed_frontmatter_data_returns_none() -> None:
-    """Syntactically invalid interior still edits as raw text while data() returns None."""
-    fm = Frontmatter.create(FrontmatterFormat.YAML, "broken: [unclosed\n")
-    assert fm.data() is None
-
-
 @pytest.mark.parametrize(
     ("opening", "closing"),
     [("--- \n", "---\n"), ("---\t\n", "---\n"), ("----\n", "----- \n")],
@@ -105,6 +142,23 @@ def test_extract_yaml_preserves_fence_width_and_whitespace(
     assert body == "Body\n"
 
 
+@pytest.mark.parametrize(
+    ("block", "body"),
+    [
+        ("----\n---\ntitle: [\n...\t", ""),
+        ("+++ \nkey = [\n+++\t\n", "\n# Body\n+++\n"),
+    ],
+)
+def test_leading_preserves_malformed_metadata_through_first_closing_fence(
+    block: str, body: str
+) -> None:
+    source = block + body
+    frontmatter = Frontmatter.leading(source)
+    assert frontmatter is not None
+    assert frontmatter.render() == block
+    assert Frontmatter.extract(source) == (frontmatter, body)
+
+
 @pytest.mark.parametrize("bad_interior", ["title: ok\r\n", "title: ok\r"])
 def test_frontmatter_rejects_carriage_returns(bad_interior: str) -> None:
     """Frontmatter enforces LF-only interiors in create() and with_interior()."""
@@ -116,13 +170,6 @@ def test_frontmatter_rejects_carriage_returns(bad_interior: str) -> None:
         fm.with_interior(bad_interior)
 
 
-@pytest.mark.parametrize("bad_yaml", ['1: one\n"1": str_one\n', "true: yes\n"])
-def test_yaml_data_rejects_non_string_keys(bad_yaml: str) -> None:
-    """Non-string YAML mapping keys fail structured parsing without colliding."""
-    fm = Frontmatter.create(FrontmatterFormat.YAML, bad_yaml)
-    assert fm.data() is None
-
-
 def test_yaml_data_freezes_sets() -> None:
     """YAML !!set values freeze to frozenset."""
     parsed = Frontmatter.create(
@@ -130,12 +177,6 @@ def test_yaml_data_freezes_sets() -> None:
     ).data()
     assert parsed is not None
     assert parsed["items"] == frozenset({"a", "b"})
-
-
-def test_yaml_data_returns_none_for_cyclic_anchors() -> None:
-    """Cyclic YAML anchor graphs fail closed to None instead of raising RecursionError."""
-    fm = Frontmatter.create(FrontmatterFormat.YAML, "a: &x\n  - *x\n")
-    assert fm.data() is None
 
 
 def test_frontmatter_parse_accepts_complete_blocks_and_rejects_trailing_text() -> None:
@@ -151,12 +192,6 @@ def test_frontmatter_parse_accepts_complete_blocks_and_rejects_trailing_text() -
     for bad in ("", "title: Guide\n", "---\ntitle: Guide\n---\n# Trailing\n"):
         with raises_conflict(Reason.CONSTRAINT):
             Frontmatter.parse(bad)
-
-
-def test_frontmatter_data_stays_stateless_across_repeated_calls() -> None:
-    """Frontmatter.data() returns equal frozen mappings across repeated calls."""
-    fm = Frontmatter.create(FrontmatterFormat.YAML, "title: Guide\n")
-    assert fm.data() == fm.data() == freeze({"title": "Guide"})
 
 
 @pytest.mark.parametrize("sep", ["\u2028", "\u2029", "\f", "\v"])
@@ -207,3 +242,205 @@ def test_frontmatter_empty_invalid_toml_and_delimiter_guards() -> None:
             interior="title: no-lf",
             closing="---\n",
         )
+
+
+@pytest.mark.parametrize(
+    ("before", "incoming", "expected"),
+    [
+        ("title: old # keep\n", "title: longer\n", "title: longer # keep\n"),
+        ("? title\n: old\n", "title: new\n", "? title\n: new\n"),
+        ("title: old # keep\n", '{"title":"new"}\n', 'title: "new" # keep\n'),
+        (
+            "title: old # keep\n",
+            "title: |\n  First line\n  Second line\n",
+            "title: | # keep\n  First line\n  Second line\n",
+        ),
+        (
+            "title: >- # keep\n  Old title\n",
+            "title: new\n",
+            "title: new # keep\n",
+        ),
+        (
+            "child:\n  old: value\n",
+            "child:\n  nested:\n    new: true\n",
+            "child:\n  nested:\n    new: true\n",
+        ),
+        ("child: {}\n", "child: {active: true}\n", "child: {active: true}\n"),
+        (
+            "child:\n  old: value\n\n# About the next key\n",
+            "child: current\n",
+            "child: current\n\n# About the next key\n",
+        ),
+        ("", "added: 42 # keep this\n# separate\n", "added: 42 # keep this\n"),
+    ],
+)
+def test_shallow_yaml_merge_keeps_unrelated_source_bytes(
+    before: str, incoming: str, expected: str
+) -> None:
+    keep = "unrelated:    [1,  2] # keep\n# on its own\n'quoted':   \"value\"\n"
+    base = Frontmatter.create(FrontmatterFormat.YAML, before + keep)
+    donor = Frontmatter.create(FrontmatterFormat.YAML, incoming)
+    assert donor.merge_into(base).block.interior == (
+        expected + keep if before else keep + expected
+    )
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "summary: |+\n  First paragraph.\n\n",
+        "summary: >+\n  First paragraph.\n\n",
+        "summary:\n  sections:\n    - |+\n      First paragraph.\n\n",
+    ],
+    ids=["literal", "folded", "nested-list"],
+)
+def test_merge_keeps_significant_blank_lines_at_the_end_of_a_yaml_scalar(
+    summary: str,
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, "owner: ops\n")
+    donor = Frontmatter.create(FrontmatterFormat.YAML, summary + "status: draft\n")
+    merged = donor.merge_into(base).block
+    assert merged.interior == "owner: ops\n" + summary + "status: draft\n"
+
+
+@pytest.mark.parametrize(
+    "edited",
+    ["  status: ready # independent\n", "{status: ready, # independent\n}\n"],
+    ids=["indented", "flow"],
+)
+def test_undo_rejects_losing_a_comment_inside_an_adopted_yaml_mapping(
+    edited: str,
+) -> None:
+    reviewed = Frontmatter.create(FrontmatterFormat.YAML, "status: ready\n")
+    with raises_conflict(Reason.MODIFIED, match="comment"):
+        reviewed.with_interior(edited).restore_keys(reviewed, None, ("status",))
+
+
+@pytest.mark.parametrize(
+    ("fmt", "old", "new"),
+    [
+        (FrontmatterFormat.YAML, "color: red", 'color: "#123"'),
+        (FrontmatterFormat.TOML, 'color = "red"', 'color = "#123"'),
+        (FrontmatterFormat.TOML, 'color = ["red"]', 'color = ["#123"]'),
+    ],
+)
+def test_undo_keeps_a_new_comment_after_a_quoted_hash(
+    fmt: FrontmatterFormat, old: str, new: str
+) -> None:
+    original = Frontmatter.create(fmt, old)
+    reviewed = original.with_interior(new)
+    live = reviewed.with_interior(new + " # keep")
+    assert (
+        live.restore_keys(reviewed, original, ("color",)).interior == old + " # keep\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ('colors = [["#123", "#456"]]', 'colors = [["#123", # brand\n "#456"]]'),
+        ('[[colors]]\nhex = "#123"', '[[colors]]\nhex = "#123" # brand'),
+        ('[[colors]]\nhex = "#123"', '[[colors]] # brand\nhex = "#123"'),
+    ],
+    ids=["nested-array", "array-of-tables", "table-header"],
+)
+def test_undo_protects_comments_inside_toml_arrays(before: str, after: str) -> None:
+    reviewed = Frontmatter.create(FrontmatterFormat.TOML, before)
+    live = reviewed.with_interior(after)
+    with raises_conflict(Reason.MODIFIED, match="comment"):
+        live.restore_keys(reviewed, None, ("colors",))
+
+
+@pytest.mark.parametrize(
+    ("fmt", "owner", "status"),
+    [
+        (FrontmatterFormat.YAML, "owner: ops", "status: ready"),
+        (FrontmatterFormat.TOML, 'owner = "ops"', 'status = "ready"'),
+    ],
+)
+@pytest.mark.parametrize("retain_first", [False, True], ids=["moved", "copied"])
+def test_undo_protects_comments_moved_or_copied_to_an_added_key(
+    fmt: FrontmatterFormat, owner: str, status: str, retain_first: bool
+) -> None:
+    original = Frontmatter.create(fmt, owner + " # keep")
+    reviewed = original.with_interior(original.interior + status)
+    first = original.interior if retain_first else owner + "\n"
+    live = reviewed.with_interior(first + status + " # keep")
+    with raises_conflict(Reason.MODIFIED, match="comment"):
+        live.restore_keys(reviewed, original, ("status",))
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("status: ready", "status: ready\n# independent"),
+        ("{status: ready}", "{status: ready} # independent"),
+    ],
+)
+def test_removing_an_adopted_key_keeps_standalone_yaml_comments(
+    before: str, after: str
+) -> None:
+    reviewed = Frontmatter.create(FrontmatterFormat.YAML, before)
+    restored = reviewed.with_interior(after).restore_keys(reviewed, None, ("status",))
+    assert restored.interior.strip() == "# independent"
+
+
+@pytest.mark.parametrize("header", ["", "[build]\n"])
+def test_undo_protects_reformatted_toml_arrays_only_in_affected_keys(
+    header: str,
+) -> None:
+    original = Frontmatter.create(
+        FrontmatterFormat.TOML, "other = [1, 2]\n" + header + "tags = [0]"
+    )
+    reviewed = original.with_interior(original.interior.replace("[0]", "[3, 4]"))
+    keys = ("build" if header else "tags",)
+    edited = reviewed.with_interior(reviewed.interior.replace("[3, 4]", "[3,   4]"))
+    with raises_conflict(Reason.MODIFIED, match=keys[0]):
+        edited.restore_keys(reviewed, original, keys)
+    unrelated = reviewed.with_interior(reviewed.interior.replace("[1, 2]", "[1,   2]"))
+    restored = unrelated.restore_keys(reviewed, original, keys)
+    assert restored.interior == original.interior.replace("[1, 2]", "[1,   2]")
+
+
+@pytest.mark.parametrize("indent", ["", "  "], ids=["unindented", "nested"])
+def test_undo_protects_a_nested_comment_after_an_existing_inline_comment(
+    indent: str,
+) -> None:
+    reviewed = Frontmatter.create(
+        FrontmatterFormat.YAML, "options:\n  x: 1 # inline\n  y: 2"
+    )
+    live = reviewed.with_interior(
+        f"options:\n  x: 1 # inline\n{indent}# independent\n  y: 2"
+    )
+    with raises_conflict(Reason.MODIFIED, match="options"):
+        live.restore_keys(reviewed, None, ("options",))
+
+
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        "<<: {owner: ops}\n",
+        "options:\n  <<: {}\n",
+        "options: &options\n  retries: 3\n  <<: *options\n",
+    ],
+)
+def test_yaml_merge_preserves_the_unexpanded_source_of_inherited_keys(
+    inherited: str,
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, inherited + "status: live")
+    donor = Frontmatter.create(FrontmatterFormat.YAML, "status: new")
+    assert donor.merge_into(base).block.interior == inherited + "status: new\n"
+
+
+def test_yaml_merge_rejects_cyclic_aliases_before_finding_source_ranges() -> None:
+    cyclic = Frontmatter.create(FrontmatterFormat.YAML, "items: &items\n  - *items")
+    with raises_conflict(Reason.CONSTRAINT):
+        cyclic.merge_into(Frontmatter.create(FrontmatterFormat.YAML, "owner: ops"))
+
+
+def test_merge_reports_overwrites_in_donor_order_and_preserves_a_toml_nan() -> None:
+    base = Frontmatter.create(FrontmatterFormat.TOML, "limit = nan\nb = 1\na = 2\n")
+    donor = Frontmatter.create(FrontmatterFormat.TOML, "a = 3\nc = 4\nb = 5\n")
+    merged = donor.merge_into(base)
+    assert merged.overwritten == ("a", "b")
+    assert merged.block.interior == "limit = nan\nb = 5\na = 3\nc = 4\n"

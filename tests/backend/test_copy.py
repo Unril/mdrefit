@@ -4,15 +4,128 @@ from pathlib import Path
 
 import pytest
 
+from mdrefit import engine
 from mdrefit.backend import ApplyStatus, Backend
-from mdrefit.domain.intents import Insert, Move
+from mdrefit.common import MAX_FILE_BYTES, MAX_UNDO_PAYLOAD_BYTES
+from mdrefit.domain.intents import Insert, Move, Remove, Step
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import plan
-from mdrefit.errors import Reason, TransactionCode
-from mdrefit.storage.filesystem import FileSystem, Snapshot
-from tests.assertions import raises_conflict, raises_transaction
+from mdrefit.errors import Reason, StorageErrorCode, TransactionCode
+from mdrefit.storage.filesystem import Snapshot
+from tests.assertions import raises_conflict, raises_storage, raises_transaction
 
-from .support import commit, publish
+from .pub_helpers import create_symlink_or_skip
+from .store_helpers import build_backend, build_store
+from .support import commit, move_file, plan, prepare, publish
+
+
+@pytest.mark.parametrize("kind", ["relative", "absolute", "hardlink", "symlink"])
+def test_copy_reads_external_content_and_undo_leaves_source_alone(
+    tmp_path: Path, kind: str
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    source = tmp_path / "shared.md"
+    original = b"\xef\xbb\xbf# Shared\r\nBody\r\n"
+    source.write_bytes(original)
+    alias = ws / "alias.md"
+    if kind == "symlink":
+        create_symlink_or_skip(alias, source)
+    elif kind == "hardlink":
+        alias.hardlink_to(source)
+    address = {"relative": "../shared.md", "absolute": source.as_posix()}.get(
+        kind, alias.name
+    )
+    backend = build_backend(ws, build_store(ws))
+    copy = Insert(
+        content=VfsPath.parse_read(address),
+        destination=VfsDestination(VfsPath.parse("copy.md")),
+    )
+    pending = prepare(backend, copy)
+    backend.apply(pending.edit_id)
+    result = ws / "copy.md"
+    assert result.read_bytes() == original
+    assert not result.samefile(source)
+    source.write_bytes(b"# Later\n")
+    backend.undo(pending.edit_id)
+    assert not result.exists()
+    assert source.read_bytes() == b"# Later\n"
+
+
+def test_external_section_copy_rechecks_the_reviewed_content(tmp_path: Path) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    (ws / "guide.md").write_bytes(b"# Guide\n")
+    shared = tmp_path / "shared.md"
+    shared.write_bytes(b"# Shared\n## Install\nFirst\n")
+    backend = build_backend(ws, build_store(ws))
+    copy = Insert(
+        content=VfsPath.parse_read(f"{shared.as_posix()}/# Shared/## Install"),
+        destination=VfsDestination(VfsPath.parse("guide.md")),
+    )
+    pending = prepare(backend, copy)
+    shared.write_bytes(b"# Shared\n## Install\nSecond\n")
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(pending.edit_id)
+    assert (ws / "guide.md").read_bytes() == b"# Guide\n"
+    reviewed = prepare(backend, copy)
+    backend.apply(reviewed.edit_id)
+    assert (ws / "guide.md").read_bytes() == b"# Guide\n## Install\nSecond\n"
+    backend.undo(reviewed.edit_id)
+    assert (ws / "guide.md").read_bytes() == b"# Guide\n"
+
+
+@pytest.fixture
+def linked_library(tmp_path: Path) -> tuple[Path, Path]:
+    ws, shared = tmp_path / "workspace", tmp_path / "shared"
+    ws.mkdir()
+    shared.mkdir()
+    create_symlink_or_skip(ws / "library", shared, is_dir=True)
+    return ws, shared
+
+
+def test_directory_link_is_readable_for_copy_but_never_a_write_target(
+    linked_library: tuple[Path, Path],
+) -> None:
+    ws, shared = linked_library
+    (shared / "guide.md").write_bytes(b"# Guide\n")
+    backend = build_backend(ws, build_store(ws))
+    source = VfsPath.parse("library")
+    copy = Insert(content=source, destination=VfsDestination(VfsPath.parse("local")))
+    pending = prepare(backend, copy)
+    backend.apply(pending.edit_id)
+    assert (ws / "local/guide.md").read_bytes() == b"# Guide\n"
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
+        prepare(backend, Remove(target=source.child("guide.md")))
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
+        prepare(
+            backend,
+            Insert(content="text", destination=VfsDestination(source.child("new.md"))),
+        )
+    assert [path.name for path in shared.iterdir()] == ["guide.md"]
+    backend.undo(pending.edit_id)
+    assert not (ws / "local").exists()
+
+
+def test_later_move_repairs_the_copy_without_writing_through_the_donor_link(
+    linked_library: tuple[Path, Path],
+) -> None:
+    ws, shared = linked_library
+    donor = shared / "guide.md"
+    donor.write_bytes(b"[Read](../a.md)\n")
+    (ws / "a.md").write_bytes(b"# Guide\n")
+    backend = build_backend(ws, build_store(ws))
+    copy = Insert(
+        content=VfsPath.parse("library/guide.md"),
+        destination=VfsDestination(VfsPath.parse("copy.md")),
+    )
+    pending = prepare(backend, copy, move_file(Path("a.md"), Path("b.md")))
+    backend.apply(pending.edit_id)
+    assert (ws / "copy.md").read_bytes() == b"[Read](b.md)\n"
+    assert donor.read_bytes() == b"[Read](../a.md)\n"
+    backend.undo(pending.edit_id)
+    assert not (ws / "copy.md").exists()
+    assert (ws / "a.md").read_bytes() == b"# Guide\n"
+    assert donor.read_bytes() == b"[Read](../a.md)\n"
 
 
 def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -> None:
@@ -107,20 +220,6 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
     assert "[B](../notes/b.md)" in live_dir.files[Path("archive/a.md")].decode("utf-8")
     assert publish(live_dir, committed_dir.prepare_undo(live_dir).inverse) == base
 
-    # Into existing document -> rejects donor frontmatter unless drop_donor_frontmatter=True.
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (
-                Insert(
-                    content=VfsPath.parse("notes/a.md"),
-                    destination=VfsDestination(
-                        VfsPath.parse("docs/handbook.md/# Handbook")
-                    ),
-                ),
-            ),
-        )
-
     tx_merge, _ = plan(
         base,
         (
@@ -129,13 +228,13 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
                 destination=VfsDestination(
                     VfsPath.parse("docs/handbook.md/# Handbook")
                 ),
-                drop_donor_frontmatter=True,
             ),
         ),
     )
     committed_merge, live_merge = commit(base, tx_merge)
     assert Path("notes/a.md") in live_merge.files
     handbook = live_merge.files[Path("docs/handbook.md")].decode("utf-8")
+    assert handbook.startswith("---\ntitle: A\n---\n# Handbook")
     assert "## Alpha" in handbook
     assert "[B](../notes/b.md)" in handbook
     assert publish(live_merge, committed_merge.prepare_undo(live_merge).inverse) == base
@@ -159,6 +258,24 @@ def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
     assert live.files[Path("out/logo.png")] == raw
     assert live.files[Path("img/logo.png")] == raw
     assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_copy_ignored_directory_requires_matching_glob() -> None:
+    base = Snapshot(
+        {Path(".gitignore"): b"ignored/\n", Path("ignored/note.md"): b"# Note\n"}
+    )
+    copy = Insert(
+        content=VfsPath.parse("ignored"),
+        destination=VfsDestination(VfsPath.parse("backup")),
+    )
+    with raises_conflict(
+        Reason.CONSTRAINT, match=r"ignored.*\.gitignore.*include_ignored_glob"
+    ):
+        plan(base, (copy,))
+
+    tx, _ = plan(base, (copy,), include_ignored_glob="ignored/**")
+    _, live = commit(base, tx)
+    assert live.files[Path("backup/note.md")] == b"# Note\n"
 
 
 def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -> None:
@@ -206,12 +323,32 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
         committed.prepare_undo(drifted)
 
 
+def test_directory_copy_charges_repaired_markdown_and_binary_files_together() -> None:
+    raw = b"x" * MAX_FILE_BYTES
+    files = {
+        Path(f"source/{i}.bin"): raw
+        for i in range(MAX_UNDO_PAYLOAD_BYTES // MAX_FILE_BYTES)
+    }
+    guide = b"# Guide\n\n[Ref](../ref.md)\n"
+    files[Path("source/0.bin")] = raw[: -len(guide)]
+    files[Path("source/guide.md")] = guide
+    files[Path("ref.md")] = b"# Ref\n"
+    copy = Insert(
+        content=VfsPath.parse("source"),
+        destination=VfsDestination(VfsPath.parse("nested/target")),
+    )
+
+    # The source fits exactly. Repairing the copy adds one more "../".
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE, match="Physical payload"):
+        plan(Snapshot(files), (copy,))
+
+
 def test_copy_directory_into_existing_document_merges_without_removing_source() -> None:
     """Copying a directory into an existing Markdown document clones direct .md files without deleting them."""
     base = Snapshot(
         {
             Path("notes/a.md"): b"# A\n\nBody A.\n",
-            Path("notes/b.md"): b"# B\n\nBody B.\n",
+            Path("notes/b.md"): b"See [A](a.md#a).\n\n# B\n\nBody B.\n",
             Path("handbook.md"): b"# Handbook\n\n",
         }
     )
@@ -225,59 +362,76 @@ def test_copy_directory_into_existing_document_merges_without_removing_source() 
         ),
     )
     committed, live = commit(base, tx)
-    assert Path("notes/a.md") in live.files
-    assert Path("notes/b.md") in live.files
+    for path in (Path("notes/a.md"), Path("notes/b.md")):
+        assert live.files[path] == base.files[path]
     text = live.files[Path("handbook.md")].decode("utf-8")
-    assert "## A" in text
-    assert "## B" in text
+    assert "## A\n\nBody A.\n\nSee [A](notes/a.md#a).\n\n## B" in text
+    committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-def test_copy_frontmatter_between_documents_and_undo() -> None:
-    """Copying frontmatter clones matching-format metadata to a vacant frontmatter node and rejects mismatches."""
-    base = Snapshot(
-        {
-            Path("a.md"): b"---\ntitle: Alpha\n---\n\n# A\n",
-            Path("b.md"): b"# B\n",
-            Path("c.md"): b"---\ntitle: C\n---\n\n# C\n",
-        }
+def _frontmatter_transfer(
+    source: VfsPath, destination: VfsPath, *, move: bool
+) -> Insert | Move:
+    target = VfsDestination(destination)
+    return (
+        Move(source=source, destination=target)
+        if move
+        else Insert(content=source, destination=target)
     )
-    tx, _ = plan(
-        base,
-        (
-            Insert(
-                content=VfsPath.parse("a.md/@frontmatter.yaml"),
-                destination=VfsDestination(VfsPath.parse("b.md/@frontmatter.yaml")),
-            ),
-        ),
+
+
+@pytest.mark.parametrize(
+    ("move", "expected_source"),
+    [(False, b"---\ntitle: Alpha\n---\n\n# A\n"), (True, b"\n# A\n")],
+    ids=["copy", "move"],
+)
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (b"# B\n", b"---\ntitle: Alpha\n---\n# B\n"),
+        (b"---\ntitle: C\n---\n\n# C\n", b"---\ntitle: Alpha\n---\n\n# C\n"),
+    ],
+    ids=["vacant", "occupied"],
+)
+def test_frontmatter_transfer_and_undo(
+    move: bool, expected_source: bytes, before: bytes, after: bytes
+) -> None:
+    donor, receiver = Path("a.md"), Path("b.md")
+    base = Snapshot({donor: b"---\ntitle: Alpha\n---\n\n# A\n", receiver: before})
+    operation = _frontmatter_transfer(
+        VfsPath.parse("a.md/@frontmatter.yaml"),
+        VfsPath.parse("b.md/@frontmatter.yaml"),
+        move=move,
     )
+    tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
-    assert live.files[Path("b.md")] == b"---\ntitle: Alpha\n---\n# B\n"
+    assert live.files == {donor: expected_source, receiver: after}
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
-    # Occupied frontmatter destination rejected.
-    with raises_conflict(Reason.OCCUPIED):
-        plan(
-            base,
-            (
-                Insert(
-                    content=VfsPath.parse("a.md/@frontmatter.yaml"),
-                    destination=VfsDestination(VfsPath.parse("c.md/@frontmatter.yaml")),
-                ),
-            ),
-        )
 
-    # Format mismatch rejected.
+@pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
+def test_frontmatter_self_transfer_requires_an_existing_block(move: bool) -> None:
+    path = VfsPath.parse("a.md/@frontmatter.yaml")
+    step = Step(operation=_frontmatter_transfer(path, path, move=move))
+    base = Snapshot({Path("a.md"): b"---\ntitle: Alpha\n---\n"})
+    assert engine.plan(base, (step,)) == engine.NoopResult(warnings=(f"{path} (noop)",))
+    with raises_conflict(Reason.MISSING):
+        engine.plan(Snapshot({Path("a.md"): b"# A\n"}), (step,))
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
+def test_frontmatter_transfer_rejects_format_mismatch(move: bool) -> None:
+    base = Snapshot(
+        {Path("a.md"): b"---\ntitle: Alpha\n---\n\n# A\n", Path("b.md"): b"# B\n"}
+    )
+    operation = _frontmatter_transfer(
+        VfsPath.parse("a.md/@frontmatter.yaml"),
+        VfsPath.parse("b.md/@frontmatter.toml"),
+        move=move,
+    )
     with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (
-                Insert(
-                    content=VfsPath.parse("a.md/@frontmatter.yaml"),
-                    destination=VfsDestination(VfsPath.parse("b.md/@frontmatter.toml")),
-                ),
-            ),
-        )
+        plan(base, (operation,))
 
 
 @pytest.mark.parametrize(
@@ -312,15 +466,16 @@ def test_copy_directory_sqlite_backend_round_trip(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     (ws / "docs" / "notes").mkdir(parents=True)
     (ws / "docs" / "ref.md").write_text("# Ref\n", encoding="utf-8")
-    (ws / "docs" / "notes" / "a.md").write_text(
-        "# A\n\nSee [Ref](../ref.md).\n", encoding="utf-8"
-    )
+    source = ws / "docs" / "notes" / "a.md"
+    original = "# A\n\nSee [Ref](../ref.md).\n"
+    source.write_text(original, encoding="utf-8")
     backend = Backend.for_workspace(ws)
-    preview = backend.prepare(
+    preview = prepare(
+        backend,
         Insert(
             content=VfsPath.parse("docs/notes"),
             destination=VfsDestination(VfsPath.parse("copied/notes")),
-        )
+        ),
     )
     applied = backend.apply(preview.edit_id)
     assert applied.status is ApplyStatus.APPLIED
@@ -332,7 +487,30 @@ def test_copy_directory_sqlite_backend_round_trip(tmp_path: Path) -> None:
     undone = backend.undo(preview.edit_id)
     assert undone.status is ApplyStatus.UNDONE
     assert not (ws / "copied").exists()
-    assert FileSystem(ws).resolve(VfsPath.parse("docs/notes/a.md")) is not None
+    assert source.read_text(encoding="utf-8") == original
+
+
+def test_retry_detects_a_missing_empty_directory_in_an_intact_copy(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "guide"
+    (source / "attachments").mkdir(parents=True)
+    (source / "index.md").write_bytes(b"# Guide\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("guide"),
+            destination=VfsDestination(VfsPath.parse("copy")),
+        ),
+    )
+    backend.apply(review.edit_id)
+    missing = tmp_path / "copy" / "attachments"
+    missing.rmdir()
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.apply(review.edit_id)
+    assert not missing.exists()
+    assert (tmp_path / "copy" / "index.md").read_bytes() == b"# Guide\n"
 
 
 def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
@@ -414,32 +592,39 @@ def test_copy_opaque_binary_to_markdown_path_rejected() -> None:
         )
 
 
-def test_copy_undo_rejects_bom_or_crlf_only_drift_and_retry_rejects_missing_or_edited(
+@pytest.mark.parametrize(
+    "edited",
+    [
+        pytest.param(b"# Doc\r\n\r\nBody.\r\n", id="bom"),
+        pytest.param(b"\xef\xbb\xbf# Doc\n\nBody.\n", id="line-endings"),
+    ],
+)
+def test_copy_retry_and_undo_refuse_format_drift(
     tmp_path: Path,
+    edited: bytes,
 ) -> None:
-    """F03/F04: BOM/CRLF-only external edits fail undo; deleted/edited copies fail committed retry."""
     ws = tmp_path / "ws"
     (ws / "docs").mkdir(parents=True)
     src = ws / "docs" / "crlf.md"
     src.write_bytes(b"\xef\xbb\xbf# Doc\r\n\r\nBody.\r\n")
     backend = Backend.for_workspace(ws)
-    preview = backend.prepare(
+    preview = prepare(
+        backend,
         Insert(
             content=VfsPath.parse("docs/crlf.md"),
             destination=VfsDestination(VfsPath.parse("copy.md")),
-        )
+        ),
     )
     assert backend.apply(preview.edit_id).status is ApplyStatus.APPLIED
     copied = ws / "copy.md"
     assert copied.read_bytes() == b"\xef\xbb\xbf# Doc\r\n\r\nBody.\r\n"
 
-    # Strip BOM and convert CRLF -> LF externally: both retry and undo must reject with MODIFIED.
-    copied.write_bytes(b"# Doc\n\nBody.\n")
+    copied.write_bytes(edited)
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
         backend.apply(preview.edit_id)
     with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
         backend.undo(preview.edit_id)
-    assert copied.read_bytes() == b"# Doc\n\nBody.\n"
+    assert copied.read_bytes() == edited
 
     # Deleting the copied file also fails committed retry (never falsely reports VERIFIED).
     copied.unlink()
@@ -447,11 +632,22 @@ def test_copy_undo_rejects_bom_or_crlf_only_drift_and_retry_rejects_missing_or_e
         backend.apply(preview.edit_id)
 
 
-def test_copy_section_into_existing_directory_derives_slug_and_undoes() -> None:
+@pytest.mark.parametrize(
+    ("prior_section", "selector", "filename"),
+    [
+        (b"", "## Setup", "setup.md"),
+        (b"## Setup\n\nEarlier.\n\n", "## Setup[2]", "setup-1.md"),
+    ],
+)
+def test_copy_section_into_existing_directory_derives_slug_and_undoes(
+    prior_section: bytes, selector: str, filename: str
+) -> None:
     """G4: Copying a section into an existing directory extracts to <dir>/<slug>.md like move."""
     base = Snapshot(
         {
-            Path("docs/guide.md"): (b"# Guide\n\n## Setup\n\nSee [Ref](ref.md).\n"),
+            Path("docs/guide.md"): b"# Guide\n\n"
+            + prior_section
+            + b"## Setup\n\nSee [Ref](ref.md).\n",
             Path("docs/ref.md"): b"# Ref\n",
             Path("out/existing.md"): b"# Existing\n",
         }
@@ -460,59 +656,14 @@ def test_copy_section_into_existing_directory_derives_slug_and_undoes() -> None:
         base,
         (
             Insert(
-                content=VfsPath.parse("docs/guide.md/# Guide/## Setup"),
+                content=VfsPath.parse(f"docs/guide.md/# Guide/{selector}"),
                 destination=VfsDestination(VfsPath.parse("out")),
             ),
         ),
     )
     committed, live = commit(base, tx)
     assert (
-        live.files[Path("out/setup.md")] == b"# Setup\n\nSee [Ref](../docs/ref.md).\n"
+        live.files[Path("out", filename)] == b"## Setup\n\nSee [Ref](../docs/ref.md).\n"
     )
     assert live.files[Path("docs/guide.md")] == base.files[Path("docs/guide.md")]
     assert publish(live, committed.prepare_undo(live).inverse) == base
-
-
-def test_move_frontmatter_between_documents_and_undo() -> None:
-    """Moving frontmatter relocates matching-format metadata to a vacant frontmatter node and undoes."""
-    base = Snapshot(
-        {
-            Path("a.md"): b"---\ntitle: Alpha\n---\n\n# A\n",
-            Path("b.md"): b"# B\n",
-            Path("c.md"): b"---\ntitle: C\n---\n\n# C\n",
-        }
-    )
-    tx, _ = plan(
-        base,
-        (
-            Move(
-                source=VfsPath.parse("a.md/@frontmatter.yaml"),
-                destination=VfsDestination(VfsPath.parse("b.md/@frontmatter.yaml")),
-            ),
-        ),
-    )
-    committed, live = commit(base, tx)
-    assert live.files[Path("a.md")] == b"\n# A\n"
-    assert live.files[Path("b.md")] == b"---\ntitle: Alpha\n---\n# B\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
-
-    with raises_conflict(Reason.OCCUPIED):
-        plan(
-            base,
-            (
-                Move(
-                    source=VfsPath.parse("a.md/@frontmatter.yaml"),
-                    destination=VfsDestination(VfsPath.parse("c.md/@frontmatter.yaml")),
-                ),
-            ),
-        )
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (
-                Move(
-                    source=VfsPath.parse("a.md/@frontmatter.yaml"),
-                    destination=VfsDestination(VfsPath.parse("b.md/@frontmatter.toml")),
-                ),
-            ),
-        )

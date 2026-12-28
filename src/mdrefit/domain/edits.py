@@ -5,10 +5,13 @@ from dataclasses import dataclass
 from operator import attrgetter
 from typing import NewType
 
+from ..errors import ConflictError, Reason
+
 __all__ = [
     "CharOffset",
     "Edit",
     "Edits",
+    "apply_edits",
     "compose",
     "inverse",
     "shift_offset",
@@ -42,6 +45,14 @@ class Edit:
 type Edits = tuple[Edit, ...]
 
 
+def apply_edits(source: str, edits: Edits) -> str:
+    """Apply a fragment's edits, reporting invalid ranges as edit conflicts."""
+    try:
+        return compose(edits, source)
+    except ValueError as exc:
+        raise ConflictError(Reason.CONSTRAINT, str(exc)) from exc
+
+
 def _ordered(edits: Sequence[Edit]) -> list[Edit]:
     """Sort edits by original start then end offset for single-pass composition and inversion."""
     return sorted(edits, key=attrgetter("start", "end"))
@@ -52,18 +63,27 @@ def shift_offset(edits: Edits, offset: CharOffset) -> CharOffset:
     return CharOffset(offset + sum(e.delta for e in edits if e.end <= offset))
 
 
-def inverse(edits: Edits, before_text: str) -> Edits:
-    """Reverse successfully composed edits in the resulting text's coordinates."""
+def inverse(
+    edits: Edits, before_text: str, *, positions: Sequence[CharOffset] | None = None
+) -> Edits:
+    """Reverse composed edits, optionally at their verified positions in live text."""
     result: list[Edit] = []
     delta = 0
-    for edit in _ordered(edits):
-        start = CharOffset(edit.start + delta)
+    previous = None
+    for i, edit in enumerate(_ordered(edits)):
+        original = CharOffset(edit.start + delta)
+        start = original if positions is None else positions[i]
         end = CharOffset(start + len(edit.text))
         removed = before_text[edit.start : edit.end]
         # Adjacent deletions collapse into a single insertion point.
         if result and result[-1].start == result[-1].end == start == end:
+            if previous != original:
+                raise ConflictError(
+                    Reason.AMBIGUOUS, "Distinct gaps now resolve to one position"
+                )
             removed = result.pop().text + removed
         result.append(Edit(start=start, end=end, text=removed))
+        previous = original
         delta += edit.delta
     return tuple(result)
 
