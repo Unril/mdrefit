@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"
+  width="1280" height="640" viewBox="0 0 1280 640" role="img" aria-labelledby="title description">
+  <title id="title">mdrefit — Move Markdown files. Keep links intact.</title>
+  <desc id="description">A CLI and MCP server. Preview moving the tutorials folder from docs to guides.</desc>
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", Arial, "Liberation Sans", sans-serif; fill: #faf7f7; }
+      .wordmark { font-size: 112px; font-weight: 700; letter-spacing: -5px; }
+      .headline { font-size: 65px; font-weight: 700; letter-spacing: -2px; }
+      .mono { font-family: Consolas, "Liberation Mono", monospace; font-size: 34px; }
+      .caption { fill: #c9b9b9; font-size: 33px; }
+      .source { color: #eabc72; fill: #f8e2b6; }
+      .target { color: #5aba92; fill: #b1ddc8; }
+      .mint { fill: #6bd6a9; }
+    </style>
+    <linearGradient id="brand" x1="5" y1="5" x2="27" y2="27" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#c8f4de"/>
+      <stop offset=".55" stop-color="#6bd6a9"/>
+      <stop offset="1" stop-color="#04ac7b"/>
+    </linearGradient>
+    <g id="mark" fill="none" stroke="url(#brand)" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M6.2 13.8V6.2L10 10.6L13.8 6.2V13.8"/>
+      <path d="M17.4 7.8H19.6A2.8 2.8 0 0 1 22.4 10.6V15.2M19.9 12.7L22.4 15.2L24.9 12.7"/>
+      <path d="M7.8 17.4V19.6A2.8 2.8 0 0 0 10.6 22.4H15.2M12.7 19.9L15.2 22.4L12.7 24.9"/>
+      <circle cx="22.4" cy="22.4" r="3.4"/>
+    </g>
+    <radialGradient id="glow">
+      <stop stop-color="#245540" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#245540" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.6" fill="#b1ddc8" opacity=".18"/>
+    </pattern>
+    <linearGradient id="sheen" x2="0" y2="1">
+      <stop stop-color="white" stop-opacity=".45"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <path id="flap" d="M14 54H170Q184 54 182 68L173 125Q171 139 157 139H18Q3 139 2 124L0 68Q-1 54 14 54Z"/>
+    <g id="folder" fill="currentColor">
+      <path d="M2 122V16Q2 0 18 0H63Q70 0 75 5L88 18H154Q170 18 170 34V122Z" fill-opacity=".76"/>
+      <rect x="17" y="34" width="139" height="65" rx="8" fill="#faf7f7"/>
+      <use xlink:href="#flap"/>
+      <use xlink:href="#flap" fill="url(#sheen)"/>
+    </g>
+  </defs>
+
+  <rect width="1280" height="640" fill="#121111"/>
+  <ellipse cx="1040" cy="220" rx="470" ry="460" fill="url(#glow)"/>
+  <rect x="718" width="562" height="475" fill="url(#dots)"/>
+
+  <use xlink:href="#mark" transform="translate(45 46) scale(4.3)"/>
+  <text x="188" y="153" class="wordmark">mdrefit</text>
+  <text x="66" y="273" class="headline">Move Markdown files.</text>
+  <text x="66" y="350" class="headline target">Keep links intact.</text>
+  <text x="70" y="425" class="caption">CLI + MCP server</text>
+
+  <use xlink:href="#folder" x="748" y="76" class="source"/>
+  <text x="838" y="266" class="mono source" text-anchor="middle">docs/</text>
+  <g fill="none" stroke="#6bd6a9" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M962 137H1064Q1104 137 1104 177V209" stroke-dasharray="10 14"/>
+    <path d="M1085 194L1104 213L1123 194"/>
+  </g>
+  <use xlink:href="#folder" x="1014" y="241" class="target"/>
+  <text x="1104" y="431" class="mono target" text-anchor="middle">guides/</text>
+  <g transform="translate(1170 357) rotate(-45)">
+    <circle r="39" fill="#121111" stroke="#6bd6a9" stroke-width="4"/>
+    <path d="M-5-10H-12A10 10 0 0 0-12 10H-5M5-10H12A10 10 0 0 1 12 10H5M-10 0H10"
+      fill="none" stroke="#c8f4de" stroke-width="5" stroke-linecap="round"/>
+  </g>
+
+  <rect x="66" y="485" width="1148" height="94" rx="18" fill="#1f1c1c" stroke="#413c3c" stroke-width="2"/>
+  <text x="640" y="543" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> prepare move <tspan class="source">docs/tutorials</tspan> <tspan class="target">guides/tutorials</tspan></text>
+</svg>
