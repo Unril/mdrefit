@@ -1,40 +1,26 @@
 # Lazy field access with purejq
 
-A filter such as `select(.kind == "section" and .level == 2) | .resolved_links` needs link data only for matching sections. For streaming outline queries, mdrefit can run the selection first and compute links only for the records it passes. Both stages receive ordinary Python dictionaries.
+A query runs once on an addressed node or edit. For example, `walk_nodes | sections | select(.level == 2) | .resolved_links` checks destinations only for matching sections.
 
 See [how fields load today](#how-mdrefit-runs-a-query-today), [three ways to defer a lookup](#read-six-books-and-load-three-titles) and [nested object experiments](#nested-objects-and-change-selection). The experiments cover recursive children, one-pass iterators, whole-object comparisons and staged diff rendering.
 
 ## How mdrefit runs a query today
 
-The [selection compiler](../src/mdrefit/query_select.py) inspects the parsed expression to discover which fields outline and change queries read. The [query engine](../src/mdrefit/query.py) supplies those fields to jq. Other views choose their own inputs. The [loading rules](./architecture-contracts.md#query-field-loading) cover content, links, frontmatter and line spans.
+The [selection compiler](../src/mdrefit/jq/selection.py) supplies jq helpers and bindings. The [adapter](../src/mdrefit/jq/records.py) exposes ordinary keys backed by lazy values. Reading a cheap key does not force the rest of the record. A dynamic key follows the same lookup as a literal one. Copying, comparing or exporting an object can require more fields. Only plain JSON leaves the query boundary.
 
-For a saved edit, `select(.path == "b.md") | [.diff, .diff]` renders one diff even if the edit changes hundreds of files. [Review](../src/mdrefit/domain/preview.py) provides a single loader per row for requested diffs and line counts. [LazyRecord](../src/mdrefit/jq/records.py) exposes the keys immediately and caches the values together on first access. Returning the whole row also loads them. The query engine exports ordinary JSON values for the returned page, including rows nested in arrays or objects.
-
-The fields an outline filter reads determine when mdrefit resolves links.
-
-- `select(.level == 2) | .path` returns each H2's path without reading links.
-- `select(.title == $title) | .links[].target` reads destinations as written without resolving them.
-- `select(.level == 2) | {path, resolved_links}` resolves links only for matching sections, including links in their descendants.
-- `select(.resolved_links[0].status == "ok") | .path` resolves links before selection because the predicate checks a link's status.
-- `.` resolves links before evaluation because the filter can see the entire record.
-
-For a leading `select(P) | R`, the planner can defer fields requested by the projection `R` that the predicate `P` cannot read. For example, `select(.level == 2) | .body` reads only the direct text of matching sections. The planner checks that parsing the text on each side of the first pipe reproduces both operands of the original syntax tree. A quoted or nested pipe can defeat this shortcut. In that case the full program runs unchanged. Unknown predicates request all fields. Slurp always runs one program on the collected array.
-
-Each stage compiles once and receives the same variables. A predicate can emit the same record more than once. The engine enriches the record on its first match and runs the projection for every match. Pagination counts projected values, so it may read one extra match to detect another page.
+For an edit, `.changes[] | select(.path == "b.md") | [.diff, .diff]` renders one diff, even when the edit changes hundreds of files. [Edit fields](../src/mdrefit/jq/edits.py) reuse one review. Selecting a change path does not require rendering either diff style.
 
 ### Sharing work between sections
 
 The outline reads the source and recognizes frontmatter fences. Heading discovery needs CommonMark blocks. It can skip YAML and TOML decoding, inline formatting and subtree reconstruction. The document and metadata node share one mapping if requested. A section's `body` spans the text between its heading and its first child or the next section. Its `content` begins at the heading and extends through all descendants. Both use the same source offsets.
 
-The first matching range triggers a scan of link syntax in the parsed document. A binary search locates the destinations inside the range. Only `resolved_links` and resolved link views need targets. Resolve each occurrence once per document traversal, even when the document, a parent heading and a child heading all match. Each result keeps the owning `document` and uses the selected node as its `source`. Multiple links on one line remain distinct. The scan retains the anchor set for later links back to a parsed document.
+Each written occurrence has one direct owner. Source syntax comes from the document. Resolve targets for `.resolved_links`, `.backlinks` and `.audit`. Preserve the owning node as `source` and its file as `document`. Repeated occurrences on the same line remain distinct. A backlink lookup uses the exact destination. Request `.audit.broken[]` for a complete scan with diagnostics.
 
 Use [Markdown functions](./query-and-preview.md#generate-a-contents-list) to format selected nodes without loading target links or decoding metadata. The syntax and link scan objects use slotted `attrs.frozen` values with `cached_property` for immutable computations. Keep caches that span paths scoped to the current traversal. Queries use the same preamble, section and closing definition ranges as edits without building the editable tree. Only editing and inline fields require the full inline parse.
 
-This saves target reads and resolution work. The engine still reads the source to discover headings. A target referenced only from rejected ranges contributes no target diagnostics. Use the `broken_links` view for a complete audit.
-
 ### Performance on selective and broad queries
 
-The local benchmark used eight in-memory Markdown documents, each with 100 nested section pairs and two links per pair. One link targeted a local heading and the other targeted the next document. Each row compares the same query with eager and deferred loading. A leading jq comment containing a pipe forced the eager fallback. Both paths returned identical pages.
+This historical benchmark predates the object API. It used eight in-memory Markdown documents, each with 100 nested section pairs and two links per pair. One link targeted a local heading and the other targeted the next document. Each row compares the same query with eager and deferred loading. A leading jq comment containing a pipe forced the eager fallback. Both paths returned identical pages.
 
 | Selection | Target resolutions, eager -> deferred | Median time, eager -> deferred |
 | - | - | - |
@@ -49,9 +35,8 @@ Times are medians of five alternating runs per path. Small differences for broad
 ### Adding a computed field
 
 1. Define which node kinds expose the field and how it appears in the [node record](./query-and-preview.md#node-fields). Keep absent keys distinct from empty strings and arrays.
-2. Put the name in `OUTLINE_FIELDS` in output order for `keys_unsorted`. In `query.py`, use `_DOCUMENT_FIELDS` for fields that open a document at depth zero and `_COMPUTED_FIELDS` for section-only fields such as `slug`. Include the name in `_INLINE_FIELDS` if it needs inline tokens.
-3. Cache document-wide work on `_DocumentFields`. Compute the node's value in `_Row._computed`. The projection reuses values from the predicate.
-4. Test the field in a predicate, in a projection after a rejected record and in a whole-record query. Check depth zero and overlapping ranges when they can share work.
+2. Add the field to the applicable record in `jq/`. Use an existing source range, property or provider when possible. Keep shared parsing on the document and resolution caches on the workspace pass.
+3. Check a selection that rejects the row, repeated access on the same row and whole-object export. Include depth limits when traversal is relevant.
 
 ## Read six books and load three titles
 
@@ -391,7 +376,7 @@ For a single JSON array, `fromjson` decodes the whole value. The private CLI hel
 
 Before deferred rendering, a filter that picked one of 100 changed files and read its diff twice produced 100 diffs. The staged experiment rendered one. All four examples returned identical results across the three approaches. The [current implementation](#how-mdrefit-runs-a-query-today) defers the fields directly without splitting the change query.
 
-The experiments use hypothetical jq inputs called `.changes`, `.children` and `.backlinks` to test a nested object model. The current CLI and MCP expose streams of view records as described in [Query and preview](./query-and-preview.md#views-and-scope). A passing expression in an experiment does not imply it is a supported mdrefit command.
+The experiments below predate the public object API. Their synthetic trees and change records isolate interpreter behavior. See [query and preview](./query-and-preview.md) for the actual fields.
 
 ### P01. What purejq can evaluate lazily
 
@@ -445,7 +430,7 @@ Array indexing, slicing, `length`, sorting and repeated references rely on repea
 
 ### P04. Staged projection with real change records
 
-The current [Selection compiler](../src/mdrefit/query_select.py) discovers just the top-level `changes` key for both `.changes[].path` and a nested diff filter. It discovers `children` for immediate child paths. The tested recursive expression falls back to all 31 currently known fields. The [existing outline loop](../src/mdrefit/query.py) evaluates a leading predicate against a small record first, then fills the requested output fields only for matching rows. The current change path does not use this split.
+The former field scanner saw only the top-level key in expressions like `.changes[].path`. The experiment compared an eager edit with the old change stream and a prototype that evaluated the predicate separately.
 
 The plain-record probe passed seven comparisons with eager output, including whole-record equality and identity. The review probe then used 100 independent one-line Markdown replacements, actual `BatchPreview`, `Review.records`, `query_vfs` and purejq. The table counts each rendered diff once per row, even when the expression reads it twice.
 
@@ -472,8 +457,8 @@ select(.path == "5.md" or .path == "7.md") | {path, diff}
 ```
 
 1. **Eager reference.** Populate `changes` with all 100 records including diffs. Pipe `.changes[]` into the filter, for example `.changes[] | .path`, and evaluate the whole expression.
-2. **Original change query.** Supply the unprefixed filter to `query_vfs` with `ChangeView.FILES` and a callback to `Review.records` without `defer`. The selection compiler requests the fields used anywhere in the filter.
-3. **Staged experiment.** Compile the same unprefixed filter using the existing outline split. Read predicate fields for each candidate and compute the output fields once on the first match. Reuse that record for repeated emissions. Compare ordered output values with the reference.
+2. **Original change query.** Supply the unprefixed filter to `query_vfs` in the pre-migration version with the original eager review callback. The selection compiler requests the fields used anywhere in the filter.
+3. **Staged experiment.** Compile the same unprefixed filter using the former outline split. Read predicate fields for each candidate and compute the output fields once on the first match. Reuse that record for repeated emissions. Compare ordered output values with the reference.
 
 The full expression matters. `.changes[].path` parses as field access after iteration. `.changes[] | select(.path == "77.md") | .diff` starts with a pipeline. In `(.changes[] | .added) + .count`, the right operand still refers to the edit. Treating every expression containing `.changes[]` as a row filter changes its meaning.
 

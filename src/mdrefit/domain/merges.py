@@ -176,7 +176,7 @@ class DocumentMerger:
             Fragment.PREAMBLE if isinstance(previous, Document) else Fragment.BODY
         )
         path = addresses[previous]
-        end = CharOffset(len(draft.fragment_text(previous, fragment)))
+        end = CharOffset(len(fragment.read(previous)))
         self.appends[source, Fragment.PREAMBLE] = (previous, fragment, end, ())
         if doc.references and doc.last_body() is previous:
             prose += missing_blank_separator(prose)

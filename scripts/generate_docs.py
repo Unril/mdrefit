@@ -10,7 +10,7 @@ from typing import cast
 from fastmcp import Client
 
 from mdrefit.cli import app
-from mdrefit.mcp import mcp
+from mdrefit.mcp import create_server
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV_CLI_DOC_PATH = ROOT / "dev-docs" / "cli-reference.md"
@@ -64,7 +64,7 @@ def render_dev_cli_markdown(markdown: str) -> str:
         + markdown.replace(
             "## Table of Contents",
             "Global options apply to every command. See the [CLI and MCP design](./cli-mcp-design.md) "
-            "for ordered steps, views and edit history.\n\n## Table of Contents",
+            "for ordered steps, object queries and edit history.\n\n## Table of Contents",
         )
     )
     return (
@@ -83,7 +83,6 @@ _CLI_EXAMPLES = {
     "prepare remove": f"{_WORKFLOWS}#remove-content",
     "prepare update": f"{_WORKFLOWS}#scoped-updates-and-contextual-edits",
     "query": "/mdrefit/guides/querying-with-jq/#your-first-query",
-    "check-links": f"{_WORKFLOWS}#audit-links-in-ci",
     "apply": _EDIT_TUTORIAL,
     "undo": _EDIT_TUTORIAL,
     "status": f"{_WORKFLOWS}#inspect-previews-recent-edits-and-export-patches",
@@ -113,7 +112,7 @@ Tools return JSON objects. Invalid inputs, conflicts and storage errors raise st
 | Tool | Key response fields |
 | - | - |
 | `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
-| `query` | `items` (view records or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `broken_links`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
+| `query` | `items` (natural results or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `.audit`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
 | `prepare_edit` | `edit_id`, `mode`, `items`, `truncated`, `next_skip`, `warnings` and whole-edit `stats`, `diff_stats` and `replacements`. If every step is already satisfied, only `status="noop"` and `warnings`. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements`, `warnings` |
@@ -151,7 +150,7 @@ def _share_preview_options(body: str) -> str:
     shared = {
         line
         for line in header.splitlines()
-        if line.startswith(("- `--view ", "- `--max-lines ", "- `--format,"))
+        if line.startswith(("- `--result ", "- `--max-lines ", "- `--format,"))
     }
     steps = "\n".join(line for line in steps.split("\n") if line not in shared)
     return header + marker + steps + end + tail
@@ -197,7 +196,7 @@ def render_cli_markdown(markdown: str) -> str:
 
 async def _get_mcp_tools() -> list[dict[str, object]]:
     """List tool definitions from the in-process FastMCP server."""
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         tools = await client.list_tools()
     return [
         cast(dict[str, object], tool.model_dump(by_alias=True, exclude_none=True))

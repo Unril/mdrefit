@@ -11,7 +11,7 @@ from fastmcp import Client
 from inline_snapshot import snapshot
 
 from mdrefit.cli import ExitCode
-from mdrefit.mcp import mcp
+from mdrefit.mcp import create_server
 from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
 from tests.assertions import snapshot_tree
 from tests.cli.helpers import DiskCli
@@ -47,7 +47,7 @@ def test_live_query_with_unusable_state_dir(
     guide_cli: DiskCli, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("MDREFIT_STATE_DIR", str(guide_cli.root / "docs/guide.md"))
-    assert "Intro line." in guide_cli.text("query", "docs/guide.md", "--view", "raw")
+    assert "Intro line." in guide_cli.text("query", "docs/guide.md")
 
 
 def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> None:
@@ -57,14 +57,18 @@ def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> No
 
     assert "docs/setup.md" in atlas_cli.text("query", "docs", "--heading-depth", "0")
 
-    code, out, err = atlas_cli.run("check-links", "-F", "json")
+    code, out, err = atlas_cli.run(
+        "query", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
+    )
     assert code is ExitCode.SUCCESS, err
     assert json.loads(out) == snapshot([])
     assert "meta: scanned=" in err
-    assert atlas_cli.run("check-links", ".", "-F", "json") == (code, out, err)
+    assert atlas_cli.run(
+        "query", ".", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
+    ) == (code, out, err)
 
-    counts = atlas_cli.text("query", "--view", "links", "--slurp", "-s", "length")
-    assert json.loads(counts)[0] > 0
+    counts = atlas_cli.text("query", "-s", "[walk_nodes | .links[]?] | length")
+    assert json.loads(counts) > 0
 
     assert not state_dir.exists()
     assert not global_db.exists()
@@ -215,16 +219,29 @@ diff --git a/docs/guide.md b/docs/guide.md
     )
     assert b"New alpha." in guide.read_bytes()
 
-    undo_preview = guide_cli.json("query", edit_id, "--view", "files")
+    undo_preview = guide_cli.json("query", edit_id)
     assert undo_preview["mode"] == "undo_preview"
     assert guide_cli.json("undo", edit_id)["status"] == "undone"
     assert guide.read_bytes() == original
 
 
-def test_piped_outline_defaults_to_ndjson(guide_cli: DiskCli) -> None:
+def test_bare_review_totals_follow_direction_and_label_partial_pages(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\nBody\n")
+    (tmp_path / "b.md").write_bytes(b"# B\n")
+    cli = DiskCli(tmp_path)
+    cli.text("prepare", "remove", "a.md", "b.md")
+    assert cli.text("query", "-1").endswith("Total · 2 files · +0 -3\n")
+    assert cli.text("query", "-1", "--limit", "1").endswith("Shown · 1 file · +0 -2\n")
+    cli.text("apply", "-1")
+    assert cli.text("query", "-1").endswith("Total · 2 files · +3 -0\n")
+
+
+def test_piped_directory_defaults_to_ndjson(guide_cli: DiskCli) -> None:
     output = guide_cli.text("query", "docs", "--heading-depth", "0")
     assert [json.loads(line)["path"] for line in output.splitlines()] == snapshot(
-        ["docs", "docs/guide.md"]
+        ["docs/guide.md"]
     )
 
 
@@ -243,13 +260,14 @@ def test_pipe_query_results_into_prepare_move_then_apply_and_undo(
         "-F",
         "json",
         "-s",
-        'select(.kind == "document") '
+        ".children[] | documents "
         '| {op: "move", paths: [.path], destination: ("archive/" + .name)}',
     )
 
     preview = guide_cli.json("prepare", "--from-json", "-", stdin=operations)
     move_id = preview["edit_id"]
-    moved = guide_cli.text("query", "-1/archive/guide.md", "--view", "raw")
+    assert guide_cli.text("query", "-1/archive", "-F", "text") == "archive/guide.md\n"
+    moved = guide_cli.text("query", "-1/archive/guide.md")
     assert moved == original.decode()
     assert guide.read_bytes() == original
 
@@ -335,7 +353,7 @@ async def test_cli_and_mcp_retry_undo_across_client_sessions(
 
     latest: dict[str, object] = {"edit_id": "-1", "workspace": str(ws)}
     if committed:
-        async with Client(mcp) as client:
+        async with Client(create_server()) as client:
             applied = await call_ok(client, "apply_edit", latest)
         assert applied["status"] == "applied"
         assert doc.read_bytes() == b"# Note\n\nAfter.\n"
@@ -343,7 +361,7 @@ async def test_cli_and_mcp_retry_undo_across_client_sessions(
     assert cli.json("undo", "-1")["status"] == "undone"
     assert doc.read_bytes() == original
 
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         retry = await call_ok(client, "undo_edit", latest)
         assert retry["status"] == "noop"
         assert retry["edit_id"] == edit_id
@@ -360,7 +378,7 @@ async def test_cli_and_mcp_retry_undo_across_client_sessions(
 
 
 def test_python_module_entry_point_smoke(tmp_path: Path) -> None:
-    """Subprocess `python -m mdrefit` returns exit 2 without command and UTF-8 tree with query."""
+    """The module reports missing commands and writes UTF-8 source to pipes."""
     python = Path(sys.executable)
     env = os.environ | {WORKSPACE_ROOT_ENV: str(tmp_path)}
     missing = run_cli_process(python, tmp_path, env, "-m", "mdrefit", expected=2)
@@ -376,10 +394,9 @@ def test_python_module_entry_point_smoke(tmp_path: Path) -> None:
         "-W",
         str(tmp_path),
         "query",
-        "-F",
-        "text",
+        "guide.md",
     )
-    assert "Café" in ok.stdout.decode("utf-8")
+    assert ok.stdout == (tmp_path / "guide.md").read_bytes()
 
 
 def test_latest_reference_survives_apply_undo_and_retry(atlas_cli: DiskCli) -> None:
@@ -392,7 +409,7 @@ def test_latest_reference_survives_apply_undo_and_retry(atlas_cli: DiskCli) -> N
     assert row["edit_id"] == edit_id
     assert row["status"] == "pending"
     assert row["diff_stats"] == "+16 -16"
-    assert atlas_cli.json("query", "-1", "--view", "diff")["edit_id"] == edit_id
+    assert atlas_cli.json("query", "-1", "-s", ".diff")["edit_id"] == edit_id
 
     assert atlas_cli.json("apply", "-1")["status"] == "applied"
     assert not (atlas_cli.root / "docs/tutorials").exists()

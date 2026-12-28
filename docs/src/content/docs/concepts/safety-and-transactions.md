@@ -27,7 +27,7 @@ stateDiagram-v2
 
 ### What apply and undo do
 
-The result of a command describes what just happened. For example, a successful `apply` returns `applied`, and `status` then shows `committed`. Run `mdrefit query EDIT_ID --view diff` to see what the next change would do.
+The result of a command describes what just happened. For example, a successful `apply` returns `applied`, and `status` then shows `committed`. Run `mdrefit query EDIT_ID -s '.diff' -F raw` to see what the next change would do.
 
 | Saved state | Diff shows | Apply result | Undo result |
 | - | - | - | - |
@@ -35,7 +35,7 @@ The result of a command describes what just happened. For example, a successful 
 | `committed` | Reversal | `verified` after checking the result without rewriting it | `undone` after reversing the change |
 | `undone` | Proposed change again | `applied` after rechecking the original review | `noop` without touching files |
 
-JSON and MCP label the forward diff `preview` and the reversal `undo_preview`. A content query such as `--view raw` shows the projected file for a pending or undone edit and the verified current file for a committed edit. See [diffs and patch export](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) for line limits and file filters.
+JSON and MCP label the forward diff `preview` and the reversal `undo_preview`. A content query such as `query EDIT_ID/guide.md` shows the projected file for a pending or undone edit and the verified current file for a committed edit. See [diffs and patch export](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) for line limits and file filters.
 
 ### Choose the right edit
 

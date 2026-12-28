@@ -1,7 +1,6 @@
 """Read a compiled batch as a workspace without publishing or copying untouched files."""
 
 from collections.abc import Callable
-from itertools import chain
 
 from ..common import check_file_size
 from ..domain.paths import VfsPath
@@ -17,31 +16,10 @@ from ..domain.workspace import (
 )
 from ..errors import StorageError, StorageErrorCode
 from .batch import (
-    CommittedFileAction,
     DirectoryAction,
     FileBatch,
-    PhysicalEvidence,
 )
 from .workspace import path_to_vfs
-
-
-def affected_files(evidence: PhysicalEvidence) -> tuple[VfsPath, ...]:
-    """Recover surviving file paths from a committed edit without a projection."""
-    paths = dict.fromkeys(
-        path_to_vfs(move.map_path(member.path))
-        for move in evidence.relocations
-        for member in move.members
-        if not member.is_directory
-    )
-    for item in evidence.files:
-        path = path_to_vfs(item.path)
-        # A refreshed move inventory includes new descendants. Only original members
-        # keep their move position. Insert creations in the batch's write order.
-        if item.action is not CommittedFileAction.MODIFIED:
-            paths.pop(path, None)
-        if item.action is not CommittedFileAction.DELETED:
-            paths[path] = None
-    return tuple(paths)
 
 
 class ProjectedWorkspace:
@@ -73,10 +51,6 @@ class ProjectedWorkspace:
                     added.add(path)
         self._children: dict[VfsPath, set[VfsPath]] = {}
         self._index_children(added)
-
-    def affected_files(self) -> tuple[VfsPath, ...]:
-        """List surviving moves first, keeping a rewritten member in its original slot."""
-        return tuple(dict.fromkeys(chain(self._sources, self._data)))
 
     def _index_moves(self, batch: FileBatch) -> None:
         for move in batch.relocations:

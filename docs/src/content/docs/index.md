@@ -52,7 +52,7 @@ ref  edit_id   status   updated_at            changes
 Enter your full ID in `MOVE_ID` below. It fills in the remaining commands on this page. [Review the entire diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) before applying.
 
 ```sh placeholder="MOVE_ID"
-mdrefit query MOVE_ID --view diff
+mdrefit query MOVE_ID -s '.diff' -F raw
 ```
 
 The preview shows how the link in `README.md` would change.

@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from mdrefit.backend import ApplyStatus, Backend
-from mdrefit.common import ContentView
 from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Insert, Remove
 from mdrefit.domain.paths import VfsDestination, VfsPath
@@ -273,7 +272,7 @@ def test_rebuild_tree_after_removal_or_archive(
     edit = prepare(
         backend, first, Insert(content="new", destination=VfsDestination(replacement))
     )
-    query = VfsQuery(view=ContentView.RAW, select=".content")
+    query = VfsQuery(select=".content")
     assert backend.query(edit.edit_id, path=replacement, query=query).items == ("new",)
     assert snapshot_tree(root) == before
     backend.apply(edit.edit_id)
@@ -349,7 +348,7 @@ def test_archive_and_copy_empty_replacement(tmp_path: Path, *, nested: bool) -> 
     page = backend.query(
         edit.edit_id,
         path=VfsPath.parse("d"),
-        query=VfsQuery(view=ContentView.OUTLINE, select=".path"),
+        query=VfsQuery(select="walk_nodes | .path"),
     )
     assert page.items == (("d", "d/sub") if nested else ("d",))
     backend.apply(edit.edit_id)

@@ -747,8 +747,8 @@ def test_same_slot_section_move_in_group_is_skipped(
             destination=VfsDestination(path_to_vfs(receiver)),
         ),
     )
-    _, candidate = plan(Snapshot({donor: original}), operations)
-    assert len(candidate.step_effects) == 1
+    pending, candidate = plan(Snapshot({donor: original}), operations)
+    assert tuple(item.step.operation for item in pending.steps) == (operations[1],)
     assert candidate.effects.resolved_moves[0].source == operations[1].source
 
 

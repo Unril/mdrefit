@@ -10,7 +10,7 @@ from operator import itemgetter
 from typing import NamedTuple, Self
 
 from ..errors import ConflictError, Reason
-from .edits import CharOffset, Edits, inverse
+from .edits import CharOffset, Edits, apply_edits
 from .frontmatter import Frontmatter, FrontmatterFormat
 from .links import LinkScan
 from .markdown import (
@@ -25,7 +25,6 @@ from .paths import VfsPath, VfsPathPart, addressed_headings, heading_key
 from .text import (
     Span,
     missing_blank_separator,
-    source_lines,
 )
 
 __all__ = [
@@ -55,6 +54,26 @@ class Fragment(StrEnum):
     HEADING = "heading"
     DOCUMENT = "document"
     FRONTMATTER = "frontmatter"
+
+    def read(self, owner: Owner) -> str:
+        """Return the source for this slot, rejecting mismatched owners."""
+        match (owner, self):
+            case (Document(), Fragment.DOCUMENT):
+                return owner.markdown()
+            case (Document(), Fragment.FRONTMATTER):
+                return (
+                    owner.frontmatter.render() if owner.frontmatter is not None else ""
+                )
+            case (Document(), Fragment.PREAMBLE) | (Section(), Fragment.BODY):
+                return owner.body
+            case (Document(), Fragment.REFERENCES):
+                return owner.references
+            case (Section() as section, Fragment.HEADING):
+                return section.heading.source
+            case _:
+                raise ConflictError(
+                    Reason.CONSTRAINT, "Fragment does not belong to selected owner"
+                )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -95,6 +114,11 @@ class Heading:
     def name(self) -> str:
         """Return the canonical ATX key form without trailing newline or source styling."""
         return f"{'#' * self.level} {self.title}"
+
+    @property
+    def has_list_marker(self) -> bool:
+        """Check the local source, since a list can also begin on a preceding line."""
+        return bool(ParsedSource(self.source).headings[0].list_items)
 
     def with_source(self, source: str, *, allow_level_change: bool = False) -> Heading:
         """Replace raw heading text while enforcing CommonMark H1-H6 and boundary rules."""
@@ -324,9 +348,7 @@ class Section:
 
     def set_heading(self, new: Heading) -> None:
         """Replace a heading without changing list-item ownership."""
-        had_list = bool(ParsedSource(self.heading.source).headings[0].list_items)
-        has_list = bool(ParsedSource(new.source).headings[0].list_items)
-        if had_list != has_list:
+        if self.heading.has_list_marker != new.has_list_marker:
             raise ConflictError(
                 Reason.CONSTRAINT, "Heading update cannot change list marker"
             )
@@ -417,6 +439,39 @@ class Document:
                 return owner
         raise LookupError("Section is not attached to its document")
 
+    def apply_splice(
+        self,
+        owner: Owner,
+        fragment: Fragment,
+        edits: Edits,
+        *,
+        allow_level_change: bool = False,
+    ) -> str | None:
+        """Install a checked splice and return the input text if it changed."""
+        source = fragment.read(owner)
+        result = apply_edits(source, edits)
+        if source == result:
+            return None
+        match (owner, fragment):
+            case (Document(), Fragment.DOCUMENT):
+                self.replace_markdown(result)
+            case (Document(), Fragment.FRONTMATTER):
+                self.frontmatter = Frontmatter.parse(result) if result else None
+            case (Document(), Fragment.PREAMBLE):
+                self.body = result
+            case (Document(), Fragment.REFERENCES):
+                self.references = result
+            case (Section() as section, Fragment.BODY):
+                self.check_body_edits(section, edits, result)
+                section.body = result
+            case (Section() as section, Fragment.HEADING):
+                self.apply_heading_fragment(
+                    section, result, allow_level_change=allow_level_change
+                )
+            case _:
+                raise ConflictError(Reason.CONSTRAINT, "Unsupported fragment splice")
+        return source
+
     def apply_heading_fragment(
         self, section: Section, result: str, *, allow_level_change: bool
     ) -> None:
@@ -454,6 +509,26 @@ class Document:
         """Recheck the frontmatter boundary and build fresh owners from the exact body revision."""
         frontmatter, body = Frontmatter.extract(rendered)
         return self._from_analysis(self._scan_for(body), frontmatter)
+
+    def validate_reparse(self, reparsed: Document, *, structural: bool) -> str:
+        """Check ownership and return any newly terminal definitions needed for undo."""
+        if self.frontmatter != reparsed.frontmatter:
+            raise ConflictError(
+                Reason.CONSTRAINT, "Edit changes the frontmatter boundary"
+            )
+        self.children.check_structure(reparsed.children)
+        if self.references == reparsed.references:
+            return ""
+        prefix = reparsed.references.removesuffix(self.references)
+        if (
+            not structural
+            or not reparsed.references.endswith(self.references)
+            or not self.last_body().body.endswith(prefix)
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT, "Edit changes the closing definitions boundary"
+            )
+        return prefix
 
     @property
     def metadata_format(self) -> FrontmatterFormat | None:
@@ -558,22 +633,9 @@ class Document:
             return
         parsed = self.analysis().source
         heading = self.heading_at(section, parsed)
-        start, end = parsed.offset(heading.body_start), parsed.offset(heading.body_end)
-        changed = ParsedSource.from_body(
-            parsed.text[:start] + result + parsed.text[end:]
-        )
-        after = changed.heading_at(heading.start)
-        if (
-            after is None
-            or after.list_items != heading.list_items
-            or parsed.crosses_list_item(heading, edits)
-            or changed.crosses_list_item(after, inverse(edits, section.body))
-            or not parsed.untouched_list_items_preserved(heading, changed, edits)
-        ):
+        if not parsed.preserves_list_context(heading, edits, section.body, result):
             fm_lines = (
-                len(source_lines(self.frontmatter.render()))
-                if self.frontmatter is not None
-                else 0
+                self.frontmatter.line_count if self.frontmatter is not None else 0
             )
             line = LineNumber(heading.start + fm_lines + 1)
             raise ConflictError(

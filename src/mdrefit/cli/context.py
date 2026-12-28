@@ -3,11 +3,10 @@
 # Defer heavy optional imports with PEP 810 until first use.
 __lazy_modules__ = [
     "mdrefit.backend",
-    "mdrefit.cli.rendering",
     "rich.console",
     "rich.highlighter",
     "rich.text",
-    "rich.tree",
+    "rich.theme",
 ]
 
 import json
@@ -17,14 +16,15 @@ from collections.abc import Callable, Iterable
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
+from functools import cache
 from io import StringIO
 from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, cast
 
 from rich.console import Console, RenderableType
-from rich.highlighter import Highlighter
+from rich.highlighter import Highlighter, JSONHighlighter
 from rich.text import Text
-from rich.tree import Tree
+from rich.theme import Theme
 
 from ..backend import (
     Backend,
@@ -34,7 +34,6 @@ from ..backend import (
 )
 from ..domain.workspace import VirtualWorkspace
 from ..errors import (
-    CommitError,
     ConflictError,
     InputError,
     InputErrorCode,
@@ -43,12 +42,6 @@ from ..errors import (
     StorageErrorCode,
     TransactionCode,
     TransactionError,
-)
-from ..responses import format_error_json
-from .rendering import (
-    PIPE_TREE_WIDTH,
-    cli_theme,
-    json_highlighter,
 )
 
 __all__ = [
@@ -64,13 +57,6 @@ __all__ = [
 ]
 
 
-_INPUT_STORAGE_CODES = frozenset(
-    {
-        StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
-        StorageErrorCode.PATH_RESERVED,
-        StorageErrorCode.INVALID_WORKSPACE,
-    }
-)
 _CONFLICT_TX_CODES = frozenset(
     {
         TransactionCode.FILE_CHANGED,
@@ -82,13 +68,13 @@ _CONFLICT_TX_CODES = frozenset(
 
 
 class ExitCode(IntEnum):
-    """Stable CLI exit codes distinguishing input, conflict, and link-audit outcomes."""
+    """Stable CLI exit codes distinguishing input, conflict, and query outcomes."""
 
     SUCCESS = 0
     FAILURE = 1
     INVALID_INPUT = 2
     CONFLICT = 3
-    BROKEN_LINKS = 4
+    MATCH_FOUND = 4
     INCOMPLETE_SCAN = 5
     INTERRUPTED = 130
 
@@ -100,10 +86,11 @@ class ExitCode(IntEnum):
         if isinstance(error, ConflictError):
             return cls.CONFLICT
         if isinstance(error, StorageError):
-            return (
-                cls.INVALID_INPUT if error.code in _INPUT_STORAGE_CODES else cls.FAILURE
-            )
-        if isinstance(error, CommitError):
+            if (
+                error.code.is_invalid_path
+                or error.code is StorageErrorCode.INVALID_WORKSPACE
+            ):
+                return cls.INVALID_INPUT
             return cls.FAILURE
         if isinstance(error, TransactionError):
             return cls.CONFLICT if error.code in _CONFLICT_TX_CODES else cls.FAILURE
@@ -171,14 +158,24 @@ def _write_utf8_pipe(stream: TextIO, text: str) -> None:
         stream.write(text)
 
 
+@cache
+def _cli_theme() -> Theme:
+    """Build the shared mdrefit Rich Theme on first console creation."""
+    return Theme(
+        {
+            "json.bool_true": "italic green",
+            "json.bool_false": "italic red",
+            "mdrefit.action": "bold cyan",
+            "mdrefit.edit_id": "bold green",
+            "mdrefit.warning": "bold yellow",
+            "mdrefit.error": "bold red",
+        }
+    )
+
+
 def _stream_width(stream: TextIO) -> int:
     """Measure stream width in columns with a minimum fallback of 80."""
     return max(80, Console(file=stream).width)
-
-
-def _pipe_width(renderable: RenderableType, stream: TextIO) -> int:
-    """Keep piped Tree outlines unwrapped while honoring stream width for other renderables."""
-    return PIPE_TREE_WIDTH if isinstance(renderable, Tree) else _stream_width(stream)
 
 
 def _validate_stdin_consumers(consumers: list[str]) -> None:
@@ -266,7 +263,7 @@ class CliContext:
         return Console(
             file=stream,
             stderr=for_stderr if file is None else False,
-            theme=cli_theme(),
+            theme=_cli_theme(),
             color_system=color_system,
             no_color=not color,
             force_terminal=force_terminal,
@@ -299,7 +296,7 @@ class CliContext:
                 for_stderr=for_stderr,
                 file=buf,
                 force_terminal=color,
-                width=_pipe_width(renderable, stream),
+                width=_stream_width(stream),
             )
             console.print(renderable, end=end, soft_wrap=soft_wrap)
             _write_utf8_pipe(stream, buf.getvalue())
@@ -332,7 +329,7 @@ class CliContext:
         """Stream items as UTF-8 newline-delimited JSON records to stdout."""
         stream = self.stdout_stream()
         color = self.use_color()
-        highlighter = json_highlighter() if color else None
+        highlighter = JSONHighlighter() if color else None
         for item in items:
             encoded = json.dumps(item, ensure_ascii=False)
             if highlighter is not None:
@@ -352,7 +349,7 @@ class CliContext:
     def report_error(self, error: MdrefitError) -> ExitCode:
         """Emit a structured JSON or human diagnostic for an MdrefitError and return ExitCode."""
         if self.error_format is ErrorFormat.JSON:
-            self.write_diagnostic(format_error_json(error))
+            self.write_diagnostic(error.to_json())
         else:
             self.write_diagnostic(f"mdrefit: {error}", style="mdrefit.error")
         return ExitCode.from_error(error)

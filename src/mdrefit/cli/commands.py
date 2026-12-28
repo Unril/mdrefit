@@ -31,12 +31,9 @@ from cyclopts import (
 from more_itertools import split_at
 from pydantic import ValidationError
 
-from ..backend import (
-    dispatch_query,
-)
-from ..common import ChangeView, ContentView, EditRef, View
+from ..backend import dispatch_query
+from ..common import EditRef
 from ..domain.intents import UpdateScope
-from ..domain.paths import VfsPath
 from ..errors import (
     InputError,
     InputErrorCode,
@@ -46,11 +43,7 @@ from ..operations import (
     ContentQuery,
     expand_steps,
 )
-from ..query import (
-    QueryRoot,
-    VfsQuery,
-    query_vfs,
-)
+from ..query import QueryRoot, VfsQuery
 from .context import (
     CLI_CONTEXT,
     CliContext,
@@ -78,9 +71,9 @@ from .operations import (
 )
 from .output import (
     QueryFormat,
+    choose_format,
     emit_apply_result,
     emit_gc,
-    emit_link_audit,
     emit_page,
     emit_status,
 )
@@ -106,7 +99,6 @@ _PREPARE_SUGGESTIONS = {
 _PREPARE_SUBCOMMAND_NAMES = ("move", "copy", "insert", "remove", "update")
 _PREPARE_SUBCOMMANDS = ", ".join(_PREPARE_SUBCOMMAND_NAMES)
 
-_CheckFormat = Literal["text", "json"]
 _ApplyFormat = Literal["text", "json"]
 _StatusFormat = Literal["table", "json"]
 
@@ -218,10 +210,11 @@ app.command(prepare_app)
 class PreviewFlagOptions:
     """Review options for the complete edit."""
 
-    view: Annotated[
-        View | None,
+    result: Annotated[
+        str | None,
         Parameter(
-            metavar="VIEW", help="Review template (default files; patch implies diff)."
+            allow_leading_hyphen=True,
+            help="jq expression over the prepared edit. Use -s within a step to generate content.",
         ),
     ] = None
     max_lines: Annotated[
@@ -239,7 +232,7 @@ class PreviewFlagOptions:
     def merge(self, other: PreviewFlagOptions) -> PreviewFlagOptions:
         """Review options belong to the entire request, wherever they appear."""
         if (
-            (self.view and other.view)
+            (self.result is not None and other.result is not None)
             or (self.max_lines and other.max_lines)
             or (self.output_format and other.output_format)
         ):
@@ -248,7 +241,7 @@ class PreviewFlagOptions:
                 "Provide each review option only once per request.",
             )
         return PreviewFlagOptions(
-            view=self.view or other.view,
+            result=self.result if self.result is not None else other.result,
             max_lines=self.max_lines or other.max_lines,
             output_format=self.output_format or other.output_format,
         )
@@ -299,68 +292,11 @@ def _meta(
             error_name="InputError",
             exit_code=ExitCode.INVALID_INPUT,
         )
-    out = ctx.make_console(markup=True)
-    err = ctx.make_console(for_stderr=True, markup=True)
     if tokens[0] == "prepare":
         return _prepare_chain(ctx, tokens[1:])
+    out = ctx.make_console(markup=True)
+    err = ctx.make_console(for_stderr=True, markup=True)
     return app(tokens, console=out, error_console=err)
-
-
-def _resolve_view(view: View | None, fmt: str | None, default: View) -> View:
-    if fmt == "patch":
-        if view not in (None, ChangeView.DIFF):
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION, "Patch export requires --view diff."
-            )
-        return ChangeView.DIFF
-    return view or default
-
-
-def _validate_format(
-    view: View, opts: QueryFlagOptions, fmt: QueryFormat | None
-) -> None:
-    if fmt == "patch" and opts.filters_patch:
-        raise InputError(
-            InputErrorCode.INVALID_QUERY,
-            "Patch export requires a full unfiltered diff.",
-        )
-    if fmt == "plain" and opts.select is None and view != ContentView.RAW:
-        raise InputError(
-            InputErrorCode.INVALID_QUERY,
-            "Use --select for plain strings or --view raw for literal text.",
-        )
-    if fmt == "text" and opts.projected:
-        raise InputError(
-            InputErrorCode.INVALID_QUERY,
-            "Text output requires a view without --select or --slurp.",
-        )
-
-
-def _choose_format(ctx: CliContext, view: View, opts: QueryFlagOptions) -> QueryFormat:
-    """Resolve presentation before any backend writes or workspace scans."""
-    fmt = opts.output_format
-    if opts.context:
-        if view != ContentView.OUTLINE or opts.projected or fmt not in (None, "text"):
-            raise InputError(
-                InputErrorCode.INVALID_QUERY,
-                "-C/--context requires outline text without --select or --slurp.",
-            )
-        fmt = "text"
-    _validate_format(view, opts, fmt)
-    if fmt is not None:
-        return fmt
-    if opts.slurp:
-        return "json"
-    records: QueryFormat = "json" if ctx.stdout_is_tty() else "ndjson"
-    if opts.select is not None:
-        return records
-    if isinstance(view, ChangeView):
-        return "text"
-    if view == ContentView.RAW:
-        return "plain"
-    if view == ContentView.OUTLINE and records == "json":
-        return "text"
-    return records
 
 
 @Parameter(name="*")
@@ -385,18 +321,11 @@ class QueryFlagOptions:
     ] = None
     no_ignore: _NoIgnoreOpt = False
     exclude: _ExcludeOpt = ()
-    view: Annotated[
-        View | None,
-        Parameter(
-            metavar="VIEW",
-            help="Bare edit IDs default to files. Live and projected paths default to outline.",
-        ),
-    ] = None
     max_lines: Annotated[
         int | None,
         Parameter(
             validator=validators.Number(gte=1, lte=500),
-            help="Excerpt size for trimmed only (default 40).",
+            help="Excerpt size for .trimmed on edits (default 40).",
         ),
     ] = None
     select: Annotated[
@@ -404,12 +333,9 @@ class QueryFlagOptions:
         Parameter(
             name=["--select", "-s"],
             allow_leading_hyphen=True,
-            help="jq filter. Use `md_link` for Markdown links or toc for a contents list.",
+            help="jq expression over the addressed object. Use walk_nodes for descendants.",
         ),
     ] = None
-    slurp: Annotated[
-        bool, Parameter(negative="", help="Collect flat records into one JSON array.")
-    ] = False
     arg: Annotated[
         tuple[tuple[str, str], ...],
         Parameter(
@@ -432,16 +358,9 @@ class QueryFlagOptions:
         QueryFormat | None,
         Parameter(
             name=["--format", "-F"],
-            help="Use text for outlines, plain for strings and patch for a complete edit.",
+            help="Use raw for one exact string, plain for lines or patch for a complete edit.",
         ),
     ] = None
-    context: Annotated[
-        Literal[0, 1, 2, 3],
-        Parameter(
-            name=["--context", "-C"],
-            help="Show 0-3 lines per heading in tree output. Requires outline without --select or --slurp.",
-        ),
-    ] = 0
     limit: Annotated[
         int | None,
         Parameter(
@@ -458,27 +377,40 @@ class QueryFlagOptions:
         ),
     ] = False
 
-    @property
-    def projected(self) -> bool:
-        """Selection and aggregation replace the default view records."""
-        return self.select is not None or self.slurp
+    fail_if_any: Annotated[
+        bool,
+        Parameter(
+            negative="",
+            help="Exit 4 on any result, or 5 on an incomplete audit without results.",
+        ),
+    ] = False
 
-    def tree_fields(self, fmt: QueryFormat, view: View) -> frozenset[str] | None:
-        """Only section excerpts require text beyond the structural tree."""
-        if fmt != "text" or view != ContentView.OUTLINE:
-            return None
-        return frozenset({"body"}) if self.context else frozenset()
-
-    @property
-    def filters_patch(self) -> bool:
-        """A patch must describe the full, unprojected edit."""
-        return (
-            self.projected
-            or self.max_lines is not None
-            or self.limit is not None
-            or bool(self.exclude)
-            or self.no_ignore
-            or self.max_depth is not None
+    def request(self, fmt: QueryFormat | None, *, edit: bool) -> VfsQuery:
+        """Validate CLI combinations before opening a workspace."""
+        if self.fail_if_any and self.exit_status:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "Choose either --fail-if-any or --exit-status.",
+            )
+        if self.max_lines is not None and not edit:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY, "--max-lines requires a bare edit."
+            )
+        if fmt == "patch" and not edit:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "Patch export requires a complete unfiltered edit.",
+            )
+        return VfsQuery(
+            patch=fmt == "patch",
+            max_depth=self.max_depth,
+            heading_depth=self.heading_depth,
+            select=self.select,
+            vars=parse_jq_vars(self.arg, self.argjson),
+            no_ignore=self.no_ignore,
+            exclude=self.exclude,
+            limit=self.limit,
+            max_lines=self.max_lines,
         )
 
 
@@ -491,10 +423,10 @@ def cmd_query(
     """Inspect a live path, saved edit or path within it (e.g. -1/docs).
 
     Examples:
-      mdrefit query docs -C 2
-      mdrefit query docs --view frontmatter
-      mdrefit query -1 --view broken-links
-      mdrefit query docs -s 'select(.kind == "document") | .path' -F plain
+      mdrefit query docs/guide.md
+      mdrefit query docs -s '.audit.broken[]' --fail-if-any
+      mdrefit query -1 -s '.changes[].path' -F plain
+      mdrefit query docs -s 'walk_nodes | documents | .path' -F plain
     """
     ctx = active_context()
     opts = options or QueryFlagOptions()
@@ -504,25 +436,9 @@ def cmd_query(
             InputErrorCode.INVALID_QUERY,
             f"Unknown option {root!r}. Prefix a live path with ./ or use query --help.",
         )
-    view = _resolve_view(opts.view, opts.output_format, address.default_view)
-    fmt = _choose_format(ctx, view, opts)
-    query = VfsQuery(
-        view=view,
-        max_depth=opts.max_depth,
-        heading_depth=opts.heading_depth,
-        select=opts.select,
-        vars=parse_jq_vars(opts.arg, opts.argjson),
-        no_ignore=opts.no_ignore,
-        exclude=opts.exclude,
-        slurp=opts.slurp,
-        limit=opts.limit,
-        max_lines=opts.max_lines,
-        outline_fields=opts.tree_fields(fmt, view),
-    )
-    if fmt == "patch" and (address.ref is None or address.path is not None):
-        raise InputError(
-            InputErrorCode.INVALID_QUERY, "Patch export requires a complete edit."
-        )
+    edit = address.ref is not None and address.path is None
+    fmt = choose_format(ctx, opts.output_format, opts.select, edit=edit)
+    query = opts.request(fmt, edit=edit)
     res = dispatch_query(
         address,
         query,
@@ -530,51 +446,12 @@ def cmd_query(
         open_workspace=ctx.deps.open_workspace,
         open_backend=ctx.deps.open_backend,
     )
-    emit_page(
-        ctx,
-        res,
-        view,
-        fmt,
-        context=opts.context,
-        selected=opts.projected,
-        explicit=opts.output_format is not None,
-    )
-    return ExitCode.CONFLICT if opts.exit_status and not res.items else ExitCode.SUCCESS
-
-
-@app.command(name="check-links", group=_INSPECT_GROUP)
-def cmd_check_links(
-    root: Annotated[str, Parameter(help="Live path to audit.")] = "",
-    *,
-    no_ignore: _NoIgnoreOpt = False,
-    exclude: _ExcludeOpt = (),
-    output_format: Annotated[
-        _CheckFormat | None,
-        Parameter(
-            name=["--format", "-F"],
-            help="Format: text or json.",
-        ),
-    ] = None,
-) -> ExitCode:
-    """Audit Markdown files for broken local links and heading fragments."""
-    ctx = active_context()
-    fmt = output_format or ("text" if ctx.stdout_is_tty() else "json")
-    ws = ctx.deps.open_workspace(ctx.workspace)
-    res = query_vfs(
-        ws,
-        VfsQuery(
-            view=ContentView.BROKEN_LINKS,
-            no_ignore=no_ignore,
-            exclude=exclude,
-        ),
-        roots=(VfsPath() if root == "." else VfsPath.parse_read(root),),
-    )
-    emit_link_audit(ctx, res, fmt)
-    if res.items:
-        return ExitCode.BROKEN_LINKS
+    emit_page(ctx, res, fmt)
+    if opts.fail_if_any and res.items:
+        return ExitCode.MATCH_FOUND
     if res.meta is not None and res.meta.skipped:
         return ExitCode.INCOMPLETE_SCAN
-    return ExitCode.SUCCESS
+    return ExitCode.CONFLICT if opts.exit_status and not res.items else ExitCode.SUCCESS
 
 
 @prepare_app.default
@@ -619,30 +496,26 @@ def _prepare_chain(ctx: CliContext, tokens: Sequence[str]) -> ExitCode:
     parts = _split_steps(tokens)
     plans: _Operations = []
     options = PreviewFlagOptions()
+    out = ctx.make_console(markup=True)
+    err = ctx.make_console(for_stderr=True, markup=True)
     for part in parts:
-        request = prepare_app(
-            part,
-            console=ctx.make_console(markup=True),
-            error_console=ctx.make_console(for_stderr=True, markup=True),
-        )
+        request = prepare_app(part, console=out, error_console=err)
         if not isinstance(request, _Plan):
             return _coerce_exit_code(request)
         plans.extend(request.operations)
         if request.options is not None:
             options = options.merge(request.options)
-    view = _resolve_view(options.view, options.output_format, ChangeView.FILES)
-    fmt = _choose_format(
-        ctx, view, QueryFlagOptions(output_format=options.output_format)
-    )
-    if options.max_lines is not None and view != ChangeView.TRIMMED:
+    fmt = choose_format(ctx, options.output_format, options.result, edit=True)
+    if fmt == "patch" and options.max_lines is not None:
         raise InputError(
-            InputErrorCode.INVALID_OPERATION, "--max-lines requires --view trimmed."
+            InputErrorCode.INVALID_OPERATION,
+            "Patch export requires a complete untrimmed edit.",
         )
     steps = expand_steps(plans)
     result = ctx.deps.open_backend(ctx.workspace).prepare(
-        steps, view=view, max_lines=options.max_lines
+        steps, select=options.result, patch=fmt == "patch", max_lines=options.max_lines
     )
-    emit_page(ctx, result, view, fmt, explicit=options.output_format is not None)
+    emit_page(ctx, result, fmt)
     return ExitCode.SUCCESS
 
 

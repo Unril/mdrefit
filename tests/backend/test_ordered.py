@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 
 from mdrefit.backend import Backend, PreparedEdit
-from mdrefit.common import ContentView
 from mdrefit.domain.intents import (
     Insert,
     QuerySource,
@@ -18,10 +17,11 @@ from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import NoopResult, PendingTransaction, plan
 from mdrefit.errors import Reason, TransactionCode
 from mdrefit.persistence.store import SqliteTransactionStore
+from mdrefit.query import VfsQuery
 from mdrefit.storage.filesystem import Snapshot
 from tests.assertions import raises_conflict, raises_transaction
 
-from .support import commit, inspect_edit, move_file, prepare, publish, section_update
+from .support import commit, move_file, prepare, publish, section_update
 
 
 @pytest.mark.parametrize(
@@ -58,7 +58,9 @@ def test_heading_repair_uses_visibility_after_directory_move(
         )
     )
     assert isinstance(review, PreparedEdit)
-    audit = inspect_edit(backend, review.edit_id, view=ContentView.BROKEN_LINKS)
+    audit = backend.query(
+        review.edit_id, path=VfsPath(), query=VfsQuery(select=".audit.broken[]")
+    )
     assert not audit.items
     backend.apply(review.edit_id)
     assert (tmp_path / destination / "r.md").read_bytes() == expected
@@ -115,7 +117,9 @@ def test_generated_listing_omits_transient_rename_parent(tmp_path: Path) -> None
         move_file(Path("docs/a.md"), intermediate),
         move_file(intermediate, Path("docs/b.md")),
         Insert(
-            content=QuerySource(root=VfsPath.parse("docs"), select=".path"),
+            content=QuerySource(
+                root=VfsPath.parse("docs"), select="walk_nodes | .path"
+            ),
             destination=VfsDestination(VfsPath.parse("listing.md")),
         ),
     )
@@ -197,7 +201,7 @@ def test_collapsed_rename_reopens_with_only_effective_steps(tmp_path: Path) -> N
         last,
     )
     assert review.warnings == ("gone.md (noop)",)
-    restored = SqliteTransactionStore(tmp_path).require(review.edit_id)
+    _, restored = SqliteTransactionStore(tmp_path).require(review.edit_id)
     assert isinstance(restored, PendingTransaction)
     assert tuple(item.step.operation for item in restored.steps) == (first, last)
     applied = Backend.for_workspace(tmp_path).apply(review.edit_id)

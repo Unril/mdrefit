@@ -29,6 +29,7 @@ from tomlkit.items import AbstractTable, AoT, Array, Item, Table, Whitespace
 from .._compat import freeze
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edit, compose
+from .text import line_count
 
 __all__ = [
     "Frontmatter",
@@ -173,6 +174,11 @@ class Frontmatter:
     def end(self) -> int:
         """Return the first character offset after the closing fence."""
         return len(self.opening) + len(self.interior) + len(self.closing)
+
+    @property
+    def line_count(self) -> int:
+        """Count all lines up to and including the closing fence."""
+        return line_count(self.render())
 
     @classmethod
     def leading(cls, source: str) -> Frontmatter | None:
@@ -325,6 +331,90 @@ class _YamlSource:
     text: str
     root: _YamlRoot
 
+    def comments(self) -> Iterator[tuple[str | None, str]]:
+        """Associate inline comments with their top-level keys, excluding flow suffixes."""
+        if "#" not in self.text:
+            return
+        root = self.root
+        pairs = root.value if root else []
+        starts = [_start(key) for key, _ in pairs]
+        for offset, text in _yaml_comment_tokens(self.text):
+            owner = None
+            if offset is not None and root and offset < _end(root):
+                index = bisect_right(starts, offset) - 1
+                if index >= 0:
+                    owner = str(pairs[index][0].value)
+            yield owner, text
+
+    def entries(self) -> dict[str, _YamlEntry] | None:
+        """Locate mapping entries without including the next key's leading comments."""
+        source, root = self.text, self.root
+        if root is None:
+            return {}
+        assert root.start_mark is not None
+        if not root.flow_style and root.start_mark.column:
+            return None
+        entries: dict[str, _YamlEntry] = {}
+        for key, value in root.value:
+            assert key.start_mark is not None
+            start = key.start_mark.index
+            if not root.flow_style:
+                # Include the explicit "? " key indicator.
+                start -= key.start_mark.column
+            colon = source.find(":", _end(key), _end(value) + 1)
+            if colon < 0 or _start(value) < start:
+                return None
+            entries[str(key.value)] = _yaml_entry(source, start, colon, value)
+        return entries
+
+    def replace_keys(self, source: _YamlSource, keys: tuple[str, ...]) -> str:
+        """Splice only incoming values into block mappings, leaving untouched source verbatim."""
+        base = self.text
+        incoming = source.text
+        if self.root and self.root.flow_style:
+            return self._replace_flow(incoming, keys)
+        receiver = self.entries()
+        if source.root and source.root.flow_style:
+            # A JSON-style flow pair can omit the space required after a block key.
+            incoming = _roundtrip_yaml("", incoming, keys)
+            donor = _YamlSource(incoming, _yaml_root(incoming)).entries()
+        else:
+            donor = source.entries()
+        if receiver is None or donor is None:
+            return _roundtrip_yaml(base, incoming, keys)
+        edits: list[Edit] = []
+        additions: list[str] = []
+        for key in keys:
+            old = receiver.get(key)
+            new = donor.get(key)
+            if old is not None:
+                edits.append(old.replacement(base, new, incoming))
+            elif new is not None:
+                end = incoming.index("\n", new.end)
+                additions.append(incoming[new.start : end + 1])
+        return compose(edits, base) + "".join(additions)
+
+    def _replace_flow(self, incoming: str, keys: tuple[str, ...]) -> str:
+        """Let YAML handle flow punctuation, retaining untouched pairs and surrounding comments."""
+        base, root = self.text, self.root
+        assert root is not None
+        start, end = _start(root), _end(root)
+        updated = _roundtrip_yaml(base[start:end], incoming, keys).removesuffix("\n")
+        original = self.entries()
+        rendered = _YamlSource(updated, _yaml_root(updated)).entries()
+        if original is not None and rendered is not None:
+            edits = [
+                Edit(
+                    start=CharOffset(entry.start),
+                    end=CharOffset(entry.end),
+                    text=base[old.start : old.end],
+                )
+                for key, entry in rendered.items()
+                if key not in keys and (old := original.get(key)) is not None
+            ]
+            updated = compose(edits, updated)
+        return base[:start] + updated + base[end:]
+
 
 def _parse_yaml(text: str) -> tuple[frozendict[str, object], _YamlSource]:
     """Validate values before walking source spans, since aliases can form cycles."""
@@ -349,9 +439,7 @@ def _annotations(
     owned = set(keys)
     if isinstance(source, _YamlSource):
         return Counter(
-            pair
-            for pair in _yaml_comments(source)
-            if pair[0] is None or pair[0] in owned
+            pair for pair in source.comments() if pair[0] is None or pair[0] in owned
         )
     return Counter(
         (key.key, text)
@@ -381,22 +469,6 @@ def _yaml_comment_tokens(text: str) -> Iterator[tuple[int | None, str]]:
         yield from ((None, line.strip()) for line in following if line.strip())
 
 
-def _yaml_comments(source: _YamlSource) -> Iterator[tuple[str | None, str]]:
-    """Associate inline comments with their top-level keys, excluding flow suffixes."""
-    if "#" not in source.text:
-        return
-    root = source.root
-    pairs = root.value if root else []
-    starts = [_start(key) for key, _ in pairs]
-    for offset, text in _yaml_comment_tokens(source.text):
-        owner = None
-        if offset is not None and root and offset < _end(root):
-            index = bisect_right(starts, offset) - 1
-            if index >= 0:
-                owner = str(pairs[index][0].value)
-        yield owner, text
-
-
 def _toml_annotations(item: Item) -> Iterator[str]:
     if isinstance(item, Whitespace):
         return
@@ -419,8 +491,8 @@ def _replace_keys(
 ) -> str:
     if isinstance(target, _YamlSource):
         assert donor is None or isinstance(donor, _YamlSource)
-        return _replace_yaml(
-            target, donor if donor is not None else _YamlSource("", None), keys
+        return target.replace_keys(
+            donor if donor is not None else _YamlSource("", None), keys
         )
     assert donor is None or isinstance(donor, tomlkit.TOMLDocument)
     return _replace_toml(target, donor, keys)
@@ -535,79 +607,6 @@ def _yaml_entry(source: str, start: int, colon: int, value: Node) -> _YamlEntry:
         end = _collection_end(source, value)
         block = "\n" in source[colon + 1 : value_start]
     return _YamlEntry(start, colon, end - int(source[end - 1] == "\n"), block)
-
-
-def _yaml_entries(source: str, root: _YamlRoot) -> dict[str, _YamlEntry] | None:
-    """Locate mapping entries without including the next key's leading comments."""
-    if root is None:
-        return {}
-    assert root.start_mark is not None
-    if not root.flow_style and root.start_mark.column:
-        return None
-    entries: dict[str, _YamlEntry] = {}
-    for key, value in root.value:
-        assert key.start_mark is not None
-        start = key.start_mark.index
-        if not root.flow_style:
-            start -= key.start_mark.column  # Include the explicit "? " key indicator.
-        colon = source.find(":", _end(key), _end(value) + 1)
-        if colon < 0 or _start(value) < start:
-            return None
-        entries[str(key.value)] = _yaml_entry(source, start, colon, value)
-    return entries
-
-
-def _replace_flow_yaml(
-    target: _YamlSource, root: MappingNode, incoming: str, keys: tuple[str, ...]
-) -> str:
-    """Let YAML handle flow punctuation, retaining untouched pairs and surrounding comments."""
-    base = target.text
-    start, end = _start(root), _end(root)
-    updated = _roundtrip_yaml(base[start:end], incoming, keys).removesuffix("\n")
-    original = _yaml_entries(base, root)
-    rendered = _yaml_entries(updated, _yaml_root(updated))
-    if original is not None and rendered is not None:
-        edits = [
-            Edit(
-                start=CharOffset(entry.start),
-                end=CharOffset(entry.end),
-                text=base[old.start : old.end],
-            )
-            for key, entry in rendered.items()
-            if key not in keys and (old := original.get(key)) is not None
-        ]
-        updated = compose(edits, updated)
-    return base[:start] + updated + base[end:]
-
-
-def _replace_yaml(
-    target: _YamlSource, source: _YamlSource, keys: tuple[str, ...]
-) -> str:
-    """Splice only incoming values into block mappings, leaving untouched source verbatim."""
-    base = target.text
-    incoming = source.text
-    if target.root and target.root.flow_style:
-        return _replace_flow_yaml(target, target.root, incoming, keys)
-    receiver = _yaml_entries(base, target.root)
-    if source.root and source.root.flow_style:
-        # A JSON-style flow pair can omit the space required after a block key.
-        incoming = _roundtrip_yaml("", incoming, keys)
-        donor = _yaml_entries(incoming, _yaml_root(incoming))
-    else:
-        donor = _yaml_entries(incoming, source.root)
-    if receiver is None or donor is None:
-        return _roundtrip_yaml(base, incoming, keys)
-    edits: list[Edit] = []
-    additions: list[str] = []
-    for key in keys:
-        old = receiver.get(key)
-        new = donor.get(key)
-        if old is not None:
-            edits.append(old.replacement(base, new, incoming))
-        elif new is not None:
-            end = incoming.index("\n", new.end)
-            additions.append(incoming[new.start : end + 1])
-    return compose(edits, base) + "".join(additions)
 
 
 def _roundtrip_yaml(base: str, incoming: str, keys: tuple[str, ...]) -> str:

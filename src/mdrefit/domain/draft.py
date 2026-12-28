@@ -8,7 +8,7 @@ from typing import NamedTuple
 from more_itertools import unique_everseen
 
 from .._compat import freeze
-from ..errors import ConflictError, Reason, StorageError, StorageErrorCode
+from ..errors import ConflictError, Reason, StorageError
 from .changes import (
     AnchorChange,
     Change,
@@ -35,8 +35,8 @@ from .documents import (
     collect_addresses,
     paths,
 )
-from .edits import CharOffset, Edit, Edits, apply_edits
-from .frontmatter import Frontmatter, FrontmatterFormat
+from .edits import CharOffset, Edit, Edits
+from .frontmatter import FrontmatterFormat
 from .intents import (
     ResolvedMove,
     UpdateContext,
@@ -311,8 +311,7 @@ class VfsDraft:
         """Mark ancestor directories removed once removals leave them empty in the overlay."""
         for path in sorted(set(absent_paths), key=lambda item: -len(item.parts)):
             if any(
-                removed.has_prefix(path) and removed != path
-                for removed in self.namespace.removed
+                removed.is_descendant_of(path) for removed in self.namespace.removed
             ) and not self.view.list_physical(path, ALL_ENTRIES):
                 self.namespace.mark_cleaned(path)
 
@@ -436,8 +435,9 @@ class VfsDraft:
     def _remap_buffer[V](buffer: dict[VfsPath, V], move: Relocation) -> None:
         """Keep staged documents, validation images and origin metadata on the same path."""
         for old in tuple(buffer):
-            if old.has_prefix(move.source):
-                buffer[old.relocated({move.source: move.destination})] = buffer.pop(old)
+            target = move.apply(old)
+            if target != old:
+                buffer[target] = buffer.pop(old)
 
     def _apply_relocation(self, move: Relocation) -> None:
         """Project buffered documents and files into the next step's namespace."""
@@ -504,15 +504,12 @@ class VfsDraft:
 
     def resolve_physical(self, path: VfsPath) -> VfsEntry | None:
         """Resolve a physical file or directory without traversing virtual nodes; None on invalid/absent."""
-        if any(not part.is_physical for part in path.parts):
+        if not path.has_physical_spelling:
             return None
         try:
             return self.namespace.resolve_physical(path)
         except StorageError as err:
-            if err.code not in (
-                StorageErrorCode.PATH_RESERVED,
-                StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
-            ):
+            if not err.code.is_invalid_path:
                 raise
             return None
 
@@ -730,7 +727,7 @@ class VfsDraft:
                 continue
 
             parsed = doc.reparse(rendered)
-            prefix = self._validate_document(doc, parsed, structural=structural)
+            prefix = doc.validate_reparse(parsed, structural=structural)
             if prefix:
                 owner = collect_addresses({path: doc})[doc.last_body()]
                 exposed.append((owner, prefix))
@@ -752,55 +749,6 @@ class VfsDraft:
                 )
             owner.body += prefix
             doc.references = doc.references[len(prefix) :]
-
-    @staticmethod
-    def _validate_document(
-        doc: Document, reparsed: Document, *, structural: bool
-    ) -> str:
-        """Check ownership and return any newly terminal definitions needed for undo."""
-        if doc.frontmatter != reparsed.frontmatter:
-            raise ConflictError(
-                Reason.CONSTRAINT, "Edit changes the frontmatter boundary"
-            )
-
-        doc.children.check_structure(reparsed.children)
-        if doc.references == reparsed.references:
-            return ""
-        prefix = reparsed.references.removesuffix(doc.references)
-        if (
-            not structural
-            or not reparsed.references.endswith(doc.references)
-            or not doc.last_body().body.endswith(prefix)
-        ):
-            raise ConflictError(
-                Reason.CONSTRAINT, "Edit changes the closing definitions boundary"
-            )
-        return prefix
-
-    def text(self, path: VfsPath, fragment: Fragment) -> str:
-        """Return the source text of a fragment belonging to the resolved owner."""
-        return self.fragment_text(self.resolve_owner(path), fragment)
-
-    @staticmethod
-    def fragment_text(owner: Owner, fragment: Fragment) -> str:
-        """Read a fragment from its current owner."""
-        match (owner, fragment):
-            case (Document(), Fragment.DOCUMENT):
-                return owner.markdown()
-            case (Document(), Fragment.FRONTMATTER):
-                return (
-                    owner.frontmatter.render() if owner.frontmatter is not None else ""
-                )
-            case (Document(), Fragment.PREAMBLE) | (Section(), Fragment.BODY):
-                return owner.body
-            case (Document(), Fragment.REFERENCES):
-                return owner.references
-            case (Section() as section, Fragment.HEADING):
-                return section.heading.source
-            case _:
-                raise ConflictError(
-                    Reason.CONSTRAINT, "Fragment does not belong to selected owner"
-                )
 
     def splice_links(
         self,
@@ -924,34 +872,16 @@ class VfsDraft:
         allow_level_change: bool = False,
     ) -> str | None:
         """Install a checked splice and return the input text if it changed."""
-        source = self.fragment_text(owner, fragment)
-        result = apply_edits(source, edits)
-        if source == result:
-            return None
-        match (owner, fragment):
-            case (Document(), Fragment.DOCUMENT):
-                doc.replace_markdown(result)
-            case (Document(), Fragment.FRONTMATTER):
-                doc.frontmatter = Frontmatter.parse(result) if result else None
-            case (Document(), Fragment.PREAMBLE):
-                doc.body = result
-            case (Document(), Fragment.REFERENCES):
-                doc.references = result
-            case (Section() as section, Fragment.BODY):
-                doc.check_body_edits(section, edits, result)
-                section.body = result
-            case (Section() as section, Fragment.HEADING):
-                doc.apply_heading_fragment(
-                    section, result, allow_level_change=allow_level_change
-                )
-            case _:
-                raise ConflictError(Reason.CONSTRAINT, "Unsupported fragment splice")
-        self.step.record_splice(owner, fragment, edits)
+        source = doc.apply_splice(
+            owner, fragment, edits, allow_level_change=allow_level_change
+        )
+        if source is not None:
+            self.step.record_splice(owner, fragment, edits)
         return source
 
     def replace_block(self, bound: BoundOwner, fragment: Fragment, text: str) -> None:
         """Retain exact undo evidence for a document block replacement."""
-        original = self.fragment_text(bound.owner, fragment)
+        original = fragment.read(bound.owner)
         self.splice(
             bound.physical,
             fragment,

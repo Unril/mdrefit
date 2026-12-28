@@ -276,13 +276,18 @@ class VfsPathPart:
         return None
 
     @property
+    def is_references(self) -> bool:
+        """Select the unindexed document-level definitions block."""
+        return self.name == "@references" and self.occurrence is None
+
+    @property
     def is_virtual(self) -> bool:
         """Report whether this segment selects a heading, metadata block, or indexed sibling."""
         return (
             self.occurrence is not None
             or self.heading_key is not None
             or self.metadata_format is not None
-            or self.name == "@references"
+            or self.is_references
         )
 
     @property
@@ -328,7 +333,7 @@ class VirtualTail:
     @property
     def is_references(self) -> bool:
         """Select exactly the unindexed document-level definitions block."""
-        return self.parts == (VfsPathPart("@references"),)
+        return len(self.parts) == 1 and self.parts[0].is_references
 
     def __bool__(self) -> bool:
         """Return True when the tail contains at least one virtual segment."""
@@ -365,6 +370,11 @@ class VfsPath:
         return bool(self.parts) and (
             self.parts[0].name == ".." or self.parts[0].is_anchor
         )
+
+    @property
+    def has_physical_spelling(self) -> bool:
+        """Every part can name a filesystem entry, even if it also looks like a selector."""
+        return all(part.is_physical for part in self.parts)
 
     def physical_parts(self) -> tuple[str, ...]:
         """Allow one absolute anchor or leading parents before ordinary names."""
@@ -420,7 +430,7 @@ class VfsPath:
     @property
     def is_references(self) -> bool:
         """Report whether the final component selects closing definitions."""
-        return self.name == "@references" and self.parts[-1].occurrence is None
+        return bool(self.parts) and self.parts[-1].is_references
 
     @property
     def has_occurrence(self) -> bool:
@@ -431,6 +441,14 @@ class VfsPath:
         """Report whether leading segments match `prefix` at whole-segment boundaries."""
         return self.parts[: len(prefix.parts)] == prefix.parts
 
+    def is_descendant_of(self, parent: VfsPath) -> bool:
+        """Match a strict descendant at segment boundaries."""
+        return len(self.parts) > len(parent.parts) and self.has_prefix(parent)
+
+    def rebased(self, root: VfsPath, *, onto: VfsPath) -> VfsPath:
+        """Replace an already matched root by depth, keeping the observed suffix spelling."""
+        return VfsPath((*onto.parts, *self.parts[len(root.parts) :]))
+
     def relocated(self, mapping: Mapping[VfsPath, VfsPath]) -> VfsPath:
         """Remap via the longest matching source prefix, leaving unmatched paths unchanged."""
         root = max(
@@ -440,7 +458,7 @@ class VfsPath:
         )
         if root is None:
             return self
-        return VfsPath((*mapping[root].parts, *self.parts[len(root.parts) :]))
+        return self.rebased(root, onto=mapping[root])
 
     @property
     def physical_prefix(self) -> VfsPath:

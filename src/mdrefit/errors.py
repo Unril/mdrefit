@@ -1,6 +1,8 @@
 """Unified mdrefit error hierarchy and typed error codes."""
 
+import json
 from enum import StrEnum
+from typing import override
 
 __all__ = [
     "CommitError",
@@ -18,6 +20,27 @@ __all__ = [
 
 class MdrefitError(Exception):
     """Root exception for all expected mdrefit domain, storage, and transaction failures."""
+
+    def to_dict(self) -> dict[str, object]:
+        """Return the public diagnostic shared by the CLI and MCP."""
+        return {"error": type(self).__name__, "message": str(self)}
+
+    def to_json(self) -> str:
+        """Encode the diagnostic without escaping non-ASCII text."""
+        return json.dumps(self.to_dict(), ensure_ascii=False)
+
+
+class _CodedError[Code: StrEnum](MdrefitError):
+    """Keep the original detail available separately from its prefixed message."""
+
+    def __init__(self, code: Code, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.detail = message
+
+    @override
+    def to_dict(self) -> dict[str, object]:
+        return {**super().to_dict(), "code": self.code.value}
 
 
 class Reason(StrEnum):
@@ -40,6 +63,14 @@ class ConflictError(MdrefitError):
         super().__init__(message)
         self.reason = reason
 
+    @override
+    def to_dict(self) -> dict[str, object]:
+        return {
+            **super().to_dict(),
+            "code": self.reason.value,
+            "reason": self.reason.value,
+        }
+
 
 class InputErrorCode(StrEnum):
     """Machine-readable codes for malformed caller inputs, invalid operations, and jq query errors."""
@@ -50,15 +81,8 @@ class InputErrorCode(StrEnum):
     INVALID_OPERATION = "INVALID_OPERATION"
 
 
-class InputError(MdrefitError):
+class InputError(_CodedError[InputErrorCode]):
     """Caller syntax or query validation failure (maps to CLI ExitCode.INVALID_INPUT)."""
-
-    code: InputErrorCode
-
-    def __init__(self, code: InputErrorCode, message: str) -> None:
-        """Attach a typed InputErrorCode alongside the diagnostic message."""
-        super().__init__(f"{code}: {message}")
-        self.code = code
 
 
 class StorageErrorCode(StrEnum):
@@ -74,18 +98,17 @@ class StorageErrorCode(StrEnum):
     FILE_TOO_LARGE = "FILE_TOO_LARGE"
     UNSUPPORTED_LINE_ENDINGS = "UNSUPPORTED_LINE_ENDINGS"
 
+    @property
+    def is_invalid_path(self) -> bool:
+        """A reserved or out-of-bounds name cannot match a physical lookup."""
+        return self in (
+            StorageErrorCode.PATH_RESERVED,
+            StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
+        )
 
-class StorageError(MdrefitError):
+
+class StorageError(_CodedError[StorageErrorCode]):
     """Physical workspace, path-safety, size, or encoding failure."""
-
-    code: StorageErrorCode
-    detail: str
-
-    def __init__(self, code: StorageErrorCode, message: str) -> None:
-        """Attach a typed StorageErrorCode alongside the diagnostic message."""
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.detail = message
 
 
 class TransactionCode(StrEnum):
@@ -99,11 +122,9 @@ class TransactionCode(StrEnum):
     EDIT_INCOMPLETE = "EDIT_INCOMPLETE"
 
 
-class TransactionError(MdrefitError):
+class TransactionError(_CodedError[TransactionCode]):
     """Transaction lifecycle or publication failure with phase code and optional detail."""
 
-    code: TransactionCode
-    detail: str
     reason: Reason | None
     uncertain_paths: tuple[str, ...]
 
@@ -116,11 +137,18 @@ class TransactionError(MdrefitError):
         uncertain_paths: tuple[str, ...] = (),
     ) -> None:
         """Attach a TransactionCode, optional conflict Reason, and uncertain relative slash-separated paths."""
-        super().__init__(f"{code}: {message}")
-        self.code = code
-        self.detail = message
+        super().__init__(code, message)
         self.reason = reason
         self.uncertain_paths = uncertain_paths
+
+    @override
+    def to_dict(self) -> dict[str, object]:
+        payload = super().to_dict()
+        if self.reason is not None:
+            payload["reason"] = self.reason.value
+        if self.uncertain_paths:
+            payload["uncertain_paths"] = list(self.uncertain_paths)
+        return payload
 
     @staticmethod
     def incomplete(
@@ -152,3 +180,14 @@ class CommitError(TransactionError):
         super().__init__(TransactionCode.WRITE_FAILED, message)
         self.path = path
         self.cleanup_warnings = cleanup_warnings
+
+    @override
+    def to_dict(self) -> dict[str, object]:
+        payload = super().to_dict()
+        # Rollback subclasses carry internal evidence, not separate wire errors.
+        payload["error"] = "CommitError"
+        if self.path is not None:
+            payload["path"] = self.path
+        if self.cleanup_warnings:
+            payload["cleanup_warnings"] = list(self.cleanup_warnings)
+        return payload

@@ -261,6 +261,25 @@ def test_changeset_snapshots_reviewed_match_counts() -> None:
     assert changes.target_counts == {path: 2}
 
 
+def test_cleanup_follows_owned_empty_parents_through_successive_renames() -> None:
+    draft = VfsDraft(FileSystem(Snapshot({})).workspace)
+    owned = VfsPath.parse("new/deep/empty")
+    foreign = VfsPath.parse("new/preexisting")
+    unrelated = VfsPath.parse("newer/empty")
+    intermediate = VfsPath.parse("staging")
+    outputs = replace(
+        draft.outputs(),
+        cleanup_dirs=(foreign, owned, unrelated),
+        relocations=(
+            Relocation(source=VfsPath.parse("new"), destination=intermediate),
+            Relocation(source=intermediate, destination=VfsPath.parse("docs/original")),
+        ),
+    )
+    assert outputs.moved_cleanup_dirs((owned, unrelated)) == (
+        VfsPath.parse("docs/original/deep/empty"),
+    )
+
+
 def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     """VfsDraft.relocate does not leak pre-move text at the old path."""
     draft = VfsDraft(

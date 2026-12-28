@@ -76,10 +76,18 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
         "uv check --preview-features check-command --locked --group test"
         in build_commands
     )
-    assert "uv run --locked mdrefit check-links dev-docs" in build_commands
-    assert "uv run --locked mdrefit check-links CONTRIBUTING.md" in build_commands
-    assert "uv run --locked mdrefit check-links SECURITY.md" in build_commands
-    assert "uv run --locked mdrefit check-links CHANGELOG.md" in build_commands
+    for target in (
+        "dev-docs",
+        "README.md",
+        "AGENTS.md",
+        "CONTRIBUTING.md",
+        "SECURITY.md",
+        "CHANGELOG.md",
+    ):
+        assert (
+            f"uv run --locked mdrefit query {target} -s '.audit.broken[]' --fail-if-any"
+            in build_commands
+        )
     assert build_commands.count("uv build --no-sources") == 1
     assert "sha256sum -- *.whl *.tar.gz server.json > SHA256SUMS" in build_commands
     commands = "\n".join(step.get("run", "") for step in test["steps"])

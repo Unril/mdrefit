@@ -1,287 +1,145 @@
 ---
 title: Querying with jq
-description: Filter Markdown files, headings, frontmatter, links, and backlinks with mdrefit's built-in jq engine, views, slurp aggregations, and pipeline exports.
+description: Read a section, find incoming links, generate a table of contents and review a saved edit using the built-in jq engine.
 ---
-
-Find the [virtual path](/mdrefit/concepts/virtual-paths/) of a section before you edit it. `mdrefit query` uses a built-in `jq` engine (`purejq`) and leaves files and edit history untouched.
 
 ## Your first query
 
-Start in [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). The default view visits the document and its headings. `-s '.path'` selects just the path of each entry. `-F ndjson` prints one JSON value per line.
+Start in a copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Read a section by its exact path, including the heading and any subsections.
 
 ```sh
-mdrefit query docs/index.md -s '.path' -F ndjson
+mdrefit query 'docs/setup.md/# Setup/## Install'
 ```
 
-```text
-"docs/index.md"
-"docs/index.md/# Index"
-"docs/index.md/# Index/## Paths through the collection"
-"docs/index.md/# Index/## Other material"
-"docs/index.md/# Index/## Choosing a starting point"
-"docs/index.md/# Index/## Maintaining this index"
-```
-
-Use `-F plain` for paths you can paste into a shell argument. The multiline examples below use POSIX shell syntax.
-
-## Built-in views
-
-Choose a view to decide what your filter sees. For example, `--view links` lets you select individual images without walking each heading's list of links.
-
-| View | What it emits | How to use it |
-| - | - | - |
-| `outline` | Files, headings and other entries | Find paths and line numbers. Only this view accepts `--heading-depth`. |
-| `raw` | Markdown content | [Read a document or section](#read-raw-markdown) exactly as written. |
-| `broken-links` | Broken local files and `#fragment` anchors | Check the automatic scan metadata for skipped files. The CLI also accepts `broken_links`. |
-| `links` | One row per link, image or reference definition | Supply a directory, document or section to inspect its outgoing links. |
-| `backlinks` | Links to a file, a directory and its contents, or an exact section anchor | Name the target and omit `--max-depth`. The search covers the workspace and includes self-links. |
-| `frontmatter` | `path` and the parsed YAML or TOML mapping | Filter documents by metadata without parsing headings. |
-
-For [saved edits](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches), use `files`, `ops`, `stats`, `trimmed` or `diff` to review changes. See [query fields](/mdrefit/reference/query-fields/) and [output defaults](#output-formats) for details.
-
-### Find images and incoming links
-
-List the images in `docs`.
+Add `-s` to select from **one object**. The first command below reads the direct body. The second visits every heading in the file. The third lists the directory's immediate children without opening the documents.
 
 ```sh
-mdrefit query docs --view links -s 'select(.kind == "image") | {document, line, target}' -F table
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.body' -F raw
+mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+mdrefit query docs -s '.children[] | {path, kind, size}' -F table
 ```
 
-Show all links whose status differs from `ok`. This includes external links, which mdrefit never fetches.
+`walk_nodes` visits the starting node and then its descendants. Use `sections`, `files` or `documents` to keep headings, all files or Markdown documents. See the [field reference](/mdrefit/reference/query-fields/) for the full list.
+
+## Find images and incoming links
 
 ```sh
-mdrefit query docs --view links -s 'select(.status != "ok") | {document, line, target, status}' -F table
+mdrefit query docs -s 'walk_nodes | .links[]? | select(.kind == "image") | .target'
+mdrefit query docs/setup.md -s '.backlinks[] | {source, line}'
+mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line}'
 ```
 
-Find links to `notes/decisions.md` from other documents. Comparing the source document with the resolved target excludes self-links.
+Each link belongs to the node where it appears. The second query finds links to the document itself. The third also finds links to its sections. A link to a missing heading has no target to query. Use a [complete audit](/mdrefit/guides/cli-workflows/#audit-links-in-ci) to catch missing targets and report unreadable files.
+
+### Compare a written link with its destination
+
+The Requirements section links to a file one directory above `docs/`. Select `.resolved_links` to see both the spelling in the Markdown and the workspace path it resolves to.
 
 ```sh
-$ mdrefit query notes/decisions.md --view backlinks \
-  -s 'select(.document != .resolved) | {document, line, target}' -F table
-document                   line  target
-docs/archive/old-guide.md  9     ../../notes/decisions.md
-docs/concepts/index.md     38    ../../notes/decisions.md
-docs/concepts/notes.md     37    ../../notes/decisions.md
-docs/index.md              15    ../notes/decisions.md
-README.md                  46    notes/decisions.md
-releases/v1.md             18    ../notes/decisions.md
+mdrefit query 'docs/setup.md/# Setup/## Requirements' -s '{kind,path,resolved_links}' -F ndjson
+```
+
+The command emits one record, shown here with indentation. The `line` number is relative to the start of the document.
+
+```json
+{
+  "kind": "section",
+  "path": "docs/setup.md/# Setup/## Requirements",
+  "resolved_links": [
+    {
+      "source": "docs/setup.md/# Setup/## Requirements",
+      "document": "docs/setup.md",
+      "label": "environment sample",
+      "target": "../notes/environment.txt",
+      "fragment": null,
+      "kind": "link",
+      "line": 18,
+      "resolved": "notes/environment.txt",
+      "status": "ok"
+    }
+  ]
+}
 ```
 
 ## Filter and aggregate records
 
-By default, `-s` (`--select`) runs once per record. To compare several records, use `--slurp` to pass the whole selection to the filter as one array. `-F` controls how the results print.
-
-```mermaid
-flowchart TD
-    accTitle: Choosing the input to a jq filter
-    accDescr: The root and view select records. The filter receives each record separately unless slurp collects them in one array. Formatting happens last.
-    view["Records from root and view"] --> slurp{"--slurp?"}
-    slurp -->|No, one record at a time| filter["jq filter"]
-    slurp -->|Yes, one array| filter
-    filter --> format["Output format"]
-```
-
-### Discover exact virtual paths before editing
-
-To distinguish similar headings, include line ranges. Here `--limit 1` returns the first matching H2. This example returns an object for inspection. To [pipe paths into an edit](#pipe-query-results-into-prepare), replace `{path, line, end_line}` with `.path`.
+Use `--arg` for text and `--argjson` for a number or other JSON value. Put brackets around a stream to sort or group it as one array.
 
 ```sh
-mdrefit query docs/index.md -F ndjson --limit 1 \
-  -s 'select(.level == 2) | {path, line, end_line}'
+mdrefit query docs --arg status reviewed -s 'walk_nodes | documents | select(.frontmatter.status == $status) | .path'
+mdrefit query docs --argjson level 2 -s 'walk_nodes | sections | select(.level == $level) | .title'
+mdrefit query docs -s '[walk_nodes | documents | {path, size}] | sort_by(.size) | reverse | .[:5][]'
 ```
 
-```json
-{ "path": "docs/index.md/# Index/## Paths through the collection", "line": 5, "end_line": 12 }
-```
-
-### Filter sections by level, title, or length
-
-Filter by title and heading level. Atlas has no `FAQ` headings, so this query returns no rows. Try `"Install"` instead to find a match.
-
-```sh
-mdrefit query docs -F table \
-  -s 'select(.level == 2 and .title == "FAQ") | {path, line, end_line}'
-```
-
-Find sections at least 40 lines long, counting the heading and its entire subtree.
-
-```sh
-mdrefit query docs -F table \
-  -s 'select(.kind == "section" and (.end_line - .line + 1) >= 40) | {path, lines: (.end_line - .line + 1)}'
-```
-
-### Filter YAML and TOML frontmatter
-
-Use `--arg NAME VALUE` to bind a string without interpolating it into the expression. Try `reviewed` to find `docs/operations.md` or `draft` to check for drafts.
-
-```sh
-mdrefit query docs --view frontmatter --arg status reviewed \
-  -s 'select(.frontmatter.status == $status) | .path'
-```
-
-Use `// []` for optional lists. Here, missing owners count as an empty list.
-
-```sh
-$ mdrefit query docs --view frontmatter --arg o operations -F ndjson \
-  -s 'select((.frontmatter.owners // []) | index($o)) | .path'
-"docs/operations.md"
-```
-
-### Pass a numeric limit
-
-`--argjson NAME JSON` binds a typed value. This query looks for non-Markdown files larger than 1 MiB. None of the sample files exceed the limit.
-
-```sh
-mdrefit query docs --heading-depth 0 --argjson max 1048576 \
-  -s 'select(.kind == "file" and .size > $max) | {path, size}' -F table
-```
-
-### Find sections linking to a specific file or heading
-
-Use `.resolved_links[]?` to skip entries without a list of resolved links. This finds H2 sections that link to the decisions page. To target a particular heading, also check `.fragment` on the same link.
-
-```sh
-$ mdrefit query docs --arg t notes/decisions.md -F table \
-  -s 'select(.level == 2 and .resolved_links[]?.resolved == $t) | {section: .path, line}'
-section                                                       line
-docs/archive/old-guide.md/# Old guide/## Historical approach  5
-docs/concepts/index.md/# Concepts/## Example questions        32
-docs/concepts/notes.md/# Notes/## Ownership                   33
-docs/index.md/# Index/## Other material                       13
-```
-
-### Aggregate, group, and sort across files (`--slurp`)
-
-Use `--slurp` with `map`, `group_by`, `sort_by`, `length` or `unique` to work across the selection. End with `[]` on the resulting array to emit individual rows for `-F table`.
-
-List the three largest documents by size in bytes. Sizes can vary with checkout line endings.
-
-```sh
-$ mdrefit query docs --heading-depth 0 --slurp -F table \
-  -s 'map(select(.kind == "document") | {path, size}) | sort_by(-.size) | .[0:3][]'
-path                size
-docs/operations.md  3006
-docs/guide.md       1430
-docs/index.md       1429
-```
-
-Count sections in each document and show the four highest counts.
-
-```sh
-$ mdrefit query docs --slurp -F table \
-  -s 'map(select(.kind == "section") | .document) | group_by(.) | map({doc: .[0], sections: length}) | sort_by(-.sections) | .[0:4][]'
-doc                        sections
-docs/operations.md         11
-docs/guide.md              7
-docs/archive/old-guide.md  6
-docs/concepts/notes.md     6
-```
-
-### Read raw Markdown
-
-Use `--view raw` to print the section's `.content`. This example pipes the Markdown into `bat` for highlighting. Omit the pipe if you don't have `bat` installed.
-
-```sh
-mdrefit query "docs/concepts/notes.md/# Notes/## Relationships" --view raw | bat -l md
-```
+To limit directory descent use `--max-depth`. To stop at files without visiting headings or metadata blocks use `--heading-depth 0`. Asking for written `.links` avoids resolving destinations. Ask for `.resolved_links` when you also need target status. Returning a whole object with `.` can read an entire tree.
 
 ## Generate a table of contents
 
-Use `toc(3)` to print Markdown links through level three or `toc` for all levels.
-
 ```sh
-$ mdrefit query docs/setup.md -s 'toc(3)' -F plain
-- [Setup](#setup)
-  - [Requirements](#requirements)
-  - [Install](#install)
+mdrefit query docs/setup.md -s 'walk_nodes | toc(3)' -F plain
 ```
 
-To choose the headings yourself, filter them and use `md_link` for each. In Atlas, insert `## Contents` before `## Requirements`, then fill it with links to the other second-level headings. The second step sees the first step's draft.
+To maintain a Contents section, insert it once and update its direct body. The second step sees the draft. The filter excludes the new heading from its own list.
 
 ```sh
-mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
+mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Install' --content '## Contents' + \
   update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md \
-  -s 'select(.level == 2 and .title != "Contents") | "- " + md_link' --view diff
+  -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
+  --result '.trimmed'
 ```
 
-Review the diff before applying. To refresh existing contents, run just the `update` step with `mdrefit prepare`. It replaces the direct body, so keep handwritten notes elsewhere. With unchanged headings, refreshing the generated body produces a no-op.
-
-mdrefit uses a single string verbatim and joins multiple strings with a line break. If the filter returns nothing, the update stops. Emit `""` to clear the body. For links across documents, pass the output path to `md_link("docs/index.md")`.
+For a refresh, run only the update step. One generated string is preserved exactly. Several are joined with LF. A replacement that matches nothing fails. Emit `""` to clear the body deliberately. For a link from another file use `md_link("docs/index.md")`.
 
 ### Generate content in the CLI or MCP
 
-Use `copy -s` to generate text from the source instead of copying the original node. For `insert` and `update`, supply `--from` and `-s` together. These independent examples each create a new page of links to Setup. Try one in a fresh Atlas copy.
+To refresh an existing Guides section, replace its body. The next heading and its contents stay intact.
 
 ```sh
-mdrefit prepare copy docs/setup.md --to contents.md -s 'select(.level == 2) | "- " + md_link("contents.md")'
+mdrefit prepare update 'index.md/# Guides' --scope body --from docs/setup.md \
+  -s 'walk_nodes | sections | md_link("index.md")'
 ```
+
+For a new file, use a generated copy.
 
 ```sh
-mdrefit prepare insert contents.md --from docs/setup.md -s 'select(.level == 2) | "- " + md_link("contents.md")'
+mdrefit prepare copy docs/setup.md -s 'walk_nodes | sections | md_link("index.md")' --to index.md
 ```
 
-In MCP, pass a query object as `insert.content` or `update.new`. For `copy`, supply `select` directly and each source path becomes the query root. This `prepare_edit` request builds the same inline contents list as the [two-step CLI example](#generate-a-table-of-contents).
+In MCP pass this to `prepare_edit`. The inner expression produces text and the outer one selects the review.
 
 ```json
 {
   "operations": [
-    { "op": "insert", "destination": "docs/setup.md/# Setup", "before": "## Requirements", "content": "## Contents" },
     {
-      "op": "update",
-      "paths": ["docs/setup.md/# Setup/## Contents"],
-      "scope": "body",
-      "new": { "root": "docs/setup.md", "select": "select(.level == 2 and .title != \"Contents\") | \"- \" + md_link" }
+      "op": "insert",
+      "destination": "index.md",
+      "content": { "root": "docs/setup.md", "select": "walk_nodes | sections | md_link(\"index.md\")" }
     }
   ],
-  "view": "diff"
+  "select": ".stats"
 }
 ```
 
 ## Pipe query results into `prepare`
 
-With `--from-json -`, `prepare move`, `copy`, `remove` and `update` accept an array of path strings or one JSON path string per line. Use `-s 'select(.level == 2) | .path'` in the [H2 example](#discover-exact-virtual-paths-before-editing) and pass the JSON directly to preserve escaped backslashes. The path identifies the whole section. Line numbers do not restrict the edit. See [shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) for complete examples.
+Use [shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) to generate a list of operations from files already on disk. Use a generated input within the edit to include earlier steps.
 
 ## Query from MCP
 
-The MCP `query` tool uses the same filters and views. It returns up to 100 results per page by default. This request selects the first 50 draft paths.
+Send `{"root":"docs","select":"walk_nodes | sections | .path","limit":10}` to `query`. While `truncated` is true, use `next_skip` as `skip` with the same arguments. Pages contain up to 32 KiB of items. A single array is one item. Return its members with `.[]` to page through them.
 
-```json
-{
-  "tool": "query",
-  "arguments": {
-    "root": "docs",
-    "view": "frontmatter",
-    "select": "select(.frontmatter.status == \"draft\") | .path",
-    "limit": 50
-  }
-}
-```
-
-For a complete selection, keep the same workspace and filter. While `truncated` is true, pass `next_skip` as `skip` on the next call. Collect all pages before preparing the edit. If the matching files or headings change between calls, start over. Each call uses an offset into the current results, so an earlier insertion or deletion can repeat or skip a match. See the [MCP tool reference](/mdrefit/reference/mcp-tools/#query).
+For a saved edit use `{"root":"-1","select":".changes[] | {path, trimmed}"}`. Continue with the full ID returned by the first call. Use `-1/.` for the whole projected workspace and `-1/docs/setup.md` for the resulting file.
 
 ## Output formats
 
-Without a view or filter you get a summary with `path` and `kind`, plus `size` or a line range where available. Use `-s '.'` for all applicable fields, including Markdown and links. These defaults apply when you omit `-F`.
+| Format | When to use it |
+| - | - |
+| `text` | Read a directory listing or review without a jq selection. Use `table` for selected link records. |
+| `plain` | Print one string per result with an added newline, even after the last result. |
+| `raw` | Write one string exactly. Zero or multiple results fail. |
+| `table` | Compare flat objects in columns. |
+| `json` | Collect results in one JSON document. Edit responses include identity and warnings. |
+| `ndjson` | Stream one JSON value per line. |
+| `patch` | Export a complete [applicable patch](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). |
 
-| Query | Terminal | Pipe or redirected output |
-| - | - | - |
-| Plain outline | `text` (tree) | `ndjson` |
-| Selection, links or frontmatter | `json` | `ndjson` |
-| Change views without a selection | `text` | `text` |
-| `raw` without a selection | Literal text for one result, JSON for several | Same as terminal |
-| Any query with `--slurp` | `json` | `json` |
-
-Use `mdrefit query -C 1` to see the first nonblank line under each heading. Positive context selects tree output even on a pipe. It works on an ordinary outline. Omit `-C` when selecting fields, using a different view or choosing a different format. Longer excerpts retain indentation and interior blank lines.
-
-Add `-e` to exit `3` when the filter emits no results. An ordinary query fails if it cannot read required content. The `broken-links` view scans the full selection and reports counts and skipped paths on stderr. Check `skipped` before treating an empty result as a clean audit.
-
-## Speed up large scans
-
-- Use `--heading-depth 0 -s '{path, kind, size}'` on a directory to list paths and sizes without opening Markdown files. A section root, line ranges or full records can still require a read.
-- Pass `--max-depth N` (`-d N`) to bound directory recursion. At `-d 0` a document root can still include its headings. Use `--heading-depth 0` to omit them.
-- Pass `-I` / `--no-ignore` to include `.gitignore`d paths (`.git/` is still excluded), or repeatable `-E` / `--exclude GLOB` to skip fixtures or generated folders.
-
-## Common pitfalls and tips
-
-- **Quote expressions in single quotes (`'...'`):** Both POSIX shells and PowerShell leave `$var` untouched inside single quotes, preventing your shell from expanding `$status` or `$t` before `mdrefit` sees it.
-- **Check what you count.** A link in a child section also appears in each ancestor's `links`. Use `--view links` on a directory to count document links once.
+For example, `-s '"abc"' -F raw` writes three bytes. With `-F plain` the added LF makes four. A bare text read preserves the original line endings and any BOM. Selecting a normalized string cannot restore original bytes.

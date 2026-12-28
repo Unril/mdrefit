@@ -48,6 +48,7 @@ Authors and AI assistants use mdrefit to reorganize Markdown, keep links working
 ### Find and select content
 
 - Choose and verify one workspace per edit.
+- Read a file or section directly, or query one object and choose exactly which descendants to visit. Find links to one specific target and include its descendants only on request.
 - Browse folders, files, headings and frontmatter. Distinguish repeated headings without relying on line numbers.
 - Search text and metadata, compare sections across files and read selected excerpts. Report a failure when required content cannot be read. Link audits should continue and identify unchecked files.
 - Select a group of targets from search results for one review.
@@ -67,7 +68,7 @@ Authors and AI assistants use mdrefit to reorganize Markdown, keep links working
 ### Review and reverse edits
 
 - Show whether a review will apply or reverse an edit. Identify renames, merges, removals, heading shifts and automatic repairs. Warn when a focused review hides other changes.
-- Let users inspect totals, one file, a short excerpt or the full diff. Label omissions in excerpts and refuse incomplete patch exports.
+- Let users inspect totals, one file, a short excerpt or the full diff. Show the edges of long changes, clip long lines and label omissions in excerpts and refuse incomplete patch exports.
 - Browse the proposed workspace just like the live project. Include unchanged pages in link audits. After applying an edit, keep the resulting pages visible and label the changes that undo would make.
 - Keep each review independent. Filtering changes only the display. Prepare revisions separately. Apply and undo always cover the whole edit.
 - Share history across CLI and MCP. Select an edit by ID, unique prefix or position. Keep entries in creation order across apply and undo.

@@ -94,22 +94,22 @@ If you want to review the edit yourself, set that expectation in your first mess
 
 The examples below show the arguments to each tool for a vacant destination.
 
-1. Inspect incoming links with `query` and `{"root":"docs/tutorials","view":"backlinks"}`.
+1. Inspect incoming links with `query` and `{"root":"docs/tutorials","select":"walk_nodes | .backlinks[]?"}`.
 2. Call `prepare_edit` once with all steps in order. Even a single step goes in an array. Preparation saves the review without changing the files.
 
    ```json
-   { "operations": [{ "op": "move", "paths": ["docs/tutorials"], "destination": "docs/guides" }], "view": "files" }
+   { "operations": [{ "op": "move", "paths": ["docs/tutorials"], "destination": "docs/guides" }] }
    ```
 
 3. Use the returned `edit_id` in place of `2e50d8e9`. If every step was already satisfied, the result is `noop` with warnings and no ID. Stop there.
-4. Call `query` with `{"root":"2e50d8e9","view":"diff"}`. While `truncated` is true, repeat the query with `skip` set to `next_skip`. Review all pages and warnings. To read a projected file, use `{"root":"2e50d8e9/docs/index.md","view":"raw"}`.
+4. Call `query` with `{"root":"2e50d8e9","select":".changes[] | {path,diff}"}`. While `truncated` is true, repeat the query with `skip` set to `next_skip`. Review all pages and warnings. To read a projected file, use `{"root":"2e50d8e9/docs/index.md"}`.
 5. Once you approve the changes, either apply them in the CLI or have the agent call `apply_edit` with `{"edit_id":"2e50d8e9"}`. After application, `diff` previews the reversal and `raw` shows the applied file. Review that inverse diff before calling `undo_edit` with the same ID.
 
 ### Keep reviews short
 
-Start with an outline. Ask for `heading_depth=0` and `select=".path"` to list paths, or `view="links"` and `select=".target"` for link targets. Read individual sections with `raw`. Review `files` or `stats` first, then use `trimmed` to check what changed. It marks omissions even within a long paragraph.
+List immediate paths with `select=".children[].path"` or written destinations with `select="walk_nodes | .links[]?.target"`. Read a section by its path. Review `.stats` first, then `.trimmed` for the edges of long changes and clipped paragraphs.
 
-Each page holds up to 32 KiB of selected records. Keep the same query and continue with `skip=next_skip` while `truncated` is true. If one record is too large, select fewer fields, narrow the path or use the CLI for complete output. Lowering `limit` cannot split a record.
+Each page holds up to 32 KiB of selected records. Keep the same query and continue with `skip=next_skip` while `truncated` is true. If one record is too large, select fewer fields, narrow the path or use the CLI for complete output. Lowering `limit` cannot split a record. If `prepare_edit` reports a saved ID on a result error, query that ID with a smaller selection.
 
 In a broken-link audit, `skipped_count` or `excluded_count` means the corresponding list shows only examples. Skipped files leave the audit incomplete. Narrow the root or use the CLI to inspect all diagnostics.
 
@@ -117,7 +117,7 @@ In a broken-link audit, `skipped_count` or `excluded_count` means the correspond
 
 Once the agent returns the full `edit_id` from `prepare_edit`, open a terminal in the same workspace and use the same [state directory](/mdrefit/concepts/safety-and-transactions/#global-state-directory).
 
-Run `mdrefit query EDIT_ID --view diff` with that ID to [review the full diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). If you lose the ID, run `mdrefit status -n 0` to list all saved edits. Confirm the intended changes before applying. Only one side needs to apply the edit.
+Run `mdrefit query EDIT_ID -s '.diff' -F raw` with that ID to [review the full diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). If you lose the ID, run `mdrefit status -n 0` to list all saved edits. Confirm the intended changes before applying. Only one side needs to apply the edit.
 
 ```mermaid
 ---
@@ -159,7 +159,7 @@ Start with a fresh Atlas copy. Send both operations in one `prepare_edit` call. 
       "new": "Common problems"
     }
   ],
-  "view": "diff"
+  "select": ".changes[] | {path,diff}"
 }
 ```
 
@@ -167,7 +167,7 @@ Check the renamed heading and repaired links. One ID covers both steps, includin
 
 ### Patch a section
 
-Treat a section like a small file. In Project Atlas, call `query` with `{"root":"docs/setup.md/# Setup/## Install","view":"raw"}`. Find the first sentence under Install, then send this V4A hunk to `prepare_edit`. Review the diff before applying. The command in the code block stays unchanged.
+Treat a section like a small file. In Project Atlas, call `query` with `{"root":"docs/setup.md/# Setup/## Install"}`. Find the first sentence under Install, then send this V4A hunk to `prepare_edit`. Review the diff before applying. The command in the code block stays unchanged.
 
 ```json
 {
@@ -178,7 +178,7 @@ Treat a section like a small file. In Project Atlas, call `query` with `{"root":
       "patch": "@@\n-Run the installation command from the repository root.\n+Run the following command from the repository root.\n"
     }
   ],
-  "view": "diff"
+  "select": ".changes[] | {path,diff}"
 }
 ```
 
@@ -188,7 +188,7 @@ Treat a section like a small file. In Project Atlas, call `query` with `{"root":
 | A heading, repeated text or frontmatter | `update` with the appropriate [scope](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits). |
 | A document or closing definitions | `patch` on the document after frontmatter, or target `@references` directly. |
 
-If a hunk fails to match, read the current target with `query` and `view="raw"`. Check the path and surrounding lines, then prepare a new patch against that text.
+If a hunk fails to match, read the current target with `query` and its exact path. Check the path and surrounding lines, then prepare a new patch against that text.
 
 ## Five MCP tools
 
@@ -211,7 +211,7 @@ Both interfaces can query Markdown, prepare ordered edits, review changes, apply
 | Task | CLI | MCP |
 | - | - | - |
 | Edit with surrounding context | [Context flags](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) on `update` | [V4A hunks](#patch-a-section) in `patch` |
-| Process many results | [Shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) and `--slurp` | [Page through records](/mdrefit/guides/querying-with-jq/#query-from-mcp) with `skip` and `limit` |
+| Process many results | [Shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) and jq arrays | [Page through records](/mdrefit/guides/querying-with-jq/#query-from-mcp) with `skip` and `limit` |
 | Save a complete patch file | [Export with `-F patch`](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) | Review diff records with `query`. Use the CLI for file export. |
 | List or clear history | [`status` and `gc`](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits) | Use the CLI for these tasks. |
 

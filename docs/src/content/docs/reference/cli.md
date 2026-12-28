@@ -24,7 +24,6 @@ Put global options before the command, as in `mdrefit -W ./project query docs`. 
 
 **Inspect**:
 
-- [`check-links`](#mdrefit-check-links): Audit Markdown files for broken local links and heading fragments.
 - [`query`](#mdrefit-query): Inspect a live path, saved edit or path within it (e.g. -1/docs).
 
 **Edit**:
@@ -64,9 +63,9 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 **Parameters**:
 
 - `--from-json STR`: Read a nonempty JSON array of operations from file or '-'.
-- `--view VIEW`: Review template (default files; patch implies diff). _[choices: outline, links, backlinks, broken-links, frontmatter, raw, stats, files, ops, diff, trimmed]_
+- `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
-- `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch]_
+- `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch, raw]_
 
 ### mdrefit prepare move
 
@@ -210,33 +209,14 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 - `--heading-depth INT`: Limit heading traversal (0 omits child headings). Selected fields can still require parsing.
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
-- `--view VIEW`: Bare edit IDs default to files. Live and projected paths default to outline. _[choices: outline, links, backlinks, broken-links, frontmatter, raw, stats, files, ops, diff, trimmed]_
-- `--max-lines INT`: Excerpt size for trimmed only (default 40).
-- `--select, -s STR`: jq filter. Use `md_link` for Markdown links or toc for a contents list.
-- `--slurp`: Collect flat records into one JSON array. _[default: False]_
+- `--max-lines INT`: Excerpt size for .trimmed on edits (default 40).
+- `--select, -s STR`: jq expression over the addressed object. Use walk_nodes for descendants.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
-- `--format, -F CHOICE`: Use text for outlines, plain for strings and patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch]_
-- `--context, -C CHOICE`: Show 0-3 lines per heading in tree output. Requires outline without --select or --slurp. _[choices: 0, 1, 2, 3]_ _[default: 0]_
+- `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
 - `--limit INT`: Max records returned.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
-
-## mdrefit check-links
-
-[Guide to `check-links`](/mdrefit/guides/cli-workflows/#audit-links-in-ci)
-
-```console
-mdrefit check-links [OPTIONS] [ARGS]
-```
-
-Audit Markdown files for broken local links and heading fragments.
-
-**Parameters**:
-
-- `ROOT, --root`: Live path to audit. _[default: ""]_
-- `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
-- `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
-- `--format, -F CHOICE`: Format: text or json. _[choices: text, json]_
+- `--fail-if-any`: Exit 4 on any result, or 5 on an incomplete audit without results. _[default: False]_
 
 ## mdrefit apply
 

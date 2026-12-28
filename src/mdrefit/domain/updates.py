@@ -4,7 +4,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from ..errors import ConflictError, Reason
-from .changes import ReplayMode
+from .changes import ChangeSet, ReplayMode
 from .documents import (
     Document,
     Fragment,
@@ -12,7 +12,6 @@ from .documents import (
     ProseExclusions,
     Section,
     TextSplice,
-    collect_addresses,
     heading_separator,
 )
 from .draft import BoundOwner, VfsDraft
@@ -23,7 +22,7 @@ from .text import missing_blank_separator
 
 __all__ = [
     "apply_update",
-    "count_update",
+    "review_update",
 ]
 
 
@@ -88,11 +87,18 @@ def _match_scope(bound: BoundOwner, operation: Update) -> ProseExclusions | None
     )
 
 
-def count_update(draft: VfsDraft, operation: Update) -> int:
-    """Count eligible matches for replay without constructing edits."""
-    bound = draft.bind_owner(operation.target)
-    exclusions = _match_scope(bound, operation)
-    return _match_count(_match_update(bound.owner, operation, exclusions))
+def review_update(draft: VfsDraft, operation: Update, effects: ChangeSet) -> ChangeSet:
+    """Capture remaining matches and direct replacements after all link repairs."""
+    if operation.is_trackable and operation.old and not effects.edits_heading:
+        bound = draft.bind_owner(operation.target)
+        exclusions = _match_scope(bound, operation)
+        count = _match_count(_match_update(bound.owner, operation, exclusions))
+        effects = replace(effects, target_counts={operation.target: count})
+    if effects.replacements is None and (
+        operation.context is None or operation.context.hunk is None
+    ):
+        return effects.with_direct_replacements()
+    return effects
 
 
 def _metadata_replacement(interior: str, operation: Update) -> tuple[str, int]:
@@ -186,7 +192,7 @@ def _splice_selected_matches(
 ) -> None:
     """Splice selected matches bottom-up, refreshing addresses only after heading edits."""
     context = operation.context
-    addresses = collect_addresses({bound.physical: bound.document})
+    addresses = bound.addresses()
     for owner, fragment, starts in reversed(selected):
         edits = substitution_edits(operation, starts)
         owner_path = addresses[owner]

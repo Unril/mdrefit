@@ -3,7 +3,6 @@
 import os
 import tempfile
 from pathlib import Path
-from typing import cast
 
 import pytest
 from hypothesis import event, given, settings, target
@@ -12,11 +11,9 @@ from hypothesis.extra.hypofuzz import in_hypofuzz_run
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from mdrefit.backend import ApplyStatus, Backend
-from mdrefit.common import ContentView
 from mdrefit.domain.documents import Document
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     CommitError,
@@ -317,7 +314,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         if self._removed_any:
             return
         broken = query_vfs(
-            session(self.live).workspace, VfsQuery(view=ContentView.BROKEN_LINKS)
+            session(self.live).workspace, VfsQuery(select=".audit.broken[]")
         )
         assert broken.items == ()
 
@@ -613,18 +610,16 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
 def test_query_vfs_depth_limits_are_non_vacuous() -> None:
     """heading_depth=0 returns only physical entries; max_depth=0 stops at root."""
     ws = session(_seed_snapshot()).workspace
-    flat = query_vfs(ws, VfsQuery(heading_depth=0))
-    assert len(flat.items) >= 2
-    assert all(isinstance(item, dict) for item in flat.items)
-    assert all(
-        cast(dict[str, object], item).get("kind") != VfsEntryKind.SECTION.value
-        for item in flat.items
-    )
-    assert query_vfs(ws, VfsQuery(max_depth=0, heading_depth=0)).items == ()
+    paths = "walk_nodes | .path"
+    flat = query_vfs(ws, VfsQuery(heading_depth=0, select=paths))
+    assert flat.items == ("", "guide.md", "notes.md")
+    assert query_vfs(ws, VfsQuery(max_depth=0)).items == ()
     root_doc = query_vfs(
-        ws, VfsQuery(max_depth=0, heading_depth=0), roots=(VfsPath.parse("guide.md"),)
+        ws,
+        VfsQuery(max_depth=0, heading_depth=0, select=paths),
+        root=VfsPath.parse("guide.md"),
     )
-    assert len(root_doc.items) == 1
+    assert root_doc.items == ("guide.md",)
     depth_one = query_vfs(ws, VfsQuery(max_depth=1, heading_depth=0))
     assert len(depth_one.items) == 2
 
@@ -636,9 +631,10 @@ def test_query_vfs_depth_limits_are_non_vacuous() -> None:
 def test_query_vfs_pagination_invariants(skip: int, limit: int) -> None:
     """Pagination slices match the full non-empty query output."""
     ws = session(_seed_snapshot()).workspace
-    full = query_vfs(ws, VfsQuery(limit=200))
-    assert len(full.items) >= 2
-    page = query_vfs(ws, VfsQuery(skip=skip, limit=limit))
+    paths = "walk_nodes | .path"
+    full = query_vfs(ws, VfsQuery(select=paths, limit=200))
+    assert len(full.items) == 8
+    page = query_vfs(ws, VfsQuery(select=paths, skip=skip, limit=limit))
     expected_slice = full.items[skip : skip + limit]
     assert page.items == expected_slice
     expected_truncated = skip + limit < len(full.items)

@@ -56,9 +56,9 @@ These are the calls and data that cross layers. The [contracts](./architecture-c
 | Caller -> provider | Request | Result or guarantee |
 | - | - | - |
 | Adapter -> backend | `query` with a live path or an edit reference and optional subpath | A page of records. A live path bypasses history. An edit page identifies the review and direction. |
-| Adapter -> backend | `prepare` with ordered steps and a view | One new review with an edit query page, or `noop` if every step was skipped |
+| Adapter -> backend | `prepare` with ordered steps and an optional result expression | One new review with an edit query page, or `noop` if every step was skipped |
 | Adapter -> backend | `apply` or `undo` with one reference | Full ID when resolved, outcome, file counts, replacements and warnings |
-| Backend -> query | Live or staged workspace, optional change records, view and selection | Projected records with pagination and scan metadata |
+| Backend -> query | One live or projected node or edit and an optional selection | Projected records with pagination and scan metadata |
 | Adapter -> backend | `list_records` or `sweep_expired` with workspace scope | History summaries or the number collected |
 | Backend -> engine | Plan a request, revalidate a review, verify an applied edit or prepare its inverse | A candidate with publication evidence, a no-op outcome for initial planning or a verification result |
 | Query or engine -> workspace | List entries, resolve a virtual address or read content | Virtual entries, normalized text for parsing or exact bytes for export. Physical identities stay in storage. |
@@ -88,7 +88,7 @@ A section owns its heading, direct body and ordered children. The document owns 
 
 A query discovers candidates. An edit names its targets in order. Both adapters expand `paths` on `move`, `copy`, `remove` and `update` into one step per path with the same arguments. For example, `remove a.md b.md` and `remove a.md + remove b.md` produce the same steps. Use separate transfers for different destinations.
 
-A step can generate text from an outline query over the same draft. Earlier steps are visible through a read-only draft view. Compile repeated expressions once per pass and publish only the final batch. Replay recomputes that input before staging the step and rejects a different result. Undo uses the recorded effects. This supports navigation indexes and contents lists without a second edit or a saved workspace snapshot.
+A step can generate text from a node query over the same draft. Earlier steps are visible through a read-only draft view. Compile repeated expressions once per pass and publish only the final batch. Replay recomputes that input before staging the step and rejects a different result. Undo uses the recorded effects. This supports navigation indexes and contents lists without a second edit or a saved workspace snapshot.
 
 Resolve each path when its step runs. Earlier steps can change which heading an address selects or turn a vacant destination into an existing page. An unmatched replacement fails at the same point in either spelling. Preserve the [reviewed selection and repairs](./architecture-contracts.md#logical-changesets-and-immutable-transactions) for replay. One ID covers the net change. To revise it, prepare a fresh edit.
 
@@ -110,7 +110,7 @@ See [transfer rules](./architecture-contracts.md#move-endpoints), [update scopes
 
 Each step sees the names and ignore rules left by earlier steps. Preserve the original location separately for physical reads and undo. Keep each effective request with its reviewed effects and fingerprint. Register one review without writing workspace files. Omit changes that cancel out from the file diff and write batch. If actual changes cancel out completely, reject the empty edit.
 
-**Query.** Revalidate pending and undone edits over current files. For a committed edit, verify the applied effects. Content views always read the forward result. Change views show the proposed changes for pending and undone edits and the proposed reversal for a committed edit. The backend builds that reversal with the same checks as undo. Inspection leaves history and workspace files untouched.
+**Query.** Revalidate pending and undone edits over current files. For a committed edit, verify the applied effects. A path suffix always reads the forward result. A bare ID shows the proposed changes for pending and undone edits and the proposed reversal for a committed edit. The backend builds that reversal with the same checks as undo. Inspection leaves history and workspace files untouched.
 
 **Apply.** Reopen the workspace and check the review against live content. Rebuild the proposed files from that content so independent edits survive. Publish only after validating every step and the net result. Save what actually changed and the evidence needed to verify or reverse it.
 
@@ -173,7 +173,7 @@ CLI and MCP share a SQLite database at `~/.mdrefit/state.db` and per-workspace O
 | - | - |
 | Identity and history | Eight lowercase hex characters identify an edit. Store workspace, creation and update times, state, publication guard, diagnostic paths and summary counts. |
 | Pending or undone payload | Ordered steps with their options, logical effects and original review fingerprints. Row status distinguishes the two states. |
-| Committed payload | Original review information, actual applied effects, forward counts and compact physical evidence. Content queries can report those counts even if undo is blocked. Undo drops obsolete physical evidence. |
+| Committed payload | Original review information, actual applied effects, forward counts and compact physical evidence. Undo drops obsolete physical evidence. |
 | Encoding | SQLite JSONB with shared text slices stored once per record. Separate blobs hold removed binary data. Compiled file batches never survive a pass. |
 
 Resolve a full ID, unique prefix or relative position once against all retained workspace entries, including incomplete ones. Keep lookup and dispatch under the same workspace lock. Order by creation time, newest first, breaking ties by descending SQLite row ID. Only creation and state changes refresh the retention timestamp. New previews and collection can shift positions. Use the full ID to retry a retained edit.
@@ -192,7 +192,7 @@ See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case
 
 Reuse the draft as a read-only overlay for inspection. Preparation plans once. Later queries reconstruct the result on demand, avoiding a stored workspace copy. Cache parsed text, directory entries, ignore rules and link bindings within each pass. Discard these caches when the pass ends so external edits cannot leave stale evidence in the next pass.
 
-Build one change record per file, combining a relocation with its repairs. Load expensive fields on demand and apply selection before pagination and formatting. Ordinary queries fail on required read errors and can stop once a page is complete. A broken-link audit scans the full scope and reports skipped paths. Preparation summarizes the whole edit. Query returns just the requested records, paging and relevant diagnostics. Apply and undo confirm the result in one line. See [views and scope](./query-and-preview.md#views-and-scope).
+Build one change record per file, combining a relocation with its repairs. Load expensive fields on demand and apply selection before pagination and formatting. Ordinary queries fail on required read errors and can stop once a page is complete. A broken-link audit scans the full scope and reports skipped paths. Preparation summarizes the whole edit. Query returns just the requested records, paging and relevant diagnostics. Apply and undo confirm the result in one line. See [query roots and scope](./query-and-preview.md#views-and-scope).
 
 Backlink discovery may still read every eligible Markdown file. Skip it when existing targets cannot change and no link safety check needs it. Keep SQLite writes brief and outside workspace file I/O. See [performance diagnostics](./performance.md#diagnose-hotspots) for profiling and implementation checks.
 

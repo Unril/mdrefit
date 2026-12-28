@@ -25,10 +25,15 @@ async def test_extract_section_previews_both_directions_and_repairs_links(
     assert preview["mode"] == "preview"
 
     extracted = await call_ok(
-        mcp_client, "query", {"root": f"{edit_id}/docs/install.md", "view": "trimmed"}
+        mcp_client,
+        "query",
+        {
+            "root": edit_id,
+            "select": '.changes[] | select(.path == "docs/install.md") | .trimmed',
+        },
     )
     assert extracted["mode"] == "preview"
-    assert "docs/install.md" in extracted["items"][0]["trimmed"]
+    assert "docs/install.md" in extracted["items"][0]
     assert snapshot_tree(atlas_workspace) == before
 
     ref = {"edit_id": edit_id}
@@ -38,13 +43,13 @@ async def test_extract_section_previews_both_directions_and_repairs_links(
     assert "docs/install.md" in (atlas_workspace / "README.md").read_text(
         encoding="utf-8"
     )
-    broken = await call_ok(mcp_client, "query", {"view": "broken_links"})
+    broken = await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
     assert broken["meta"]["total"] == 0
 
     undo_preview = await call_ok(
         mcp_client,
         "query",
-        {"root": edit_id, "view": "trimmed"},
+        {"root": edit_id, "select": ".changes[].trimmed"},
     )
     assert undo_preview["mode"] == "undo_preview"
 
@@ -101,7 +106,7 @@ async def test_renaming_a_directory_repairs_backlinks_until_undo(
     assert not (atlas_workspace / "docs").exists()
     assert (atlas_workspace / "handbook" / "guide.md").exists()
     assert "handbook/" in (atlas_workspace / "README.md").read_text(encoding="utf-8")
-    broken_after = await call_ok(mcp_client, "query", {"view": "broken_links"})
+    broken_after = await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
     assert broken_after["meta"]["total"] == 0
 
     await call_ok(mcp_client, "undo_edit", ref)
@@ -184,7 +189,7 @@ async def test_move_without_link_repair_preserves_file_bytes_and_backlinks(
         "repair_links": False,
     }
     preview = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [move], "view": "diff"}
+        mcp_client, "prepare_edit", {"operations": [move], "select": ".changes[].diff"}
     )
     ref = {"edit_id": preview["edit_id"]}
 

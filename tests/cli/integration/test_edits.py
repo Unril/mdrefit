@@ -7,7 +7,6 @@ import pytest
 from inline_snapshot import snapshot
 
 from mdrefit.cli import ExitCode
-from mdrefit.common import ChangeView
 from mdrefit.domain.intents import (
     Insert,
     Move,
@@ -364,7 +363,10 @@ Prepared 0123abcd · 1 file · +1 -1 · 1 replacement
 def test_query_text_keeps_identity_off_stdout() -> None:
     cli = make_cli()
     assert cli.run(["query", "0123abcd", "-F", "text"]) == ExitCode.SUCCESS
-    assert cli.out.getvalue() == snapshot("docs/guide.md (+1 -1)\n")
+    assert cli.out.getvalue() == snapshot("""\
+docs/guide.md (+1 -1)
+Total · 1 file · +1 -1
+""")
     assert cli.err.getvalue() == snapshot(
         "warning: undo-warn\nUndo preview · Edit ID: 0123abcd\n"
     )
@@ -383,8 +385,6 @@ def test_colored_prepare_preview_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> 
                 "move",
                 "docs/guide.md",
                 "docs/other.md",
-                "--view",
-                "trimmed",
             ]
         )
         == ExitCode.SUCCESS
@@ -403,7 +403,7 @@ def test_colored_apply_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_prepare_update_contextual_flags_and_include_ignored() -> None:
-    """--include-ignored, --before-context, --after-context, --unique, and --view reach Backend."""
+    """--include-ignored, --before-context, --after-context, --unique, and --result reach Backend."""
     cli = make_cli()
     code = cli.run(
         [
@@ -423,13 +423,14 @@ def test_prepare_update_contextual_flags_and_include_ignored() -> None:
             "--unique",
             "--include-ignored",
             "build/*.md",
-            "--view",
-            "diff",
+            "--result",
+            ".diff",
         ]
     )
     assert code is ExitCode.SUCCESS, cli.err.getvalue()
-    steps, view, _, _ = cli.prepared_call()
-    assert view == ChangeView.DIFF
+    steps, select, patch, _, _ = cli.prepared_call()
+    assert select == ".diff"
+    assert patch is False
     assert steps == (
         Step(
             operation=Update(

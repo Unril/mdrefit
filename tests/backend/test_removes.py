@@ -17,7 +17,6 @@ from mdrefit.errors import (
     Reason,
     StorageErrorCode,
 )
-from mdrefit.storage.batch import finalize_batch_evidence
 from mdrefit.storage.filesystem import (
     DirectoryAction,
     DirectoryChange,
@@ -59,8 +58,7 @@ def _commit_extraction_with_dir(
     obs.read_physical_text(donor)
     obs.read_physical_text(dest)
     committed = cand.commit(
-        finalize_batch_evidence(
-            cand.candidate.batch,
+        cand.candidate.batch.finalize_evidence(
             obs.guards(),
             created={dest.parent: dir_id},
             cleanup_warnings=(),
@@ -293,8 +291,7 @@ def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly()
     validated = tx.revalidate(base)
     applied = publish(base, validated.candidate)
 
-    evidence = finalize_batch_evidence(
-        validated.candidate.batch,
+    evidence = validated.candidate.batch.finalize_evidence(
         {
             path: FileRevision(
                 identity=FileIdentity(1, 2),

@@ -9,7 +9,6 @@ from typing import Any, cast
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
-from mdrefit.common import View
 from mdrefit.domain.intents import Step
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError
@@ -38,11 +37,15 @@ class CliHarness:
     def run(self, argv: list[str]) -> ExitCode:
         return main(argv, deps=self.deps)
 
-    def prepared_call(self) -> tuple[tuple[Step, ...], View, int | None, int | None]:
+    def prepared_call(
+        self,
+    ) -> tuple[tuple[Step, ...], str | None, bool, int | None, int | None]:
         __tracebackhide__ = True
         [(action, _root, payload)] = self.calls
         assert action == "prepare"
-        return cast(tuple[tuple[Step, ...], View, int | None, int | None], payload)
+        return cast(
+            tuple[tuple[Step, ...], str | None, bool, int | None, int | None], payload
+        )
 
 
 def make_cli(

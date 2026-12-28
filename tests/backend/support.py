@@ -4,7 +4,7 @@ from pathlib import Path
 
 from mdrefit import engine
 from mdrefit.backend import Backend, EditResult, PreparedEdit
-from mdrefit.common import ChangeView, EditRef, View
+from mdrefit.common import EditRef
 from mdrefit.domain.intents import (
     Move,
     Operation,
@@ -28,7 +28,6 @@ from mdrefit.storage.batch import (
     DirectoryChange,
     FileChange,
     LiveInventory,
-    finalize_batch_evidence,
 )
 from mdrefit.storage.filesystem import (
     FileSystem,
@@ -59,7 +58,8 @@ def _steps(
 def prepare(
     backend: Backend,
     *operations: Operation,
-    view: View = ChangeView.FILES,
+    select: str | None = None,
+    patch: bool = False,
     max_lines: int | None = None,
     repair_links: bool = True,
     include_ignored_glob: str | None = None,
@@ -67,7 +67,8 @@ def prepare(
     """Prepare a fixture expected to make at least one change."""
     result = backend.prepare(
         _steps(operations, repair_links, include_ignored_glob),
-        view=view,
+        select=select,
+        patch=patch,
         max_lines=max_lines,
     )
     assert isinstance(result, PreparedEdit), result
@@ -75,9 +76,9 @@ def prepare(
 
 
 def inspect_edit(
-    backend: Backend, ref: EditRef, view: View = ChangeView.FILES
+    backend: Backend, ref: EditRef, *, select: str | None = None, patch: bool = False
 ) -> EditResult:
-    return backend.query(ref, query=VfsQuery(view=view))
+    return backend.query(ref, query=VfsQuery(select=select, patch=patch))
 
 
 def plan(
@@ -164,7 +165,7 @@ def commit_published(
     revisions = reader.guards()
     created.update(_new_parents_in_moved_trees(validated.candidate, revisions))
     return validated.commit(
-        finalize_batch_evidence(batch, revisions, created=created, cleanup_warnings=())
+        batch.finalize_evidence(revisions, created=created, cleanup_warnings=())
     )
 
 

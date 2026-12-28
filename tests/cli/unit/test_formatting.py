@@ -1,17 +1,12 @@
 """CLI unit tests for formatting."""
 
 import pytest
-from inline_snapshot import snapshot
 
 from mdrefit.cli import ExitCode
 from mdrefit.cli.context import (
     CliContext,
     CliDependencies,
     ColorMode,
-)
-from mdrefit.cli.rendering import (
-    link_report_highlighter,
-    render_vfs_tree,
 )
 from mdrefit.errors import (
     CommitError,
@@ -25,27 +20,6 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
-
-
-def test_render_vfs_tree_formats_line_spans_without_body() -> None:
-    """Tree labels show the full span even when no body was requested."""
-    rendered = render_vfs_tree(
-        [
-            {
-                "path": "a.md/# A",
-                "kind": "section",
-                "name": "# A",
-                "parent": "a.md",
-                "fs_depth": 1,
-                "heading_depth": 1,
-                "title": "A",
-                "level": 1,
-                "line": 1,
-                "end_line": 3,
-            }
-        ]
-    )
-    assert rendered == snapshot("1:# A  L1-3\n")
 
 
 @pytest.mark.parametrize(
@@ -73,20 +47,6 @@ def test_color_policy(
     assert (
         CliContext(color=mode, deps=CliDependencies(is_tty=tty)).use_color() is expected
     )
-
-
-def test_link_report_highlighter_styles_paths_lines_and_errors() -> None:
-    """link_report_highlighter highlights file paths, line numbers, and broken link categories."""
-    sample = (
-        "docs/guide.md:4: missing.md (broken_file)\n"
-        "docs/a.md:2: b.md#nope (broken_fragment in b.md)\n"
-    )
-    highlighted = link_report_highlighter()(sample)
-    styled = {(sample[span.start : span.end], span.style) for span in highlighted.spans}
-    assert ("broken_file", "mdrefit.error") in styled
-    assert ("broken_fragment in b.md", "mdrefit.error") in styled
-    assert ("docs/guide.md", "mdrefit.path") in styled
-    assert ("4", "mdrefit.lineno") in styled
 
 
 @pytest.mark.parametrize(

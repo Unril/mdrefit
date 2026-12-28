@@ -9,12 +9,22 @@ from ..domain.changes import FileDigest, Relocation, net_relocations
 from ..domain.paths import VfsPath
 from ..errors import ConflictError, Reason
 from .batch import BatchSpec, FsEntry, FsMove, same_physical_entry
-from .workspace import vfs_to_path
+from .workspace import has_exact_prefix, vfs_to_path
 
 if TYPE_CHECKING:
     from .filesystem import FileSystem
 
-__all__ = ["compile_relocations"]
+__all__ = ["compile_relocations", "physical_origin"]
+
+
+def physical_origin(path: Path, relocations: tuple[FsMove, ...]) -> Path | None:
+    """Return None for a vacated name. Check the exact destination first for case-only renames."""
+    for move in relocations:
+        if has_exact_prefix(path, move.destination):
+            return move.original_path(path)
+        if has_exact_prefix(path, move.source):
+            return None
+    return path
 
 
 def _endpoint_aliases(

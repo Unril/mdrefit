@@ -27,11 +27,17 @@ async def test_generated_copy_reads_prior_step_and_rechecks_output(
         "op": "copy",
         "paths": ["guide.md"],
         "destination": "index.md",
-        "select": 'select(.level == 2) | "- " + .title',
+        "select": 'walk_nodes | sections | select(.level == 2) | "- " + .title',
     }
     preview = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [rename, generate_index]}
+        mcp_client,
+        "prepare_edit",
+        {"operations": [rename, generate_index], "select": ".operations[]"},
     )
+    assert preview["items"] == [
+        "update: guide.md/# Guide/## Setup",
+        "generate: guide.md -> index.md",
+    ]
     ref = {"edit_id": preview["edit_id"]}
     assert not index.exists()
     assert guide.read_bytes() == original
@@ -63,7 +69,7 @@ async def test_generated_update_rejects_non_string_without_saving(
         "op": "update",
         "paths": ["guide.md"],
         "scope": "body",
-        "new": {"root": "guide.md", "select": ".level"},
+        "new": {"root": "guide.md", "select": ".children[].level"},
     }
     error = await call_error_payload(
         mcp_client, "prepare_edit", {"operations": [update]}

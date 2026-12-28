@@ -80,11 +80,17 @@ packages = [
   "mdrefit.__main__",
   "mdrefit.cli",
   "mdrefit.cli.context",
+  "mdrefit.cli.inputs",
+  "mdrefit.cli.operations",
+  "mdrefit.cli.output",
   "mdrefit.cli.rendering",
   "mdrefit.cli.commands",
   "mdrefit.mcp",
+  "mdrefit.mcp.operations",
+  "mdrefit.mcp.responses",
+  "mdrefit.mcp.server",
+  "mdrefit.mcp.workspace",
   "mdrefit.operations",
-  "mdrefit.responses",
 ]
 
 [[architecture.layers]]
@@ -115,7 +121,13 @@ name = "query"
 description = "Read-only VFS and link query layer"
 packages = [
   "mdrefit.query",
-  "mdrefit.query_select",
+  "mdrefit.jq",
+  "mdrefit.jq._compat",
+  "mdrefit.jq.edits",
+  "mdrefit.jq.links",
+  "mdrefit.jq.nodes",
+  "mdrefit.jq.records",
+  "mdrefit.jq.selection",
 ]
 
 [[architecture.layers]]

@@ -1,6 +1,6 @@
 """Read-only input records for purejq. Only ordinary JSON values leave the adapter."""
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, final
 
 from ._compat import register_record
@@ -13,30 +13,29 @@ _PENDING = object()
 
 @final
 class LazyRecord(dict[str, object]):
-    """Advertise all keys immediately and load a group of related values once."""
+    """Advertise all keys immediately and load each deferred field once."""
 
     __slots__ = ("_load",)
 
     def __init__(
         self,
         fields: dict[str, object],
-        deferred: tuple[str, ...],
-        load: Callable[[], Mapping[str, object]],
+        deferred: dict[str, Callable[[], object]],
     ) -> None:
         super().__init__(fields)
         self.update(dict.fromkeys(deferred, _PENDING))
-        self._load: Callable[[], Mapping[str, object]] | None = load
+        self._load = deferred
 
     def _materialize(self) -> None:
-        if self._load is not None:
-            self.update(self._load())
-            self._load = None
+        for key in tuple(self._load):
+            self[key]
 
     def __getitem__(self, key: str) -> object:
         value = super().__getitem__(key)
         if value is _PENDING:
-            self._materialize()
-            return super().__getitem__(key)
+            value = self._load[key]()
+            self[key] = value
+            del self._load[key]
         return value
 
     def get(self, key: object, default: object = None, /) -> object:

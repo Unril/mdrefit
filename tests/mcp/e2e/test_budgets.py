@@ -24,7 +24,7 @@ async def test_atlas_review_stays_compact_through_undo(
     assert json.loads(text.text)["workspace"]
     assert len(text.text.encode()) <= 1024
 
-    outline = await call_ok(mcp_client, "query")
+    outline = await call_ok(mcp_client, "query", {"select": "walk_nodes | {path,kind}"})
     assert len(outline["items"]) == 100
     assert outline["truncated"]
     assert _size(outline) <= 16 * 1024
@@ -57,15 +57,20 @@ async def test_partial_preview_registers_one_complete_reversible_edit(
         (workspace / name).write_bytes(b"x" * 18000)
     remove = {"op": "remove", "paths": names}
     first = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [remove], "view": "diff"}
+        mcp_client,
+        "prepare_edit",
+        {"operations": [remove], "select": ".changes[] | {path,diff}"},
     )
     assert first["next_skip"] == 1
     assert first["truncated"]
     assert _size(first["items"]) <= 32 * 1024
     assert first["stats"]["deleted"] == 2
-    assert "Showing 1 of 2" in first["warnings"][0]
+    assert first["warnings"] == ["Applying this edit changes 2 files."]
     ref = {"edit_id": first["edit_id"]}
-    query: dict[str, object] = {"root": first["edit_id"], "view": "diff"}
+    query: dict[str, object] = {
+        "root": first["edit_id"],
+        "select": ".changes[] | {path,diff}",
+    }
     last = await call_ok(mcp_client, "query", {**query, "skip": 1})
     assert not last["truncated"]
     assert [row["path"] for row in first["items"] + last["items"]] == names
@@ -93,18 +98,19 @@ async def test_long_paragraph_review_shows_the_replacement_and_its_inverse(
         "new": "there",
     }
     review = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [update], "view": "trimmed"}
+        mcp_client,
+        "prepare_edit",
+        {"operations": [update], "select": ".changes[].trimmed"},
     )
     assert not review["truncated"]
-    excerpt = review["items"][0]["trimmed"]
+    excerpt = review["items"][0]
     assert "hello here" in excerpt
     assert "hello there" in excerpt
     assert len(excerpt) < 600
     ref = {"edit_id": review["edit_id"]}
     query: dict[str, object] = {
         "root": review["edit_id"],
-        "view": "diff",
-        "select": ".trimmed",
+        "select": ".changes[].trimmed",
     }
     assert (await call_ok(mcp_client, "query", query))["items"] == [excerpt]
     await call_ok(mcp_client, "apply_edit", ref)
@@ -145,7 +151,9 @@ async def test_audit_examples_have_separate_counts_even_on_empty_pages(
         (workspace / f"ignore-{i}.txt").touch()
     for i in range(6):
         (workspace / f"bad-{i}.md").write_bytes(b"\xff")
-    result = await call_ok(mcp_client, "query", {"view": "broken_links", "limit": 1})
+    result = await call_ok(
+        mcp_client, "query", {"select": ".audit.broken[]", "limit": 1}
+    )
     assert not result["items"]
     assert not result["truncated"]
     meta = result["meta"]

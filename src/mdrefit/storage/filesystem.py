@@ -45,7 +45,6 @@ from .batch import (
     PhysicalEvidence,
     StoredInventory,
     WriteDependency,
-    matches_entry,
     same_physical_entry,
 )
 from .compilation import compile_batch
@@ -87,7 +86,6 @@ __all__ = [
     "StoredInventory",
     "Workspace",
     "WriteDependency",
-    "matches_entry",
     "path_to_vfs",
     "verify_fs_relocation",
     "verify_physical_guards",
@@ -330,7 +328,7 @@ class FileSystem:
             entry = self.resolve_physical(path)
             if entry is None:
                 continue
-            if not matches_entry(FsEntry(path, expected, True), entry):
+            if not FsEntry(path, expected, True).matches_observed(entry):
                 raise ConflictError(
                     Reason.MODIFIED, f"Created directory changed: {path}"
                 )

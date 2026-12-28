@@ -1,15 +1,22 @@
 """Read-only Markdown link, anchor slug, and merge-definition verification checks."""
 
+import posixpath
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from urllib.parse import quote, unquote
 
 from ..errors import ConflictError, Reason
-from .changes import TextSlice
+from .changes import AnchorTarget, TextSlice
 from .documents import Document, Fragment, Owner, Section, collect_addresses, paths
 from .edits import CharOffset, Edit, Edits
-from .links import Link, is_relative_spelling, posix_parent, target_path
+from .links import (
+    Link,
+    is_relative_spelling,
+    posix_parent,
+    rebase_spelling,
+    target_path,
+)
 from .paths import VfsPath
 
 __all__ = [
@@ -58,6 +65,29 @@ def resolve_local_path(
     return raw, _posix_to_vfs(raw)
 
 
+def _same_dir_rename_spelling(
+    spelling: str,
+    old_target: str,
+    target_file: str,
+    origin_parent: str,
+    relative: str,
+) -> str:
+    """Preserve a valid explicit ./ or redundant prefix during a same-directory rename."""
+    if (
+        not spelling
+        or spelling.endswith("/")
+        or posix_parent(old_target) != posix_parent(target_file)
+    ):
+        return relative
+    prefix, separator, _ = spelling.rpartition("/")
+    if not separator:
+        return relative
+    candidate = prefix + separator + relative.rsplit("/", 1)[-1]
+    return (
+        candidate if target_path(candidate, origin_parent) == target_file else relative
+    )
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Occurrence:
     """Parsed supported link with its owning node, fragment, and document path."""
@@ -74,10 +104,45 @@ class Occurrence:
         """Identify this link occurrence by owner, fragment, and start offset."""
         return self.owner, self.fragment, self.link.start
 
-    @property
-    def spelling(self) -> str:
-        """Reconstruct the full destination token including angle brackets, query, and fragment."""
-        return self.link.raw_token
+    def destination(
+        self,
+        origin: VfsPath,
+        target: VfsPath | None,
+        fragment: str,
+    ) -> str:
+        """Rebase a link destination with URL encoding, preserving valid same-directory prefixes."""
+        link = self.link
+        if not link.spelling and target == origin:
+            return link.query + fragment
+        old_origin_parent = posix_parent(self.document.as_posix())
+        origin_parent = posix_parent(origin.as_posix())
+        target_file = (
+            target.as_posix()
+            if target is not None and target.has_physical_spelling
+            else self.resolved_posix
+        )
+        same_relative = posixpath.relpath(
+            self.resolved_posix or ".", old_origin_parent or "."
+        ) == posixpath.relpath(target_file or ".", origin_parent or ".")
+        relative, use_angle = rebase_spelling(
+            link.spelling,
+            target_file,
+            origin_parent,
+            inline=link.is_inline,
+            angle=link.angle,
+            encode=True,
+            preserve_valid=same_relative,
+        )
+        if old_origin_parent == origin_parent:
+            relative = _same_dir_rename_spelling(
+                link.spelling,
+                self.resolved_posix,
+                target_file,
+                origin_parent,
+                relative,
+            )
+        inner = relative + link.query + fragment
+        return f"<{inner}>" if use_angle else inner
 
 
 def document_anchors(
@@ -182,7 +247,7 @@ def verify_link_destinations(
                 addresses[occurrence.owner],
                 occurrence.fragment,
                 occurrence.link.start,
-                occurrence.spelling,
+                occurrence.link.raw_token,
             )
             for occurrence in document_occurrences(
                 path,
@@ -248,9 +313,7 @@ def _duplicate_spans(donor: Document, shared: Mapping[str, DefinitionTarget]) ->
     boundary = len(parsed.text) - len(donor.references)
     removed: list[Edit] = []
     end = CharOffset(len(donor.references))
-    for token in reversed(parsed.tokens):
-        if token.type != "definition" or token.level:
-            break
+    for token in parsed.reversed_definitions():
         start = CharOffset(parsed.offsets[token.require_map()[0]] - boundary)
         if token.meta["id"] in shared:
             # Own the separator following the omitted entry so the first retained
@@ -312,9 +375,10 @@ def verify_merge_definitions(
 
 
 def verify_anchor_slugs(
-    documents: ReferenceDocuments, expected: Mapping[VfsPath, str]
+    documents: ReferenceDocuments, targets: Iterable[AnchorTarget]
 ) -> None:
     """Assert reviewed heading addresses still resolve to their recorded anchor slugs."""
+    expected = {target.path: target.slug for target in targets}
     if not expected:
         return
     addresses = collect_addresses(documents)

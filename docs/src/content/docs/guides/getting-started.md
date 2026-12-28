@@ -58,22 +58,17 @@ New-Item -ItemType Directory -Path mdrefit-demo &&
 
 Run the following commands in `mdrefit-demo`. If using a local checkout, run them from the checkout instead and replace `mdrefit` with `uv run --locked mdrefit -W /absolute/path/to/mdrefit-demo`.
 
-Show the workspace tree with the first line of text below each heading. `-C 1` skips leading blank lines and keeps the tree format on a pipe.
+List the files, then read the guide exactly as stored.
 
 ```sh
-$ mdrefit query -C 1
-guide.md (3 lines)
-└── 1:# Setup  L1-3
-    │ Install `uv` first.
-index.md (3 lines)
-└── 1:# Docs  L1-3
-    │ Start with [Setup](guide.md#setup).
+mdrefit query
+mdrefit query guide.md
 ```
 
 Get the exact [virtual path](/mdrefit/concepts/virtual-paths/) of the heading for your edit. The part after `guide.md/` selects the section inside that file.
 
 ```sh
-$ mdrefit query guide.md -s '.path' -F plain
+$ mdrefit query guide.md -s 'walk_nodes | .path' -F plain
 guide.md
 guide.md/# Setup
 ```
@@ -81,7 +76,7 @@ guide.md/# Setup
 Check local links and `#fragment` anchors. Broken targets go to stdout and scan counts go to stderr. External URLs are never fetched.
 
 ```sh
-mdrefit check-links
+mdrefit query -s '.audit.broken[]' --fail-if-any
 ```
 
 Look for `scanned=2 excluded=0 skipped=0`. If both files were excluded, start again outside the ignored directory. An empty list of broken links alone doesn't tell you whether mdrefit scanned the files.
@@ -104,7 +99,7 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
 2. Enter the full ID from your preview in `RENAME_ID`. The other commands on this page use the same value. Inspect the diff. The link label stays `Setup` and the fragment changes to `#installation`.
 
    ```sh placeholder="RENAME_ID"
-   mdrefit query RENAME_ID --view diff
+   mdrefit query RENAME_ID -s '.diff' -F raw
    ```
 
    ```diff frame="none"
@@ -139,7 +134,7 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
    Undone RENAME_ID · 2 files · 1 replacement
    ```
 
-   Run `mdrefit query -C 1` again and compare it with the original tree.
+   Run `mdrefit query guide.md` again and compare the text with the original.
 
 `mdrefit status -n 0` lists saved edits, newest first. CLI and MCP accept the full ID, a unique 3-7 character lowercase hex prefix or a position. `-1` selects the newest edit even after undo. [Use the full ID for retries and reapplication](/mdrefit/concepts/safety-and-transactions/#what-apply-and-undo-do).
 

@@ -12,13 +12,13 @@ def test_large_raw_and_patch_exports_keep_the_entire_line(tmp_path: Path) -> Non
     line = "word " * 8000 + "end\n"
     (tmp_path / "long.md").write_bytes(line.encode())
     cli = DiskCli(tmp_path)
-    assert cli.text("query", "long.md", "--view", "raw", "-F", "plain") == line
+    assert cli.text("query", "long.md", "-F", "raw") == line
     patch = cli.text("prepare", "remove", "long.md", "-F", "patch")
     assert patch.endswith("-" + line)
 
 
 @pytest.mark.parametrize("command", ["prepare", "query"])
-def test_plain_raw_export_refuses_multiple_files(tmp_path: Path, command: str) -> None:
+def test_raw_export_refuses_multiple_strings(tmp_path: Path, command: str) -> None:
     (tmp_path / "a.md").write_bytes(b"# A\n")
     (tmp_path / "b.md").write_bytes(b"# B\n")
     if command == "prepare":
@@ -27,10 +27,13 @@ def test_plain_raw_export_refuses_multiple_files(tmp_path: Path, command: str) -
     else:
         args = ["query"]
 
-    code, out, err = DiskCli(tmp_path).run(*args, "--view", "raw", "-F", "plain")
+    flag = "--result" if command == "prepare" else "-s"
+    code, out, err = DiskCli(tmp_path).run(*args, flag, '"a", "b"', "-F", "raw")
     assert code is ExitCode.INVALID_INPUT
     assert out == ""
-    assert "multiple raw records" in err
+    assert "exactly one string" in err
+    if command == "prepare":
+        assert DiskCli(tmp_path).json("status")[0]["edit_id"] in err
 
 
 @pytest.mark.parametrize(

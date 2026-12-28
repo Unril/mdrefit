@@ -11,6 +11,7 @@ def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
     pure_files = (
         sorted((src_root / "domain").glob("*.py"))
         + sorted((src_root / "jq").glob("*.py"))
+        + sorted((src_root / "mcp").glob("*.py"))
         + [
             src_root / name
             for name in (
@@ -18,9 +19,7 @@ def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
                 "errors.py",
                 "engine.py",
                 "query.py",
-                "query_select.py",
                 "operations.py",
-                "mcp.py",
                 "cli/commands.py",
                 "cli/inputs.py",
                 "cli/operations.py",

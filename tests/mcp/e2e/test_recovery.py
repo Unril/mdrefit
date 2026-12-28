@@ -35,14 +35,14 @@ async def test_short_references_select_the_same_edit_and_return_its_full_id(
     guide.write_bytes(b"# Guide\n\nOriginal body.\n")
     edit_id = await _prepare_body_edit(mcp_client, old="Original", new="Revised")
 
-    preview = await call_ok(mcp_client, "query", {"root": "-1", "view": "files"})
+    preview = await call_ok(mcp_client, "query", {"root": "-1"})
     assert preview["edit_id"] == edit_id
 
     applied = await call_ok(mcp_client, "apply_edit", {"edit_id": edit_id[:3]})
     assert applied["edit_id"] == edit_id
     assert guide.read_bytes() == b"# Guide\n\nRevised body.\n"
 
-    reverse = await call_ok(mcp_client, "query", {"root": edit_id[:7], "view": "files"})
+    reverse = await call_ok(mcp_client, "query", {"root": edit_id[:7]})
     assert reverse["edit_id"] == edit_id
     assert reverse["mode"] == "undo_preview"
 

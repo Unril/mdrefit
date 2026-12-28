@@ -19,12 +19,11 @@ from mdrefit.backend import (
     Backend,
     EditId,
     FileChangeStats,
-    McpWorkspace,
     PreviewMode,
     TransactionStatus,
     resolve_cli_workspace,
 )
-from mdrefit.common import ChangeView, EditRef
+from mdrefit.common import EditRef
 from mdrefit.domain.intents import Insert, Move, Remove, Step, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
@@ -95,9 +94,7 @@ def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> 
     created = prepare(backend_a, _body_update())
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
         if method == "query":
-            backend_b.query(
-                created.edit_id, query=backend_mod.VfsQuery(view=ChangeView.FILES)
-            )
+            inspect_edit(backend_b, created.edit_id)
         else:
             getattr(backend_b, method)(created.edit_id)
 
@@ -320,16 +317,20 @@ def test_uncertain_publication_paths_survive_retry(
     assert blocked.value.uncertain_paths == ("doc.md",)
 
 
-def test_preview_budget_is_independent_of_paging(tmp_path: Path) -> None:
+def test_oversized_review_can_be_requeried_without_preparing_again(
+    tmp_path: Path,
+) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(tmp_path)
     backend = _make_backend(tmp_path, store)
     steps = (Step(operation=_body_update()),)
-    with raises_input(InputErrorCode.INVALID_QUERY):
+    with raises_input(InputErrorCode.INVALID_QUERY) as failure:
         backend.prepare(steps, max_page_bytes=8)
-    assert not store.list_records()
-    backend.prepare(steps, limit=1)
-    assert len(store.list_records()) == 1
+    (saved,) = store.list_records()
+    assert saved.edit_id in str(failure.value)
+    assert backend.query(
+        saved.edit_id, query=backend_mod.VfsQuery(select=".changes[].path")
+    ).items == ("doc.md",)
 
 
 def test_prepare_validates_before_registration(
@@ -378,18 +379,16 @@ def test_prepare_validates_before_registration(
     monkeypatch.setattr(backend_mod, "plan", tracked_plan)
 
     backend = Backend(lambda: FileSystem(ws), store, lock)
-    res = prepare(backend, _body_update(), view=ChangeView.DIFF)
+    res = prepare(backend, _body_update(), select=".changes[].diff")
     assert plan_calls == 1
     assert events == ["lock_enter", "plan", "lock_exit"]
     assert res.replacements == 1
     assert res.diff_stats == "+1 -1"
     assert not (ws / ".mdrefit").exists()
 
-    with raises_input(InputErrorCode.INVALID_OPERATION):
+    with raises_conflict(Reason.MISSING):
         backend.query(
-            res.edit_id,
-            path=VfsPath.parse("missing.md"),
-            query=backend_mod.VfsQuery(view=ChangeView.FILES),
+            res.edit_id, path=VfsPath.parse("missing.md"), query=backend_mod.VfsQuery()
         )
     assert len(backend.list_records()) == 1
 
@@ -533,7 +532,7 @@ def test_query_never_resets_updated_at_and_renders_undo_preview(
     created_updated = backend.list_records()[0].updated_at
 
     now[0] += timedelta(hours=3)
-    re_prev = inspect_edit(backend, res.edit_id, view=ChangeView.DIFF)
+    re_prev = inspect_edit(backend, res.edit_id, select=".diff")
     assert re_prev.mode is PreviewMode.PREVIEW
     assert "-alpha" in str(re_prev.items)
     assert "+beta" in str(re_prev.items)
@@ -543,7 +542,7 @@ def test_query_never_resets_updated_at_and_renders_undo_preview(
     applied_updated = backend.list_records()[0].updated_at
 
     now[0] += timedelta(hours=3)
-    undo_prev = inspect_edit(backend, res.edit_id, view=ChangeView.DIFF)
+    undo_prev = inspect_edit(backend, res.edit_id, select=".diff")
     assert undo_prev.mode is PreviewMode.UNDO_PREVIEW
     assert "-beta" in str(undo_prev.items)
     assert "+alpha" in str(undo_prev.items)
@@ -922,32 +921,14 @@ def test_defer_sigint_delivers_interrupt_after_block() -> None:
     assert completed == ["finished"]
 
 
-def test_workspace_selection_precedence(
+def test_cli_workspace_argument_overrides_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Explicit CLI and MCP selections win over environment and client hints."""
     ws = tmp_path / "ws"
     ws.mkdir()
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("MCP_WORKSPACE_ROOT", str(tmp_path))
     assert resolve_cli_workspace("ws").root == ws.resolve()
-    info = McpWorkspace(
-        argument=str(ws), override="invalid", client_roots=("bad",)
-    ).resolve()
-    assert info.root == ws.resolve()
-    assert info.source == "argument"
-    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-        McpWorkspace(argument="ws", server=str(tmp_path)).resolve()
-    assert McpWorkspace(server="ws").resolve().root == ws.resolve()
-    assert McpWorkspace(client_roots=("bad",)).resolve().source == "env"
-
-    monkeypatch.delenv("MCP_WORKSPACE_ROOT")
-    uri = ws.resolve().as_uri()
-    if os.name == "nt":
-        uri = uri[:9] + uri[9:].replace(":", "%3A", 1)
-    client_info = McpWorkspace(client_roots=(uri,)).resolve()
-    assert client_info.root == ws.resolve()
-    assert client_info.source == "client"
 
 
 def test_explicit_ignored_dir_opt_in_preserves_nested_rules(tmp_path: Path) -> None:
@@ -970,13 +951,13 @@ def test_explicit_ignored_dir_opt_in_preserves_nested_rules(tmp_path: Path) -> N
 
 
 def test_backend_import_keeps_heavy_dependencies_lazy() -> None:
-    """A fresh backend can outline YAML and TOML documents without their decoders."""
+    """Listing YAML and TOML documents and their headings needs no metadata decoders."""
     script = r"""
 import sys
 from pathlib import Path
 
 import mdrefit.backend
-from mdrefit.query import query_vfs
+from mdrefit.query import query_vfs, walk_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 
 lazy = {"ruamel", "tomlkit", "purejq", "rich", "cyclopts", "fastmcp"}
@@ -985,7 +966,8 @@ fs = FileSystem(Snapshot({
     Path("a.md"): b"---\nkey: value\n---\n# A\n",
     Path("b.md"): b'+++\nkey = "value"\n+++\n# B\n',
 }))
-assert len(query_vfs(fs.workspace).items) == 6
+assert len(query_vfs(fs.workspace).items) == 2
+assert len(list(walk_vfs(fs.workspace))) == 6
 assert not lazy & sys.modules.keys(), lazy & sys.modules.keys()
 """
     result = subprocess.run(
@@ -996,14 +978,6 @@ assert not lazy & sys.modules.keys(), lazy & sys.modules.keys()
         check=False,
     )
     assert result.returncode == 0, result.stderr
-
-
-def test_workspace_accepts_uppercase_file_scheme(tmp_path: Path) -> None:
-    uri = tmp_path.resolve().as_uri()
-    upper = "FILE://" + uri[len("file://") :]
-    info = McpWorkspace(client_roots=(upper,)).resolve()
-    assert info.root == tmp_path.resolve()
-    assert info.source == "client"
 
 
 def test_update_context_counts_toward_undo_payload_limit() -> None:
@@ -1047,29 +1021,6 @@ def test_update_context_counts_toward_undo_payload_limit() -> None:
         plan(base, ops_with_ctx)
 
 
-@pytest.mark.parametrize(
-    ("argument", "client_roots"),
-    [
-        ("ANCHOR", ()),
-        ("bad\x00path", ()),
-        ("", ()),
-        (None, ("bad\x00path",)),
-        (None, ("relative/path",)),
-    ],
-    ids=["fs-root", "argument-nul", "blank", "client-nul", "relative-client-root"],
-)
-def test_workspace_root_rejects_invalid_inputs(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    argument: str | None,
-    client_roots: tuple[str, ...],
-) -> None:
-    monkeypatch.delenv("MCP_WORKSPACE_ROOT", raising=False)
-    path = tmp_path.anchor if argument == "ANCHOR" else argument
-    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-        McpWorkspace(argument=path, client_roots=client_roots).resolve()
-
-
 def test_workspace_root_translates_resolve_value_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1081,25 +1032,6 @@ def test_workspace_root_translates_resolve_value_error(
     monkeypatch.setattr(Path, "resolve", _raise_nul)
     with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         resolve_cli_workspace(str(tmp_path))
-
-
-def test_multiple_client_roots_require_a_cwd_match(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("MCP_WORKSPACE_ROOT", raising=False)
-    ws = tmp_path / "client_ws"
-    ws.mkdir()
-    other = tmp_path / "other"
-    other.mkdir()
-    request = McpWorkspace(client_roots=(other.as_uri(), str(ws)))
-    monkeypatch.chdir(tmp_path)
-    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-        request.resolve()
-    monkeypatch.chdir(ws)
-    info = request.resolve()
-    assert info.root == ws.resolve()
-    assert info.source == "client_cwd"
 
 
 def test_undo_on_surviving_crlf_file_converted_to_lf_preserves_lf(

@@ -20,8 +20,8 @@ mdrefit --version
 From a local checkout, prefix commands with `uv run --locked`. Try these read-only checks from the repository root.
 
 ```sh
-uv run --locked mdrefit query README.md -F text
-uv run --locked mdrefit check-links dev-docs
+uv run --locked mdrefit query README.md
+uv run --locked mdrefit query dev-docs -s '.audit.broken[]' --fail-if-any
 ```
 
 Run `mdrefit --help` for commands or follow [Getting Started](https://unril.github.io/mdrefit/guides/getting-started/) to rename a heading in a scratch project.
@@ -58,7 +58,7 @@ Substitute your ID for `2e50d8e9`. Preparation lists affected files. Inspect the
 
 ```sh
 mdrefit status
-mdrefit query 2e50d8e9 --view diff
+mdrefit query 2e50d8e9 -s '.diff' -F raw
 ```
 
 Apply only after reviewing all affected files.
@@ -71,7 +71,7 @@ mdrefit apply 2e50d8e9
 To reverse the move, preview the same ID again and review the inverse before running `undo`.
 
 ```sh
-mdrefit query 2e50d8e9 --view diff
+mdrefit query 2e50d8e9 -s '.diff' -F raw
 ```
 
 If the inverse is correct, undo the move.
@@ -89,7 +89,7 @@ For a separate read-only example, run this query from the checkout root. It list
 
 ```sh
 uv run --locked mdrefit -W tests/fixtures/workspace query docs --arg t notes/decisions.md -F table \
-  -s 'select(.level == 2 and .resolved_links[]?.resolved == $t) | {section: .path, line}'
+  -s 'walk_nodes | sections | select(.level == 2 and .resolved_links[]?.resolved == $t) | {section: .path, line}'
 ```
 
 ```text
@@ -104,14 +104,14 @@ docs/index.md/# Index/## Other material                       13
 
 | Group | Commands |
 | - | - |
-| Inspect | `query`, `check-links` |
+| Inspect | `query` |
 | Edit | `prepare` with `move`, `copy`, `insert`, `remove` or `update`. Join steps with `+` or pass an array with `--from-json`. |
 | Transactions | `apply`, `undo`, `status`, `gc` |
 | Server | `mcp` |
 
 ## CLI results
 
-Use `mdrefit query` to inspect live files or a saved edit. Choose a view with `--view` and filter it with `-s` using built-in `jq`. Use `--view raw` for literal Markdown or `-s '.path' -F plain` for a path per line. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
+Use `mdrefit query` to inspect live files or a saved edit. A file or section returns its source. Use `-s 'walk_nodes | .path' -F plain` for one path per line or `-s '.changes[].path'` on an edit. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
 
 | Exit | Meaning |
 | - | - |
@@ -119,8 +119,8 @@ Use `mdrefit query` to inspect live files or a saved edit. Choose a view with `-
 | `1` | File, storage, symlink or incomplete edit error |
 | `2` | Invalid input |
 | `3` | Conflict, expired or out-of-range reference, or no results with `-e` |
-| `4` | `check-links` found broken local links |
-| `5` | `check-links` skipped files and found no broken links |
+| `4` | `--fail-if-any` found a match |
+| `5` | The link audit skipped files without finding breakage |
 | `130` | Interrupted |
 
 See the [CLI Reference](https://unril.github.io/mdrefit/reference/cli/#exit-codes) for flags and [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci) for CI pipelines.

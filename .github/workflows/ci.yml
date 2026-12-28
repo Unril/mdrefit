@@ -52,12 +52,12 @@ jobs:
           uv run --locked --group dev pyscn check src
           uv run --locked --group test basedpyright
           uv check --preview-features check-command --locked --group test
-          uv run --locked mdrefit check-links dev-docs
-          uv run --locked mdrefit check-links README.md
-          uv run --locked mdrefit check-links AGENTS.md
-          uv run --locked mdrefit check-links CONTRIBUTING.md
-          uv run --locked mdrefit check-links SECURITY.md
-          uv run --locked mdrefit check-links CHANGELOG.md
+          uv run --locked mdrefit query dev-docs -s '.audit.broken[]' --fail-if-any
+          uv run --locked mdrefit query README.md -s '.audit.broken[]' --fail-if-any
+          uv run --locked mdrefit query AGENTS.md -s '.audit.broken[]' --fail-if-any
+          uv run --locked mdrefit query CONTRIBUTING.md -s '.audit.broken[]' --fail-if-any
+          uv run --locked mdrefit query SECURITY.md -s '.audit.broken[]' --fail-if-any
+          uv run --locked mdrefit query CHANGELOG.md -s '.audit.broken[]' --fail-if-any
       - name: Build and verify distributions
         run: |
           uv build --no-sources

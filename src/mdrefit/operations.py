@@ -1,7 +1,8 @@
 """Expand ordered CLI and MCP operations into backend steps."""
 
+from abc import abstractmethod
 from collections.abc import Iterator, Sequence
-from typing import Annotated, Literal
+from typing import Literal, override
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -17,7 +18,6 @@ from .domain.intents import (
     UpdateScope,
 )
 from .domain.paths import VfsDestination, VfsPath
-from .domain.v4a import parse_v4a
 from .errors import (
     InputError,
     InputErrorCode,
@@ -28,9 +28,7 @@ __all__ = [
     "CopyOp",
     "EditOperation",
     "InsertOp",
-    "McpEditOperation",
     "MoveOp",
-    "PatchOp",
     "RemoveOp",
     "UpdateOp",
     "expand_steps",
@@ -46,6 +44,17 @@ class _StrictModel(BaseModel):
 class EditOperation(_StrictModel):
     """Options shared by path-based edits before expansion into steps."""
 
+    @abstractmethod
+    def to_steps(self) -> Iterator[Step]:
+        """Expand this request in target order, preserving atomic groups."""
+
+    def _step(self, operation: Operation, *, repair_links: bool | None = True) -> Step:
+        return Step(
+            operation=operation,
+            include_ignored_glob=self.ignored_glob,
+            repair_links=repair_links is not False,
+        )
+
     @property
     def ignored_glob(self) -> str | None:
         """Return the override for ignored entries, if supplied by the adapter."""
@@ -58,14 +67,10 @@ class ContentQuery(_StrictModel):
     root: str
     select: str = Field(min_length=1)
 
-
-def _text_input(value: str | ContentQuery) -> str | QuerySource:
-    """Preserve the selection until the engine reaches this step."""
-    if isinstance(value, str):
-        return value
-    path = value.root.removeprefix("./")
-    root = VfsPath.parse_read(path)
-    return QuerySource(root=root, select=value.select)
+    def to_source(self) -> QuerySource:
+        """Preserve the selection until the engine reaches this step."""
+        root = VfsPath.parse_read(self.root.removeprefix("./"))
+        return QuerySource(root=root, select=self.select)
 
 
 class _PathsOp(EditOperation):
@@ -92,10 +97,13 @@ class MoveOp(_TransferOp):
 
     op: Literal["move"]
 
-    def to_intents(self) -> Iterator[Operation]:
+    @override
+    def to_steps(self) -> Iterator[Step]:
         dest = VfsDestination.parse(self.destination, before=self.before)
         for src in self.targets():
-            yield Move(source=src, destination=dest)
+            yield self._step(
+                Move(source=src, destination=dest), repair_links=self.repair_links
+            )
 
 
 class CopyOp(_TransferOp):
@@ -108,7 +116,8 @@ class CopyOp(_TransferOp):
         description="Insert jq string results instead of copying the node.",
     )
 
-    def to_intents(self) -> Iterator[Operation]:
+    @override
+    def to_steps(self) -> Iterator[Step]:
         dest = VfsDestination.parse(self.destination, before=self.before)
         for src in self.targets(read_only=True):
             content = (
@@ -116,7 +125,10 @@ class CopyOp(_TransferOp):
                 if self.select is not None
                 else src
             )
-            yield Insert(content=content, destination=dest)
+            yield self._step(
+                Insert(content=content, destination=dest),
+                repair_links=self.repair_links,
+            )
 
 
 class InsertOp(EditOperation):
@@ -128,10 +140,16 @@ class InsertOp(EditOperation):
     content: str | ContentQuery
     repair_links: bool = True
 
-    def to_intents(self) -> Iterator[Operation]:
-        yield Insert(
-            content=_text_input(self.content),
-            destination=VfsDestination.parse(self.destination, before=self.before),
+    @override
+    def to_steps(self) -> Iterator[Step]:
+        content = (
+            self.content.to_source()
+            if isinstance(self.content, ContentQuery)
+            else self.content
+        )
+        dest = VfsDestination.parse(self.destination, before=self.before)
+        yield self._step(
+            Insert(content=content, destination=dest), repair_links=self.repair_links
         )
 
 
@@ -140,9 +158,10 @@ class RemoveOp(_PathsOp):
 
     op: Literal["remove"]
 
-    def to_intents(self) -> Iterator[Operation]:
+    @override
+    def to_steps(self) -> Iterator[Step]:
         for target in self.targets():
-            yield Remove(target=target)
+            yield self._step(Remove(target=target))
 
 
 class UpdateOp(_PathsOp):
@@ -200,50 +219,24 @@ class UpdateOp(_PathsOp):
                     "old='' requires non-empty before_context or after_context.",
                 )
 
-    def to_intents(self) -> Iterator[Operation]:
+    @override
+    def to_steps(self) -> Iterator[Step]:
         ctx = self._context()
         self._validate_match(ctx)
-        new = _text_input(self.new)
+        new = self.new.to_source() if isinstance(self.new, ContentQuery) else self.new
         for path in self.targets():
-            yield Update(
+            update = Update(
                 target=path, scope=self.scope, old=self.old, new=new, context=ctx
             )
-
-
-class PatchOp(_StrictModel):
-    """Patch a document after frontmatter, a direct section body or @references."""
-
-    op: Literal["patch"]
-    path: str
-    patch: str
-
-
-type McpEditOperation = Annotated[
-    MoveOp | CopyOp | InsertOp | RemoveOp | UpdateOp | PatchOp,
-    Field(discriminator="op"),
-]
+            yield self._step(update, repair_links=self.repair_links)
 
 
 def expand_steps(
-    operations: Sequence[McpEditOperation],
+    operations: Sequence[EditOperation],
 ) -> tuple[Step, ...]:
     """Expand selections in request order and keep a patch's hunks atomic."""
     if not operations:
         raise InputError(
             InputErrorCode.INVALID_OPERATION, "Provide at least one operation."
         )
-    steps: list[Step] = []
-    for op in operations:
-        if isinstance(op, PatchOp):
-            steps.append(Step(operation=parse_v4a(VfsPath.parse(op.path), op.patch)))
-            continue
-        repair = True if isinstance(op, RemoveOp) else op.repair_links
-        steps.extend(
-            Step(
-                operation=intent,
-                include_ignored_glob=op.ignored_glob,
-                repair_links=repair is not False,
-            )
-            for intent in op.to_intents()
-        )
-    return tuple(steps)
+    return tuple(step for operation in operations for step in operation.to_steps())

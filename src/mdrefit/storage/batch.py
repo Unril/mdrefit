@@ -1,7 +1,7 @@
 """Storage-neutral BatchSpec IR, physical batch types, and opaque PhysicalEvidence records."""
 
 from codecs import BOM_UTF8
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
@@ -53,11 +53,7 @@ __all__ = [
     "StoredInventory",
     "WriteDependency",
     "WriteOrderSpec",
-    "finalize_batch_evidence",
-    "matches_entry",
-    "refresh_batch_relocations",
     "same_physical_entry",
-    "verify_batch_result",
 ]
 
 UNTRACKED = FileIdentity(0, 0)
@@ -94,6 +90,17 @@ class FsEntry:
     path: Path
     identity: FileIdentity
     is_directory: bool
+
+    def matches_observed(
+        self, revised: FsEntry | FileRevision | FileGuard | None
+    ) -> bool:
+        """Match kind and identity, treating UNTRACKED snapshot entries as identity wildcards."""
+        if revised is None:
+            return False
+        directory = isinstance(revised, FsEntry) and revised.is_directory
+        return directory == self.is_directory and (
+            self.identity == UNTRACKED or self.identity == revised.identity
+        )
 
     def as_vfs(self, path: VfsPath, *, size: int | None) -> VfsEntry:
         """Use the requested address for reads and the actual spelling for occupancy."""
@@ -176,6 +183,12 @@ class DirectoryChange:
     path: Path
     action: DirectoryAction
 
+    def matches_observed(self, rev: FsEntry | FileRevision | FileGuard | None) -> bool:
+        """Only an observed directory satisfies creation; removal requires absence."""
+        if self.action is DirectoryAction.CREATE:
+            return isinstance(rev, FsEntry) and rev.is_directory
+        return rev is None
+
 
 def same_physical_entry(first: FsEntry | None, second: FsEntry | None) -> bool:
     """Only tracked identities can establish that two names refer to the same entry."""
@@ -184,14 +197,6 @@ def same_physical_entry(first: FsEntry | None, second: FsEntry | None) -> bool:
         and second is not None
         and first.identity != UNTRACKED
         and first.identity == second.identity
-    )
-
-
-def matches_entry(entry: FsEntry, revised: FsEntry | FileRevision | FileGuard) -> bool:
-    """Match kind and identity, treating UNTRACKED snapshot entries as identity wildcards."""
-    directory = isinstance(revised, FsEntry) and revised.is_directory
-    return directory == entry.is_directory and (
-        entry.identity == UNTRACKED or entry.identity == revised.identity
     )
 
 
@@ -214,7 +219,11 @@ class FsMove:
 
     def map_parts(self, parts: tuple[str, ...]) -> tuple[str, ...]:
         """Rewrite a path-part tuple rooted at source onto destination."""
-        return (self.destination / Path(*parts[len(self.source.parts) :])).parts
+        return self.destination.parts + parts[len(self.source.parts) :]
+
+    def original_path(self, path: Path) -> Path:
+        """Recover the pre-move spelling of a path under the destination."""
+        return self.source / path.relative_to(self.destination)
 
     def refresh_identities(
         self,
@@ -227,7 +236,7 @@ class FsMove:
             path = Path(*parts)
             if not path.is_relative_to(self.destination):
                 continue
-            original = self.source / path.relative_to(self.destination)
+            original = self.original_path(path)
             entry = observed[parts]
             if entry is None:
                 members.pop(original.parts, None)
@@ -288,8 +297,7 @@ class FsMove:
             path = self.map_path(member.path)
             if path.parts in written:
                 continue
-            revised = observed.get(path.parts)
-            if revised is None or not matches_entry(member, revised):
+            if not member.matches_observed(observed.get(path.parts)):
                 raise StorageError(
                     StorageErrorCode.INVALID_WORKSPACE,
                     f"Relocated entry not verified: {path}",
@@ -304,6 +312,15 @@ class FileChange:
     before: bytes | None
     after: bytes | None
     format: FileTextFormat = FileTextFormat()
+
+    @property
+    def action(self) -> CommittedFileAction:
+        """Classify the byte transition before accounting for file moves."""
+        if self.before is None:
+            return CommittedFileAction.CREATED
+        if self.after is None:
+            return CommittedFileAction.DELETED
+        return CommittedFileAction.MODIFIED
 
     def matches_observed(self, rev: FsEntry | FileRevision | FileGuard | None) -> bool:
         """Check whether an observed entry matches expected post-write bytes or absence."""
@@ -486,12 +503,13 @@ class FileBatch:
         added = 0
         deleted = len(self.vacated_files())
         for change in self.files:
-            if change.after is None:
+            action = change.action
+            if action is CommittedFileAction.DELETED:
                 moved_dests.discard(change.path.parts)
                 deleted += 1
             elif change.path.parts in moved_dests:
                 continue
-            elif change.before is None:
+            elif action is CommittedFileAction.CREATED:
                 added += 1
             else:
                 modified += 1
@@ -544,95 +562,71 @@ class FileBatch:
             + tuple(deleted_sources.get(path, path) for path in removed_dirs),
         )
 
+    def verify_result(self, revisions: LiveInventory | StoredInventory) -> None:
+        """Verify all planned file, directory and relocation outcomes by exact spelling."""
+        observed = {path.parts: revision for path, revision in revisions.items()}
+        for change in self.files:
+            _verify_observed_entry(change, observed, "Publication")
+        for directory in self.directories:
+            _verify_observed_entry(directory, observed, "Directory")
+        written = self.written_parts()
+        for move in self.relocations:
+            move.verify_result(observed, written)
+
+    def _refresh_relocations(
+        self, revisions: LiveInventory, created: CreatedDirectories
+    ) -> tuple[FsMove, ...]:
+        """Include explicit writes and newly owned parent directories inside relocated trees."""
+        if not self.relocations:
+            return ()
+        written = self.written_parts()
+        observed = {path.parts: entry for path, entry in revisions.items()}
+        for path, identity in created.items():
+            written.add(path.parts)
+            observed[path.parts] = FsEntry(path, identity, True)
+        return tuple(
+            move.refresh_identities(written, observed) for move in self.relocations
+        )
+
+    def finalize_evidence(
+        self,
+        revisions: LiveInventory,
+        *,
+        created: CreatedDirectories,
+        cleanup_warnings: tuple[str, ...],
+    ) -> PhysicalEvidence:
+        """Retain compact undo guards for the verified publication."""
+        compact = {
+            path: FileGuard.from_revision(rev) if isinstance(rev, FileRevision) else rev
+            for path, rev in revisions.items()
+            if path not in created
+        }
+        compact.update(self.unchanged)
+        return PhysicalEvidence(
+            revisions=compact,
+            created=created,
+            relocations=self._refresh_relocations(revisions, created),
+            cleanup_warnings=cleanup_warnings,
+            files=tuple(
+                CommittedFile(
+                    path=change.path, action=change.action, format=change.format
+                )
+                for change in self.files
+            ),
+            absent_guards=tuple(
+                path for path, entry in self.guards.items() if entry is None
+            ),
+        )
+
 
 def _verify_observed_entry(
-    path: Path,
+    change: FileChange | DirectoryChange,
     observed: Mapping[tuple[str, ...], FsEntry | FileRevision | FileGuard | None],
-    matches: Callable[[FsEntry | FileRevision | FileGuard | None], bool],
     label: str,
 ) -> None:
     """Confirm one observed entry exists and satisfies its expected post-write predicate."""
-    if path.parts not in observed or not matches(observed[path.parts]):
+    path = change.path
+    if path.parts not in observed or not change.matches_observed(observed[path.parts]):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE, f"{label} result differs: {path}"
         )
-
-
-def verify_batch_result(
-    batch: FileBatch, revisions: LiveInventory | StoredInventory
-) -> None:
-    """Assert observed revisions match every planned byte transition, directory change, and relocation."""
-    observed = {path.parts: revision for path, revision in revisions.items()}
-    written = batch.written_parts()
-    for change in batch.files:
-        _verify_observed_entry(
-            change.path, observed, change.matches_observed, "Publication"
-        )
-    for directory in batch.directories:
-        _verify_observed_entry(
-            directory.path,
-            observed,
-            lambda rev, want=directory.action is DirectoryAction.CREATE: (
-                isinstance(rev, FsEntry) and rev.is_directory if want else rev is None
-            ),
-            "Directory",
-        )
-    for move in batch.relocations:
-        move.verify_result(observed, written)
-
-
-def refresh_batch_relocations(
-    batch: FileBatch, revisions: LiveInventory, *, created: CreatedDirectories
-) -> tuple[FsMove, ...]:
-    """Include explicit writes and newly owned parent directories inside relocated trees."""
-    if not batch.relocations:
-        return ()
-    written = batch.written_parts()
-    observed = {path.parts: entry for path, entry in revisions.items()}
-    for path, identity in created.items():
-        written.add(path.parts)
-        observed[path.parts] = FsEntry(path, identity, True)
-    return tuple(
-        move.refresh_identities(written, observed) for move in batch.relocations
-    )
-
-
-def _file_action(change: FileChange) -> CommittedFileAction:
-    """Classify a FileChange as created, deleted, or modified."""
-    if change.before is None:
-        return CommittedFileAction.CREATED
-    if change.after is None:
-        return CommittedFileAction.DELETED
-    return CommittedFileAction.MODIFIED
-
-
-def finalize_batch_evidence(
-    batch: FileBatch,
-    revisions: LiveInventory,
-    *,
-    created: CreatedDirectories,
-    cleanup_warnings: tuple[str, ...],
-) -> PhysicalEvidence:
-    """Compact publication observations into immutable PhysicalEvidence."""
-    compact = {
-        path: FileGuard.from_revision(rev) if isinstance(rev, FileRevision) else rev
-        for path, rev in revisions.items()
-        if path not in created
-    }
-    compact.update(batch.unchanged)
-    relocations = refresh_batch_relocations(batch, revisions, created=created)
-    files = tuple(
-        CommittedFile(
-            path=change.path, action=_file_action(change), format=change.format
-        )
-        for change in batch.files
-    )
-    absent_guards = tuple(path for path, entry in batch.guards.items() if entry is None)
-    return PhysicalEvidence(
-        revisions=compact,
-        created=created,
-        relocations=relocations,
-        cleanup_warnings=cleanup_warnings,
-        files=files,
-        absent_guards=absent_guards,
-    )

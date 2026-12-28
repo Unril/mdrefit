@@ -1,7 +1,5 @@
 """Scope-aware text matching and contextual location over pure text slices."""
 
-import re
-
 from ..errors import ConflictError, Reason
 from .changes import (
     DerivedKind,
@@ -47,27 +45,9 @@ def substitution_edits(operation: Update, starts: list[int]) -> Edits:
     )
 
 
-def _heading_regions(text: str) -> tuple[tuple[int, int], tuple[int, int]]:
-    """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
-    stripped = text.rstrip("\n")
-    heading = ParsedSource(text).headings[0]
-    if "\n" in stripped:
-        first_line = heading.title.splitlines()[0] if heading.title else ""
-        title_start = text.find(first_line)
-        last_nl = stripped.rfind("\n")
-        return (title_start, last_nl), (last_nl + 1, len(stripped))
-    marker = re.search(rf"#{{{heading.level}}}(?=[ \t]|$)", text)
-    assert marker is not None
-    title_start = text.find(heading.title, marker.end())
-    return (title_start, title_start + len(heading.title)), (
-        marker.start(),
-        marker.end(),
-    )
-
-
 def is_heading_level_edit(text: str, edits: Edits) -> bool:
     """Report whether any edit intersects an ATX `#` marker prefix or Setext underline."""
-    _, (level_start, level_end) = _heading_regions(text)
+    _, (level_start, level_end) = ParsedSource(text).heading_regions()
     return any(edit.start < level_end and edit.end > level_start for edit in edits)
 
 
@@ -99,7 +79,9 @@ def replacement_starts(
             start for start in matches if context.matches(text, start, start + old_len)
         ]
     if operation.scope == UpdateScope.HEADING:
-        (title_start, title_end), (level_start, level_end) = _heading_regions(text)
+        (title_start, title_end), (level_start, level_end) = ParsedSource(
+            text
+        ).heading_regions()
         title_hits = [
             start
             for start in matches
@@ -121,24 +103,26 @@ def replacement_starts(
 
 def _matches_context_boundary(
     text: str,
+    endpoint: TextSlice,
     start: int,
-    context: str,
     *,
-    offset: int,
-    value_len: int,
-    at_bof: bool,
-    at_eof: bool,
+    left: int,
+    right: int,
     required: UpdateContext | None,
 ) -> bool:
-    """Verify line, BOF/EOF, and contextual constraints for one candidate slice."""
+    """Verify line and file boundaries around this occurrence, including empty gaps."""
     if start > 0 and text[start - 1] != "\n":
         return False
-    if at_bof and start != 0:
+    if not endpoint.value and endpoint.start == 0 and start != 0:
         return False
-    if (at_eof or not context.endswith("\n")) and start + len(context) != len(text):
+    gap_at_end = not endpoint.value and endpoint.end == len(endpoint.source)
+    if (
+        gap_at_end or not endpoint.source.endswith("\n", left, right)
+    ) and start + right - left != len(text):
         return False
+    position = start + endpoint.start - left
     return required is None or required.matches(
-        text, start + offset, start + offset + value_len
+        text, position, position + len(endpoint.value)
     )
 
 
@@ -151,24 +135,13 @@ def context_position(
     left = source.rfind("\n", 0, endpoint.start) + 1
     if gap and left == endpoint.start and left:
         left = source.rfind("\n", 0, left - 1) + 1
-    at_bof = gap and endpoint.start == 0
-    at_eof = gap and endpoint.end == len(source)
     right = source.find("\n", endpoint.end)
     right = len(source) if right == -1 else right + 1
-    context = source[left:right]
-    offset = endpoint.start - left
     matches = [
-        start + offset
-        for start in occurrences(text, context, overlapping=True)
+        start + endpoint.start - left
+        for start in occurrences(text, source[left:right], overlapping=True)
         if _matches_context_boundary(
-            text,
-            start,
-            context,
-            offset=offset,
-            value_len=len(endpoint.value),
-            at_bof=at_bof,
-            at_eof=at_eof,
-            required=required,
+            text, endpoint, start, left=left, right=right, required=required
         )
     ]
     if len(matches) != 1:

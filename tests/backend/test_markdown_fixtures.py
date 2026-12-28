@@ -6,7 +6,6 @@ from typing import cast
 import pytest
 
 from mdrefit.backend import Backend, open_live_workspace, resolve_cli_workspace
-from mdrefit.common import ContentView
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.workspace import VfsEntryKind
@@ -649,19 +648,17 @@ def test_unclosed_fence_eof_fixture_insert_refused(tmp_path: Path) -> None:
 
 
 def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
-    """broken_links, links views, and file-move link rebasing handle badges, angle brackets, and refs."""
+    """Audit and rebase badges, angle brackets and reference links across a file move."""
     links_path, links_original = _copy_fixture(tmp_path, "complex-links.md")
     _copy_fixture(tmp_path, "README.md")
     _copy_fixture(tmp_path, "docs-guide.md")
     backend = Backend.for_workspace(tmp_path)
-    workspace = backend.open_workspace()
+    workspace = open_live_workspace(resolve_cli_workspace(str(tmp_path)))
 
     broken = query_vfs(
         workspace,
-        VfsQuery(
-            view=ContentView.BROKEN_LINKS,
-        ),
-        roots=(VfsPath.parse("complex-links.md"),),
+        VfsQuery(select=".audit.broken[]"),
+        root=VfsPath.parse("complex-links.md"),
     )
     broken_records = cast(list[dict[str, object]], list(broken.items))
     assert [(r["target"], r["status"]) for r in broken_records] == [
@@ -670,10 +667,8 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
 
     all_links = query_vfs(
         workspace,
-        VfsQuery(
-            view=ContentView.LINKS,
-        ),
-        roots=(VfsPath.parse("complex-links.md"),),
+        VfsQuery(select="walk_nodes | .resolved_links[]?"),
+        root=VfsPath.parse("complex-links.md"),
     )
     all_records = cast(list[dict[str, object]], list(all_links.items))
     statuses = {(r["target"], r["status"]) for r in all_records}

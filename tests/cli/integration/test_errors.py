@@ -12,7 +12,6 @@ from inline_snapshot import snapshot
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
-from mdrefit.common import ChangeView
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.query import QueryRoot, VfsQuery
 from tests.cli.helpers import make_cli
@@ -49,7 +48,7 @@ def test_command_typo_json() -> None:
         {
             "error": "InputError",
             "code": "INVALID_OPERATION",
-            "message": 'Unknown command "qury". Did you mean "query"? Available commands: prepare, query, check-links, apply, undo, status, gc, mcp.',
+            "message": 'Unknown command "qury". Did you mean "query"? Available commands: prepare, query, apply, undo, status, gc, mcp.',
         }
     )
 
@@ -127,14 +126,16 @@ diff --git a/docs/guide.md b/docs/guide.md
             None,
             (
                 QueryRoot.parse("0123abcd"),
-                VfsQuery(view=ChangeView.DIFF, max_lines=None),
+                VfsQuery(patch=True),
             ),
         )
     ]
 
 
-@pytest.mark.parametrize("options", [["--view", "files"], ["--max-lines", "10"]])
-def test_patch_rejects_partial_views(options: list[str]) -> None:
+@pytest.mark.parametrize(
+    "options", [["--select", ".diff"], ["--max-lines", "10"], ["--limit", "1"]]
+)
+def test_patch_rejects_partial_results(options: list[str]) -> None:
     assert (
         make_cli().run(["query", "0123abcd", *options, "-F", "patch"])
         == ExitCode.INVALID_INPUT

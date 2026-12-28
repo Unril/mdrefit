@@ -32,7 +32,7 @@ async def test_codex_paths_and_file_uris_select_only_the_current_request(
     cwd, project = cwd_and_project
     (cwd / "only_a.md").write_text("# A\n", encoding="utf-8")
     (project / "only_b.md").write_text("# B\n", encoding="utf-8")
-    paths: dict[str, object] = {"heading_depth": 0, "select": ".path"}
+    paths: dict[str, object] = {"select": ".children[].path"}
 
     for root in (str(project), project.resolve().as_uri()):
         meta: dict[str, object] = {"x-codex-turn-metadata": {"workspaces": {root: {}}}}
@@ -83,8 +83,8 @@ async def test_read_only_queries_leave_workspace_and_global_state_absent(
     global_db = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
 
     await call_ok(mcp_client, "query", {"heading_depth": 0})
-    await call_ok(mcp_client, "query", {"view": "broken_links"})
-    await call_ok(mcp_client, "query", {"view": "links"})
+    await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
+    await call_ok(mcp_client, "query", {"select": "walk_nodes | .links[]?"})
     assert not state_dir.exists()
     assert not global_db.exists()
 
@@ -123,7 +123,7 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
         }
     )
 
-    paths: dict[str, object] = {"heading_depth": 0, "select": ".path"}
+    paths: dict[str, object] = {"select": ".children[].path"}
     from_project = await call_ok(mcp_client, "query", paths, meta=meta_b)
     from_cwd = await call_ok(mcp_client, "query", paths, meta=meta_a)
     assert from_project["items"] == ["beta.md"]

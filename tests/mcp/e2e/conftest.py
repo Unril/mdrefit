@@ -7,7 +7,7 @@ import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
-from mdrefit.mcp import mcp
+from mdrefit.mcp import create_server
 from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
 
 
@@ -45,5 +45,5 @@ def source_guide(workspace: Path) -> Path:
 @pytest.fixture
 async def mcp_client() -> AsyncGenerator[Client[FastMCPTransport]]:
     """Open an in-process FastMCP client connected to the mdrefit server."""
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         yield client

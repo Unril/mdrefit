@@ -115,7 +115,6 @@ def test_installed_entry_points(
         else:
             for command in (
                 b"query",
-                b"check-links",
                 b"prepare",
                 b"apply",
                 b"undo",
@@ -126,7 +125,7 @@ def test_installed_entry_points(
                 assert command in console.stdout
 
 
-def test_installed_query_tree_and_utf8_pipe(
+def test_installed_query_preserves_utf8_on_a_non_utf8_pipe(
     installed_executable: Path, tmp_path: Path, subprocess_env: dict[str, str]
 ) -> None:
     guide = tmp_path / "my guide.md"
@@ -138,13 +137,8 @@ def test_installed_query_tree_and_utf8_pipe(
         env,
         "query",
         guide.name,
-        "-F",
-        "text",
     )
-    text = output.stdout.decode("utf-8")
-    assert "my guide.md (4 lines)" in text
-    assert "1:# Café  L1-4" in text
-    assert "3:## Child  L3-4" in text
+    assert output.stdout == guide.read_bytes()
     assert not output.stderr
 
 
@@ -171,15 +165,14 @@ def test_installed_move_apply_undo_and_json(
         "move",
         "old.md",
         "new.md",
-        "--view",
-        "diff",
+        "--result",
+        ".diff",
         "-F",
         "json",
     )
     payload = cast(dict[str, object], json.loads(preview.stdout.decode("utf-8")))
     edit_id = cast(str, payload["edit_id"])
-    items = cast(list[dict[str, str]], payload["items"])
-    diff = "".join(item["diff"] for item in items)
+    (diff,) = cast(list[str], payload["items"])
     assert edit_id
     assert "+[🌱](../new.md)" in diff
     assert old_file.read_bytes() == old_bytes
@@ -222,7 +215,7 @@ def test_installed_conflict_preserves_files(
     assert guide.read_bytes() == original
 
 
-def test_installed_check_links_exit_codes(
+def test_installed_audit_exit_codes(
     installed_executable: Path, tmp_path: Path, subprocess_env: dict[str, str]
 ) -> None:
     path = tmp_path / "guide.md"
@@ -233,8 +226,11 @@ def test_installed_check_links_exit_codes(
         installed_executable,
         tmp_path,
         subprocess_env,
-        "check-links",
+        "query",
         path.name,
+        "-s",
+        ".audit.broken[]",
+        "--fail-if-any",
         "-F",
         "json",
         expected=4,
@@ -251,7 +247,10 @@ def test_installed_check_links_exit_codes(
         installed_executable,
         tmp_path,
         subprocess_env,
-        "check-links",
+        "query",
+        "-s",
+        ".audit.broken[]",
+        "--fail-if-any",
         "-F",
         "json",
         expected=5,
@@ -264,7 +263,10 @@ def test_installed_check_links_exit_codes(
         installed_executable,
         tmp_path,
         subprocess_env,
-        "check-links",
+        "query",
+        "-s",
+        ".audit.broken[]",
+        "--fail-if-any",
         "-F",
         "json",
     )
@@ -365,8 +367,10 @@ def test_installed_interactive_preview(
                     "heading",
                     "--new",
                     "Renamed [bold] :star:",
-                    "--view",
-                    "diff",
+                    "--result",
+                    ".diff",
+                    "-F",
+                    "raw",
                 ],
                 cwd=tmp_path,
                 env=subprocess_env | {"TERM": "dumb", "NO_COLOR": "1", "COLUMNS": "80"},

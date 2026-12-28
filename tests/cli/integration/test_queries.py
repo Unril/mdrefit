@@ -17,157 +17,83 @@ _RICH_DOCS: dict[str, str | bytes] = {
 }
 
 
-def test_query_tree_keeps_long_heading_unwrapped_on_pipe() -> None:
-    """Piped -F text keeps long headings on one line without trailing padding."""
-    long_title = "Very long heading " + ("segment " * 14).strip()
-    cli = make_cli({"long.md": f"# {long_title}\n\nBody.\n"})
-    assert cli.run(["query", "long.md", "--format", "text"]) == ExitCode.SUCCESS, (
-        cli.err.getvalue()
-    )
-    heading_lines = [
-        line for line in cli.out.getvalue().splitlines() if long_title in line
-    ]
-    assert len(heading_lines) == 1
-    assert heading_lines[0] == heading_lines[0].rstrip()
-
-
 @pytest.mark.parametrize(
-    "bad_cmd",
+    ("arguments", "expected"),
     [
-        ["query", "docs", "-F", "tree"],
-        ["query", "docs", "--slurp", "-F", "text"],
-        ["query", "docs", "-s", ".path", "-F", "text"],
-        ["query", "docs", "-C", "2", "-F", "json"],
-        ["query", "docs", "-C", "1", "--view", "links"],
-        ["query", "docs", "-C", "1", "--slurp"],
-        ["query", "docs", "-C", "1", "-s", ".", "-F", "text"],
-    ],
-    ids=[
-        "retired-tree",
-        "text-with-slurp",
-        "text-with-select",
-        "context-with-json",
-        "context-with-template",
-        "context-with-slurp",
-        "context-with-select",
+        ([], "\ufeff# Title\r\nLast"),
+        (["-F", "plain"], "\ufeff# Title\r\nLast\n"),
+        (["-s", '"A\\n"', "-F", "raw"], "A\n"),
+        (["-s", '"A\\n", "B"', "-F", "plain"], "A\n\nB\n"),
+        (["-s", '"A"'], '"A"\n'),
     ],
 )
-def test_query_rejects_incompatible_format_flags(bad_cmd: list[str]) -> None:
-    """Human formatting requires unprojected records. Context requires an outline."""
-    cli = make_cli()
-    assert cli.run(bad_cmd) == ExitCode.INVALID_INPUT
-
-
-@pytest.mark.parametrize(
-    ("root", "view", "expected"),
-    [
-        (
-            "docs",
-            "links",
-            "docs/g.md:1: other.md#setup (ok)\ndocs/g.md:3: lost.md (broken_file)\n",
-        ),
-        ("docs/other.md", "backlinks", "docs/g.md:1: other.md#setup (ok)\n"),
-        ("docs", "broken-links", "docs/g.md:3: lost.md (broken_file)\n"),
-    ],
-)
-def test_query_text_keeps_one_line_per_link(
-    root: str, view: str, expected: str
-) -> None:
-    cli = make_cli(
-        {
-            "docs/g.md": "[other](other.md#setup)\n\n[missing](lost.md)",
-            "docs/other.md": "# Setup\n",
-        }
-    )
-    assert cli.run(["query", root, "--view", view, "-F", "text"]) == ExitCode.SUCCESS
+def test_literal_and_selected_strings(arguments: list[str], expected: str) -> None:
+    cli = make_cli({"guide.md": b"\xef\xbb\xbf# Title\r\nLast"})
+    assert cli.run(["query", "guide.md", *arguments]) == ExitCode.SUCCESS
     assert cli.out.getvalue() == expected
+
+
+def test_directory_defaults_to_direct_children_only() -> None:
+    cli = make_cli(_RICH_DOCS)
+    assert cli.run(["query", "docs"]) == ExitCode.SUCCESS
+    assert [json.loads(row)["path"] for row in cli.out.getvalue().splitlines()] == [
+        "docs/asset.bin",
+        "docs/guide.md",
+    ]
+
+
+def test_terminal_directory_listing() -> None:
+    cli = make_cli(
+        {"docs/page.md": "# Heading\n", "docs/sub/page.md": "text"}, is_tty=True
+    )
+    assert cli.run(["--color", "never", "query", "docs"]) == ExitCode.SUCCESS
+    assert cli.out.getvalue().splitlines() == ["docs/page.md", "docs/sub/"]
+
+
+def test_terminal_projection_defaults_to_json() -> None:
+    cli = make_cli(is_tty=True)
+    assert (
+        cli.run(["--color", "never", "query", "docs", "-s", ".path"])
+        == ExitCode.SUCCESS
+    )
+    assert json.loads(cli.out.getvalue()) == ["docs"]
 
 
 def test_empty_audit_with_exclusions_explains_how_to_inspect_skipped_scope() -> None:
     cli = make_cli({"docs/g.md": "[other](other.md)"})
-    assert cli.run(["check-links", "-E", "docs", "-F", "json"]) == ExitCode.SUCCESS
+    assert (
+        cli.run(["query", "-s", ".audit.broken[]", "-E", "docs", "-F", "json"])
+        == ExitCode.SUCCESS
+    )
     assert json.loads(cli.out.getvalue()) == []
     assert "No Markdown files scanned" in cli.err.getvalue()
     assert "--no-ignore" in cli.err.getvalue()
     assert "--exclude" in cli.err.getvalue()
 
 
-def test_query_text_stats_counts_live_files_once() -> None:
-    cli = make_cli(_RICH_DOCS)
-    assert cli.run(["query", "docs", "--view", "stats"]) == ExitCode.SUCCESS
-    assert cli.out.getvalue().splitlines() == ["2 files"]
-
-
-@pytest.mark.parametrize("is_tty", [False, True], ids=["pipe", "terminal"])
-def test_query_context_starts_at_first_nonblank_body_line(is_tty: bool) -> None:
-    cli = make_cli(
-        {"guide.md": "# Setup\n\n  \n  **Install** uv.\n\nNext.\nHidden.\n"},
-        is_tty=is_tty,
-    )
-    assert (
-        cli.run(["--color", "never", "query", "guide.md", "-C", "3"])
-        == ExitCode.SUCCESS
-    )
-    assert cli.out.getvalue() == snapshot("""\
-guide.md (7 lines)
-└── 1:# Setup  L1-7
-    │   **Install** uv.
-    │ \n\
-    │ Next.
-""")
-
-
-def test_query_raw_deduplicates_nested_sections() -> None:
-    cli = make_cli()
-    assert cli.run(["query", "docs/guide.md", "--view", "raw"]) == ExitCode.SUCCESS
-    assert cli.out.getvalue() == snapshot("""\
----
-status: draft
----
-
-# Guide
-
-Intro line.
-
-## Setup
-
-Install uv.
-""")
-
-
-def test_query_raw_skips_directories_and_binary_files() -> None:
-    rich = make_cli(_RICH_DOCS)
-    assert rich.run(["query", "docs", "--view", "raw"]) == ExitCode.SUCCESS
-    assert rich.out.getvalue() == snapshot("""\
----
-title: Guide
-meta:
-  owner: team
-tags:
-  - a
-  - b
----
-
-# Guide
-
-Intro.
-
-## Setup
-
-Install uv.
-""")
-
-
 @pytest.mark.parametrize(
     ("fmt", "selector"),
-    [("plain", "{p: .path}"), ("table", ".path")],
-    ids=["plain-rejects-objects", "table-rejects-scalars"],
+    [
+        ("plain", "{p: .path}"),
+        ("table", ".path"),
+        ("raw", "empty"),
+        ("raw", ".children"),
+        ("raw", '"one", "two"'),
+    ],
+    ids=[
+        "plain-rejects-objects",
+        "table-rejects-scalars",
+        "raw-rejects-empty",
+        "raw-rejects-arrays",
+        "raw-rejects-multiple",
+    ],
 )
 def test_query_rejects_incompatible_result_shape(fmt: str, selector: str) -> None:
     bad = make_cli(_RICH_DOCS)
     assert (
         bad.run(["query", "docs", "-s", selector, "-F", fmt]) == ExitCode.INVALID_INPUT
     )
+    assert bad.out.getvalue() == ""
 
 
 @pytest.mark.parametrize(
@@ -190,9 +116,7 @@ def test_query_table_formats_nested_values() -> None:
         cli.run(
             [
                 "query",
-                "docs",
-                "--view",
-                "frontmatter",
+                "docs/guide.md",
                 "-s",
                 "{path, owner: .frontmatter.meta, tags: .frontmatter.tags, empty: null}",
                 "-F",
@@ -206,76 +130,25 @@ path           owner              tags        empty
 docs/guide.md  {"owner": "team"}  ["a", "b"]""")
 
 
-def test_query_tree_formats_dirs_binary_and_frontmatter() -> None:
-    """Outline text renders directories, binary sizes, frontmatter and headings."""
-    cli = make_cli(_RICH_DOCS)
-    assert cli.run(["query", "", "-F", "text"]) == ExitCode.SUCCESS
-    assert cli.out.getvalue() == snapshot("""\
-docs/
-├── docs/asset.bin (4 B)
-└── docs/guide.md (16 lines)
-    ├── @frontmatter.yaml (1-8)
-    └── 10:# Guide  L10-16 (body 11-13)
-        └── 14:## Setup  L14-16
-""")
-    assert cli.err.getvalue() == ""
-
-
-def test_outline_lists_closing_definitions_beside_headings() -> None:
-    cli = make_cli({"a.md": "# Intro\n\nRead [this][p].\n\n[p]: page.md\n"})
-    assert cli.run(["query", "a.md", "-F", "text"]) == ExitCode.SUCCESS
-    assert cli.out.getvalue().splitlines()[-1] == "└── @references (5-5)"
-
-
-def test_empty_tree() -> None:
-    empty = make_cli({})
-    assert empty.run(["query", "", "-F", "text"]) == ExitCode.SUCCESS
-    assert empty.out.getvalue() == ""
-
-
-def test_query_rejects_retired_meta_flag() -> None:
-    cli = make_cli({})
-    assert cli.run(["query", "--meta"]) is ExitCode.INVALID_INPUT
-    assert "--meta" in cli.err.getvalue()
-
-
-def test_query_broken_links_reports_skips_even_after_limit() -> None:
+def test_paginated_audit_remains_incomplete_when_reads_are_skipped() -> None:
     cli = make_cli({"a.md": "[A](absent.md) [B](missing.md)", "bad.md": b"\xff\xfe"})
     assert (
-        cli.run(["query", "--view", "broken-links", "--limit", "1", "-F", "json"])
-        is ExitCode.SUCCESS
+        cli.run(
+            ["query", "-s", ".audit.broken[] | .target", "--limit", "1", "-F", "json"]
+        )
+        is ExitCode.INCOMPLETE_SCAN
     )
-    assert json.loads(cli.out.getvalue()) == snapshot(
-        [
-            {
-                "source": "a.md",
-                "document": "a.md",
-                "target": "absent.md",
-                "resolved": None,
-                "fragment": None,
-                "kind": "link",
-                "status": "broken_file",
-                "line": 1,
-            }
-        ]
-    )
+    assert json.loads(cli.out.getvalue()) == ["absent.md"]
     assert cli.err.getvalue() == snapshot("""\
 meta: scanned=1 excluded=0 skipped=1 total=2
   skipped: bad.md: DECODE_ERROR: UTF-8 decode error at byte 0: invalid start byte.
 """)
 
 
-@pytest.mark.parametrize("fmt", ["json", "text", "plain"])
+@pytest.mark.parametrize("fmt", ["json", "raw", "plain"])
 def test_query_fails_on_required_read(fmt: str) -> None:
     cli = make_cli({"bad.md": b"\xff\xfe"})
-    assert (
-        cli.run(
-            ["query", "bad.md", "--view", "raw", "-F", fmt]
-            if fmt == "plain"
-            else ["query", "bad.md", "-F", fmt]
-        )
-        is ExitCode.FAILURE
-    )
+    assert cli.run(["query", "bad.md", "-F", fmt]) is ExitCode.FAILURE
     assert cli.err.getvalue().count("bad.md") == 1
     assert cli.out.getvalue() == ""
 
@@ -291,35 +164,32 @@ def test_query_rejects_nonfinite_numbers_before_output(fmt: str) -> None:
     assert "INVALID_QUERY" in cli.err.getvalue()
 
 
-def test_query_slurp_defaults_to_json() -> None:
-    slurp_cli = make_cli()
+def test_raw_refuses_a_truncated_stream() -> None:
+    cli = make_cli()
     assert (
-        slurp_cli.run(
-            ["query", "docs", "--heading-depth", "0", "--slurp", "-s", "length"]
+        cli.run(
+            ["query", "docs", "-s", ".children[].path", "--limit", "1", "-F", "raw"]
         )
-        == ExitCode.SUCCESS
+        is ExitCode.INVALID_INPUT
     )
-    assert json.loads(slurp_cli.out.getvalue()) == snapshot([3])
+    assert cli.out.getvalue() == ""
 
 
-def test_frontmatter_tty_defaults_to_json() -> None:
-    tty_cli = make_cli(_RICH_DOCS, is_tty=True)
-    assert (
-        tty_cli.run(["--color", "never", "query", "docs", "--view", "frontmatter"])
-        == ExitCode.SUCCESS
-    )
-    assert json.loads(tty_cli.out.getvalue()) == snapshot(
-        [
-            {
-                "path": "docs/guide.md",
-                "frontmatter": {
-                    "title": "Guide",
-                    "meta": {"owner": "team"},
-                    "tags": ["a", "b"],
-                },
-            }
-        ]
-    )
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["docs", "--max-lines", "12"],
+        ["docs", "-s", ".path", "-F", "text"],
+        ["docs", "--exit-status", "--fail-if-any"],
+        ["-1/.", "-F", "patch"],
+    ],
+)
+def test_incompatible_options_fail_before_opening_a_workspace(
+    arguments: list[str],
+) -> None:
+    cli = make_cli()
+    assert cli.run(["query", *arguments]) == ExitCode.INVALID_INPUT
+    assert cli.calls == []
 
 
 def test_empty_selection_with_exit_flag_returns_conflict() -> None:
@@ -332,28 +202,19 @@ def test_empty_selection_with_exit_flag_returns_conflict() -> None:
 
 
 def test_broken_links_take_priority_over_skipped_reads() -> None:
-    """check-links prioritizes BROKEN_LINKS over INCOMPLETE_SCAN and formats text/JSON cleanly."""
     both = make_cli(
         {
             "a.md": "# A\n\n[Missing](nope.md) [Ext](https://example.com)\n",
             "bad.md": b"\xff\xfe",
         }
     )
-    assert both.run(["check-links", "-F", "json"]) == ExitCode.BROKEN_LINKS
-    assert json.loads(both.out.getvalue()) == snapshot(
-        [
-            {
-                "source": "a.md",
-                "document": "a.md",
-                "target": "nope.md",
-                "resolved": None,
-                "fragment": None,
-                "kind": "link",
-                "status": "broken_file",
-                "line": 3,
-            }
-        ]
+    assert (
+        both.run(
+            ["query", "-s", ".audit.broken[].target", "--fail-if-any", "-F", "json"]
+        )
+        == ExitCode.MATCH_FOUND
     )
+    assert json.loads(both.out.getvalue()) == ["nope.md"]
     assert both.err.getvalue() == snapshot("""\
 meta: scanned=1 excluded=0 skipped=1 total=1
   skipped: bad.md: DECODE_ERROR: UTF-8 decode error at byte 0: invalid start byte.
@@ -362,7 +223,10 @@ meta: scanned=1 excluded=0 skipped=1 total=1
 
 def test_skipped_reads_return_incomplete_scan() -> None:
     skipped_only = make_cli({"bad.md": b"\xff\xfe"})
-    assert skipped_only.run(["check-links", "-F", "text"]) == ExitCode.INCOMPLETE_SCAN
+    assert (
+        skipped_only.run(["query", "-s", ".audit.broken[]", "--fail-if-any"])
+        == ExitCode.INCOMPLETE_SCAN
+    )
     assert skipped_only.out.getvalue() == ""
     assert skipped_only.err.getvalue() == snapshot("""\
 meta: scanned=0 excluded=0 skipped=1 total=0
@@ -370,27 +234,28 @@ meta: scanned=0 excluded=0 skipped=1 total=0
 """)
 
 
-def test_text_broken_link_location() -> None:
-    text_broken = make_cli({"a.md": "# A\n\n[Missing](nope.md)\n"})
+def test_fail_if_any_checks_values_independently_of_link_scans() -> None:
+    cli = make_cli()
     assert (
-        text_broken.run(["check-links", "a.md", "-F", "text"]) == ExitCode.BROKEN_LINKS
+        cli.run(["query", "docs", "-s", "false", "--fail-if-any"])
+        is ExitCode.MATCH_FOUND
     )
-    assert text_broken.out.getvalue() == snapshot("a.md:3: nope.md (broken_file)\n")
+    assert cli.out.getvalue() == "false\n"
 
 
 def test_clean_links_return_success() -> None:
     clean = make_cli({"a.md": "# A\n\n[Ok](a.md)\n"})
-    assert clean.run(["check-links"]) == ExitCode.SUCCESS
+    assert (
+        clean.run(["query", "-s", ".audit.broken[]", "--fail-if-any"])
+        == ExitCode.SUCCESS
+    )
 
 
 def test_forced_color_preserves_raw_content(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
 
     raw_cli = make_cli({"guide.md": "# Guide\n\nSome **bold** text.\n"})
-    assert (
-        raw_cli.run(["--color", "always", "query", "guide.md", "--view", "raw"])
-        == ExitCode.SUCCESS
-    )
+    assert raw_cli.run(["--color", "always", "query", "guide.md"]) == ExitCode.SUCCESS
     assert raw_cli.out.getvalue() == snapshot("# Guide\n\nSome **bold** text.\n")
 
 
@@ -402,24 +267,7 @@ def test_colored_json(monkeypatch: pytest.MonkeyPatch) -> None:
         == ExitCode.SUCCESS
     )
     assert "\x1b[" in json_cli.out.getvalue()
-    assert "guide.md" in json_cli.out.getvalue()
-
-
-def test_colored_link_report(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("NO_COLOR", raising=False)
-    links_cli = make_cli(
-        {
-            "docs/a.md": "# A\n\n[Bad](b.md#nope)\n[Missing](gone.md)\n",
-            "docs/b.md": "# B\n\nOk.\n",
-        }
-    )
-    assert (
-        links_cli.run(["--color", "always", "check-links", "docs", "-F", "text"])
-        == ExitCode.BROKEN_LINKS
-    )
-    assert "\x1b[" in links_cli.out.getvalue()
-    assert "broken_fragment in docs/b.md" in links_cli.out.getvalue()
-    assert "broken_file" in links_cli.out.getvalue()
+    assert "# Guide" in json_cli.out.getvalue()
 
 
 def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
@@ -442,7 +290,7 @@ def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
                 "-E",
                 "**/skip.md",
                 "-s",
-                'select(.kind == "document") | .path',
+                ".children[] | documents | .path",
                 "-F",
                 "plain",
             ]
@@ -467,7 +315,7 @@ def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
                 "depth",
                 "1",
                 "-s",
-                "select(.name == $want and .fs_depth == $depth) | .path",
+                ".children[] | select(.name == $want and .fs_depth == $depth) | .path",
                 "-F",
                 "plain",
             ]

@@ -21,15 +21,16 @@ Inspect, set, or reset the active workspace root.
 
 ## `query`
 
-Read a path or edit. Select only needed fields, e.g. `view="links", select=".target"`.
+Read immediate children, exact text or edit summaries. Use ID/. for the projected workspace.
+
+Use .backlinks[] for exact incoming links or .audit.broken[] for a scan. Check meta.skipped.
 
 Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same selection.
 
 | Parameter | Description |
 | - | - |
 | `root` | Optional · `string` · Default `""` · Path or ID[/path], ./ forces live |
-| `view` | Optional · [`ContentView`](#contentview) or [`ChangeView`](#changeview) or `null` · Default `null` · Bare edits default to files, paths to outline |
-| `select` | Optional · `string` or `null` · Default `null` · jq filter |
+| `select` | Optional · `string` or `null` · Default `null` · jq filter on one node or edit |
 | `max_depth` | Optional · `integer` (>= 0) or `null` · Default `null` |
 | `heading_depth` | Optional · `integer` (>= 0) or `null` · Default `null` |
 | `skip` | Optional · `integer` (>= 0) · Default `0` |
@@ -40,12 +41,12 @@ Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same 
 
 ## `prepare_edit`
 
-Plan ordered operations. Inspect more with query(root=`edit_id`).
+Plan ordered operations. Select .changes[].diff for diffs or .changes[].trimmed for excerpts.
 
 | Parameter | Description |
 | - | - |
 | `operations` | **Required** · nonempty array of [`McpEditOperation`](#mcpeditoperation) |
-| `view` | Optional · [`ContentView`](#contentview) or [`ChangeView`](#changeview) · Default `"files"` |
+| `select` | Optional · `string` or `null` · Default `null` · jq filter on the edit |
 | `workspace` | Optional · `string` or `null` · Default `null` |
 
 ## `apply_edit`
@@ -68,12 +69,6 @@ Reverse a committed edit or mark a pending edit undone. Keep the ID for retries 
 
 ## Schema definitions
 
-### `ChangeView`
-
-Select file inventory or reviewed changes before CLI serialization.
-
-Values: `"stats"`, `"files"`, `"ops"`, `"diff"`, `"trimmed"`
-
 ### `ContentQuery`
 
 Generate Markdown from string results in the current draft.
@@ -82,12 +77,6 @@ Generate Markdown from string results in the current draft.
 | - | - |
 | `root` | **Required** · `string` |
 | `select` | **Required** · nonempty `string` |
-
-### `ContentView`
-
-Select records from live or projected workspace content.
-
-Values: `"outline"`, `"links"`, `"backlinks"`, `"broken_links"`, `"frontmatter"`, `"raw"`
 
 ### `CopyOp`
 
@@ -187,7 +176,7 @@ Tools return JSON objects. Invalid inputs, conflicts and storage errors raise st
 | Tool | Key response fields |
 | - | - |
 | `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
-| `query` | `items` (view records or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `broken_links`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
+| `query` | `items` (natural results or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `.audit`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
 | `prepare_edit` | `edit_id`, `mode`, `items`, `truncated`, `next_skip`, `warnings` and whole-edit `stats`, `diff_stats` and `replacements`. If every step is already satisfied, only `status="noop"` and `warnings`. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements`, `warnings` |

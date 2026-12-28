@@ -1,9 +1,18 @@
 """Shared edit references and workspace size limits."""
 
 import re
-from enum import StrEnum
+from collections.abc import Sequence
 
-from .errors import InputError, InputErrorCode, StorageError, StorageErrorCode
+from .errors import (
+    ConflictError,
+    InputError,
+    InputErrorCode,
+    Reason,
+    StorageError,
+    StorageErrorCode,
+    TransactionCode,
+    TransactionError,
+)
 
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_UNDO_PAYLOAD_BYTES = 20 * 1024 * 1024
@@ -17,30 +26,6 @@ def check_file_size(size_bytes: int) -> None:
             StorageErrorCode.FILE_TOO_LARGE,
             f"file exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB",
         )
-
-
-class ContentView(StrEnum):
-    """Select records from live or projected workspace content."""
-
-    OUTLINE = "outline"
-    LINKS = "links"
-    BACKLINKS = "backlinks"
-    BROKEN_LINKS = "broken_links"
-    FRONTMATTER = "frontmatter"
-    RAW = "raw"
-
-
-class ChangeView(StrEnum):
-    """Select file inventory or reviewed changes before CLI serialization."""
-
-    STATS = "stats"
-    FILES = "files"
-    OPS = "ops"
-    DIFF = "diff"
-    TRIMMED = "trimmed"
-
-
-type View = ContentView | ChangeView
 
 
 class EditRef(str):
@@ -58,14 +43,42 @@ class EditRef(str):
         """Preserve full IDs so only short references need a locked history lookup."""
         if EditId.is_valid(text):
             return EditId(text)
-        if cls is EditRef and cls.is_valid(text):
+        if cls.is_valid(text):
             return cls(text)
-        expected = "an 8-hex EDIT_ID"
-        if cls is EditRef:
-            expected += " (or 3+ hex prefix) or recent index (e.g. -1)"
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {text!r}. Expected {expected}.",
+            f"Invalid edit ID {text!r}. Expected an 8-hex EDIT_ID (or 3+ hex prefix) or recent index (e.g. -1).",
+        )
+
+    def resolve(self, ids: Sequence[EditId]) -> EditId:
+        """Resolve a prefix or recent position against newest-first history."""
+        if isinstance(self, EditId):
+            return self
+        if self.startswith("-"):
+            count = len(ids)
+            digits = self[1:]
+            if (
+                len(digits) <= len(str(count))
+                and 1 <= (position := int(digits)) <= count
+            ):
+                return ids[position - 1]
+            raise TransactionError(
+                TransactionCode.EDIT_EXPIRED,
+                f"No transaction at index {self} (workspace has {count} transaction(s)).",
+            )
+        matches = [edit_id for edit_id in ids if edit_id.startswith(self)]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
+            raise TransactionError(
+                TransactionCode.EDIT_EXPIRED,
+                f"No retained edit matching prefix '{self}'.",
+            )
+        preview = ", ".join(matches[:5])
+        suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
+        raise ConflictError(
+            Reason.AMBIGUOUS,
+            f"Ambiguous edit ID prefix '{self}' matches {preview}{suffix}. Pass more characters.",
         )
 
 
@@ -73,6 +86,16 @@ class EditId(EditRef):
     """Full eight-character ID. No history search is required."""
 
     __slots__ = ()
+
+    @classmethod
+    def parse(cls, text: str) -> EditId:
+        """Require a complete ID at the storage boundary."""
+        if not cls.is_valid(text):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                f"Malformed edit ID '{text}'. Expected 8 lowercase hexadecimal characters.",
+            )
+        return cls(text)
 
     @staticmethod
     def is_valid(text: str) -> bool:

@@ -23,8 +23,6 @@ from ..common import EditId
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from ..errors import (
     CommitError,
-    InputError,
-    InputErrorCode,
     StorageError,
     StorageErrorCode,
     TransactionCode,
@@ -108,6 +106,16 @@ class TransactionStatus(StrEnum):
     COMMITTED = "committed"
     UNDONE = "undone"
 
+    @classmethod
+    def parse(cls, raw: str) -> TransactionStatus:
+        """Report unknown persisted states as store corruption."""
+        if raw not in cls:
+            raise StorageError(
+                StorageErrorCode.STORE_ERROR,
+                f"Corrupt edit status in state.db: {raw!r}",
+            )
+        return cls(raw)
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TransactionSummary:
@@ -154,8 +162,8 @@ class TransactionStore(Protocol):
         """Return the full ID and any warnings about recently collected history."""
         ...
 
-    def require(self, edit_id: EditId) -> TransactionRecord:
-        """Pure read: load an active record or raise INVALID_OPERATION/EDIT_EXPIRED/EDIT_INCOMPLETE."""
+    def require(self, edit_id: EditId) -> tuple[TransactionStatus, TransactionRecord]:
+        """Read status and record from one snapshot without refreshing retention."""
         ...
 
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
@@ -195,32 +203,13 @@ def _generate_edit_id() -> EditId:
     return EditId(secrets.token_hex(4))
 
 
-def _validate_edit_id(edit_id: EditId) -> EditId:
-    if not EditId.is_valid(edit_id):
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            f"Malformed edit ID '{edit_id}'. Expected 8 lowercase hexadecimal characters.",
-        )
-    return edit_id
-
-
-def _is_verified_non_destructive_failure(error: BaseException | None) -> bool:
-    if error is None:
-        return False
+def _is_verified_non_destructive_failure(error: BaseException) -> bool:
     if isinstance(error, (CommitError, StorageError)) or is_cancellation(error):
         return True
     return isinstance(error, TransactionError) and error.code in (
         TransactionCode.FILE_CHANGED,
         TransactionCode.UNDO_FILE_CHANGED,
     )
-
-
-def _parse_status(raw: str) -> TransactionStatus:
-    if raw not in TransactionStatus:
-        raise StorageError(
-            StorageErrorCode.STORE_ERROR, f"Corrupt edit status in state.db: {raw!r}"
-        )
-    return TransactionStatus(raw)
 
 
 def _parse_ts(raw: str) -> datetime:
@@ -448,7 +437,7 @@ class SqliteTransactionStore:
             self._registration(conn, cutoff) as warnings,
         ):
             for _ in range(_MAX_ID_ATTEMPTS):
-                edit_id = _validate_edit_id(self._id_generator())
+                edit_id = EditId.parse(self._id_generator())
                 result = conn.execute(
                     "INSERT INTO transactions (edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths, diff_stats, payload) "
                     "VALUES (?, ?, 'pending', 0, ?, ?, '[]', ?, jsonb(?)) "
@@ -489,45 +478,47 @@ class SqliteTransactionStore:
         return blobs
 
     def _read_checked(
-        self, edit_id: EditId, *, allow_absent: bool
-    ) -> TransactionRecord | None:
+        self, edit_id: EditId
+    ) -> tuple[TransactionStatus, TransactionRecord] | None:
         """Read metadata, payload and blobs in the same snapshot even during GC."""
-        edit_id = _validate_edit_id(edit_id)
+        edit_id = EditId.parse(edit_id)
         with self._connection(f"reading '{edit_id}'") as conn:
             conn.execute("BEGIN")
             row = self._fetch_row(conn, edit_id)
             if row is None:
-                if allow_absent:
-                    return None
-                raise TransactionError(
-                    TransactionCode.EDIT_EXPIRED,
-                    f"Edit ID '{edit_id}' not found or expired.",
-                )
+                return None
             ws, status, busy, updated_raw, uncertain_raw, payload_json = row
             self._check_row_access(edit_id, ws, busy, uncertain_raw)
-            committed = _parse_status(status) is TransactionStatus.COMMITTED
+            state = TransactionStatus.parse(status)
             _parse_ts(updated_raw)
             blobs = self._fetch_blobs(conn, edit_id)
         record = decode_record(payload_json, blobs)
-        if committed != isinstance(record, CommittedTransaction):
+        if (state is TransactionStatus.COMMITTED) != isinstance(
+            record, CommittedTransaction
+        ):
             raise StorageError(
                 StorageErrorCode.STORE_ERROR, "Transaction status and payload disagree."
             )
-        return record
+        return state, record
 
-    def require(self, edit_id: EditId) -> TransactionRecord:
+    def require(self, edit_id: EditId) -> tuple[TransactionStatus, TransactionRecord]:
         """See TransactionStore.require."""
-        record = self._read_checked(edit_id, allow_absent=False)
-        assert record is not None
-        return record
+        loaded = self._read_checked(edit_id)
+        if loaded is None:
+            raise TransactionError(
+                TransactionCode.EDIT_EXPIRED,
+                f"Edit ID '{edit_id}' not found or expired.",
+            )
+        return loaded
 
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
         """See TransactionStore.get_if_present."""
-        return self._read_checked(edit_id, allow_absent=True)
+        loaded = self._read_checked(edit_id)
+        return loaded[1] if loaded is not None else None
 
     def begin_undo(self, edit_id: EditId) -> TransactionStatus | None:
         """Check metadata and retain the original review, including binary attachments."""
-        edit_id = _validate_edit_id(edit_id)
+        edit_id = EditId.parse(edit_id)
         with self._transaction(f"starting undo of '{edit_id}'") as conn:
             row = conn.execute(
                 "SELECT workspace_root, busy, uncertain_paths, status, updated_at "
@@ -539,7 +530,7 @@ class SqliteTransactionStore:
             ws, busy, uncertain, status, updated = row
             self._check_row_access(edit_id, ws, busy, uncertain)
             _parse_ts(updated)
-            prior = _parse_status(status)
+            prior = TransactionStatus.parse(status)
             if prior is TransactionStatus.PENDING:
                 conn.execute(
                     "UPDATE transactions SET status = 'undone', updated_at = ? WHERE edit_id = ?",
@@ -606,7 +597,7 @@ class SqliteTransactionStore:
     @contextmanager
     def publication(self, edit_id: EditId) -> Generator[PublicationGuard]:
         """Scope busy=1 state and atomic commit or undo for one publication."""
-        edit_id = _validate_edit_id(edit_id)
+        edit_id = EditId.parse(edit_id)
         self._enter_publication(edit_id)
         guard = _PublicationGuard(
             lambda record: self._finish_publication(edit_id, record)
@@ -667,7 +658,7 @@ class SqliteTransactionStore:
                 TransactionSummary(
                     edit_id=EditId(str(edit_id)),
                     workspace_root=str(ws),
-                    status=_parse_status(str(status)),
+                    status=TransactionStatus.parse(str(status)),
                     busy=is_busy,
                     created_at=_parse_ts(str(created)),
                     updated_at=updated_at,

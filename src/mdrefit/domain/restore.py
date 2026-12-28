@@ -1,42 +1,15 @@
 """Bind restoration gaps and reverse section placements."""
 
-from dataclasses import dataclass
-
 from ..errors import ConflictError, Reason
 from .changes import GapEvidence, PlacedSection, SubtreeChange
-from .documents import Owner, Section
+from .documents import Section
 from .draft import VfsDraft
 from .paths import VfsPath
 
 __all__ = [
-    "BoundGap",
-    "bind_restore_gap",
     "resolve_owned",
-    "restore",
-    "restore_at",
     "reverse_subtree",
 ]
-
-
-@dataclass(frozen=True, slots=True)
-class BoundGap:
-    """Hold resolved sibling nodes bounding a restoration gap within one parent."""
-
-    parent: Owner
-    left: Section | None
-    right: Section | None
-
-    def index(self) -> int:
-        """Compute the gap's insertion slot, failing if either neighbor moved or was split apart."""
-        children = self.parent.children
-        try:
-            left = 0 if self.left is None else children.index(self.left) + 1
-            right = len(children) if self.right is None else children.index(self.right)
-        except ValueError as exc:
-            raise ConflictError(Reason.MODIFIED, "Original gap neighbor moved") from exc
-        if left != right:
-            raise ConflictError(Reason.OCCUPIED, "Original insertion gap occupied")
-        return left
 
 
 def resolve_owned(draft: VfsDraft, placed: PlacedSection) -> Section:
@@ -48,24 +21,22 @@ def resolve_owned(draft: VfsDraft, placed: PlacedSection) -> Section:
     return node
 
 
-def bind_restore_gap(draft: VfsDraft, gap: GapEvidence) -> BoundGap:
-    """Resolve a gap's parent and optional boundary siblings against the current draft."""
+def _restore(
+    draft: VfsDraft, gap: GapEvidence, before: PlacedSection, node: Section | None
+) -> None:
+    """Restore the section between its original neighbors, preserving node identity."""
     parent = draft.resolve_owner(gap.parent)
     children = parent.children
-    return BoundGap(
-        parent,
-        children.select(gap.left) if gap.left is not None else None,
-        children.select(gap.right) if gap.right is not None else None,
-    )
+    left = children.select(gap.left) if gap.left is not None else None
+    right = children.select(gap.right) if gap.right is not None else None
+    try:
+        index = 0 if left is None else children.index(left) + 1
+        end = len(children) if right is None else children.index(right)
+    except ValueError as exc:
+        raise ConflictError(Reason.MODIFIED, "Original gap neighbor moved") from exc
+    if index != end:
+        raise ConflictError(Reason.OCCUPIED, "Original insertion gap occupied")
 
-
-def restore_at(
-    parent: Owner,
-    index: int,
-    before: PlacedSection,
-    node: Section | None,
-) -> None:
-    """Insert a parsed or rehydrated section at the given slot, preserving node identity."""
     restored = Section.parse(before.source)
     if node is None:
         node = restored
@@ -74,15 +45,7 @@ def restore_at(
             existing.heading = replacement.heading
             existing.body = replacement.body
             existing.in_list = replacement.in_list
-    parent.children.insert(index, node)
-
-
-def restore(
-    draft: VfsDraft, gap: GapEvidence, before: PlacedSection, node: Section | None
-) -> None:
-    """Bind a gap strictly and restore a section into that verified position."""
-    bound = bind_restore_gap(draft, gap)
-    restore_at(bound.parent, bound.index(), before, node)
+    children.insert(index, node)
 
 
 def reverse_subtree(
@@ -100,6 +63,6 @@ def reverse_subtree(
         if moved_to in created_receivers and not draft.documents[moved_to].render():
             draft.remove_physical_file(moved_to)
     if isinstance(change.before, PlacedSection):
-        restore(draft, change.restore_gap or change.before.gap, change.before, node)
+        _restore(draft, change.restore_gap or change.before.gap, change.before, node)
     elif node is not None:
         retired_sections.update(node.walk())

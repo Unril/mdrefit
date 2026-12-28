@@ -27,7 +27,7 @@ from markdown_it.token import Token
 from more_itertools import rlocate
 
 from ..errors import ConflictError, Reason
-from .edits import CharOffset
+from .edits import CharOffset, Edits
 from .markdown import LineNumber, ParsedSource
 from .text import Span, contains_offset, merge_overlapping_spans
 
@@ -279,21 +279,21 @@ def _push_inline_opener(
 
 def _resolve_inline_close(
     text: str, match: re.Match[str], stack: list[tuple[int, bool]]
-) -> tuple[_LinkMatch | None, list[tuple[int, bool]], int]:
-    """Attempt to match `](` against the top bracket opener and return updated stack/cursor."""
+) -> tuple[_LinkMatch | None, int]:
+    """Attempt to match `](` against the top bracket opener and return the parsed link and cursor."""
     if _escaped(text, match.start()) or not stack:
-        return None, stack, match.start() + 1
+        return None, match.start() + 1
     open_start, is_image = stack.pop()
     parsed, close_end = _parse_inline_destination(
         text, open_start, match.end(), match.endpos, image=is_image
     )
     if close_end is None:
-        return None, stack, match.start() + 1
+        return None, match.start() + 1
     if not is_image:
         # CommonMark forbids nested links, but an enclosing image isolates alt text from outer links.
         last_image = next(rlocate(stack, itemgetter(1)), -1)
-        stack = stack[: last_image + 1]
-    return parsed, stack, close_end
+        del stack[last_image + 1 :]
+    return parsed, close_end
 
 
 def _step_inline_token(
@@ -301,19 +301,19 @@ def _step_inline_token(
     match: re.Match[str],
     stack: list[tuple[int, bool]],
     last_end: dict[int, int],
-) -> tuple[_LinkMatch | None, list[tuple[int, bool]], int]:
+) -> tuple[_LinkMatch | None, int]:
     """Advance the inline bracket scanner over one regex match."""
     marker = match.group()
     if marker.startswith("`"):
         span = _code_span(text, match, match.endpos, last_end)
-        return None, stack, span[1] if span is not None else match.end()
+        return None, span[1] if span is not None else match.end()
     if marker.endswith("["):
         _push_inline_opener(text, match, stack)
-        return None, stack, match.end()
+        return None, match.end()
     if marker == "]":
         if not _escaped(text, match.start()) and stack:
             stack.pop()
-        return None, stack, match.end()
+        return None, match.end()
     return _resolve_inline_close(text, match, stack)
 
 
@@ -330,7 +330,7 @@ def _inline_links(text: str, start: int, end: int) -> Iterator[_LinkMatch]:
         if match.re is HTML_TAG_RE or match.re is _AUTOLINK:
             pos = match.end()
             continue
-        parsed, stack, pos = _step_inline_token(text, match, stack, last_end)
+        parsed, pos = _step_inline_token(text, match, stack, last_end)
         if parsed is not None:
             yield parsed
 
@@ -402,6 +402,28 @@ class Link:
     signature: str
     label: str
 
+    @classmethod
+    def from_match(cls, match: _LinkMatch, source: ParsedSource) -> Link:
+        """Split a matched destination without changing escapes, wrappers or separators."""
+        raw = source.text[match.dest_start : match.dest_end]
+        angle = raw.startswith("<") and raw.endswith(">")
+        target = raw[1:-1] if angle else raw
+        before_fragment, hash_sep, fragment = target.partition("#")
+        spelling, query_sep, query = before_fragment.partition("?")
+        return cls(
+            kind=match.kind,
+            target=target,
+            spelling=spelling,
+            query=query_sep + query,
+            fragment=hash_sep + fragment,
+            angle=angle,
+            start=CharOffset(match.dest_start),
+            end=CharOffset(match.dest_end),
+            line=source.line_at(match.dest_start),
+            signature=source.text[match.start : match.end].rstrip("\r\n"),
+            label=match.label,
+        )
+
     @property
     def raw_token(self) -> str:
         """Reconstruct the full destination token including optional angle brackets."""
@@ -412,6 +434,32 @@ class Link:
         return replace(
             self, start=CharOffset(self.start + delta), end=CharOffset(self.end + delta)
         )
+
+    def after_edits(self, edits: Edits) -> Link | None:
+        """Shift a link span across non-overlapping edits, returning None if modified or inserted into."""
+        delta = 0
+        for edit in edits:
+            if (
+                edit.start == edit.end
+                and edit.text
+                and self.start <= edit.start <= self.end
+            ):
+                return None
+            if edit.end <= self.start:
+                delta += edit.delta
+            elif edit.start < self.end:
+                # A direct edit of a destination authors a new reference.
+                return None
+        return self.shifted(delta)
+
+    def after_splices(self, splices: Sequence[Edits]) -> Link | None:
+        """Apply edit sequences in order to a link span, stopping at None once touched."""
+        shifted: Link | None = self
+        for edits in splices:
+            if shifted is None:
+                break
+            shifted = shifted.after_edits(edits)
+        return shifted
 
     @property
     def is_inline(self) -> bool:
@@ -458,7 +506,7 @@ class LinkScan:
     @cached_property
     def links(self) -> tuple[Link, ...]:
         """Return syntactic destinations in source order without resolving targets."""
-        return tuple(_as_link(match, self.source) for match in self._candidates)
+        return tuple(Link.from_match(match, self.source) for match in self._candidates)
 
     def outside_labels(self) -> Iterator[str]:
         """Keep all syntax except the visible text of inline links and images."""
@@ -578,27 +626,6 @@ def rebase_spelling(
             f"Cannot represent rewritten link target {relative!r} in supported Markdown syntax.",
         )
     return relative, use_angle
-
-
-def _as_link(match: _LinkMatch, source: ParsedSource) -> Link:
-    raw = source.text[match.dest_start : match.dest_end]
-    angle = raw.startswith("<") and raw.endswith(">")
-    target = raw[1:-1] if angle else raw
-    before_fragment, hash_sep, fragment = target.partition("#")
-    spelling, query_sep, query = before_fragment.partition("?")
-    return Link(
-        kind=match.kind,
-        target=target,
-        spelling=spelling,
-        query=query_sep + query,
-        fragment=hash_sep + fragment,
-        angle=angle,
-        start=CharOffset(match.dest_start),
-        end=CharOffset(match.dest_end),
-        line=source.line_at(match.dest_start),
-        signature=source.text[match.start : match.end].rstrip("\r\n"),
-        label=match.label,
-    )
 
 
 def scan_links(text: str) -> tuple[Link, ...]:

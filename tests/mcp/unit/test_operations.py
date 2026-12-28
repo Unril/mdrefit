@@ -10,7 +10,8 @@ from mdrefit.errors import (
     InputError,
     Reason,
 )
-from mdrefit.operations import McpEditOperation, expand_steps
+from mdrefit.mcp.operations import McpEditOperation
+from mdrefit.operations import expand_steps
 from tests.op_strategies import mcp_op_payloads
 
 _MCP_OP_ADAPTER: TypeAdapter[McpEditOperation] = TypeAdapter(McpEditOperation)
@@ -36,11 +37,13 @@ def test_remove_expands_paths_in_order_including_duplicates() -> None:
     }
 )
 @given(payload=mcp_op_payloads())
-def test_mcp_edit_operation_model_to_intents_typed(payload: dict[str, object]) -> None:
-    """Validated MCP edit operations produce intents or raise typed validation/conflict errors."""
+def test_validated_mcp_requests_expand_to_steps_or_typed_errors(
+    payload: dict[str, object],
+) -> None:
+    """Validated MCP edit operations produce steps or raise typed validation/conflict errors."""
     try:
         model = _MCP_OP_ADAPTER.validate_python(payload)
-        intents = expand_steps([model])
+        steps = expand_steps([model])
     except ValidationError, InputError:
         event("mcp_op:invalid")
         return
@@ -48,7 +51,7 @@ def test_mcp_edit_operation_model_to_intents_typed(payload: dict[str, object]) -
         reason = exc.reason
     else:
         event("mcp_op:valid")
-        assert len(intents) >= 1
+        assert steps
         return
     event("mcp_op:conflict")
     assert reason in (Reason.AMBIGUOUS, Reason.CONSTRAINT)

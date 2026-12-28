@@ -1,7 +1,7 @@
 """Immutable Markdown refactoring operation intents and validation predicates."""
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import TypeGuard
 
@@ -263,6 +263,29 @@ class Step:
                 raise ConflictError(
                     Reason.CONSTRAINT, f"Write outside workspace: {target}"
                 )
+
+    @property
+    def query_source(self) -> QuerySource | None:
+        """Return the input expression before generation replaces it with reviewed text."""
+        match self.operation:
+            case (
+                Insert(content=QuerySource() as source)
+                | Update(new=QuerySource() as source)
+            ):
+                return source
+            case _:
+                return None
+
+    def with_generated_text(self, text: str) -> Step:
+        """Bind generated Markdown to the operation reviewed for this step."""
+        op = self.operation
+        if isinstance(op, Insert):
+            return replace(self, operation=replace(op, content=text))
+        if isinstance(op, Update):
+            return replace(self, operation=replace(op, new=text))
+        raise ConflictError(
+            Reason.CONSTRAINT, "Only insert and update accept generated text"
+        )
 
     @property
     def operations(self) -> tuple[Operation, ...]:

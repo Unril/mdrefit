@@ -54,16 +54,22 @@ async def _check_discovery_and_reads(
     assert isinstance(ws_path, str)
     assert Path(ws_path).resolve() == root.resolve()
 
-    page = await _call_ok(client, "query", {"root": "readme.md", "select": "."})
+    page = await _call_ok(
+        client,
+        "query",
+        {"root": "readme.md", "select": "walk_nodes | sections | {kind,title}"},
+    )
     items = cast(list[dict[str, object]], page["items"])
     assert any(item["kind"] == "section" and item["title"] == "Child" for item in items)
 
-    report = await _call_ok(client, "query", {"view": "broken_links"})
+    report = await _call_ok(client, "query", {"select": ".audit.broken[]"})
     meta = cast(dict[str, object], report["meta"])
     assert meta["total"] == 0
     assert meta["skipped"] == []
 
-    links_page = await _call_ok(client, "query", {"root": "ref.md", "view": "links"})
+    links_page = await _call_ok(
+        client, "query", {"root": "ref.md", "select": "walk_nodes | .resolved_links[]?"}
+    )
     links = cast(list[dict[str, object]], links_page["items"])
     assert any(link["target"] == "readme.md#child" for link in links)
 
@@ -77,11 +83,10 @@ async def _round_trip(
     diff_fragment: str,
 ) -> None:
     preview = await _call_ok(
-        client, "prepare_edit", {"operations": [operation], "view": "diff"}
+        client, "prepare_edit", {"operations": [operation], "select": ".diff"}
     )
     edit_id = preview["edit_id"]
-    records = cast(list[dict[str, str]], preview["items"])
-    diff = "".join(row["diff"] for row in records)
+    (diff,) = cast(list[str], preview["items"])
     assert isinstance(edit_id, str)
     assert edit_id
     assert diff_fragment in diff

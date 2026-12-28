@@ -33,7 +33,12 @@ from .intents import (
     needs_backlinks,
     operation_targets,
 )
-from .link_checks import ReferenceDocuments, collect_anchors, resolve_local_path
+from .link_checks import (
+    ReferenceDocuments,
+    collect_anchors,
+    resolve_local_path,
+    verify_anchor_slugs,
+)
 from .links import Link
 from .paths import VfsPath
 from .references import (
@@ -43,7 +48,7 @@ from .references import (
     reference_uses,
 )
 from .transfers import Transfer, TransferTracker, remove_entry
-from .updates import apply_update
+from .updates import apply_update, review_update
 from .v4a import resolve_hunks
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
@@ -268,13 +273,21 @@ def _warn_ignored_operands(
 def _bind_step_references(
     draft: VfsDraft,
     step: Step,
-    operands: tuple[VfsPath | ResolvedDestination, ...],
     bound: Transfer | ResolvedDestination | None,
     *,
     discover_links: bool,
-) -> ReferenceIndex | None:
+) -> tuple[tuple[VfsPath | ResolvedDestination, ...], ReferenceIndex | None]:
     """Load only the operands and inbound link owners needed for this step."""
     op = step.operation
+    if (
+        not step.repair_links
+        and isinstance(op, Move)
+        and isinstance(bound, Transfer)
+        and bound.kind is MoveKind.RELOCATE
+    ):
+        return (), None
+    operands = _operands(draft, step, bound)
+    _warn_ignored_operands(draft, step, operands, bound)
     target = bound.target if isinstance(bound, Transfer) else bound
     # Structural transfers cannot be retried by resetting fragment text alone.
     occupied_receiver = (
@@ -285,9 +298,9 @@ def _bind_step_references(
     discover = discover_links or occupied_receiver
     loaded = draft.load_documents(operands, discover_links=discover)
     if not discover and not _needs_reference_index(step):
-        return None
+        return operands, None
     _load_fragment_targets(draft, loaded)
-    return ReferenceIndex(draft.resolve_physical, loaded)
+    return operands, ReferenceIndex(draft.resolve_physical, loaded)
 
 
 def _text_operands(
@@ -322,16 +335,7 @@ def stage(
     if isinstance(op, Remove) and bound is None:
         return ChangeSet(write_set=())
     discover = discover_links or needs_backlinks(operations)
-    match op, bound:
-        case Move(), Transfer(kind=MoveKind.RELOCATE) if not step.repair_links:
-            operands = ()
-            index = None
-        case _:
-            operands = _operands(draft, step, bound)
-            _warn_ignored_operands(draft, step, operands, bound)
-            index = _bind_step_references(
-                draft, step, operands, bound, discover_links=discover
-            )
+    operands, index = _bind_step_references(draft, step, bound, discover_links=discover)
     sources = draft.reference_documents()
     uses = reference_uses(sources)
     before = _snapshot_anchors(sources, operations)
@@ -349,7 +353,13 @@ def stage(
     if transfers is not None:
         transfers.finalize(index)
     prior = index.prior_links(moves) if index and step.repair_links else ()
-    return replace(draft.changes(), anchor_changes=shifts, prior_links=prior)
+    effects = replace(draft.changes(), anchor_changes=shifts, prior_links=prior)
+    if shifts:
+        verify_anchor_slugs(
+            draft.reference_documents(),
+            (change.after for change in shifts),
+        )
+    return review_update(draft, op, effects) if isinstance(op, Update) else effects
 
 
 def _patch_body(draft: VfsDraft, updates: tuple[Update, ...]) -> None:
@@ -365,7 +375,7 @@ def _patch_body(draft: VfsDraft, updates: tuple[Update, ...]) -> None:
         fragment = (
             Fragment.DOCUMENT if isinstance(bound.owner, Document) else Fragment.BODY
         )
-        body = draft.fragment_text(bound.owner, fragment)
+        body = fragment.read(bound.owner)
     owner = bound.owner
     edits = resolve_hunks(body, updates)
     if (

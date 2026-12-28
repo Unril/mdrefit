@@ -14,11 +14,22 @@ TARGETS = (
 
 
 def main() -> int:
-    links = [sys.executable, "-m", "mdrefit", "check-links", "--format", "text"]
+    links = [sys.executable, "-m", "mdrefit", "query"]
     checks = {
         "check": ["just", "check"],
         "md-check": ["just", "md-check"],
-        **{path: [*links, path] for path in TARGETS},
+        **{
+            path: [
+                *links,
+                path,
+                "-s",
+                ".audit.broken[]",
+                "--fail-if-any",
+                "-F",
+                "ndjson",
+            ]
+            for path in TARGETS
+        },
     }
     results: dict[str, int] = {}
     for name, command in checks.items():

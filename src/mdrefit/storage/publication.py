@@ -23,8 +23,6 @@ from .batch import (
     FsEntry,
     FsMove,
     PhysicalEvidence,
-    finalize_batch_evidence,
-    verify_batch_result,
 )
 from .compensation import (
     BatchCompensator,
@@ -129,10 +127,7 @@ class BatchPublisher:
                 f"'{origin.as_posix()}' bytes changed before publication.",
                 reason=Reason.MODIFIED,
             )
-        if isinstance(guard, FsEntry) and (
-            guard.is_directory
-            or (guard.identity != UNTRACKED and actual.identity != guard.identity)
-        ):
+        if isinstance(guard, FsEntry) and not guard.matches_observed(actual):
             raise TransactionError(
                 TransactionCode.FILE_CHANGED,
                 f"'{origin.as_posix()}' identity changed before publication.",
@@ -160,15 +155,14 @@ class BatchPublisher:
                     self._execute_file_change(change, moved=True)
                 self._remove_directories()
                 revisions = self._assemble_revisions()
-                verify_batch_result(self._batch, revisions)
+                self._batch.verify_result(revisions)
             except BaseException as error:
                 if not is_compensable(error):
                     raise
                 BatchCompensator(self._session, self._batch).compensate(error)
             extra = cleanup_directories(self.root, self._batch.cleanup)
             warnings = tuple(self._session.cleanup_warnings) + extra
-            return finalize_batch_evidence(
-                self._batch,
+            return self._batch.finalize_evidence(
                 revisions,
                 created=self._session.tracker.snapshot(),
                 cleanup_warnings=warnings,
@@ -305,16 +299,15 @@ class BatchPublisher:
                 continue
             target = resolve_rename_path(self.root, str(dest))
             info = target.lstat()
-            actual_id = FileIdentity.from_stat(info)
-            is_dir = stat.S_ISDIR(info.st_mode)
-            if is_dir != member.is_directory or (
-                member.identity != UNTRACKED and actual_id != member.identity
-            ):
+            actual = FsEntry(
+                dest, FileIdentity.from_stat(info), stat.S_ISDIR(info.st_mode)
+            )
+            if not member.matches_observed(actual):
                 raise StorageError(
                     StorageErrorCode.INVALID_WORKSPACE,
                     f"Relocated entry changed: {dest}",
                 )
-            revisions[dest] = FsEntry(dest, actual_id, is_dir)
+            revisions[dest] = actual
 
     def _assemble_revisions(self) -> dict[Path, FsEntry | FileRevision | None]:
         """Build the publication observations required by FileBatch.verify_result."""

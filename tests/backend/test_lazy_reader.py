@@ -7,7 +7,7 @@ from unittest.mock import Mock
 import pytest
 
 from mdrefit._compat import freeze
-from mdrefit.common import MAX_FILE_BYTES, ContentView
+from mdrefit.common import MAX_FILE_BYTES
 from mdrefit.domain.changes import FileDigest, Relocation
 from mdrefit.domain.documents import Document
 from mdrefit.domain.draft import VfsDraft
@@ -289,7 +289,7 @@ def test_query_requires_exact_parent_and_leaf_names(tmp_path: Path) -> None:
     fs = FileSystem(tmp_path)
     target = VfsPath.parse("docs/GUIDE.md")
     with raises_conflict(Reason.MISSING, match=r"docs/GUIDE\.md.*Docs/guide\.md"):
-        query_vfs(fs.workspace, VfsQuery(), roots=(target,))
+        query_vfs(fs.workspace, VfsQuery(), root=target)
     assert Path("Docs/unrelated.md") not in fs.guards()
     if (tmp_path / "docs/GUIDE.md").exists():
         assert fs.workspace.occupied_entry(target) == fs.workspace.resolve(
@@ -832,7 +832,7 @@ def test_projected_audit_only_counts_exclusions_that_still_exist() -> None:
     )
 
     for view in (draft.view, ProjectedWorkspace(fs.workspace, batch)):
-        audit = query_vfs(view, VfsQuery(view=ContentView.BROKEN_LINKS))
+        audit = query_vfs(view, VfsQuery(select=".audit.broken[]"))
         assert audit.meta is not None
         assert audit.meta.scanned == 1
         assert audit.meta.excluded == (VfsPath.parse("kept"),)

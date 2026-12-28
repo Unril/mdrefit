@@ -496,8 +496,7 @@ class TransferTracker:
         group_mapping = freeze({source: dest_root})
         creation = self._begin_creation(dest_root)
         for item in entries:
-            tail = item.path.parts[len(source.parts) :]
-            dest_item = VfsPath((*dest_root.parts, *tail))
+            dest_item = item.path.rebased(source, onto=dest_root)
             if item.kind == VfsEntryKind.DIRECTORY:
                 creation.create_directory(dest_item)
             elif item.kind == VfsEntryKind.DOCUMENT:

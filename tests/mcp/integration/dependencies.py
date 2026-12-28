@@ -2,10 +2,11 @@
 
 from pathlib import Path
 
-from mdrefit.backend import EditBackend, McpWorkspace, WorkspaceInfo
+from mdrefit.backend import EditBackend, WorkspaceInfo
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError, StorageError, StorageErrorCode
 from mdrefit.mcp import McpDependencies
+from mdrefit.mcp.workspace import McpWorkspace
 from tests.fakes import FakeBackend, snapshot_workspace
 
 type Calls = list[tuple[str, str | None, object]]

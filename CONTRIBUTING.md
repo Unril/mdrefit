@@ -31,7 +31,7 @@ just check-all
 
 - Run `just types` for Python or `just docs-check` for Astro.
 - Run `just test -n 0 tests/backend/` for a focused serial test run.
-- Run `just md-check README.md AGENTS.md` for Markdown lint or `just mdrefit check-links README.md` for links.
+- Run `just md-check README.md AGENTS.md` for Markdown lint or `just mdrefit query -s '.audit.broken[]' --fail-if-any README.md` for links.
 
 `just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone or `just docs-build` for the full site and its links. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 

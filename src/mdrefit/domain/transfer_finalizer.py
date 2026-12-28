@@ -129,7 +129,7 @@ def _verify_separator_postimage(
                 Reason.CONSTRAINT, "A later edit overlaps the move separator"
             )
         start = shift_offset(edits, start)
-    source = draft.fragment_text(owner, after.fragment)
+    source = after.fragment.read(owner)
     if source[start : start + len(after.value)] != after.value:
         raise ConflictError(Reason.CONSTRAINT, "Cannot prove the final move separator")
 
@@ -165,7 +165,7 @@ class TransferFinalizer:
         )
         draft = self._draft
         path = addresses[previous]
-        text = draft.fragment_text(previous, fragment)
+        text = fragment.read(previous)
         for part, edit in _separator_edits(
             fragment, text, fence, blank_before=blank_before
         ):
@@ -229,7 +229,7 @@ class TransferFinalizer:
                 or parent.children[-1].tail_fragment() != (owner, fragment)
             ):
                 continue
-            text = self._draft.fragment_text(owner, fragment)
+            text = fragment.read(owner)
             if not text.endswith("\n\n"):
                 continue
             if doc.references:

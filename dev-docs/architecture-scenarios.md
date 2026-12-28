@@ -45,7 +45,7 @@ Examples use MCP unless marked CLI or both. Each row links to the scenario and t
 
 | [Queries, edits and safeguards](#query-everyday-and-safeguard-workflows) | What to check |
 | - | - |
-| [S20. Inspect a workspace](#s20-query-workspace-structure-aggregate-read-slices-and-check-links) (both) | Compare queries, views, skipped paths and aggregation. |
+| [S20. Inspect a workspace](#s20-query-workspace-structure-aggregate-read-slices-and-check-links) (both) | Compare exact reads, traversal, skipped paths and aggregation. |
 | [S21. Move selected sections](#s21-move-queried-sections-into-a-new-file) (CLI) | Keep the selected H2s or add an explicit title in the same edit. |
 | [S22. Retry and reapply](#s22-retry-undo-and-reapply-after-a-restart) (both) | Check references, drift, restarts and cleanup. |
 | [S23. Insert sections and edit a preamble](#s23-insert-sections-and-update-a-document-preamble) | Choose a sibling or append at the end. |
@@ -59,7 +59,7 @@ Examples use MCP unless marked CLI or both. Each row links to the scenario and t
 
 ## Successful workflows
 
-Preparation and bare edit IDs default to `files`. Paths default to `outline`. [S01](#reviewing-the-move-before-publication) shows how to inspect the same edit from both directions.
+Preparation and bare IDs summarize changes. A path returns text or an immediate listing. [S01](#reviewing-the-move-before-publication) shows how to inspect the same edit from both directions.
 
 ### S01. Move one section to another document
 
@@ -80,7 +80,7 @@ e1 = review.edit_id
 
 #### Reviewing the move before publication
 
-Suppose the extraction removes 18 lines, adds 18 and repairs one README line. `query(root=e1, view="files")` returns the same records as preparation while the workspace is unchanged. The query page carries `edit_id`, `mode` and `warnings` alongside `items`, `truncated`, `next_skip` and `meta`. Preparation also returns `stats`, `diff_stats` and `replacements`. The CLI renders the three files as follows.
+Suppose the extraction removes 18 lines, adds 18 and repairs one README line. `query(root=e1)` returns the same records as preparation while the workspace is unchanged. The query page carries `edit_id`, `mode` and `warnings` alongside `items`, `truncated`, `next_skip` and `meta`. Preparation also returns `stats`, `diff_stats` and `replacements`. The CLI renders the three files as follows.
 
 ```text
 guide.md (+0 -18)
@@ -88,14 +88,13 @@ README.md (+1 -1, derived)
 tutorials/setup.md (+18 -0, new)
 ```
 
-`query(root=e1, view="stats")` counts affected files by action. Preparation reports `+19 -19` for the whole edit. Use `query(root=f"{e1}/README.md", view="ops")` to isolate the repair.
+`query(root=e1, select=".stats")` counts affected files by action. Preparation reports `+19 -19` for the whole edit. Use `query(root=e1, select='.changes[] | select(.path == "README.md") | {path, operations}')` to isolate the repair.
 
-```text
-README.md (+1 -1, derived)
-  - repair links (1)
+```json
+{ "path": "README.md", "operations": ["repair links (1)"] }
 ```
 
-`query(root=f"{e1}/README.md", view="trimmed")` shows the changed destination. Suppose the README consists of this single line.
+`query(root=e1, select='.changes[] | select(.path == "README.md") | .trimmed')` shows the changed destination. Suppose the README consists of this single line.
 
 ```diff
 --- README.md
@@ -105,19 +104,21 @@ README.md (+1 -1, derived)
 +See [Linux](tutorials/setup.md#linux).
 ```
 
-For a long change, `trimmed` keeps both ends and marks omissions. The CLI defaults to 40 lines and 40,000 characters for this view. Try `--max-lines 10` to shorten it (valid range `1..500`). Use `diff` to inspect every rebased image link. With the full ID in `e1`, export the complete forward patch and the resulting receiver outside the workspace. Assume a UTF-8 LF receiver and an existing empty export directory beside the workspace.
+For a long change, `.trimmed` clips long lines, keeps the edges of long runs of changes and marks omissions. The CLI defaults to 40 lines and 40,000 characters per excerpt. Try `--max-lines 10` to shorten it (valid range `1..500`). Use `diff` to inspect every rebased image link. With the full ID in `e1`, export the complete forward patch and the resulting receiver outside the workspace. Assume a UTF-8 LF receiver and an existing empty export directory beside the workspace.
 
 ```sh
 mdrefit query "$e1" -F patch > ../export/move.patch
-mdrefit query "$e1/tutorials/setup.md" --view raw -F plain > ../export/setup.expected
+mdrefit query "$e1/tutorials/setup.md" > ../export/setup.expected
 ```
 
 Apply the patch in a disposable copy of the same base. The receiver must match the raw result and the README must point to it. In the original workspace, publish the reviewed move and compare the two directions.
 
 ```py
 apply_edit(e1)
-query(root=f"{e1}/README.md", view="diff")  # undo_preview, back to guide.md
-query(root=f"{e1}/README.md", view="raw")  # preview, still points to tutorials/setup.md
+query(
+    root=e1, select='.changes[] | select(.path == "README.md") | .diff'
+)  # undo_preview, back to guide.md
+query(root=f"{e1}/README.md")  # preview, still points to tutorials/setup.md
 undo_edit(e1)
 ```
 
@@ -127,7 +128,7 @@ The new file starts with `## Installation` and keeps `### Linux` and the donor's
 
 ```sh
 mdrefit prepare move "guide.md/# Guide/## Installation" --to tutorials/setup.md + \
-  update "tutorials/setup.md/## Installation" --scope heading --new "# Installation" --view diff
+  update "tutorials/setup.md/## Installation" --scope heading --new "# Installation" --result '.diff'
 ```
 
 `Move` transfers the original subtree inside `VfsDraft`. `ReferenceIndex` computes repairs from final virtual addresses. The engine builds a `BatchSpec` and `FileSystem.compile` produces a `FileBatch` that writes the receiver before the donor. Undo restores the subtree in its proven gap and removes the newly created file and directory if empty.
@@ -171,8 +172,8 @@ sequenceDiagram
     B->>B: Release WorkspaceLock
     B-->>M: EditResult(e1)
     M-->>C: Files page with full ID
-    C->>M: query(root=e1, view=raw)
-    M->>B: query(e1, raw)
+    C->>M: query(root=projected path)
+    M->>B: query(projected path)
     B->>B: Acquire WorkspaceLock
     B->>B: Resolve reference once
     B->>Store: require(e1)
@@ -246,7 +247,7 @@ e2 = prepare_edit(
             "destination": "docs/tutorials/split.md",
         },
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e2)
 undo_edit(e2)
@@ -275,7 +276,7 @@ e3 = prepare_edit(
             "destination": "handbook.md",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e3)
 ```
@@ -291,9 +292,9 @@ mdrefit prepare move a.md --to b.md
 With the full returned ID in `merge`, inspect the combined document and its metadata.
 
 ```sh
-mdrefit query "$merge/b.md" --view raw -F plain
-mdrefit query "$merge/b.md" --view frontmatter
-mdrefit query "$merge" --view trimmed
+mdrefit query "$merge/b.md"
+mdrefit query "$merge/b.md" -s '.frontmatter'
+mdrefit query "$merge" -s '.trimmed' -F raw
 ```
 
 | YAML key | `b.md` before | `a.md` | `b.md` after |
@@ -322,12 +323,12 @@ Install the package.
 
 Have another writer change `owner` to `operations`, then run `mdrefit undo "$merge"`. Undo restores the previous values of the three overwritten keys, removes `version`, keeps `owner: operations` and restores `a.md` verbatim. In a separate run, change the merged `status` before undo. The reversal fails with `UNDO_FILE_CHANGED` and leaves both paths as found.
 
-**Path variants.** With `b.md` vacant, the same command renames `a.md` and preserves its metadata. With `b.md` present, `mdrefit prepare copy a.md --to b.md` merges the same content and retains `a.md` on apply. A paragraph stays a paragraph even in an empty file. If `a.md` starts with `### Linux`, the heading stays H3 whether `b.md` is new, empty or populated. After `## Installation` it naturally becomes a child. Inspect the result with `mdrefit query "$merge/b.md" --view outline`.
+**Path variants.** With `b.md` vacant, the same command renames `a.md` and preserves its metadata. With `b.md` present, `mdrefit prepare copy a.md --to b.md` merges the same content and retains `a.md` on apply. A paragraph stays a paragraph even in an empty file. If `a.md` starts with `### Linux`, the heading stays H3 whether `b.md` is new, empty or populated. After `## Installation` it naturally becomes a child. Inspect the result with `mdrefit query "$merge/b.md"`.
 
 Direct transfers between matching frontmatter blocks use the same shallow merge. A document without metadata adopts the incoming block. Mixing YAML and TOML fails before publication. To move only the Markdown, remove the donor block first in the same edit.
 
 ```sh
-mdrefit prepare remove guide.md/@frontmatter.yaml + move guide.md --to manual.md --view trimmed
+mdrefit prepare remove guide.md/@frontmatter.yaml + move guide.md --to manual.md --result '.trimmed'
 ```
 
 For this variant, `manual.md` exists and `guide.md` has YAML. One undo restores both original documents, including the removed block. Substituting `copy` would also strip the original's metadata. Copy a section to leave the original intact and omit document metadata.
@@ -361,9 +362,9 @@ steps = [
         "repair_links": True,
     }
 ]
-first = prepare_edit(steps, view="diff")
+first = prepare_edit(steps, select=".diff")
 apply_edit(first.edit_id)
-repeat = prepare_edit(steps, view="diff")
+repeat = prepare_edit(steps, select=".diff")
 ```
 
 `VfsDraft` resolves source and sibling anchor before detaching anything, reorders the same section object in its parent child list, preserves descendants, and checks final slug bindings. With no anchor changes, the batch contains one file change.
@@ -388,7 +389,7 @@ e5 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e5)
 apply_edit(e5)  # Committed retry: verify_applied without rewriting files
@@ -428,17 +429,17 @@ steps = [
         "new": "NewTool",
     },
 ]
-review = prepare_edit(operations=steps, view="trimmed")
-query(root=f"{review.edit_id}/support/faq.md/# FAQ/## Troubleshooting", view="raw")
+review = prepare_edit(operations=steps, select=".trimmed")
+query(root=f"{review.edit_id}/support/faq.md/# FAQ/## Troubleshooting")
 apply_edit(review.edit_id)
 undo_edit(review.edit_id)
 ```
 
-The staged copy says `NewTool`. The original still says `OldTool`. The CLI accepts the same array through `mdrefit prepare --from-json - --view trimmed` or the equivalent command below.
+The staged copy says `NewTool`. The original still says `OldTool`. The CLI accepts the same array through `mdrefit prepare --from-json - --result '.trimmed'` or the equivalent command below.
 
 ```sh
 mdrefit prepare copy "guide.md/# Guide/## Troubleshooting" --to support/faq.md + \
-  update "support/faq.md/# FAQ/## Troubleshooting" --scope body --old OldTool --new NewTool --view trimmed
+  update "support/faq.md/# FAQ/## Troubleshooting" --scope body --old OldTool --new NewTool --result '.trimmed'
 ```
 
 Only a standalone `+` separates steps. `C++`, `a+b.md` and `--new=+` stay intact. Empty steps fail parsing. In `e5b`, the first copy creates the file and the second appends to it. Here the update binds after the copy. Reversing the steps fails because the target does not exist yet.
@@ -459,7 +460,7 @@ e6 = prepare_edit(
             "paths": ["guide.md/# Guide/## Legacy"],
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e6)
 undo_edit(e6)
@@ -485,7 +486,7 @@ e7 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e7)
 undo_edit(e7)
@@ -499,7 +500,7 @@ undo_edit(e7)
 
 ```sh
 mdrefit prepare move hidden --to visible + update "guide.md/# Install" --scope heading --old Install --new Setup
-mdrefit query -1 --view broken-links
+mdrefit query -1/. -s '.audit.broken[]' --fail-if-any
 ```
 
 The second step repairs the visible link to `#setup`. Undo restores the original path and fragment. In the opposite direction the second step skips the newly ignored file unless explicitly included.
@@ -526,7 +527,7 @@ e8 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 # Late unreviewed inbound link added after preview -> apply_edit(e8) rejects with FILE_CHANGED.
 apply_edit(e8)
@@ -540,32 +541,32 @@ e8b = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e8b)
 # Add a new link requiring repair on reversal.
-query(root=e8b, view="diff")  # UNDO_FILE_CHANGED
+query(root=e8b, select=".diff")  # UNDO_FILE_CHANGED
 undo_edit(e8b)  # UNDO_FILE_CHANGED
 ```
 
 **Inspect before applying.** In a fresh run, let `docs/tutorials/start.md` contain YAML, `# Start` and a link to `../intro.md`. A README links to `docs/tutorials/start.md`. An untouched note already links to the vacant `learning/start.md`. After preparing `e8`, inspect the result without publishing.
 
 ```py
-query(root=e8, view="files")
-query(root=e8, view="outline")
-query(root=f"{e8}/learning/start.md/# Start", view="links")
-query(root=f"{e8}/learning/start.md", view="frontmatter")
-query(root=f"{e8}/learning/start.md", view="backlinks")
-query(root=f"{e8}/docs/intro.md", view="raw")
-query(root=e8, view="backlinks")
-query(root=e8, view="broken_links")
+query(root=e8)
+query(root=f"{e8}/.", select="walk_nodes | documents | .path")
+query(root=f"{e8}/learning/start.md/# Start", select=".resolved_links[]")
+query(root=f"{e8}/learning/start.md", select=".frontmatter")
+query(root=f"{e8}/learning/start.md", select=".backlinks[]")
+query(root=f"{e8}/docs/intro.md")
+query(root=f"{e8}/learning", select="walk_nodes | .backlinks[]?")
+query(root=f"{e8}/.", select=".audit.broken[]")
 ```
 
-The outline shows the surviving affected documents. The moved page keeps its metadata and now links to `../docs/intro.md`. The explicit root can read the unchanged introduction. Looking up `docs/tutorials/start.md` under the ID fails with `MISSING`. A live query still finds the source there. Both the repaired README and the untouched note point to the new page. Bare-ID backlinks search the workspace for links to surviving affected files. A bare-ID audit scans the whole result, including untouched pages. Check scan coverage for skipped files.
+The traversal lists all documents in the resulting workspace. The moved page keeps its metadata and now links to `../docs/intro.md`. The explicit root can read the unchanged introduction. Looking up `docs/tutorials/start.md` under the ID fails with `MISSING`. A live query still finds the source there. Both the repaired README and the untouched note point to the new page. Traversing the moved directory aggregates incoming links. Auditing the projected root includes untouched pages. Check scan coverage for skipped files.
 
 **Undo the inspected move.** The README originally used `[Start](./docs/tutorials/start.md)`. If you change its label to `Begin` after applying the move, undo restores `[Begin](./docs/tutorials/start.md)`. The untouched note keeps `learning/start.md` and becomes unresolved again. Undo also restores the moved page's link to `../intro.md`.
 
-**Late links.** In the first run, the new inbound link makes both `query(root=e8)` and apply fail with `FILE_CHANGED`. After commit, a new link to the relocated page or a new relative link inside it that would need rebasing makes both the diff query and undo fail with `UNDO_FILE_CHANGED`. Moving a repaired link to another section also loses proof of ownership. A forward outline can still succeed when all applied effects verify. Remove the late link or review a separate reverse move. In [S28](#s28-undo-extraction-consistently-with-forward-removal), a file-level reference only needs a warning.
+**Late links.** In the first run, the new inbound link makes both `query(root=e8)` and apply fail with `FILE_CHANGED`. After commit, a new link to the relocated page or a new relative link inside it that would need rebasing makes both the diff query and undo fail with `UNDO_FILE_CHANGED`. Moving a repaired link to another section also loses proof of ownership. A projected path query can still succeed when all applied effects verify. Remove the late link or review a separate reverse move. In [S28](#s28-undo-extraction-consistently-with-forward-removal), a file-level reference only needs a warning.
 
 **Inventory.** Capture donor membership once when staging a relocation, before changing the draft. Include ignored entries, opaque assets and empty directories without reading opaque bytes. Revalidate membership on replay and check live identities before publication. Publication refreshes the identities of moved files it rewrites in `PhysicalEvidence`. Undo can then distinguish those writes from later external replacements.
 
@@ -586,7 +587,7 @@ sequenceDiagram
     participant V as VfsDraft
     participant S as FileSystem
     C->>M: Preview directory relocation
-    M->>B: prepare(steps, view=diff)
+    M->>B: prepare(steps, select=.diff)
     B->>B: Acquire workspace lock
     B->>T: plan(session, steps)
     T->>V: Stage Relocation & propose link repairs
@@ -595,8 +596,8 @@ sequenceDiagram
     B->>B: Build diff, register e8 and release lock
     B-->>M: EditResult(e8)
     M-->>C: Diff page with full ID
-    C->>M: query(root=e8, view=backlinks)
-    M->>B: query(e8, backlinks)
+    C->>M: query(root=e8/learning, select=walk_nodes and backlinks)
+    M->>B: query(e8/learning, subtree backlinks)
     B->>B: Acquire lock and resolve e8
     B->>T: Revalidate pending steps
     B->>B: Read backlinks and release lock
@@ -635,7 +636,7 @@ e9 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e9)
 ```
@@ -665,7 +666,7 @@ e10 = prepare_edit(
             "new": "PostgreSQL",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e10)
 undo_edit(e10)
@@ -690,7 +691,7 @@ a = prepare_edit(
             "new": "PostgreSQL",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 b = prepare_edit(
     [
@@ -702,7 +703,7 @@ b = prepare_edit(
             "new": "Rust",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(a)
 apply_edit(b)
@@ -732,7 +733,7 @@ e12 = prepare_edit(
             "patch": "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python app.py.\n+Run uv run app.py.\n",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 ```
 
@@ -870,7 +871,7 @@ e16 = prepare_edit(
             "destination": "configure.md",
         },
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e16)
 # Edit Introduction's body independently.
@@ -893,14 +894,14 @@ e17 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
-query(root=f"{e17}/handbook.md", view="outline")
+query(root=f"{e17}/handbook.md", select="walk_nodes | .path")
 apply_edit(e17)
 undo_edit(e17)
 ```
 
-The `files` preview lists both donor removals and the changed receiver. The outline shows `handbook.md/# Install` followed by `handbook.md/# Configure`. Both remain H1.
+The summary lists both donor removals and the changed receiver. The traversal shows `handbook.md/# Install` followed by `handbook.md/# Configure`. Both remain H1.
 
 Undo verifies both inserted sections and both vacant donor paths before writing. It restores each file from `ConsumedDocument` and the original format in `CommittedFile.format`. Removing the owned text and separators leaves `handbook.md` empty. The file existed before the merge, so undo keeps it.
 
@@ -917,7 +918,7 @@ e18 = prepare_edit(
             "content": "## FAQ\n\nRead this first.\n",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e18)
 undo_edit(e17)  # Rejected: TransactionError(UNDO_FILE_CHANGED, reason=Reason.MODIFIED)
@@ -937,7 +938,7 @@ e19 = prepare_edit(
             "paths": ["guide.md/# Guide/## Installation"],
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 # Another writer adds a second "## Installation" directly under "# Guide".
 apply_edit(e19)  # Rejected: TransactionError(FILE_CHANGED, reason=Reason.AMBIGUOUS)
@@ -951,159 +952,36 @@ Scenarios `S20`--`S30` cover the remaining workflows in [use cases](./use-cases.
 
 ### S20. Query workspace structure, aggregate, read slices, and check links
 
-Inspect `docs/` before deciding which pages to change. Start with the outline, then select only the metadata, text or references needed for the task.
+A directory supplies one object. Suppose `docs/guide.md` has an H1 Guide and an H2 Setup with a link to `install.md`. The workspace also contains `README.md` with links to `docs/guide.md` and `docs/guide.md#setup`.
 
-````py
-# 1. Direct entries in docs/ + all nested headings, no subdirectory recursion
-query(root="docs", max_depth=1, heading_depth=None)
+```py
+query(root="docs", select=".children[].path")
+query(root="docs", select="walk_nodes | sections | {path, title, level}")
+query(root="docs/guide.md", select=".frontmatter")
+query(root="docs/guide.md/# Guide/## Setup")
+query(root="docs/guide.md/# Guide/## Setup", select=".resolved_links[]")
+query(root="docs/guide.md", select=".backlinks[].target")
+query(root="docs/guide.md/# Guide/## Setup", select=".backlinks[].target")
+```
 
-# 2. This physical listing needs only metadata and opens no Markdown files.
-query(root="docs", max_depth=None, heading_depth=0)
+The section read includes the heading. The last two calls each return one occurrence from README. Use `walk_nodes | .backlinks[]?` on the document for both. Repeated links count separately. A directory only receives backlinks written to the directory itself.
 
-# 3. Select H2 FAQ sections for S21 (default limit=100 per page, up to 1000).
-query(
-    root="docs",
-    select='select(.kind == "section" and .level == 2 and .title == "FAQ") | .path',
-)
-
-# 4. Filter by parsed YAML 1.2 / TOML frontmatter, byte size, suffix, slug, or source line span
-query(
-    root="docs",
-    view="frontmatter",
-    select='select(.frontmatter.status == "draft") | .path',
-)
-query(
-    root="docs",
-    heading_depth=0,
-    select='select(.kind == "file" and .size <= 5242880 and .suffix == ".png") | {path, size}',
-)
-query(
-    root="docs",
-    select='select(.kind == "section" and (.end_line - .line + 1) > 150) | {path, slug, lines: (.end_line - .line + 1)}',
-)
-
-# 5. Resolving a section still reads its document. Depth zero stops at the section.
-query(
-    root="docs/guide.md/# Guide/## Setup",
-    heading_depth=0,
-    select=".content",
-)
-query(
-    root="docs/guide.md",
-    select='select(.title == "Setup") | {path, body, content}',
-)
-query(
-    root="docs",
-    select='select(.kind == "section" and (.body | contains("```rust"))) | .path',
-)
-
-# 6. Only broken_links returns scan counts in meta. Backlinks requires a non-empty root.
-query(root="docs", view="broken_links")
-query(root="docs/guide.md/# Guide/## Setup", view="broken_links")
-query(root="docs/guide.md/# Guide/## Setup", view="backlinks")
-query(
-    root="docs",
-    view="links",
-    select='select(.kind == "image") | {source, target}',
-)
-# Section-scoped lazy .resolved_links (auto-enabled by select AST)
-query(
-    root="docs/guide.md",
-    select='select(.kind == "section" and .title == "Setup") | .resolved_links[]',
-)
-````
-
-#### Comparing query results
-
-For a complete [section record](./query-and-preview.md#reading-a-section-record) and all [query fields](./query-and-preview.md#node-fields), see the output reference.
-
-The two depth limits are independent. In the [sample workspace](../tests/fixtures/workspace/), the following query stays in the same file and visits one level of children.
+A CLI caller can aggregate a stream with brackets or narrow traversal before reading any document bodies.
 
 ```sh
-mdrefit query "docs/setup.md/# Setup" --max-depth 0 --heading-depth 1 \
-  -s '{path,fs_depth,heading_depth}' -F ndjson
+mdrefit query docs -s '[walk_nodes | sections | .level] | group_by(.) | map({level: .[0], count: length})'
+mdrefit query docs --heading-depth 0 -s 'walk_nodes | files | select(.size <= 5242880) | .path' -F plain
+mdrefit query 'docs/guide.md/# Guide/## Setup' > ../setup.md
 ```
 
-```text
-{"path": "docs/setup.md/# Setup", "fs_depth": 0, "heading_depth": 0}
-{"path": "docs/setup.md/# Setup/## Requirements", "fs_depth": 0, "heading_depth": 1}
-{"path": "docs/setup.md/# Setup/## Install", "fs_depth": 0, "heading_depth": 1}
-```
-
-Suppose `docs/guide.md` has two subsections under `# Guide`. Run `query(root="docs/guide.md", select='select(.kind == "section" and .level == 2) | .path', limit=1)` to read the first match.
-
-```json
-{ "items": ["docs/guide.md/# Guide/## Setup"], "truncated": true, "next_skip": 1, "meta": null }
-```
-
-Repeat with `skip=1` for the second match. On the CLI, project the path and line span of both headings with `mdrefit query docs/guide.md -s 'select(.kind == "section" and .level == 2) | {path, line, end_line}' -F ndjson`. Each line is a separate result.
-
-```text
-{"path":"docs/guide.md/# Guide/## Setup","line":7,"end_line":12}
-{"path":"docs/guide.md/# Guide/## FAQ","line":13,"end_line":17}
-```
-
-To read Setup alone, run `mdrefit query "docs/guide.md/# Guide/## Setup" --view raw -F plain`. The heading and body appear once. To inspect the target of its first link, use `select=".links[0].target"` on the same section in MCP. See [query contracts](./architecture-contracts.md#read-only-vfs-query-layer) for the node and link fields.
-
-**Refresh navigation after editing.** In a guide with one H1, insert a Contents section and [generate its body](./query-and-preview.md#generate-a-contents-list). Rename a chapter and refresh again within one edit. The preview links to the new slug and omits Contents itself. Applying and refreshing again yields `noop`. An intervening heading change that alters the generated list must fail forward verification. Undo restores the previous list and heading.
-
-**Replace the last chapter.** End the page with two shared link definitions used by an earlier chapter. Replace the last chapter's body, append another heading and inspect `@references`. Both definitions survive below the new chapter. Undo restores the exact source.
-
-**Expose earlier definitions.** Remove chapter B from each layout below. Both results end with the same `@references` block. Undo uses the saved boundary to restore B, even if the user has since changed the target of `[y]`.
-
-| Before removal | After removal | Where undo restores B |
-| - | - | - |
-| A, `[x]`, B, `[y]` | A, `[x]`, `[y]` | Between the definitions |
-| A, B, `[x]`, `[y]` | A, `[x]`, `[y]` | Before both definitions |
-
-**Return to the original text.** Start with A followed by `[x]`. Insert B, replace the document text to put B after `[x]`, then remove B. The next step can update `[x]` through `@references` or replace A's body without losing the definition.
-
-**Generate a replacement.** Use a query returning `"Install"` to rename a heading. The replacement has no added newline. A filter that returns no rows cannot clear a body. An explicit empty string can.
-
-Now let `docs/install.md` be missing. The call `query(root="docs", view="broken_links")` reports the broken destination and scan coverage together.
-
-```json
-{
-  "items": [
-    {
-      "source": "docs/guide.md",
-      "document": "docs/guide.md",
-      "target": "./install.md#linux",
-      "resolved": null,
-      "fragment": "linux",
-      "kind": "link",
-      "status": "broken_file",
-      "line": 9
-    }
-  ],
-  "truncated": false,
-  "next_skip": null,
-  "meta": {
-    "scanned": 12,
-    "excluded": ["docs/drafts"],
-    "skipped": ["docs/assets/big.md: file exceeds 5 MiB"],
-    "total": 1
-  }
-}
-```
-
-`mdrefit check-links docs -F json` writes just the `items` array to stdout and the scan report to stderr. The broken link sets exit code `4`. Fix it and rerun while the oversized file remains skipped. The result becomes `[]` with exit code `5` for an incomplete scan.
-
-#### Aggregating and auditing on the CLI
+If `install.md` is missing, the occurrence has status `broken_file`. It has no destination node. Audit the entire scope, including documents that would lie beyond the first page.
 
 ```sh
-# Count H2 headings per document.
-mdrefit query docs --heading-depth 2 --slurp \
-  -s 'map(select(.level == 2) | .document) | group_by(.) | map({doc: .[0], h2s: length})'
-
-# Exclude fixture trees before symlink probing, or include .gitignore'd trees and inspect stderr for skipped paths
-mdrefit check-links docs -E 'docs/tests/fixtures/**'
-mdrefit query docs --view broken-links -I
+mdrefit query docs -s '.audit.broken[]' --fail-if-any -E 'docs/tests/fixtures/**'
+mdrefit query -1/. -s '.audit.broken[]' --fail-if-any
 ```
 
-For one document with two H2s, the first command returns `[[{"doc":"docs/guide.md","h2s":2}]]`. Append `| .[]` to the final filter to get one object per document inside the outer array. See [query output formats](./cli-mcp-design.md#query-output-formats).
-
-Compare the scan reports after excluding fixtures and including ignored files. A skipped target needs inspection before you can conclude its link is broken. See the [query contract](./architecture-contracts.md#read-only-vfs-query-layer) for traversal, view and error rules.
+Both scans report coverage. A known break exits 4 even if some sources were skipped. Skips without a known break exit 5. MCP returns metadata with the first page, even if the broken occurrences need several pages. An ordinary query that requires an unreadable file fails.
 
 ### S21. Move queried sections into a new file
 
@@ -1111,8 +989,8 @@ Suppose `docs/a.md` and `docs/b.md` each have a `## FAQ`. A separate `## Keep` i
 
 ```sh
 faq=$(mdrefit query docs -e -F ndjson \
-  -s 'select(.kind == "section" and .level == 2 and .title == "FAQ") | .path') &&
-  printf '%s\n' "$faq" | mdrefit prepare move --from-json - --to docs/faq.md --view diff
+  -s 'walk_nodes | select(.kind == "section" and .level == 2 and .title == "FAQ") | .path') &&
+  printf '%s\n' "$faq" | mdrefit prepare move --from-json - --to docs/faq.md --result '.diff'
 ```
 
 `-e` makes an empty selection fail. The shell starts preparation only after the query succeeds. Check the preview for both removals and the new file. The H3 under Keep stays in A. The first move creates the file and the second appends to it. The new file has two sibling H2s, `docs/faq.md/## FAQ[1]` and `docs/faq.md/## FAQ[2]`. One match would give `docs/faq.md/## FAQ`.
@@ -1121,7 +999,7 @@ faq=$(mdrefit query docs -e -F ndjson \
 
 ```sh
 printf '%s\n' "$faq" | mdrefit prepare insert docs/faq.md --content "# Help" + \
-  move --from-json - --to "docs/faq.md/# Help" --view outline
+  move --from-json - --to "docs/faq.md/# Help"
 ```
 
 Both `## FAQ` sections now appear under `# Help`. Inspect the complete patch with `mdrefit query EDIT_ID -F patch`. Apply with `mdrefit apply EDIT_ID` and reverse with `mdrefit undo EDIT_ID`.
@@ -1129,9 +1007,9 @@ Both `## FAQ` sections now appear under `# Help`. Inspect the complete patch wit
 **Different destinations.** In a separate workspace, archive draft pages with one step per destination. Collect the steps as a JSON array and pass it to `prepare --from-json`. Keeping the directory structure prevents basename collisions.
 
 ```sh
-drafts=$(mdrefit query docs --view frontmatter -e -F json \
-  -s 'select(.frontmatter.status == "draft") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
-  printf '%s\n' "$drafts" | mdrefit prepare --from-json - --view files
+drafts=$(mdrefit query docs --heading-depth 0 -e -F json \
+  -s 'walk_nodes | documents | select(.frontmatter.status == "draft") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
+  printf '%s\n' "$drafts" | mdrefit prepare --from-json -
 ```
 
 **Input errors.** An empty or whitespace-only stream passed directly to a transfer subcommand raises `ConflictError(MISSING)`. An object in a path stream, such as `{"path":"docs/a.md"}`, fails [input validation](./cli-mcp-design.md#choosing-an-operation) with `INVALID_OPERATION` (exit `2`). Moving the same section twice from its original address fails on the second lookup. A repeated copy can still read its source and must satisfy the ordinary destination rules. Successful preparation saves the effective operations under one ID. Apply never replays the query.
@@ -1143,14 +1021,14 @@ A second registration can shift `-1` between calls. Retry by the full ID returne
 For the retained-history scenario, commit an independent change to `notes.md` (`def67890`). Then preview replacing the only `alpha` with `beta` in the body of `guide.md/# Guide/## Setup` (`abc12345`). Both adapters return the resolved full ID. Assume no registration or GC changes the list during these steps.
 
 1. Run `mdrefit undo -1`. The pending edit becomes `undone` with zero file changes. Retry with `undo_edit("-1")` after losing the response. It returns `noop`. The older edit stays committed.
-2. Restart the server in the same workspace. `query(root="abc/guide.md", view="diff")` shows the forward diff under `abc12345` with `mode="preview"`. Run `mdrefit apply abc12345` to change `alpha` to `beta`. Retrying with `apply_edit("-1")` returns `verified` with zero changes. `mdrefit query abc --view diff` now shows the reversal with `mode="undo_preview"`. `query(root="-1/guide.md/# Guide/## Setup", view="raw")` still shows `beta` with `mode="preview"`.
+2. Restart the server in the same workspace. `query(root="abc", select='.changes[] | select(.path == "guide.md") | .diff')` shows the forward diff under `abc12345` with `mode="preview"`. Run `mdrefit apply abc12345` to change `alpha` to `beta`. Retrying with `apply_edit("-1")` returns `verified` with zero changes. `mdrefit query abc --result '.diff'` now shows the reversal with `mode="undo_preview"`. `query(root="-1/guide.md/# Guide/## Setup")` still shows `beta` with `mode="preview"`.
 3. Call `undo_edit("-1")` to restore `alpha`. Retry with `mdrefit undo -1`. The results are `undone` and `noop`. The change to `notes.md` survives both calls. Restart again and use `apply_edit("abc12345")` to restore `beta` under the same ID.
 4. Run `mdrefit undo -2` and then `apply_edit("def")`. Only `notes.md` changes. Even if both creation timestamps tie, the larger `rowid` keeps `abc12345` first in `status` and at `-1`.
 5. Undo `abc12345`, then add a second `alpha` in the same body. Both `mdrefit query abc` and `apply_edit("abc12345")` fail with `FILE_CHANGED`. Both occurrences survive and the edit remains undone. A new review requires a new ID. In separate runs, introduce a newly ambiguous heading as in [S19](#s19-reject-a-newly-ambiguous-unindexed-vfspath) or change a restored merge donor from [S03](#s03-merge-sections-with-duplicate-titles) **after undo**. Reapplication must reject both changes.
 
 **Colliding names.** Add a directory called `abc` containing a different `guide.md`. `query(root="abc/guide.md")` still resolves the unique prefix, even if the live path exists. `query(root="./abc/guide.md")` reads the literal file without opening history. If the prefix becomes ambiguous or expires, the bare spelling still selects history.
 
-**Concurrent queries.** Pause `query(root="-1", view="files")` after lookup under the workspace lock. A second client tries to register a new edit. The first call returns `abc12345` and its own file records. After registration, `-1` points elsewhere. Repeat a paged read using the returned full ID and the page's `next_skip`. In a separate run, let GC remove an unflagged row before lookup. Querying the full ID fails with `EDIT_EXPIRED`. No inspection registers an edit or refreshes retention.
+**Concurrent queries.** Pause `query(root="-1")` after lookup under the workspace lock. A second client tries to register a new edit. The first call returns `abc12345` and its own file records. After registration, `-1` points elsewhere. Repeat a paged read using the returned full ID and the page's `next_skip`. In a separate run, let GC remove an unflagged row before lookup. Querying the full ID fails with `EDIT_EXPIRED`. No inspection registers an edit or refreshes retention.
 
 **Workspace selection.** Start the server in `/work/book` with no active override. While the edit is retained there, compare a one-call override with a change to the [workspace default](./cli-mcp-design.md#mcp-workspace-tool-and-per-call-override).
 
@@ -1185,7 +1063,7 @@ e23a = prepare_edit(
             "content": "### Tips\n\nUse a fresh virtual environment.\n",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e23a)
 
@@ -1199,7 +1077,7 @@ e23d = prepare_edit(
             "new": "#### Tips",  # Relevels within H1-H6 preserving hierarchy (ATX on re-level)
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e23d)
 undo_edit(e23d)
@@ -1212,7 +1090,7 @@ e23b = prepare_edit(
             "content": "## Appendix\n\nExtra references.\n",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id  # Appends at EOF; infers # Guide as parent
 apply_edit(e23b)
 
@@ -1226,7 +1104,7 @@ e23c = prepare_edit(
             "new": "operations handbook",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id  # Document + scope="body" targets Fragment.PREAMBLE only
 apply_edit(e23c)
 
@@ -1290,7 +1168,7 @@ e25a = prepare_edit(
             "content": "# Owned by docs team\ntitle: Guide\nstatus: draft\n",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e25a)
 
@@ -1304,7 +1182,7 @@ e25b = prepare_edit(
             "new": "status: published",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e25b)
 
@@ -1315,7 +1193,7 @@ e25c = prepare_edit(
             "paths": ["guide.md/@frontmatter.yaml"],
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e25c)
 undo_edit(e25c)  # Restores exact Frontmatter block including delimiters and comments
@@ -1328,8 +1206,8 @@ Inserting frontmatter requires both YAML and TOML formats to be absent; `Frontma
 Select Markdown documents under `docs/` and replace a term in prose. This leaves code, headings and link URLs untouched. In MCP, call `query` first and pass explicit `paths`. The second example uses `file_link` to change a local destination. It takes workspace-root addresses for `old` and `new` and has no `repair_links` flag.
 
 ```sh
-pages=$(mdrefit query docs --heading-depth 0 -e -F ndjson -s 'select(.kind == "document") | .path') &&
-  printf '%s\n' "$pages" | mdrefit prepare update --from-json - --scope prose --old OldTool --new mdrefit --view trimmed
+pages=$(mdrefit query docs --heading-depth 0 -e -F ndjson -s 'walk_nodes | select(.kind == "document") | .path') &&
+  printf '%s\n' "$pages" | mdrefit prepare update --from-json - --scope prose --old OldTool --new mdrefit --result '.trimmed'
 ```
 
 Suppose only A mentions OldTool. Updating A and B fails with `MISSING` at B, so A stays unchanged. Select A alone and prepare again. Adding OldTool to B after preparation leaves B outside the review. Run `mdrefit apply EDIT_ID` after checking the diff, then verify that only A changed. `mdrefit undo EDIT_ID` reverses the replacements in A.
@@ -1345,13 +1223,13 @@ e26b = prepare_edit(
             "new": "docs/current.md",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id  # Workspace-root VfsPaths; explicit FILE_LINK always runs (repair_links is only valid for scope="heading")
 apply_edit(e26b)
 undo_edit(e26b)
 ```
 
-To edit two disjoint sections in one file, use `mdrefit prepare update "guide.md/# Guide/## Setup" "guide.md/# Guide/## Usage" --scope body --old OldTool --new mdrefit`. Each path uses the same scope and replacement. Each step [checks for a match](./architecture-contracts.md#update-examples-and-v4a-translation) in the current draft. A missing match or ambiguity under a uniqueness constraint rejects the whole request. The `files` view lists each affected file with line counts.
+To edit two disjoint sections in one file, use `mdrefit prepare update "guide.md/# Guide/## Setup" "guide.md/# Guide/## Usage" --scope body --old OldTool --new mdrefit`. Each path uses the same scope and replacement. Each step [checks for a match](./architecture-contracts.md#update-examples-and-v4a-translation) in the current draft. A missing match or ambiguity under a uniqueness constraint rejects the whole request. The default review lists each affected file with line counts.
 
 ### S27. Contextually disambiguate a match (CLI) and edit across a section boundary (MCP)
 
@@ -1359,7 +1237,7 @@ Suppose the body of `## Setup` contains `foo baz, foo bar`. Replace the `foo` im
 
 ```sh
 mdrefit prepare update "guide.md/# Guide/## Setup" \
-  --scope body --old foo --new bar --after-context " bar" --view diff
+  --scope body --old foo --new bar --after-context " bar" --result '.diff'
 ```
 
 Check that the preview reads `foo baz, bar bar` before running `mdrefit apply EDIT_ID`. If the input were `foo bar, foo bar`, both matches would qualify and preparation would fail.
@@ -1379,7 +1257,7 @@ e27b = prepare_edit(
             "new": "Updated note.\n\n## Setup\n\nNew start.",
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e27b)
 undo_edit(e27b)
@@ -1401,7 +1279,7 @@ e28 = prepare_edit(
             "repair_links": True,
         }
     ],
-    view="diff",
+    select=".diff",
 ).edit_id
 apply_edit(e28)
 # Case A: index.md adds/has a file-level link [Setup](tutorials/setup.md),
@@ -1433,7 +1311,7 @@ prepare_edit(
             "paths": ["guide.md/# Guide/## Notes[1]"],
         }
     ],
-    view="diff",
+    select=".diff",
 )  # Rejected: ConflictError(Reason.AMBIGUOUS)
 ```
 
@@ -1448,7 +1326,7 @@ prepare_edit(
             "content": "## Summary\n\nDone.\n",
         }
     ],
-    view="diff",
+    select=".diff",
 )  # Rejected: ConflictError(Reason.CONSTRAINT)
 ```
 
@@ -1486,8 +1364,8 @@ undo_edit(e30b)
 
 ```sh
 obsolete=$(mdrefit query docs -e -F ndjson \
-  -s 'select(.kind == "section" and .level == 2 and .title == "Deprecated") | .path') &&
-  printf '%s\n' "$obsolete" | mdrefit prepare remove --from-json - --view diff
+  -s 'walk_nodes | select(.kind == "section" and .level == 2 and .title == "Deprecated") | .path') &&
+  printf '%s\n' "$obsolete" | mdrefit prepare remove --from-json - --result '.diff'
 ```
 
 Stop if either command fails. Verify the deletions and any dangling-link warnings. Removing an H2 removes its whole subtree, including child headings of any title. Inspect `mdrefit query EDIT_ID -F patch` for a complete export. After review, `mdrefit apply EDIT_ID` removes the group. Check that the unrelated H3 survives. `mdrefit undo EDIT_ID` restores the group.
@@ -1506,7 +1384,7 @@ Key removal rules:
   - `.gitignore`d entries refuse at preview (`ConflictError(CONSTRAINT)`, naming them) unless CLI `--include-ignored GLOB` matches the ignored directory or all entries inside it.
 - **Ordered removal.** `mdrefit prepare remove a.md b.md` and `mdrefit prepare remove a.md + remove b.md` produce the same review. Removing a directory first skips a subsequent removal of its now-missing child. Repeating a file path likewise skips the second removal.
 
-**Mixed result.** Start with only `a.md` present. Run `mdrefit prepare remove b.md a.md a.md --view files`. The CLI prints the changed row for `a.md` on stdout and the warnings `b.md (noop)` and `a.md (noop)` in order on stderr. Only the first removal of `a.md` counts. Create `b.md` before apply. Query, apply and undo use only the saved removal of `a.md`. The skipped steps leave no history or later warnings and `b.md` survives.
+**Mixed result.** Start with only `a.md` present. Run `mdrefit prepare remove b.md a.md a.md`. The CLI prints the changed row for `a.md` on stdout and the warnings `b.md (noop)` and `a.md (noop)` in order on stderr. Only the first removal of `a.md` counts. Create `b.md` before apply. Query, apply and undo use only the saved removal of `a.md`. The skipped steps leave no history or later warnings and `b.md` survives.
 
 **All skipped.** With both files absent, prepare `[{"op":"remove","paths":["b.md","a.md"]}]` in MCP. The successful response is `{"status":"noop","warnings":["b.md (noop)","a.md (noop)"]}`. There is no edit ID or history entry. `-1` still selects the previous edit.
 

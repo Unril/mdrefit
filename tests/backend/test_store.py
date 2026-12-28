@@ -17,7 +17,6 @@ from mdrefit.backend import (
     PreviewMode,
     TransactionStatus,
 )
-from mdrefit.common import ChangeView
 from mdrefit.domain.intents import Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
 from mdrefit.engine import (
@@ -112,7 +111,7 @@ def test_id_collision_retry_exhaustion_and_retained_undo(ws: Path) -> None:
     assert undone.stats == FileChangeStats(modified=1)
     assert undone.replacements == 1
     assert _row_count(store.db_path, first.edit_id) == 1
-    assert isinstance(store.require(first.edit_id), PendingTransaction)
+    assert isinstance(store.require(first.edit_id)[1], PendingTransaction)
 
     # Repeating undo keeps the same retained review.
     noop = backend.undo(first.edit_id)
@@ -190,8 +189,8 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
     old = prepare(backend, _body_update())
 
     now[0] += timedelta(days=2)
-    assert isinstance(store.require(old.edit_id), PendingTransaction)
-    assert store.get_if_present(old.edit_id) == store.require(old.edit_id)
+    assert isinstance(store.require(old.edit_id)[1], PendingTransaction)
+    assert store.get_if_present(old.edit_id) == store.require(old.edit_id)[1]
     assert _row_count(store.db_path, old.edit_id) == 1
 
     # Registration sweeps the active workspace only under normal size conditions.
@@ -313,7 +312,7 @@ def test_store_publication_wraps_sqlite_error_on_undo(ws: Path, tmp_path: Path) 
     drop_db = tmp_path / "state" / "drop.db"
     drop_store = _make_store(ws, db_path=drop_db)
     dropped = prepare(_make_backend(ws, drop_store), _body_update())
-    pending = drop_store.require(dropped.edit_id)
+    _, pending = drop_store.require(dropped.edit_id)
     assert isinstance(pending, PendingTransaction)
     with drop_store.publication(dropped.edit_id) as guard:
         with closing(sqlite3.connect(drop_db)) as conn:
@@ -380,7 +379,7 @@ def test_commit_refreshes_status_totals_across_restart(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     backend = _make_backend(tmp_path, store)
     review = prepare(backend, _body_update())
-    pending = store.require(review.edit_id)
+    _, pending = store.require(review.edit_id)
     assert isinstance(pending, PendingTransaction)
     edit_id, _ = store.register(pending, diff_stats="+0 -0")
     assert store.list_records()[0].diff_stats == "+0 -0"
@@ -412,6 +411,26 @@ def test_invalid_blob_row_blocks_apply(
     assert asset.read_bytes() == b"\x00"
 
 
+def test_query_keeps_status_when_gc_collects_a_loaded_edit(tmp_path: Path) -> None:
+    """A query already in progress sees its snapshot. The next one sees expiration."""
+    (tmp_path / "doc.md").write_text("# Guide\nalpha\n", encoding="utf-8")
+    store = _make_store(tmp_path)
+    backend = _make_backend(tmp_path, store)
+    edit_id = prepare(backend, _body_update()).edit_id
+    backend.undo(edit_id)
+    require = store.require
+
+    def load_then_collect(ref: EditId) -> object:
+        loaded = require(ref)
+        assert store.sweep_expired(older_than=timedelta(0)) == 1
+        return loaded
+
+    with patch.object(store, "require", side_effect=load_then_collect):
+        assert inspect_edit(backend, edit_id, select=".status").items == ("undone",)
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
+        inspect_edit(backend, edit_id, select=".status")
+
+
 def test_payload_blobs_retained_on_pending_undo_until_gc(tmp_path: Path) -> None:
     """Pending and repeated undo leave the review intact without decoding it."""
     ws = tmp_path / "ws"
@@ -423,12 +442,12 @@ def test_payload_blobs_retained_on_pending_undo_until_gc(tmp_path: Path) -> None
     backend = _make_backend(ws, store)
 
     pending = prepare(backend, Remove(target=VfsPath.parse("asset.bin")))
-    original = store.require(pending.edit_id)
+    _, original = store.require(pending.edit_id)
     with patch.object(history, "decode_record", wraps=history.decode_record) as decode:
         assert backend.undo(pending.edit_id).status is ApplyStatus.UNDONE
         assert backend.undo(pending.edit_id).status is ApplyStatus.NOOP
         decode.assert_not_called()
-    assert store.require(pending.edit_id) == original
+    assert store.require(pending.edit_id) == (TransactionStatus.UNDONE, original)
     assert blob_path.read_bytes() == b"\x00\x01\x02binary"
     assert _blob_count(db, pending.edit_id) == 1
     assert store.sweep_expired(older_than=timedelta(0)) == 1
@@ -492,7 +511,7 @@ def test_store_guard_rejects_double_finish(ws: Path, tmp_path: Path) -> None:
     store = SqliteTransactionStore(ws, db_path=db)
     backend = _make_backend(ws, store)
     fresh_tx = prepare(backend, _body_update())
-    fresh_rec = store.require(fresh_tx.edit_id)
+    _, fresh_rec = store.require(fresh_tx.edit_id)
     assert isinstance(fresh_rec, PendingTransaction)
     with store.publication(fresh_tx.edit_id) as guard:
         guard.complete_undo(fresh_rec)
@@ -550,7 +569,7 @@ def test_store_lost_row_on_finish_commit_and_undo(ws: Path, tmp_path: Path) -> N
     store = SqliteTransactionStore(ws, db_path=db)
     backend = _make_backend(ws, store)
     prepared = prepare(backend, _body_update())
-    record = store.require(prepared.edit_id)
+    _, record = store.require(prepared.edit_id)
     assert isinstance(record, PendingTransaction)
 
     with store.publication(prepared.edit_id) as guard:
@@ -588,7 +607,7 @@ def test_store_diff_stats_and_list_records_ttl_and_rowid_order(
     first = prepare(
         backend,
         _body_update("line-00", "changed-00"),
-        view=ChangeView.TRIMMED,
+        select=".changes[].trimmed",
         max_lines=1,
     )
     assert first.diff_stats == "+1 -1"
@@ -743,7 +762,7 @@ def test_registration_borrows_lock_to_collect_incomplete_history(
     store = SqliteTransactionStore(ws, clock=lambda: now, held_lock=lock)
     backend = _make_backend(ws, store)
     preview = prepare(backend, _body_update())
-    pending = store.require(preview.edit_id)
+    _, pending = store.require(preview.edit_id)
     assert isinstance(pending, PendingTransaction)
     with (
         lock,

@@ -7,8 +7,8 @@ from typing import override
 from fastmcp import Client
 from inline_snapshot import snapshot
 
-from mdrefit.backend import EditBackend, McpWorkspace, WorkspaceInfo
-from mdrefit.common import ChangeView, EditRef
+from mdrefit.backend import EditBackend, WorkspaceInfo
+from mdrefit.common import EditRef
 from mdrefit.domain.intents import Step, Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
 from mdrefit.domain.workspace import VirtualWorkspace
@@ -16,6 +16,7 @@ from mdrefit.mcp import (
     McpDependencies,
     create_server,
 )
+from mdrefit.mcp.workspace import McpWorkspace
 from mdrefit.query import QueryRoot, VfsQuery
 from tests.fakes import FakeBackend, snapshot_workspace
 from tests.mcp.helpers import call_error_payload, call_ok
@@ -156,7 +157,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
         vfs_page = await call_ok(
             client,
             "query",
-            {"heading_depth": 0, "select": ".path", "workspace": "/ws/b"},
+            {"heading_depth": 0, "select": ".children[].path", "workspace": "/ws/b"},
             meta=meta_a,
         )
         assert vfs_page["items"] == ["b.md"]
@@ -164,7 +165,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
         broken = await call_ok(
             client,
             "query",
-            {"view": "broken_links", "workspace": "/ws/b"},
+            {"select": ".audit.broken[]", "workspace": "/ws/b"},
             meta=meta_a,
         )
         assert broken["meta"]["total"] == 1
@@ -220,13 +221,13 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
     assert calls == [
         ("open_workspace", "/ws/b", None),
         ("open_workspace", "/ws/b", None),
-        ("prepare", "/ws/b", ((step,), ChangeView.FILES, None, 100)),
+        ("prepare", "/ws/b", ((step,), None, False, None, 100)),
         (
             "query",
             "/ws/b",
             (
                 QueryRoot(ref=EditRef("abcdef01")),
-                VfsQuery(view=ChangeView.FILES, limit=100, max_page_bytes=32768),
+                VfsQuery(limit=100, max_page_bytes=32768),
             ),
         ),
         ("apply", "/ws/b", "abcdef01"),

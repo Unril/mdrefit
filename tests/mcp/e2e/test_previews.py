@@ -90,9 +90,7 @@ async def test_empty_directory_copy_and_restoration_appear_in_previews(
     await call_ok(mcp_client, "apply_edit", ref)
     assert not (workspace / "empty").exists()
 
-    inverse = await call_ok(
-        mcp_client, "query", {"root": ref["edit_id"] + "/empty", "view": "files"}
-    )
+    inverse = await call_ok(mcp_client, "query", {"root": ref["edit_id"]})
     assert inverse["items"][0]["path"] == "empty/"
 
     await call_ok(mcp_client, "undo_edit", ref)
@@ -112,7 +110,12 @@ async def test_filtered_copy_counts_an_empty_sibling_once(
     )
 
     result = await call_ok(
-        mcp_client, "query", {"root": "-1/backup/guide.md", "view": "files"}
+        mcp_client,
+        "query",
+        {
+            "root": "-1",
+            "select": '.changes[] | select(.path == "backup/guide.md") | {path,action,added}',
+        },
     )
     assert result == snapshot(
         {
@@ -122,15 +125,13 @@ async def test_filtered_copy_counts_an_empty_sibling_once(
                 {
                     "path": "backup/guide.md",
                     "action": "add",
-                    "derived": False,
                     "added": 1,
-                    "removed": 0,
                 }
             ],
             "truncated": False,
             "next_skip": None,
             "meta": None,
-            "warnings": ["Showing 1 of 2 entries. Applying this edit changes all 2."],
+            "warnings": ["Applying this edit changes 2 entries."],
         }
     )
 
@@ -148,7 +149,14 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
         {"moved": 1, "modified": 1, "deleted": 0, "added": 0}
     )
 
-    forward = await call_ok(mcp_client, "query", {"root": "-1/old.md", "view": "files"})
+    projected = await call_ok(
+        mcp_client, "query", {"root": "-1/.", "select": ".children[].path"}
+    )
+    assert sorted(projected["items"]) == ["index.md", "new.md"]
+    assert not (workspace / "new.md").exists()
+
+    moves = '.changes[] | select(.action == "move") | {path,old_path,action,derived,added,removed}'
+    forward = await call_ok(mcp_client, "query", {"root": "-1", "select": moves})
     assert forward == snapshot(
         {
             "edit_id": preview["edit_id"],
@@ -166,12 +174,14 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
             "truncated": False,
             "next_skip": None,
             "meta": None,
-            "warnings": ["Showing 1 of 2 files. Applying this edit changes all 2."],
+            "warnings": ["Applying this edit changes 2 files."],
         }
     )
 
     repairs = await call_ok(
-        mcp_client, "query", {"root": "-1", "select": "select(.derived) | .path"}
+        mcp_client,
+        "query",
+        {"root": "-1", "select": ".changes[] | select(.derived) | .path"},
     )
     assert repairs["items"] == ["index.md"]
     assert repairs["warnings"] == ["Applying this edit changes 2 files."]
@@ -181,7 +191,7 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
     assert index.read_bytes() == b"[Read](new.md)\n"
 
     inverse = await call_ok(
-        mcp_client, "query", {"root": ref["edit_id"] + "/new.md", "view": "files"}
+        mcp_client, "query", {"root": ref["edit_id"], "select": moves}
     )
     assert inverse == snapshot(
         {
@@ -200,7 +210,7 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
             "truncated": False,
             "next_skip": None,
             "meta": None,
-            "warnings": ["Showing 1 of 2 files. Undoing this edit changes all 2."],
+            "warnings": ["Undoing this edit changes 2 files."],
         }
     )
 
@@ -218,7 +228,7 @@ async def test_bulk_preview_includes_the_last_query_page(
 
     query: dict[str, object] = {
         "heading_depth": 0,
-        "select": 'select(.kind == "document") | .path',
+        "select": "walk_nodes | documents | .path",
     }
     first = await call_ok(mcp_client, "query", query)
     assert first["truncated"] is True
@@ -255,7 +265,7 @@ async def test_bulk_preview_includes_the_last_query_page(
     last_page = await call_ok(
         mcp_client,
         "query",
-        {"root": preview["edit_id"], "view": "files", "skip": preview["next_skip"]},
+        {"root": preview["edit_id"], "skip": preview["next_skip"]},
     )
     assert [item["path"] for item in last_page["items"]] == [last_path]
     assert last_page["next_skip"] is None

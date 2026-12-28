@@ -3,7 +3,6 @@
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = ["markdown_it.token"]
 
-import posixpath
 from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
@@ -39,7 +38,7 @@ from .link_checks import (
     link_occurrences,
     project_definition_target,
 )
-from .links import Link, inline_link_tokens, posix_parent, rebase_spelling, target_path
+from .links import Link, inline_link_tokens
 from .markdown import parse_reference_uses
 from .paths import VfsPath
 from .workspace import VfsEntry, VfsEntryKind
@@ -247,98 +246,6 @@ def _unresolved_in_owner(doc: Document, missing: Mapping[Owner, set[str]]) -> bo
     )
 
 
-def _same_dir_rename_spelling(
-    spelling: str,
-    old_target: str,
-    target_file: str,
-    origin_parent: str,
-    relative: str,
-) -> str:
-    """Preserve a valid explicit ./ or redundant prefix during a same-directory rename."""
-    if (
-        not spelling
-        or spelling.endswith("/")
-        or posix_parent(old_target) != posix_parent(target_file)
-    ):
-        return relative
-    prefix, separator, _ = spelling.rpartition("/")
-    if not separator:
-        return relative
-    candidate = prefix + separator + relative.rsplit("/", 1)[-1]
-    return (
-        candidate if target_path(candidate, origin_parent) == target_file else relative
-    )
-
-
-def _destination(
-    occurrence: Occurrence,
-    origin: VfsPath,
-    target: VfsPath | None,
-    fragment: str,
-) -> str:
-    """Rebase a link destination with URL encoding, preserving valid same-directory prefixes."""
-    link = occurrence.link
-    if not link.spelling and target == origin:
-        return link.query + fragment
-    old_origin_parent = posix_parent(occurrence.document.as_posix())
-    origin_parent = posix_parent(origin.as_posix())
-    target_file = (
-        target.as_posix()
-        if target is not None and all(part.is_physical for part in target.parts)
-        else occurrence.resolved_posix
-    )
-    same_relative = posixpath.relpath(
-        occurrence.resolved_posix or ".", old_origin_parent or "."
-    ) == posixpath.relpath(target_file or ".", origin_parent or ".")
-    relative, use_angle = rebase_spelling(
-        link.spelling,
-        target_file,
-        origin_parent,
-        inline=link.is_inline,
-        angle=link.angle,
-        encode=True,
-        preserve_valid=same_relative,
-    )
-    if old_origin_parent == origin_parent:
-        relative = _same_dir_rename_spelling(
-            link.spelling,
-            occurrence.resolved_posix,
-            target_file,
-            origin_parent,
-            relative,
-        )
-    inner = relative + link.query + fragment
-    return f"<{inner}>" if use_angle else inner
-
-
-def _shift(link: Link, edits: Edits) -> Link | None:
-    """Shift a link span across non-overlapping edits, returning None if modified or inserted into."""
-    delta = 0
-    for edit in edits:
-        if (
-            edit.start == edit.end
-            and edit.text
-            and link.start <= edit.start <= link.end
-        ):
-            return None
-        if edit.end <= link.start:
-            delta += edit.delta
-        elif edit.start < link.end:
-            # A direct edit of a destination authors a new reference.
-            return None
-    return link.shifted(delta)
-
-
-def _shift_all(link: Link, splices: Sequence[Edits]) -> Link | None:
-    """Apply edit sequences in order to a link span, stopping at None once touched."""
-    shifted: Link | None = link
-    for edits in splices:
-        if shifted is None:
-            break
-        shifted = _shift(shifted, edits)
-    return shifted
-
-
 def _merged_target(
     reference: Reference,
     anchors: Mapping[Section, tuple[VfsPath, str]],
@@ -391,9 +298,9 @@ def _require_same_spelling(
     found: Occurrence | None, original: Occurrence, link: Link
 ) -> Occurrence:
     """Verify a projected occurrence kept its exact end offset and spelling, or raise CONSTRAINT."""
-    if found is None or (found.link.end, found.spelling) != (
+    if found is None or (found.link.end, found.link.raw_token) != (
         link.end,
-        original.spelling,
+        original.link.raw_token,
     ):
         raise ConflictError(
             Reason.CONSTRAINT, "Reference syntax changed during structural editing"
@@ -413,7 +320,7 @@ class _Expected:
     def verify(
         self, found: Occurrence | None, anchors: Mapping[Section, tuple[VfsPath, str]]
     ) -> None:
-        if found is None or (found.spelling, found.target) != (
+        if found is None or (found.link.raw_token, found.target) != (
             self.spelling,
             self.target,
         ):
@@ -508,7 +415,7 @@ def _project_append(
     if placement is None:
         return None
     previous, fragment, offset, omissions = placement
-    retained = _shift(original.link, omissions)
+    retained = original.link.after_edits(omissions)
     if retained is None:
         return None
     shifted = retained.shifted(offset)
@@ -620,11 +527,8 @@ class ReferenceIndex:
             if occurrence.owner not in owners or occurrence.target != old:
                 continue
             link = occurrence.link
-            replacement = _destination(
-                occurrence,
-                occurrence.document,
-                new,
-                link.fragment,
+            replacement = occurrence.destination(
+                occurrence.document, new, link.fragment
             )
             grouped[occurrence.owner, occurrence.fragment].append(
                 Edit(start=link.start, end=link.end, text=replacement)
@@ -686,13 +590,13 @@ class ReferenceIndex:
             if inverse and not own_splices and source != before:
                 # The engine proved and restored the complete owned subtree.
                 return None
-            return _shift_all(original.link, own_splices)
+            return original.link.after_splices(own_splices)
         if own_splices or destination != (original.owner, original.fragment):
             raise ConflictError(
                 Reason.CONSTRAINT,
                 "Mixed document and fragment link projection is ambiguous",
             )
-        shifted = _shift_all(original.link.shifted(original_offset), document_splices)
+        shifted = original.link.shifted(original_offset).after_splices(document_splices)
         return shifted.shifted(-final_offset) if shifted is not None else None
 
     def evaluate(
@@ -706,11 +610,11 @@ class ReferenceIndex:
         for reference, found in self._project(targets):
             target, fragment, section = targets.resolve(reference, found.owner)
             if repair_links:
-                spelling = _destination(
-                    reference.occurrence, found.document, target, fragment
+                spelling = reference.occurrence.destination(
+                    found.document, target, fragment
                 )
                 expected.append(_Expected(found, target, section, spelling))
-                if spelling != found.spelling:
+                if spelling != found.link.raw_token:
                     grouped[found.owner, found.fragment].append(
                         Edit(start=found.link.start, end=found.link.end, text=spelling)
                     )

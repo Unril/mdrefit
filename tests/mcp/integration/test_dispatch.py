@@ -3,7 +3,7 @@
 from fastmcp import Client
 from inline_snapshot import snapshot
 
-from mdrefit.common import ChangeView, EditRef
+from mdrefit.common import EditRef
 from mdrefit.domain.intents import (
     HunkConstraints,
     Insert,
@@ -59,7 +59,9 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
     ]
     async with Client(create_server(deps)) as client:
         preview = await call_ok(
-            client, "prepare_edit", {"operations": operations, "view": "diff"}
+            client,
+            "prepare_edit",
+            {"operations": operations, "select": ".changes[].diff"},
         )
 
     path = VfsPath.parse
@@ -107,7 +109,7 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
         ),
         Step(operation=Remove(target=path("docs/b.md"))),
     )
-    assert calls == [("prepare", "/ws/a", (steps, ChangeView.DIFF, None, 100))]
+    assert calls == [("prepare", "/ws/a", (steps, ".changes[].diff", False, None, 100))]
     assert {
         key: preview[key] for key in ("edit_id", "replacements", "warnings")
     } == snapshot({"edit_id": "abcdef01", "replacements": 7, "warnings": ["warn-1"]})
@@ -121,7 +123,6 @@ async def test_edit_tools_forward_unresolved_references_and_query_options() -> N
             "query",
             {
                 "root": "abc/docs/guide.md",
-                "view": "diff",
                 "skip": 2,
                 "limit": 5,
                 "max_depth": 3,
@@ -137,7 +138,6 @@ async def test_edit_tools_forward_unresolved_references_and_query_options() -> N
             (
                 QueryRoot(ref=EditRef("abc"), path=VfsPath.parse("docs/guide.md")),
                 VfsQuery(
-                    view=ChangeView.DIFF,
                     skip=2,
                     limit=5,
                     max_depth=3,

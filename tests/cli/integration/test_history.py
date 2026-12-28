@@ -9,7 +9,7 @@ from inline_snapshot import snapshot
 
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
-from mdrefit.common import ChangeView, EditId, EditRef
+from mdrefit.common import EditId, EditRef
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import ConflictError, Reason, TransactionCode, TransactionError
 from mdrefit.persistence.store import TransactionStatus, TransactionSummary
@@ -208,29 +208,36 @@ def test_all_workspaces_table_shows_roots_instead_of_refs() -> None:
 @pytest.mark.parametrize(
     ("argv", "ref"),
     [
-        (["query", "-1", "--view", "diff"], "-1"),
-        (["query", "--view", "diff", "-1"], "-1"),
-        (["query", "-1", "--view", "diff", "-F", "patch"], "-1"),
+        (["query", "-1", "-s", ".diff"], "-1"),
+        (["query", "-s", ".diff", "-1"], "-1"),
+        (["query", "-1", "-F", "patch"], "-1"),
         (["query", "-F", "patch", "-1"], "-1"),
-        (["query", "abc", "--view", "diff"], "abc"),
+        (["query", "abc", "-s", ".diff"], "abc"),
     ],
 )
-def test_query_forwards_reference_and_diff_view(argv: list[str], ref: str) -> None:
+def test_query_forwards_reference_and_export_options(argv: list[str], ref: str) -> None:
     cli = make_cli()
     assert cli.run(argv) is ExitCode.SUCCESS, cli.err.getvalue()
     assert cli.calls == [
-        ("query", None, (QueryRoot(ref=EditRef(ref)), VfsQuery(view=ChangeView.DIFF)))
+        (
+            "query",
+            None,
+            (
+                QueryRoot(ref=EditRef(ref)),
+                VfsQuery(patch=True) if "patch" in argv else VfsQuery(select=".diff"),
+            ),
+        )
     ]
 
 
 def test_query_forwards_reference_with_section_suffix() -> None:
     cli = make_cli()
     assert (
-        cli.run(["query", "-1/docs/guide.md/# Guide", "--view", "diff"])
+        cli.run(["query", "-1/docs/guide.md/# Guide", "-s", ".body"])
         is ExitCode.SUCCESS
     ), cli.err.getvalue()
     root = QueryRoot(ref=EditRef("-1"), path=VfsPath.parse("docs/guide.md/# Guide"))
-    assert cli.calls == [("query", None, (root, VfsQuery(view=ChangeView.DIFF)))]
+    assert cli.calls == [("query", None, (root, VfsQuery(select=".body")))]
 
 
 @pytest.mark.parametrize(

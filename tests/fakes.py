@@ -12,7 +12,7 @@ from mdrefit.backend import (
     PreparedEdit,
     PreviewMode,
 )
-from mdrefit.common import ChangeView, EditId, EditRef, View
+from mdrefit.common import EditId, EditRef
 from mdrefit.domain.intents import Step
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import MdrefitError
@@ -37,7 +37,9 @@ def snapshot_workspace(docs: Mapping[str, str | bytes]) -> Workspace:
     return FileSystem(Snapshot(files)).workspace
 
 
-def _preview_item(view: View, diff: str) -> dict[str, object]:
+def _preview_item(select: str | None, patch: bool, diff: str) -> object:
+    if select:
+        return diff
     item: dict[str, object] = {
         "path": "docs/guide.md",
         "action": "modify",
@@ -45,8 +47,8 @@ def _preview_item(view: View, diff: str) -> dict[str, object]:
         "removed": 1,
         "derived": False,
     }
-    if view in (ChangeView.DIFF, ChangeView.TRIMMED):
-        item[view.value] = diff
+    if patch:
+        item["diff"] = diff
     return item
 
 
@@ -111,17 +113,18 @@ class FakeBackend:
         self,
         steps: tuple[Step, ...],
         *,
-        view: View = ChangeView.FILES,
+        select: str | None = None,
+        patch: bool = False,
         max_lines: int | None = None,
         limit: int | None = None,
         max_page_bytes: int | None = None,
         max_noop_examples: int | None = None,
     ) -> PreparedEdit:
-        self._record("prepare", (steps, view, max_lines, limit))
+        self._record("prepare", (steps, select, patch, max_lines, limit))
         return PreparedEdit(
             edit_id=self._edit_id,
             mode=PreviewMode.PREVIEW,
-            items=(_preview_item(view, DEFAULT_DIFF),),
+            items=(_preview_item(select, patch, DEFAULT_DIFF),),
             truncated=False,
             next_skip=None,
             warnings=self._preview_warnings,
@@ -141,7 +144,7 @@ class FakeBackend:
         return EditResult(
             edit_id=self._edit_id,
             mode=PreviewMode.UNDO_PREVIEW,
-            items=(_preview_item(query.view, DEFAULT_UNDO_DIFF),),
+            items=(_preview_item(query.select, query.patch, DEFAULT_UNDO_DIFF),),
             truncated=False,
             next_skip=None,
             warnings=self._undo_warnings,

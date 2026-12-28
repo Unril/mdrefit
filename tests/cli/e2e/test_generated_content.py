@@ -6,6 +6,47 @@ from mdrefit.cli import ExitCode
 from tests.cli.helpers import DiskCli
 
 
+def test_generated_index_and_section_refresh_retain_forward_sources(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "setup.md").write_bytes(b"# Setup\n")
+    (tmp_path / "index.md").write_bytes(b"# Guides\nOld\n# Notes\nKeep\n")
+    cli = DiskCli(tmp_path)
+    links = 'walk_nodes | documents | md_link("index.md")'
+    copy = ("copy", "docs/setup.md", "--to", "backup.md")
+    generate = ("copy", "docs", "-s", links, "--to", "new.md")
+    refresh = (
+        "update",
+        "index.md/# Guides",
+        "--scope",
+        "body",
+        "--from",
+        "docs",
+        "-s",
+        links,
+    )
+    preview = cli.json(
+        "prepare", *copy, "+", *generate, "+", *refresh, "--result", ".operations[]"
+    )
+    expected = [
+        "copy: docs/setup.md -> backup.md",
+        "generate: docs -> new.md",
+        "update: index.md/# Guides (from docs)",
+    ]
+    assert preview["items"] == expected
+    edit_id = preview["edit_id"]
+    cli.text("apply", edit_id)
+    assert (tmp_path / "new.md").read_bytes() == b"[setup.md](docs/setup.md)"
+    assert (
+        tmp_path / "index.md"
+    ).read_bytes() == b"# Guides\n[setup.md](docs/setup.md)\n# Notes\nKeep\n"
+    inverse = cli.json("query", edit_id, "-s", ".operations[]")
+    assert inverse["mode"] == "undo_preview"
+    assert inverse["items"] == expected
+
+
 def test_generated_heading_keeps_the_exact_value(tmp_path: Path) -> None:
     guide = tmp_path / "guide.md"
     guide.write_bytes(b"# Old\nKeep\n")

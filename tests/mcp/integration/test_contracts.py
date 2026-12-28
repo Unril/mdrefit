@@ -68,7 +68,7 @@ async def test_validation_reports_omitted_causes(
 ) -> None:
     invalid: dict[str, object] = {
         "root": 0,
-        "view": "bad",
+        "select": 0,
         "limit": 0,
         "skip": -1,
         "heading_depth": -1,
@@ -76,9 +76,8 @@ async def test_validation_reports_omitted_causes(
     }
     error = await call_error_payload(mcp_client, "query", invalid)
     assert error["code"] == "INVALID_QUERY"
-    # Each view family contributes a validation cause for an unknown template.
-    assert "7 validation errors" in error["message"]
-    assert "Showing 5 of 7 causes" in error["message"]
+    assert "6 validation errors" in error["message"]
+    assert "Showing 5 of 6 causes" in error["message"]
 
 
 async def test_mcp_server_metadata_and_schema_size_ceilings(
@@ -94,7 +93,7 @@ async def test_mcp_server_metadata_and_schema_size_ceilings(
     assert mcp_client.server_info.name == "mdrefit"
     assert mcp_client.server_info.version == version("mdrefit")
     assert mcp_client.instructions
-    assert "heading_depth=0" in mcp_client.instructions
+    assert ".children[].path" in mcp_client.instructions
     assert "trimmed" in mcp_client.instructions
 
     edit_schema = tools["prepare_edit"].input_schema
@@ -163,12 +162,11 @@ async def test_mcp_tool_annotations_and_common_schema_invariants(
 async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """query stays at 8 params and prepare_edit exposes exactly six edit operations."""
+    """Check the seven query parameters and six edit operations."""
     tools = {tool.name: tool for tool in await mcp_client.list_tools()}
     q_props = tools["query"].input_schema["properties"]
     assert set(q_props) == {
         "root",
-        "view",
         "select",
         "max_depth",
         "heading_depth",
@@ -188,7 +186,7 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
         assert branch[0]["minimum"] == 0
 
     edit_schema = tools["prepare_edit"].input_schema
-    assert set(edit_schema["properties"]) == {"operations", "view", "workspace"}
+    assert set(edit_schema["properties"]) == {"operations", "select", "workspace"}
     assert edit_schema["required"] == ["operations"]
     defs = edit_schema["$defs"]
     operations = edit_schema["properties"]["operations"]

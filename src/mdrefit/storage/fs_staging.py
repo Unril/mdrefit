@@ -563,10 +563,8 @@ def _verify_single_guard(
             f"'{rel.as_posix()}' casing changed before publication.",
             reason=Reason.MODIFIED,
         )
-    if stat.S_ISDIR(info.st_mode) != expected.is_directory or (
-        expected.identity != UNTRACKED
-        and FileIdentity.from_stat(info) != expected.identity
-    ):
+    actual = FsEntry(rel, FileIdentity.from_stat(info), stat.S_ISDIR(info.st_mode))
+    if not expected.matches_observed(actual):
         raise TransactionError(
             TransactionCode.FILE_CHANGED,
             f"'{rel.as_posix()}' changed before publication.",

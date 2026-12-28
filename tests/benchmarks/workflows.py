@@ -7,8 +7,6 @@ import pytest
 from pytest_benchmark.fixture import BenchmarkFixture
 
 from mdrefit.backend import Backend
-from mdrefit.cli.rendering import render_vfs_tree
-from mdrefit.common import ChangeView
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.link_checks import resolve_local_path
 from mdrefit.domain.links import scan_links
@@ -117,14 +115,20 @@ def test_titled_links(benchmark: BenchmarkFixture) -> None:
 def test_outline(benchmark: BenchmarkFixture, tmp_path: Path, sections: int) -> None:
     root = tmp_path.resolve()
     (root / "guide.md").write_bytes(_document("Section", sections))
-    query = VfsQuery(outline_fields=frozenset())
+    query = VfsQuery(
+        select='walk_nodes | sections | .path + "  L" + (.line | tostring)'
+    )
 
     def workflow() -> None:
         fs = FileSystem(root).workspace
-        page = query_vfs(fs, query, roots=(VfsPath.parse("guide.md"),))
-        result = render_vfs_tree(page.items)
-        assert f":## Section {sections - 1}  L" in result
-        assert result.count(":### Details  L") == sections
+        page = query_vfs(fs, query, root=VfsPath.parse("guide.md"))
+        assert len(page.items) == 1 + 2 * sections
+        assert page.items[0] == "guide.md/# Guide  L1"
+        last = page.items[-1]
+        assert isinstance(last, str)
+        assert last.startswith(
+            f"guide.md/# Guide/## Section {sections - 1}/### Details  L"
+        )
 
     _measure(benchmark, workflow)
 
@@ -153,7 +157,7 @@ def test_update_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, op, view=ChangeView.DIFF)
+        preview = prepare(backend, op, select=".changes[].diff")
         assert "Updated description." in str(preview.items)
         backend.apply(preview.edit_id)
         assert path.read_bytes() == expected
@@ -181,14 +185,14 @@ def test_copy_and_move_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        copied = prepare(backend, copy_op, view=ChangeView.DIFF)
+        copied = prepare(backend, copy_op, select=".changes[].diff")
         backend.apply(copied.edit_id)
         assert source.read_bytes() == src_original
         assert b"## Source 150\n" in destination.read_bytes()
         backend.undo(copied.edit_id)
         assert destination.read_bytes() == dst_original
 
-        moved = prepare(backend, move_op, view=ChangeView.DIFF)
+        moved = prepare(backend, move_op, select=".changes[].diff")
         backend.apply(moved.edit_id)
         assert b"## Source 150\n" not in source.read_bytes()
         assert b"## Source 150\n" in destination.read_bytes()
@@ -220,7 +224,7 @@ def test_directory_rename_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, op, view=ChangeView.DIFF)
+        preview = prepare(backend, op, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert not source_dir.exists()
         assert (dest_dir / "topic.md").read_bytes() == topic
@@ -251,7 +255,7 @@ def test_group_archive_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, *moves, view=ChangeView.DIFF)
+        preview = prepare(backend, *moves, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert index.read_bytes() == links.replace(b"](", b"](archive/")
         assert all(
@@ -283,7 +287,7 @@ def test_v4a_patch_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -> No
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, *updates, view=ChangeView.DIFF)
+        preview = prepare(backend, *updates, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert path.read_bytes() == expected
         backend.undo(preview.edit_id)
@@ -311,7 +315,7 @@ def test_heading_move_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) ->
     expected_dest = b"## Authentication\n\n[Home](../index.md)\n"
 
     def workflow() -> None:
-        preview = prepare(backend, op, view=ChangeView.DIFF)
+        preview = prepare(backend, op, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert index.read_bytes() == b"[Auth](security/auth.md#authentication)\n"
         assert destination.read_bytes() == expected_dest
@@ -348,7 +352,7 @@ def test_replace_round_trip(
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, *ops, view=ChangeView.DIFF)
+        preview = prepare(backend, *ops, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert all(path.read_bytes() == expected for path in paths)
         backend.undo(preview.edit_id)

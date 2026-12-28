@@ -4,10 +4,11 @@ import hashlib
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
-from itertools import pairwise
-from typing import NewType, assert_never
+from itertools import chain, pairwise
+from typing import NewType
 
 from .._compat import freeze
+from ..common import UNRESOLVED_REFERENCE_PREFIX
 from ..errors import ConflictError, Reason
 from .documents import Fragment, Owner, Section
 from .edits import CharOffset, Edit, Edits, apply_edits
@@ -46,7 +47,6 @@ __all__ = [
     "TextSlice",
     "UndoScope",
     "net_relocations",
-    "reverse_endpoints",
 ]
 
 
@@ -109,7 +109,7 @@ class FilePreview:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class BatchPreview:
-    """Pure virtual summary input produced by CommitCandidate.batch_preview()."""
+    """Storage-neutral input for a review of physical effects."""
 
     files: tuple[FilePreview, ...] = ()
     relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
@@ -139,6 +139,22 @@ class DraftOutputs:
     cleanup_dirs: tuple[VfsPath, ...] = ()
     format_sources: frozendict[VfsPath, VfsPath] = field(default_factory=frozendict)
 
+    def moved_cleanup_dirs(self, owned: tuple[VfsPath, ...]) -> tuple[VfsPath, ...]:
+        """Follow only emptied, owned directories carried away from cleanup addresses."""
+        if not owned or not self.relocations:
+            return ()
+        eligible = frozenset(owned)
+        moved: list[VfsPath] = []
+        for path in self.cleanup_dirs:
+            if path not in eligible:
+                continue
+            target = path
+            for move in self.relocations:
+                target = move.apply(target)
+            if target != path:
+                moved.append(target)
+        return tuple(moved)
+
 
 FragmentSource = NewType("FragmentSource", str)
 
@@ -165,6 +181,10 @@ class FrontmatterChange:
     keys: tuple[str, ...]
     before: Frontmatter | None
     after: Frontmatter | None
+
+    def inverse(self) -> FrontmatterChange:
+        """Exchange the reviewed images while retaining the same owned keys."""
+        return replace(self, before=self.after, after=self.before)
 
     def apply(self, current: Frontmatter | None) -> Frontmatter | None:
         """Verify affected keys and replay the recorded edit over independent metadata."""
@@ -391,6 +411,14 @@ class ConsumedDocument:
     receiver: VfsPath
     merged_anchors: tuple[AnchorChange, ...] = ()
 
+    def inverse(self) -> ConsumedDocument:
+        """Reverse the donor action while preserving its merge evidence."""
+        return replace(self, action=self.action.inverse())
+
+    def undo_bytes(self) -> int:
+        """Charge the full donor text retained for restoration."""
+        return len(self.text.encode("utf-8"))
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AnchorTarget:
@@ -417,6 +445,18 @@ class SubtreeChange:
     restore_gap: GapEvidence | None = None
     final_donor: VfsPath | None = None
 
+    def inverse(self) -> SubtreeChange:
+        """Swap placements, discarding the original move's retry and restore hints."""
+        return SubtreeChange(before=self.after, after=self.before)
+
+    def undo_bytes(self) -> int:
+        """Only placed endpoints retain a copy of the subtree."""
+        return sum(
+            len(endpoint.source.encode("utf-8"))
+            for endpoint in (self.before, self.after)
+            if isinstance(endpoint, PlacedSection)
+        )
+
     def referenced_paths(self, *, inverse: bool, retry: bool) -> list[VfsPath]:
         """Collect virtual paths needed to locate this subtree change for apply, undo, or retry."""
         if retry:
@@ -442,6 +482,20 @@ class Relocation:
 
     source: VfsPath
     destination: VfsPath
+
+    def overlaps_subtree(self, other: Relocation) -> bool:
+        """A shared endpoint can continue a rename, but nesting either endpoint cannot."""
+        return any(
+            old.is_descendant_of(new) or new.is_descendant_of(old)
+            for old in (self.source, self.destination)
+            for new in (other.source, other.destination)
+        )
+
+    def apply(self, path: VfsPath) -> VfsPath:
+        """Move this source and its descendants, leaving unrelated paths in place."""
+        if not path.has_prefix(self.source):
+            return path
+        return path.rebased(self.source, onto=self.destination)
 
 
 def net_relocations(moves: Iterable[Relocation]) -> tuple[Relocation, ...]:
@@ -475,6 +529,14 @@ class PhysicalAction(StrEnum):
     REMOVE = "remove"
     RESTORE = "restore"
 
+    def inverse(self) -> PhysicalAction:
+        """Return the opposite action for a retained physical entry."""
+        return (
+            PhysicalAction.RESTORE
+            if self is PhysicalAction.REMOVE
+            else PhysicalAction.REMOVE
+        )
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PhysicalChange:
@@ -485,6 +547,14 @@ class PhysicalChange:
     is_directory: bool
     files: tuple[RemovedFile, ...] = ()
     directories: tuple[VfsPath, ...] = ()
+
+    def inverse(self) -> PhysicalChange:
+        """Reverse the inventory action while keeping its original contents."""
+        return replace(self, action=self.action.inverse())
+
+    def undo_bytes(self) -> int:
+        """Charge the saved file contents, including descendants."""
+        return sum(len(item.raw) for item in self.files)
 
     def paths(self) -> Iterator[VfsPath]:
         """Yield the root once, then descendant directories and files for vacancy checks."""
@@ -503,6 +573,17 @@ type Change = (
 )
 
 
+def _effect_warnings(effects: tuple[ChangeSet, ...]) -> Iterator[str]:
+    """Successive link scans can rediscover the same broken link on every step."""
+    seen: set[str] = set()
+    for warning in chain.from_iterable(effect.warnings for effect in effects):
+        if warning.startswith(UNRESOLVED_REFERENCE_PREFIX):
+            if warning in seen:
+                continue
+            seen.add(warning)
+        yield warning
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ChangeSet:
     """Immutable logical transition with exact reversal evidence."""
@@ -519,6 +600,93 @@ class ChangeSet:
     def __post_init__(self) -> None:
         """Keep reviewed match counts independent of the caller's working map."""
         object.__setattr__(self, "target_counts", freeze(self.target_counts))
+
+    @classmethod
+    def summarize(cls, effects: tuple[ChangeSet, ...]) -> ChangeSet:
+        """Combine ordered effects while leaving replay match counts on each step."""
+        counts = [
+            effect.replacements for effect in effects if effect.replacements is not None
+        ]
+        return cls(
+            write_set=tuple(
+                chain.from_iterable(effect.write_set for effect in effects)
+            ),
+            exposed_definitions=tuple(
+                chain.from_iterable(effect.exposed_definitions for effect in effects)
+            ),
+            prior_links=tuple(
+                chain.from_iterable(effect.prior_links for effect in effects)
+            ),
+            warnings=tuple(_effect_warnings(effects)),
+            resolved_moves=tuple(
+                chain.from_iterable(effect.resolved_moves for effect in effects)
+            ),
+            replacements=sum(counts) if counts else None,
+            anchor_changes=tuple(
+                chain.from_iterable(effect.anchor_changes for effect in effects)
+            ),
+        )
+
+    def file_transfers(
+        self, known: frozenset[VfsPath]
+    ) -> Iterator[tuple[VfsPath, VfsPath]]:
+        """Yield donor and receiver files in transfer order, including inverse merges."""
+        for change in self.write_set:
+            if isinstance(change, ConsumedDocument):
+                donor, receiver = change.path, change.receiver
+                if change.action is PhysicalAction.RESTORE:
+                    donor, receiver = receiver, donor
+            elif (
+                isinstance(change, SubtreeChange)
+                and isinstance(change.before, PlacedSection)
+                and isinstance(change.after, PlacedSection)
+            ):
+                donor = change.before.path.owning_file(known)
+                receiver = change.after.path.owning_file(known)
+            else:
+                continue
+            if donor != receiver:
+                yield donor, receiver
+
+    def restore_paths(self) -> tuple[VfsPath, ...]:
+        """Collect physical restoration destinations once in first-appearance order."""
+        return tuple(
+            dict.fromkeys(
+                path
+                for change in self.write_set
+                if isinstance(change, PhysicalChange)
+                and change.action is PhysicalAction.RESTORE
+                for path in change.paths()
+            )
+        )
+
+    def with_direct_replacements(self) -> ChangeSet:
+        """Count individual edits, excluding automatic repairs and separators."""
+        count = sum(
+            len(change.edits)
+            for change in self.text_changes()
+            if change.derived_kind is None
+        )
+        return replace(self, replacements=count)
+
+    def undo_bytes(self) -> int:
+        """Count stored payload bytes, charging shared text and metadata only once."""
+        total = sum(
+            len(signature.encode("utf-8")) for _, _, signature in self.prior_links
+        )
+        sources = {prefix for _, prefix in self.exposed_definitions}
+        for change in self.write_set:
+            if isinstance(change, TextChange):
+                sources.update((change.source, change.result))
+            elif isinstance(change, FrontmatterChange):
+                sources.update(
+                    block.render()
+                    for block in (change.before, change.after)
+                    if block is not None
+                )
+            elif isinstance(change, (PhysicalChange, ConsumedDocument, SubtreeChange)):
+                total += change.undo_bytes()
+        return total + sum(len(text.encode("utf-8")) for text in sources)
 
     def text_changes(self) -> Iterator[TextChange]:
         """Yield direct and derived splices in their recorded order."""
@@ -554,25 +722,3 @@ class ChangeSet:
             elif isinstance(change, ConsumedDocument):
                 result.extend((change.path, change.receiver))
         return result
-
-
-def reverse_endpoints(
-    change: FrontmatterChange | PhysicalChange | ConsumedDocument | SubtreeChange,
-) -> FrontmatterChange | PhysicalChange | ConsumedDocument | SubtreeChange:
-    """Reverse structural evidence after the change has been verified."""
-    match change:
-        case FrontmatterChange():
-            return replace(change, before=change.after, after=change.before)
-        case PhysicalChange() | ConsumedDocument():
-            return replace(
-                change,
-                action=(
-                    PhysicalAction.RESTORE
-                    if change.action is PhysicalAction.REMOVE
-                    else PhysicalAction.REMOVE
-                ),
-            )
-        case SubtreeChange():
-            return SubtreeChange(before=change.after, after=change.before)
-        case _ as unreachable:  # pyright: ignore[reportUnnecessaryComparison]
-            assert_never(unreachable)

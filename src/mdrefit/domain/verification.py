@@ -11,6 +11,7 @@ from .changes import (
     PhysicalAction,
     PhysicalChange,
     PlacedSection,
+    Relocation,
     ReplayMode,
     SubtreeChange,
     TextChange,
@@ -19,7 +20,7 @@ from .changes import (
 from .documents import Document, Fragment, collect_addresses
 from .draft import VfsDraft
 from .edits import CharOffset, apply_edits
-from .intents import Step, Update, UpdateScope
+from .intents import MoveKind, Step, Update, UpdateScope
 from .link_checks import verify_anchor_slugs, verify_link_destinations
 from .links import relabeled_destinations
 from .matching import (
@@ -37,7 +38,8 @@ __all__ = [
     "indexed_paths",
     "verify_committed_step",
     "verify_created_entry",
-    "verify_reviewed_context",
+    "verify_reviewed_step",
+    "verify_vacant_destinations",
 ]
 
 
@@ -62,7 +64,42 @@ def _verify_reviewed_text_change(old: TextChange, new: TextChange) -> None:
             )
 
 
-def verify_reviewed_context(step: Step, preview: ChangeSet, live: ChangeSet) -> None:
+def verify_vacant_destinations(draft: VfsDraft, effects: ChangeSet) -> None:
+    """Reject previously vacant move/extraction destinations that are now occupied."""
+    for change in effects.write_set:
+        if (
+            isinstance(change, Relocation)
+            and change.source != change.destination
+            and (occupied := draft.namespace.occupied_entry(change.destination))
+            is not None
+            and occupied.path != change.source
+            and not draft.namespace.is_same_entry(change.source, occupied.path)
+        ):
+            raise ConflictError(
+                Reason.OCCUPIED, f"Destination occupied: {change.destination}"
+            )
+    for move in effects.resolved_moves:
+        if move.kind is MoveKind.EXTRACT_SECTION:
+            dest = move.destination.path
+            if draft.namespace.occupied_entry(dest) is not None:
+                raise ConflictError(Reason.OCCUPIED, f"Destination occupied: {dest}")
+
+
+def verify_reviewed_step(step: Step, preview: ChangeSet, effects: ChangeSet) -> None:
+    """Require the same structure, edit sites and scoped match counts."""
+    if (
+        effects.anchor_changes != preview.anchor_changes
+        or effects.exposed_definitions != preview.exposed_definitions
+        or effects.effect_signatures() != preview.effect_signatures()
+        or effects.resolved_moves != preview.resolved_moves
+    ):
+        raise ConflictError(Reason.MODIFIED, "Reviewed structural effect changed")
+    _verify_reviewed_context(step, preview, effects)
+    if preview.target_counts and effects.target_counts != preview.target_counts:
+        raise ConflictError(Reason.MODIFIED, "Scoped selection changed")
+
+
+def _verify_reviewed_context(step: Step, preview: ChangeSet, live: ChangeSet) -> None:
     """Recheck each paired text change according to how it was staged."""
     for old, new in zip(preview.write_set, live.write_set, strict=True):
         if not isinstance(old, TextChange) or not isinstance(new, TextChange):
@@ -192,7 +229,7 @@ def _verify_text_changes(
     prose = cache(Document.prose_exclusions)
     for (path, fragment), group in groups.items():
         owner = draft.resolve_owner(path)
-        current = draft.fragment_text(owner, fragment)
+        current = fragment.read(owner)
         while group:
             change = group.pop()
             excluded = ()
@@ -219,7 +256,7 @@ def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
             draft.resolve_owner(change.receiver)
             verify_anchor_slugs(
                 draft.reference_documents(),
-                {item.after.path: item.after.slug for item in change.merged_anchors},
+                (item.after for item in change.merged_anchors),
             )
         elif (
             isinstance(change, SubtreeChange)
@@ -234,5 +271,5 @@ def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
     verify_link_destinations(documents, links)
     verify_anchor_slugs(
         documents,
-        {item.after.path: item.after.slug for item in effects.anchor_changes},
+        (item.after for item in effects.anchor_changes),
     )

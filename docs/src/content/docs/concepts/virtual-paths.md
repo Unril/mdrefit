@@ -30,7 +30,7 @@ The path to Requirements is `docs/guide.md/# Guide/## Installation/### Requireme
 For your own file, copy an exact path from this query. The same paths work in CLI commands and MCP tool arguments.
 
 ```sh
-mdrefit query docs/guide.md -s '.path' -F plain
+mdrefit query docs/guide.md -s 'walk_nodes | .path' -F plain
 ```
 
 ## Address files, headings, and frontmatter
@@ -51,7 +51,7 @@ Use an empty string for the workspace root. Omit the trailing slash for director
 Frontmatter paths select the text between the delimiters. A section edit leaves the closing definitions separate. In [Project Atlas](/mdrefit/guides/getting-started/#example-workspace), inspect the definition used by the operations guide.
 
 ```sh
-mdrefit query docs/operations.md/@references --view raw
+mdrefit query docs/operations.md/@references
 ```
 
 ## Distinguish repeated headings

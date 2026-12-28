@@ -38,13 +38,14 @@ __all__ = [
     "FilePermissions",
     "FileRevision",
     "IgnoreCache",
-    "McpWorkspace",
     "WorkspaceInfo",
     "canonical_workspace_key",
     "case_only_name_change",
     "directory_names",
+    "discover_workspace",
     "disk_spelling",
     "ensure_real_directory",
+    "explicit_workspace",
     "global_state_dir",
     "has_exact_prefix",
     "is_symlink_or_junction",
@@ -168,53 +169,26 @@ class WorkspaceInfo:
     ]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class McpWorkspace:
-    """Unvalidated workspace choices for one tool call, in priority order.
-
-    The tool argument and scoped override must be absolute after expanding ~.
-    The server startup option may be relative. Client roots are paths or file
-    URIs from request metadata, used only when the environment has no override.
-    """
-
-    argument: str | None = None
-    override: str | None = None
-    server: str | None = None
-    client_roots: tuple[str, ...] = ()
-
-    def resolve(self) -> WorkspaceInfo:
-        """Validate only the winning candidate. An invalid choice never falls through."""
-        if self.argument is not None:
-            return WorkspaceInfo(
-                root=_resolve_explicit_dir(
-                    self.argument, explicit=True, require_absolute=True
-                ),
-                source="argument",
-            )
-        if self.override is not None:
-            return WorkspaceInfo(
-                root=_resolve_explicit_dir(
-                    self.override, explicit=True, require_absolute=True
-                ),
-                source="override",
-            )
-        if self.server is not None:
-            return WorkspaceInfo(
-                root=_resolve_explicit_dir(self.server, explicit=True), source="server"
-            )
-        return _default_workspace(self.client_roots)
+def explicit_workspace(
+    path: str,
+    *,
+    source: Literal["argument", "override", "server"],
+    require_absolute: bool = False,
+) -> WorkspaceInfo:
+    """Validate a selected root and retain its origin for workspace inspection."""
+    root = _resolve_explicit_dir(path, explicit=True, require_absolute=require_absolute)
+    return WorkspaceInfo(root=root, source=source)
 
 
 def resolve_cli_workspace(argument: str | None) -> WorkspaceInfo:
     """Prefer --workspace, including relative paths, over the environment and cwd."""
     if argument is not None:
-        return WorkspaceInfo(
-            root=_resolve_explicit_dir(argument, explicit=True), source="argument"
-        )
-    return _default_workspace(())
+        return explicit_workspace(argument, source="argument")
+    return discover_workspace()
 
 
-def _default_workspace(client_roots: tuple[str, ...]) -> WorkspaceInfo:
+def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
+    """Prefer the environment, then resolve client hints or the working directory."""
     if override := os.environ.get(WORKSPACE_ROOT_ENV):
         return WorkspaceInfo(
             root=_resolve_explicit_dir(override, explicit=False), source="env"

@@ -35,8 +35,7 @@ def _project_via_hops(entry: VfsEntry, matched_hops: list[Relocation]) -> VfsEnt
         return entry
     current = entry.path
     for move in reversed(matched_hops):
-        src_len = len(move.source.parts)
-        current = VfsPath((*move.destination.parts, *current.parts[src_len:]))
+        current = current.rebased(move.source, onto=move.destination)
     kind = (
         entry.kind
         if entry.kind is VfsEntryKind.DIRECTORY
@@ -98,18 +97,17 @@ class VirtualOverlay:
             self.removed_directories, self.cleaned_directories
         )
 
-    def _remap_removals(self, source: VfsPath, destination: VfsPath) -> None:
-        projection = {source: destination}
+    def _remap_removals(self, move: Relocation) -> None:
         # A vacated replacement tree must not mask incoming entries of the same name.
         self.removed = {
-            path.relocated(projection)
+            move.apply(path)
             for path in self.removed
-            if not path.has_prefix(destination)
+            if not path.has_prefix(move.destination)
         }
         self.removed_directories = [
-            path.relocated(projection)
+            move.apply(path)
             for path in self.removed_directories
-            if not path.has_prefix(destination)
+            if not path.has_prefix(move.destination)
         ]
 
     def cancel_removed_move(self, path: VfsPath) -> None:
@@ -122,26 +120,20 @@ class VirtualOverlay:
             self.relocations.remove(move)
             original = move.source
         if original != path:
-            self._remap_removals(path, original)
+            self._remap_removals(Relocation(source=path, destination=original))
 
     def relocate_entries(self, move: Relocation) -> None:
         """Carry staged descendants, including prior deletions, to their final addresses."""
         # Check both orderings before a later removal can erase either move.
-        if any(
-            old != new and (old.has_prefix(new) or new.has_prefix(old))
-            for prior in self.relocations
-            for old in (prior.source, prior.destination)
-            for new in (move.source, move.destination)
-        ):
+        if any(move.overlaps_subtree(prior) for prior in self.relocations):
             raise ConflictError(
                 Reason.CONSTRAINT,
                 "Cannot move entries into or out of a relocated directory. Use separate edits.",
             )
-        projection = {move.source: move.destination}
-        self._remap_removals(move.source, move.destination)
-        self.created = {path.relocated(projection) for path in self.created}
+        self._remap_removals(move)
+        self.created = {move.apply(path) for path in self.created}
         self.created_directories = dict.fromkeys(
-            path.relocated(projection) for path in self.created_directories
+            move.apply(path) for path in self.created_directories
         )
         # Undo can move a restored tree out of a name already vacated by a rename.
         # Its staged entries move, but there is no second physical source.
@@ -153,9 +145,7 @@ class VirtualOverlay:
         hops: list[Relocation] = []
         for move in reversed(self.relocations):
             if path.has_prefix(move.destination):
-                path = VfsPath(
-                    (*move.source.parts, *path.parts[len(move.destination.parts) :])
-                )
+                path = path.rebased(move.destination, onto=move.source)
                 hops.append(move)
             elif path.has_prefix(move.source):
                 return None, hops
@@ -196,7 +186,7 @@ class VirtualOverlay:
             )
         if entry is not None:
             return _project_via_hops(entry, matched_hops)
-        if any(new.has_prefix(path) and new != path for new in self._new_paths()):
+        if any(new.is_descendant_of(path) for new in self._new_paths()):
             return VfsEntry(path, VfsEntryKind.DIRECTORY)
         return None
 
@@ -226,7 +216,7 @@ class VirtualOverlay:
         return {
             path.child(candidate.parts[len(path.parts)])
             for candidate in self._new_paths()
-            if candidate.has_prefix(path) and len(candidate.parts) > len(path.parts)
+            if candidate.is_descendant_of(path)
         }
 
     def vacant_ancestor(

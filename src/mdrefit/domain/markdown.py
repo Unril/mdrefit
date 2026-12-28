@@ -23,7 +23,7 @@ from markdown_it.token import Token
 from mdit_py_plugins.front_matter import front_matter_plugin
 
 from ..errors import ConflictError, Reason
-from .edits import CharOffset, Edit, Edits, shift_offset
+from .edits import CharOffset, Edit, Edits, inverse, shift_offset
 from .text import Span, line_count, line_offsets
 
 __all__ = [
@@ -252,13 +252,18 @@ class ParsedSource:
             token.meta["id"] for token in self.tokens if token.type == "definition"
         )
 
-    @cached_property
-    def references_start(self) -> LineIndex | None:
-        """Locate the final run of top-level definitions, including any intervening blank lines."""
-        start = None
+    def reversed_definitions(self) -> Iterator[Token]:
+        """Yield the closing run of top-level definitions from the end of the document."""
         for token in reversed(self.tokens):
             if token.type != "definition" or token.level:
                 break
+            yield token
+
+    @cached_property
+    def references_start(self) -> LineIndex | None:
+        """Locate the first closing definition, including intervening blank lines."""
+        start = None
+        for token in self.reversed_definitions():
             start = LineIndex(token.require_map()[0])
         return start
 
@@ -318,13 +323,9 @@ class ParsedSource:
             return OpenFence.at_end(self.text[:end])
         return self._terminal_fence
 
-    def _heading_index(self, line: LineIndex) -> int:
-        """Locate the insertion index of a heading starting at or after line."""
-        return bisect_left(self.headings, line, key=attrgetter("start"))
-
     def heading_at(self, start: LineIndex) -> ParsedHeading | None:
         """Find a heading starting on this exact line."""
-        index = self._heading_index(start)
+        index = bisect_left(self.headings, start, key=attrgetter("start"))
         if index < len(self.headings) and self.headings[index].start == start:
             return self.headings[index]
         return None
@@ -396,6 +397,24 @@ class ParsedSource:
             else ""
         )
 
+    def heading_regions(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
+        text = self.text
+        stripped = text.rstrip("\n")
+        heading = self.headings[0]
+        if "\n" in stripped:
+            first_line = heading.title.splitlines()[0] if heading.title else ""
+            title_start = text.find(first_line)
+            last_nl = stripped.rfind("\n")
+            return (title_start, last_nl), (last_nl + 1, len(stripped))
+        marker = re.search(rf"#{{{heading.level}}}(?=[ \t]|$)", text)
+        assert marker is not None
+        title_start = text.find(heading.title, marker.end())
+        return (title_start, title_start + len(heading.title)), (
+            marker.start(),
+            marker.end(),
+        )
+
     def heading_text(self, heading: ParsedHeading) -> str:
         """Preserve the heading's Markdown syntax and final newline, if present."""
         return self.slice(heading.start, heading.body_start)
@@ -427,7 +446,22 @@ class ParsedSource:
             if edit.end > limit
         )
 
-    def untouched_list_items_preserved(
+    def preserves_list_context(
+        self, heading: ParsedHeading, edits: Edits, body: str, result: str
+    ) -> bool:
+        """Check list ownership in the full document in both directions."""
+        start, end = self.offset(heading.body_start), self.offset(heading.body_end)
+        changed = ParsedSource.from_body(self.text[:start] + result + self.text[end:])
+        after = changed.heading_at(heading.start)
+        return (
+            after is not None
+            and after.list_items == heading.list_items
+            and not self.crosses_list_item(heading, edits)
+            and not changed.crosses_list_item(after, inverse(edits, body))
+            and self._untouched_list_items_preserved(heading, changed, edits)
+        )
+
+    def _untouched_list_items_preserved(
         self, heading: ParsedHeading, after: ParsedSource, edits: Edits
     ) -> bool:
         """Check whether unedited list items in the section keep their enclosing list nesting."""

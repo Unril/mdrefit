@@ -2,7 +2,7 @@
 
 __lazy_modules__ = [
     "mdrefit.engine",
-    "mdrefit.jq.records",
+    "mdrefit.jq.edits",
     "mdrefit.persistence.store",
     "mdrefit.storage.compensation",
     "mdrefit.storage.fs_staging",
@@ -15,21 +15,20 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
-from functools import partial
 from pathlib import Path
-from typing import Protocol, TypedDict
+from typing import Protocol
 
-from .common import ChangeView, ContentView, EditId, EditRef, View
+from .common import EditId, EditRef
 from .domain.changes import FileChangeStats
 from .domain.intents import Step
 from .domain.paths import VfsPath
-from .domain.preview import Review, diff_stats
+from .domain.preview import Review
 from .domain.workspace import VirtualWorkspace
 from .engine import (
-    CommitCandidate,
     CommittedTransaction,
     NoopResult,
     PendingTransaction,
+    ReviewedStep,
     ValidatedUndo,
     plan,
 )
@@ -37,11 +36,11 @@ from .errors import (
     ConflictError,
     InputError,
     InputErrorCode,
-    Reason,
+    StorageError,
     TransactionCode,
     TransactionError,
 )
-from .jq.records import LazyRecord
+from .jq.edits import edit_object, summaries
 from .persistence import DEFAULT_TRANSACTION_TTL
 from .persistence.store import (
     PublicationGuard,
@@ -50,13 +49,23 @@ from .persistence.store import (
     TransactionStore,
     TransactionSummary,
 )
-from .query import QueryMeta, QueryPage, QueryRoot, VfsQuery, query_vfs
+from .query import (
+    QueryPage,
+    QueryRoot,
+    VfsQuery,
+    query_vfs,
+)
 from .storage.compensation import RestoredPublicationError
 from .storage.filesystem import FileSystem
 from .storage.fs_staging import defer_sigint
 from .storage.locks import WorkspaceLock, check_cancellation, try_workspace_lock
-from .storage.projection import ProjectedWorkspace, affected_files
-from .storage.workspace import McpWorkspace, WorkspaceInfo, resolve_cli_workspace
+from .storage.projection import ProjectedWorkspace
+from .storage.workspace import (
+    WorkspaceInfo,
+    discover_workspace,
+    explicit_workspace,
+    resolve_cli_workspace,
+)
 
 __all__ = [
     "ApplyResult",
@@ -66,7 +75,6 @@ __all__ = [
     "EditId",
     "EditResult",
     "FileChangeStats",
-    "McpWorkspace",
     "NoopResult",
     "PreparedEdit",
     "PreviewMode",
@@ -74,10 +82,11 @@ __all__ = [
     "TransactionStore",
     "TransactionSummary",
     "WorkspaceInfo",
+    "discover_workspace",
     "dispatch_query",
+    "explicit_workspace",
     "open_live_workspace",
     "resolve_cli_workspace",
-    "resolve_edit_ref",
 ]
 
 
@@ -110,6 +119,27 @@ class EditResult(QueryPage[object]):
     mode: PreviewMode = PreviewMode.PREVIEW
     patch_error: str | None = None
     warnings: tuple[str, ...]
+
+    @staticmethod
+    def from_page(
+        page: QueryPage[object],
+        edit_id: EditId,
+        mode: PreviewMode,
+        warnings: tuple[str, ...],
+        *,
+        patch_error: str | None = None,
+    ) -> EditResult:
+        """Attach the verified edit identity to a selected or projected page."""
+        return EditResult(
+            edit_id=edit_id,
+            mode=mode,
+            warnings=warnings,
+            items=page.items,
+            truncated=page.truncated,
+            next_skip=page.next_skip,
+            meta=page.meta,
+            patch_error=patch_error,
+        )
 
     def to_dict(self) -> dict[str, object]:
         """Return the public wire dictionary shared by CLI JSON and MCP responses."""
@@ -183,7 +213,8 @@ class EditBackend(Protocol):
         self,
         steps: tuple[Step, ...],
         *,
-        view: View = ChangeView.FILES,
+        select: str | None = None,
+        patch: bool = False,
         max_lines: int | None = None,
         limit: int | None = None,
         max_page_bytes: int | None = None,
@@ -216,45 +247,15 @@ def dispatch_query[Root](
     open_backend: Callable[[Root], EditBackend],
 ) -> QueryPage[object]:
     """Open history only when the address names a saved edit."""
+    if query.patch and address.ref is None:
+        raise InputError(
+            InputErrorCode.INVALID_QUERY, "Patch export requires a bare edit ID."
+        )
     if address.ref is None:
         return query_vfs(
-            open_workspace(workspace), query, roots=(address.path or VfsPath(),)
+            open_workspace(workspace), query, root=address.path or VfsPath()
         )
     return open_backend(workspace).query(address.ref, path=address.path, query=query)
-
-
-def resolve_edit_ref(
-    ref: EditRef, list_records: Callable[[], tuple[TransactionSummary, ...]]
-) -> EditId:
-    """Resolve under the workspace lock, including references from direct callers."""
-    if not isinstance(ref, EditId):
-        ref = EditRef.parse(ref)
-    if isinstance(ref, EditId):
-        return ref
-    summaries = list_records()
-    if ref.startswith("-"):
-        count = len(summaries)
-        digits = ref[1:]
-        if len(digits) <= len(str(count)) and 1 <= (position := int(digits)) <= count:
-            return summaries[position - 1].edit_id
-        raise TransactionError(
-            TransactionCode.EDIT_EXPIRED,
-            f"No transaction at index {ref} (workspace has {count} transaction(s)).",
-        )
-    matches = [row.edit_id for row in summaries if row.edit_id.startswith(ref)]
-    if len(matches) == 1:
-        return matches[0]
-    if not matches:
-        raise TransactionError(
-            TransactionCode.EDIT_EXPIRED,
-            f"No retained edit matching prefix '{ref}'.",
-        )
-    preview = ", ".join(matches[:5])
-    suffix = f" (+{len(matches) - 5} more)" if len(matches) > 5 else ""
-    raise ConflictError(
-        Reason.AMBIGUOUS,
-        f"Ambiguous edit ID prefix '{ref}' matches {preview}{suffix}. Pass more characters.",
-    )
 
 
 def _validate[T](
@@ -298,22 +299,6 @@ def _publish_inverse(
     return warnings
 
 
-def _content_page(
-    workspace: VirtualWorkspace,
-    query: VfsQuery,
-    path: VfsPath | None,
-    affected: Callable[[], tuple[VfsPath, ...]],
-) -> QueryPage[object]:
-    roots: tuple[VfsPath, ...]
-    if path is not None:
-        roots = (path,)
-    elif query.view == ContentView.BROKEN_LINKS:
-        roots = (VfsPath(),)
-    else:
-        roots = affected()
-    return query_vfs(workspace, query, roots=roots)
-
-
 def _noop_warnings(skipped: tuple[str, ...], limit: int | None) -> tuple[str, ...]:
     """Sample skipped steps before merging them with safety and review warnings."""
     if limit is None or len(skipped) <= limit:
@@ -322,78 +307,41 @@ def _noop_warnings(skipped: tuple[str, ...], limit: int | None) -> tuple[str, ..
 
 
 def _review_page(
-    session: FileSystem,
-    candidate: CommitCandidate,
+    review: Review,
     query: VfsQuery,
-    path: VfsPath | None,
+    *,
+    edit_id: EditId,
     mode: PreviewMode,
-) -> tuple[QueryPage[object], tuple[str, ...], Review | None]:
-    warnings = candidate.effects.warnings
-    if isinstance(query.view, ContentView):
-        workspace = ProjectedWorkspace(session.workspace, candidate.batch)
-        return (
-            _content_page(workspace, query, path, workspace.affected_files),
-            warnings,
-            None,
-        )
-    review = Review.select(
-        candidate.batch_preview(), candidate.effects, session.workspace, path
-    )
-    records = partial(
-        review.records,
-        view=query.view,
-        max_lines=query.max_lines,
-        defer=LazyRecord if query.select is not None else None,
-    )
-    page = query_vfs(session.workspace, query, changes=records)
-    if query.select is not None or query.slurp:
-        shown = None
-    elif query.view == ChangeView.STATS and page.items:
-        shown = review.selected_count
-    else:
+    status: str,
+    steps: tuple[ReviewedStep, ...],
+    stats: FileChangeStats,
+    warnings: tuple[str, ...],
+) -> tuple[QueryPage[object], tuple[str, ...]]:
+    if query.select is None:
+        page = query.paginate(summaries(review, patch=query.patch))
         shown = len(page.items)
+    else:
+        record = edit_object(
+            review,
+            edit_id=str(edit_id),
+            mode=mode.value,
+            status=status,
+            warnings=warnings,
+            steps=((item.step, item.fingerprint.source) for item in steps),
+            stats=stats.to_dict(),
+            max_lines=query.max_lines,
+        )
+        page = query.project(record)
+        shown = None
     total = review.total
     if shown == total:
-        return page, warnings, review
+        return page, warnings
     action = "Applying" if mode == PreviewMode.PREVIEW else "Undoing"
     if shown is None:
         warning = f"{action} this edit changes {total} {review.unit}."
     else:
         warning = f"Showing {shown} of {total} {review.unit}. {action} this edit changes all {total}."
-    return page, (*warnings, warning), review
-
-
-class _PageFields(TypedDict):
-    items: tuple[object, ...]
-    truncated: bool
-    next_skip: int | None
-    meta: QueryMeta | None
-    patch_error: str | None
-
-
-def _page_fields(page: QueryPage[object], review: Review | None) -> _PageFields:
-    return _PageFields(
-        items=page.items,
-        truncated=page.truncated,
-        next_skip=page.next_skip,
-        meta=page.meta,
-        patch_error=review.patch_error if review else None,
-    )
-
-
-def _result(
-    page: QueryPage[object],
-    edit_id: EditId,
-    mode: PreviewMode,
-    warnings: tuple[str, ...],
-    review: Review | None = None,
-) -> EditResult:
-    return EditResult(
-        edit_id=edit_id,
-        mode=mode,
-        warnings=warnings,
-        **_page_fields(page, review),
-    )
+    return page, (*warnings, warning)
 
 
 class Backend:
@@ -423,9 +371,14 @@ class Backend:
             lock,
         )
 
-    def open_workspace(self) -> VirtualWorkspace:
-        """Open a fresh read-only VirtualWorkspace view without exposing storage types."""
-        return self._open_session().workspace
+    def _resolve_edit_ref(self, ref: EditRef) -> EditId:
+        """Resolve under the workspace lock without listing history for full IDs."""
+        if isinstance(ref, EditId):
+            return ref
+        parsed = EditRef.parse(ref)
+        if isinstance(parsed, EditId):
+            return parsed
+        return parsed.resolve(tuple(row.edit_id for row in self._workspace_records()))
 
     def _workspace_records(self) -> tuple[TransactionSummary, ...]:
         return self._store.list_records(workspace_root=self._store.workspace_root)
@@ -481,7 +434,8 @@ class Backend:
         self,
         steps: tuple[Step, ...],
         *,
-        view: View = ChangeView.FILES,
+        select: str | None = None,
+        patch: bool = False,
         max_lines: int | None = None,
         limit: int | None = None,
         max_page_bytes: int | None = None,
@@ -489,9 +443,12 @@ class Backend:
     ) -> PreparedEdit | NoopResult:
         """Review one ordered request before registering it under a single ID."""
         query = VfsQuery(
-            view=view, max_lines=max_lines, limit=limit, max_page_bytes=max_page_bytes
+            select=select,
+            patch=patch,
+            max_lines=max_lines,
+            limit=limit,
+            max_page_bytes=max_page_bytes,
         )
-        query.validate()
         with self._workspace_lock:
             check_cancellation()
             session = self._open_session()
@@ -501,62 +458,100 @@ class Backend:
                     warnings=_noop_warnings(planned.warnings, max_noop_examples)
                 )
             pending, candidate, skipped = planned
-            page, warnings, review = _review_page(
-                session, candidate, query, None, PreviewMode.PREVIEW
-            )
-            lines = (
-                review.line_totals()
-                if review
-                else diff_stats(candidate.batch_preview())
-            )
+            review = candidate.review(session.workspace)
+            lines = review.line_totals()
             edit_id, collection = self._store.register(pending, diff_stats=lines)
+            warnings = (
+                candidate.effects.warnings
+                + _noop_warnings(skipped, max_noop_examples)
+                + collection
+            )
+            stats = candidate.batch.file_change_counts()
+            try:
+                page, warnings = _review_page(
+                    review,
+                    query,
+                    edit_id=edit_id,
+                    mode=PreviewMode.PREVIEW,
+                    status=TransactionStatus.PENDING.value,
+                    steps=pending.steps,
+                    stats=stats,
+                    warnings=warnings,
+                )
+            except (InputError, StorageError) as error:
+                message = f"Prepared edit {edit_id}. Inspect it with query {edit_id}. {error.detail}"
+                if isinstance(error, StorageError):
+                    raise StorageError(error.code, message) from error
+                raise InputError(error.code, message) from error
             return PreparedEdit(
                 edit_id=edit_id,
-                warnings=warnings
-                + _noop_warnings(skipped, max_noop_examples)
-                + collection,
-                stats=candidate.batch.file_change_counts(),
+                warnings=warnings,
+                stats=stats,
                 replacements=candidate.effects.replacements,
                 diff_stats=lines,
-                **_page_fields(page, review),
+                items=page.items,
+                truncated=page.truncated,
+                next_skip=page.next_skip,
+                patch_error=review.patch_error if patch else None,
             )
 
     def query(
         self, ref: EditRef, *, path: VfsPath | None = None, query: VfsQuery
     ) -> EditResult:
-        """Inspect a retained edit without refreshing history.
-
-        For a committed edit, change views preview undo and content views
-        verify the applied workspace before reading it.
-        """
+        """Review the edit itself or read one node in its projected workspace."""
+        if path is not None and query.patch:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY, "Patch export requires a bare edit ID."
+            )
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(ref, self._workspace_records)
-            tx = self._store.require(edit_id)
+            edit_id = self._resolve_edit_ref(ref)
+            status, tx = self._store.require(edit_id)
             session = self._open_session()
             mode = PreviewMode.PREVIEW
             if isinstance(tx, PendingTransaction):
                 candidate = _validate(tx.replay, session)
-            elif isinstance(query.view, ChangeView):
+                if path is not None:
+                    workspace = ProjectedWorkspace(session.workspace, candidate.batch)
+                    page = query_vfs(workspace, query, root=path)
+                    return EditResult.from_page(
+                        page, edit_id, mode, candidate.effects.warnings
+                    )
+            elif path is not None:
+                _validate(tx.verify_applied, session)
+                page = query_vfs(session.workspace, query, root=path)
+                return EditResult.from_page(page, edit_id, mode, tx.summary.warnings)
+            else:
                 candidate = _validate(
                     tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
                 ).inverse
                 mode = PreviewMode.UNDO_PREVIEW
-            else:
-                _validate(tx.verify_applied, session)
-                page = _content_page(
-                    session.workspace, query, path, partial(affected_files, tx.evidence)
-                )
-                return _result(page, edit_id, mode, tx.summary.warnings)
-            page, warnings, review = _review_page(session, candidate, query, path, mode)
-            return _result(page, edit_id, mode, warnings, review)
+
+            review = candidate.review(session.workspace)
+            page, warnings = _review_page(
+                review,
+                query,
+                edit_id=edit_id,
+                mode=mode,
+                status=status.value,
+                steps=tx.steps,
+                stats=candidate.batch.file_change_counts(),
+                warnings=candidate.effects.warnings,
+            )
+            return EditResult.from_page(
+                page,
+                edit_id,
+                mode,
+                warnings,
+                patch_error=review.patch_error if query.patch else None,
+            )
 
     def apply(self, edit_id: EditRef) -> ApplyResult:
         """Revalidate and publish a pending edit, or verify an already-committed edit without writing."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(edit_id, self._workspace_records)
-            tx = self._store.require(edit_id)
+            edit_id = self._resolve_edit_ref(edit_id)
+            _, tx = self._store.require(edit_id)
             session = self._open_session()
             if isinstance(tx, CommittedTransaction):
                 _validate(tx.verify_applied, session)
@@ -587,7 +582,7 @@ class Backend:
         """Retain the review under its original ID, even after repeated undo."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = resolve_edit_ref(edit_id, self._workspace_records)
+            edit_id = self._resolve_edit_ref(edit_id)
             prior = self._store.begin_undo(edit_id)
             if prior is not TransactionStatus.COMMITTED:
                 return ApplyResult(

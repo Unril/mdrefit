@@ -25,8 +25,8 @@ from .batch import (
     PhysicalEvidence,
     WriteDependency,
 )
-from .relocations import compile_relocations
-from .workspace import has_exact_prefix, path_to_vfs, vfs_to_path
+from .relocations import compile_relocations, physical_origin
+from .workspace import path_to_vfs, vfs_to_path
 
 if TYPE_CHECKING:
     from .filesystem import FileSystem
@@ -45,7 +45,7 @@ def compile_batch(
         *(
             DirectoryChange(path=path, action=DirectoryAction.CREATE)
             for path in map(vfs_to_path, spec.created_directories)
-            if (origin := _origin(path, relocations)) is None
+            if (origin := physical_origin(path, relocations)) is None
             or fs.resolve_physical(origin) is None
         ),
         *(
@@ -69,16 +69,6 @@ def compile_batch(
         cleanup=cleanup,
         vacate=vacate,
     )
-
-
-def _origin(path: Path, relocations: tuple[FsMove, ...]) -> Path | None:
-    """Net endpoints are disjoint. Check the destination first for case-only renames."""
-    for move in relocations:
-        if has_exact_prefix(path, move.destination):
-            return move.source / path.relative_to(move.destination)
-        if has_exact_prefix(path, move.source):
-            return None
-    return path
 
 
 def _vacated_replacements(
@@ -137,11 +127,11 @@ def _guard_paths(
     """Guard physical origins, relocation members and ancestors of new paths."""
     paths: set[Path] = set()
     for file in files:
-        paths.add(_origin(file.path, relocations) or file.path)
+        paths.add(physical_origin(file.path, relocations) or file.path)
         if file.before is None:
             paths.update(file.path.parents)
     for directory in directories:
-        paths.add(_origin(directory.path, relocations) or directory.path)
+        paths.add(physical_origin(directory.path, relocations) or directory.path)
         if directory.action is DirectoryAction.CREATE:
             paths.update(directory.path.parents)
     for move in relocations:
@@ -169,7 +159,7 @@ def _net_changes(
         if directory in created:
             continue
         path = vfs_to_path(directory)
-        if fs.resolve_physical(_origin(path, moves) or path) is not None:
+        if fs.resolve_physical(physical_origin(path, moves) or path) is not None:
             removed_dirs.append(directory)
     remaining = replace(
         spec,
@@ -244,7 +234,7 @@ def _compile_file_changes(
     files: list[FileChange] = []
     for vfs_path in sorted(candidates, key=vfs_to_path):
         path = vfs_to_path(vfs_path)
-        source = _origin(path, relocations)
+        source = physical_origin(path, relocations)
         entry = _observed_origin(fs, source)
         if entry is not None and entry.is_directory:
             if vfs_path in spec.writes or vfs_path in spec.restores:

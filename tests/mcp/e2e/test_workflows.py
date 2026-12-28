@@ -7,7 +7,7 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import snapshot
 
-from mdrefit.mcp import mcp
+from mdrefit.mcp import create_server
 from tests.assertions import snapshot_tree
 from tests.mcp.helpers import call_ok
 
@@ -22,9 +22,9 @@ async def test_v4a_patch_apply_and_undo(
         "patch": "@@\n-First.\n+Patched.\n",
     }
     preview = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [patch], "view": "diff"}
+        mcp_client, "prepare_edit", {"operations": [patch], "select": ".changes[].diff"}
     )
-    assert "+Patched." in preview["items"][0]["diff"]
+    assert "+Patched." in preview["items"][0]
     assert source_guide.read_bytes() == original
 
     ref = {"edit_id": preview["edit_id"]}
@@ -71,14 +71,12 @@ async def test_heading_rename_repairs_two_links_and_reverses_the_preview(
     )
     assert snapshot_tree(atlas_workspace) == expected
 
-    content = await call_ok(
-        mcp_client, "query", {"root": f"{edit_id}/docs/setup.md", "view": "raw"}
-    )
+    content = await call_ok(mcp_client, "query", {"root": f"{edit_id}/docs/setup.md"})
     assert content["mode"] == "preview"
-    assert "## Installation\n" in content["items"][0]["content"]
+    assert content["items"] == [expected["docs/setup.md"].decode()]
 
     reverse = await call_ok(
-        mcp_client, "query", {"root": edit_id, "view": "diff", "select": ".diff"}
+        mcp_client, "query", {"root": edit_id, "select": ".changes[].diff"}
     )
     assert reverse["mode"] == "undo_preview"
     assert "-## Installation\n+## Install\n" in reverse["items"][1]
@@ -263,26 +261,26 @@ async def test_prepare_apply_and_undo_across_client_sessions(
         "old": "Complete",
         "new": "Finish",
     }
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         preview = await call_ok(client, "prepare_edit", {"operations": [update]})
     edit_id = preview["edit_id"]
     ref = {"edit_id": edit_id}
     assert not (atlas_workspace / ".mdrefit").exists()
     assert snapshot_tree(atlas_workspace) == before
 
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         applied = await call_ok(client, "apply_edit", ref)
     assert applied["status"] == "applied"
     assert "Finish [Setup]" in (atlas_workspace / "docs" / "guide.md").read_text(
         encoding="utf-8"
     )
 
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         undone = await call_ok(client, "undo_edit", ref)
     assert undone["status"] == "undone"
     assert snapshot_tree(atlas_workspace) == before
 
-    async with Client(mcp) as client:
+    async with Client(create_server()) as client:
         retained = await call_ok(client, "query", {"root": edit_id})
     assert retained["edit_id"] == edit_id
     assert retained["mode"] == "preview"

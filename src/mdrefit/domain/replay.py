@@ -17,7 +17,6 @@ from .changes import (
     TextChange,
     TextSlice,
     UndoScope,
-    reverse_endpoints,
 )
 from .documents import (
     Document,
@@ -27,11 +26,7 @@ from .documents import (
 )
 from .draft import VfsDraft
 from .edits import CharOffset
-from .intents import (
-    Operation,
-    Update,
-    UpdateScope,
-)
+from .intents import UpdateScope
 from .link_checks import (
     verify_anchor_slugs,
     verify_link_destinations,
@@ -46,7 +41,6 @@ from .restore import (
     resolve_owned,
     reverse_subtree,
 )
-from .updates import count_update
 from .verification import verify_created_entry
 from .virtual_overlay import ALL_ENTRIES
 from .workspace import VfsEntryKind
@@ -54,19 +48,7 @@ from .workspace import VfsEntryKind
 __all__ = [
     "reverse_frontmatter",
     "stage_inverse",
-    "target_counts",
 ]
-
-
-def target_counts(
-    draft: VfsDraft, operations: tuple[Operation, ...]
-) -> dict[VfsPath, int]:
-    """Snapshot total match counts per target path for trackable scoped Update operations."""
-    counts: dict[VfsPath, int] = {}
-    for op in operations:
-        if isinstance(op, Update) and op.is_trackable and op.old:
-            counts[op.target] = counts.get(op.target, 0) + count_update(draft, op)
-    return counts
 
 
 def _reverse_prose(draft: VfsDraft, changes: list[TextChange]) -> None:
@@ -79,7 +61,7 @@ def _reverse_prose(draft: VfsDraft, changes: list[TextChange]) -> None:
     for change in changes:
         owner = draft.resolve_owner(change.final_owner)
         fragment = change.fragment
-        text = draft.fragment_text(owner, fragment)
+        text = fragment.read(owner)
         edits, _ = resolve_inverse(change, text, before.get((owner, fragment), ()))
         splices.append(TextSplice(owner, fragment, edits))
     draft.splice_prose(doc, splices, before, context=first.context)
@@ -95,7 +77,7 @@ def _reverse_splice(draft: VfsDraft, change: TextChange) -> None:
         and owner.markdown()
     ):
         return
-    edits, links = resolve_inverse(change, draft.fragment_text(owner, change.fragment))
+    edits, links = resolve_inverse(change, change.fragment.read(owner))
     if links:
         verify_link_destinations(draft.reference_documents(), links)
     draft.splice(
@@ -154,7 +136,7 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
             draft.remove_physical_file(draft.physical_file(removed.path))
         if change.is_directory:
             _remove_created_directories(draft, change.directories)
-        draft.step.record_change(reverse_endpoints(change))
+        draft.step.record_change(change.inverse())
         return
     for path in change.paths():
         draft.namespace.verify_vacant_file(path)
@@ -162,7 +144,7 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
         draft.restore_physical_directory(directory)
     for removed in change.files:
         draft.restore_physical_file(removed.path, removed.raw)
-    draft.step.record_change(reverse_endpoints(change))
+    draft.step.record_change(change.inverse())
 
 
 def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
@@ -176,15 +158,14 @@ def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
                 Reason.MODIFIED, f"Restored donor changed: {change.path}"
             )
         draft.remove_physical_file(change.path)
-    draft.step.record_change(reverse_endpoints(change))
+    draft.step.record_change(change.inverse())
 
 
 def reverse_frontmatter(draft: VfsDraft, change: FrontmatterChange) -> None:
     """Revert reviewed keys while preserving independent changes in the receiver."""
     doc = draft.resolve_owner(change.document)
     assert isinstance(doc, Document)
-    inverse = reverse_endpoints(change)
-    assert isinstance(inverse, FrontmatterChange)
+    inverse = change.inverse()
     doc.frontmatter = inverse.apply(doc.frontmatter)
     draft.step.record_change(inverse)
 
@@ -236,7 +217,7 @@ def _reverse_changes(
                 created_receivers=created_receivers,
                 retired_sections=retired,
             )
-            draft.step.record_change(reverse_endpoints(change))
+            draft.step.record_change(change.inverse())
     return retired
 
 
@@ -260,7 +241,7 @@ def _reverse_relocation(
     links: list[tuple[TextSlice, CharOffset]] = []
     for change in effects.text_changes():
         owner = draft.resolve_owner(change.retry_owner or change.final_owner)
-        text = draft.fragment_text(owner, change.fragment)
+        text = change.fragment.read(owner)
         edits, endpoints = resolve_inverse(change, text, retry=True)
         splices.append(TextSplice(owner, change.fragment, edits))
         links.extend(endpoints)
@@ -318,16 +299,16 @@ def stage_inverse(
     )
     verify_anchor_slugs(
         draft.reference_documents(),
-        {change.after.path: change.after.slug for change in effects.anchor_changes},
+        (change.after for change in effects.anchor_changes),
     )
     verify_anchor_slugs(
         draft.reference_documents(),
-        {
-            anchor.after.path: anchor.after.slug
+        (
+            anchor.after
             for item in effects.write_set
             if isinstance(item, ConsumedDocument)
             for anchor in item.merged_anchors
-        },
+        ),
     )
     retired_sections = _reverse_changes(
         draft,
@@ -336,7 +317,7 @@ def stage_inverse(
     )
     verify_anchor_slugs(
         draft.reference_documents(),
-        {change.before.path: change.before.slug for change in effects.anchor_changes},
+        (change.before for change in effects.anchor_changes),
     )
     if not discover and index.has_anchor_changes(draft.reference_documents()):
         raise ConflictError(
