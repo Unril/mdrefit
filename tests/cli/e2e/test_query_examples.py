@@ -1,10 +1,28 @@
 """Use Atlas query results as inputs to edits."""
 
 import json
+import shlex
+from pathlib import Path
 
 from inline_snapshot import snapshot
+from ruamel.yaml import YAML
 
 from tests.cli.helpers import DiskCli
+
+
+def test_shared_workflow_commands_run_on_atlas(atlas_cli: DiskCli) -> None:
+    path = Path(__file__).resolve().parents[3] / "dev-docs/examples.yaml"
+    commands: dict[str, str] = YAML(typ="safe", pure=True).load(path)
+    assert commands
+    for name, command in commands.items():
+        executable, action, *args = shlex.split(command)
+        assert executable == "mdrefit", name
+        assert action in {"query", "prepare"}, name
+        output = atlas_cli.text(action, *args)
+        if "--fail-if-any" in args:
+            assert output == "", name
+        else:
+            assert output.strip(), name
 
 
 def test_direct_links_count_each_occurrence_once(atlas_cli: DiskCli) -> None:

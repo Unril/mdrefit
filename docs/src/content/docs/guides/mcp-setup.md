@@ -86,6 +86,22 @@ Reload your client's MCP configuration and call `workspace` with `{}`. Check tha
 
 If the directory is wrong or `null`, stop. Call `workspace` with `{"path":"/abs/path/to/atlas-demo"}` using your actual path, then check `workspace` again. See [workspace resolution order](#workspace-resolution-order) if you expected a different default.
 
+## Give an agent the mdrefit skill
+
+The optional `mdrefit` skill covers both the CLI and the five MCP tools. Choose the option your client supports.
+
+- **MCP skills.** Select `mdrefit` from the skills your client discovers on the server.
+- **MCP resources.** Start with `skill://mdrefit/SKILL.md` or read any reference directly.
+- **Local skills.** For CLI use or a client that exposes only tools, copy the [`mdrefit` folder](https://github.com/Unril/mdrefit/tree/main/src/mdrefit/skills/mdrefit) from the matching checkout into your agent's skills directory. Keep `SKILL.md` and `references/` together. Refresh the copy when you upgrade.
+
+| What the agent needs | Resource URI |
+| - | - |
+| Common CLI and MCP workflows | `skill://mdrefit/references/workflows.md` |
+| All mdrefit jq fields and functions | `skill://mdrefit/references/jq.md` |
+| CLI input forms, shared options and output formats | `skill://mdrefit/references/cli.md` |
+
+Use your client's resource reader for `skill://` URIs. The `query` tool takes a path or an edit ID.
+
 ## Typical agent workflow
 
 If you want to review the edit yourself, set that expectation in your first message. In a fresh copy of Atlas, try this prompt.

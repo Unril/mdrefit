@@ -27,7 +27,7 @@
 
 @media (min-width: 50rem) {
   .hero {
-    padding-block: clamp(2rem, 5vmin, 4rem);
+    padding-block: 1.5rem 2rem;
   }
 
   .hero > img {

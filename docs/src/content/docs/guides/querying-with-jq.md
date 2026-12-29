@@ -5,21 +5,21 @@ description: Read a section, find incoming links, generate a table of contents a
 
 ## Your first query
 
-Start in a copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Read a section by its exact path, including the heading and any subsections.
+Start in a copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). List the sections in `docs/setup.md`, then copy the Install path to read that section, including its heading and any subsections.
 
-```sh
+```sh examples="list-sections read-section"
+mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
 mdrefit query 'docs/setup.md/# Setup/## Install'
 ```
 
-Add `-s` to select from **one object**. The first command below reads the direct body. The second visits every heading in the file. The third lists the directory's immediate children without opening the documents.
+The `-s` expression starts with **one object**. Select the direct body of a section or list a directory's immediate children without opening the documents.
 
 ```sh
 mdrefit query 'docs/setup.md/# Setup/## Install' -s '.body' -F raw
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
 mdrefit query docs -s '.children[] | {path, kind, n_bytes}' -F table
 ```
 
-Use `.children[]` for one level. For a recursive search, start with `walk_fs` to visit directories and files or `walk_nodes` to include headings and metadata blocks. Both walks include the starting node.
+For a recursive search, start with `walk_fs` to visit directories and files or `walk_nodes` to include headings and metadata blocks.
 
 To search only small documents, filter files by size before walking their headings.
 
@@ -31,15 +31,20 @@ New to filters? The [jq manual](https://jqlang.org/manual/) explains pipes, arra
 
 ## Find images and incoming links
 
-Use `.links` for written destinations and `.resolved_links` for target status.
+Find image destinations written under `docs` without opening the images.
 
 ```sh
 mdrefit query docs -s 'walk_nodes | .links[]? | select(.kind == "image") | .target'
-mdrefit query docs/setup.md -s '.backlinks[] | {source, line}'
-mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line}'
 ```
 
-The second query prints nothing in Atlas. Both incoming links point to `#install`, so they belong to the Install section's backlinks. The third query visits the sections and finds the links from `docs/guide.md` and `README.md`.
+To look in the opposite direction, try `mdrefit query docs/setup.md -s '.backlinks[] | {source, line}'`. It prints nothing in Atlas. Both incoming links point to `#install`. Query that heading directly or visit the whole document and its descendants.
+
+```sh examples="heading-backlinks subtree-backlinks"
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}'
+mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}'
+```
+
+Both queries find links from `docs/guide.md` and `README.md`. The second also prints each written target.
 
 A missing heading has no target to query. Use a [complete audit](/mdrefit/guides/cli-workflows/#audit-links-in-ci) to find broken links and report unreadable files.
 
@@ -112,7 +117,13 @@ mdrefit query assets -s 'walk_fs | files | {path, n_bytes}'
 mdrefit query docs/setup.md -s 'walk_nodes | toc(3)' -F plain
 ```
 
-To maintain a Contents section, insert it once and update its direct body. The second step sees the draft. The filter excludes the new heading from its own list.
+To put that list in a new `index.md`, generate it during preparation. The links now start at the index. The outer `--result` shows the proposed file and an excerpt of its contents.
+
+```sh examples="new-contents"
+mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[] | {path, trimmed}'
+```
+
+To maintain a Contents section in the source document instead, insert it once and update its direct body. The second step sees the draft. The filter excludes the new heading from its own list.
 
 ```sh
 mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Install' --content '## Contents' + \

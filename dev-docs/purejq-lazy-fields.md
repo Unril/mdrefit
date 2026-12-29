@@ -8,17 +8,17 @@ See [how fields load today](#how-mdrefit-runs-a-query-today), [three ways to def
 
 The [selection compiler](../src/mdrefit/jq/selection.py) supplies jq helpers and bindings. The [adapter](../src/mdrefit/jq/records.py) stores a JSON value or a zero-argument loader under each key. The first successful lookup replaces the loader with its result, including `null`. Dynamic and literal keys follow the same lookup. Copying, comparing or exporting an object can require more fields. Only plain JSON leaves the query boundary.
 
-For files, `walk_fs | documents | select(.n_bytes < 10000) | {path, newline, bom}` inspects bytes only for the selected documents. It needs no UTF-8 decode or Markdown parse. See [node fields](./query-and-preview.md#node-fields) for the cost of each lookup.
+For files, `walk_fs | documents | select(.n_bytes < 10000) | {path, newline, bom}` inspects bytes only for the selected documents. It needs no UTF-8 decode or Markdown parse. See [jq.yaml](./jq.yaml) for each field's loading rule.
 
 For an edit, `.changes[] | select(.path == "b.md") | [.diff, .diff]` renders one diff, even when the edit changes hundreds of files. [Edit fields](../src/mdrefit/jq/edits.py) reuse one review. Selecting a saved edit's ID skips operation descriptions, file counts and diff rendering.
 
 ### Sharing work between sections
 
-The outline reads the source and recognizes frontmatter fences. Heading discovery needs CommonMark blocks. It can skip YAML and TOML decoding, inline formatting and subtree reconstruction. The document and metadata node share one mapping if requested. A section's `body` spans the text between its heading and its first child or the next section. Its `content` begins at the heading and extends through all descendants. Both use the same source offsets.
+Heading discovery needs CommonMark blocks and frontmatter fences. It can skip YAML and TOML decoding, inline formatting and subtree reconstruction. The document and metadata node share one parsed result if requested. Slice `body` and `content` from the same source offsets used by edits.
 
-Each written occurrence has one [direct owner](./query-and-preview.md#link-fields). Share its written fields across projections. Resolve targets for `.resolved_links`, `.backlinks` and `.audit`. Preserve the owning node as `source` and its file as `document`. Repeated occurrences on the same line remain distinct. A backlink lookup uses the exact destination. Request `.audit.broken[]` for a complete scan with diagnostics.
+Each written occurrence has one [direct owner](./query-and-preview.md#link-fields). Reuse it across projections, including overlapping sections. Defer target resolution until a link lookup or audit requires it. Cache by occurrence so repeated links on the same line remain distinct.
 
-Use [Markdown functions](./query-and-preview.md#built-in-jq-helpers) to format selected nodes without loading target links or decoding metadata. The syntax and link scan objects use slotted `attrs.frozen` values with `cached_property` for immutable computations. Keep caches that span paths scoped to the current traversal. Queries use the same preamble, section and closing definition ranges as edits without building the editable tree. Only editing and inline fields require the full inline parse.
+Use [Markdown functions](./query-and-preview.md#built-in-jq-helpers) to format selected nodes without loading target links or decoding metadata. The syntax and link scan objects use slotted `attrs.frozen` values with `cached_property` for immutable computations. Keep caches that span paths scoped to the current traversal. Queries need no editable tree. Only editing and inline fields require the full inline parse.
 
 ### Performance on selective and broad queries
 
@@ -36,9 +36,9 @@ Times are medians of five alternating runs per path. Small differences for broad
 
 ### Adding a computed field
 
-1. Define which node kinds expose the field and how it appears in the [node record](./query-and-preview.md#node-fields). Keep absent keys distinct from empty strings and arrays.
+1. Define the field in [jq.yaml](./jq.yaml) with its type, applicable kinds, loading rule and example result. Keep absent keys distinct from empty strings and arrays.
 2. Add the field to the applicable record in `jq/`. Use an existing source range, property or provider when possible. Keep shared parsing on the document and resolution caches on the workspace pass.
-3. Check a selection that rejects the row, repeated access on the same row and whole-object export. For traversal, check both `walk_fs` (directory descent) and `walk_nodes` (all children).
+3. Check a selection that rejects the row, repeated access on the same row and whole-object export. For traversal, check both `walk_fs` and `walk_nodes`.
 
 ## Read six books and load three titles
 

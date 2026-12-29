@@ -226,6 +226,7 @@ __marimo__/
 # Local work files
 /work/
 /.pyscn/
+/.complexipy_cache/
 
 # Markdown workspace lock
 .markdown-edit-mcp.lock

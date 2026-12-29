@@ -13,6 +13,12 @@
   "toml": {
     "lineWidth": 100
   },
+  "yaml": {
+    "overrides": {
+      "files": "dev-docs/jq.yaml",
+      "quotes": "preferSingle"
+    }
+  },
   "markdown": {
     "tags": {
       "json": "mdjson",

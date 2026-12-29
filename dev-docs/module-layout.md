@@ -98,7 +98,8 @@ Both adapters use one query dispatcher. Live reads open only the workspace. Save
 | - | - |
 | `operations.py` | The five shared operation models and ordered step expansion. |
 | `cli/operations.py` | `CliEditOperation` and its five CLI models, including ignore globs and update context. Reuse shared intent conversion. |
-| `mcp/server.py` | `create_server`, stdio startup, tool registration and dispatch. Import the factory and `run_server` from `mdrefit.mcp`. |
+| `mcp/server.py` | `create_server`, stdio startup, skill registration and tool dispatch. Import the factory and `run_server` from `mdrefit.mcp`. |
+| [`skills/mdrefit/`](../src/mdrefit/skills/mdrefit/SKILL.md) | Portable CLI and MCP instructions and references, shipped as [MCP resources](./cli-mcp-design.md#agent-skill). |
 | `mcp/workspace.py` | Request metadata, scoped overrides, workspace precedence and injected dependencies. Storage checks the winning directory. |
 | `mcp/operations.py` | `McpEditOperation` and the MCP-only patch request. Keep all hunks in one step. |
 | `mcp/responses.py` | Tool response schemas, audit samples and validation errors. |

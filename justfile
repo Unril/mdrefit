@@ -150,7 +150,7 @@ audit: pyscn deadcode deps
 workflows:
     actionlint
 
-# Generate CLI/MCP reference docs (dev-docs and Starlight), or pass --check to verify.
+# Generate references and shared workflow examples, or pass --check to verify.
 [group('documentation')]
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}

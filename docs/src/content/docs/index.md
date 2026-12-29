@@ -6,7 +6,7 @@ head:
 description: Move sections, split Markdown files and repair local links. Preview, apply and undo edits with the CLI or MCP server.
 tableOfContents: false
 hero:
-  tagline: Explore Markdown like a filesystem. Query headings and links with jq, preview changes across files, and apply or undo them from the CLI or MCP.
+  tagline: Query Markdown headings and links with jq. Move sections or files, preview link repairs, and apply or undo changes from the CLI or MCP.
   image:
     file: ../../assets/logo.svg
     alt: mdrefit logo
@@ -17,23 +17,17 @@ hero:
     - text: Set up MCP
       link: /mdrefit/guides/mcp-setup/
       variant: secondary
-    - text: Explore docs
-      link: "#explore-the-documentation"
-      icon: open-book
-      variant: minimal
 ---
-
-Before the PyPI release, [install from Git or use a checkout](/mdrefit/guides/getting-started/#install-mdrefit).
 
 ## Move a folder and repair its links
 
-In a disposable copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace), move `docs/tutorials` to the vacant path `guides/tutorials`. Starting with an empty directory? Try the [two-file tutorial](/mdrefit/guides/getting-started/#create-two-linked-files).
+[Install mdrefit from Git](/mdrefit/guides/getting-started/#install-mdrefit) and open a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Preview moving the tutorials to `guides/tutorials`, a path that doesn't exist yet.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-The preview covers ten files. These three lines show a moved file, a page that links to it and the total.
+The preview lists three moved files and seven other files that need link repairs. Here's an excerpt.
 
 ```sh frame="none"
 docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
@@ -41,7 +35,7 @@ README.md (+1 -1, derived)
 Prepared 2e50d8e9 · 10 files · +16 -16
 ```
 
-`moved` marks a relocated file. `derived` marks an automatic link repair. Your files are unchanged so far. Find your pending edit with `mdrefit status`.
+`derived` means mdrefit repaired a link in a file you didn't move. Your files stay unchanged until you apply the edit. If you lose the ID, run `mdrefit status`.
 
 ```sh
 $ mdrefit status
@@ -83,21 +77,14 @@ $ mdrefit undo MOVE_ID
 Undone MOVE_ID · 10 files
 ```
 
-Undo needs [saved history](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). An edit becomes eligible for cleanup one day after its last state change. The CLI and MCP server share history outside your repository, so you can [review an agent's edit in your terminal](/mdrefit/guides/mcp-setup/#review-an-agents-edit-in-the-cli) and undo individual edits by ID.
+Undo uses [saved history](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). Edits become eligible for cleanup one day after their last state change. You can also [review an agent's edit in your terminal](/mdrefit/guides/mcp-setup/#review-an-agents-edit-in-the-cli) when the CLI and MCP server share a workspace and state directory.
 
 ## What mdrefit supports (and leaves alone)
 
 | Area | Behavior |
 | - | - |
-| Markdown & frontmatter | CommonMark/GFM headings (H1-H6), YAML (`---`) and TOML (`+++`) frontmatter, inline links, images (`![alt](path)`), and reference link definitions. |
-| Formatting fidelity | Preserves untouched bytes, fenced code blocks, indentation, BOM, and `CRLF`/`LF` line endings verbatim. |
-| Link checking & repair | Validates and repairs local workspace file links and `#fragment` anchors. External `http(s)://` URLs are marked `"external"` (never fetched); `[[wikilinks]]` and root-relative site URLs (`/docs/...`) are left untouched. |
-| Safety limits | Honors `.gitignore` by default. Reads can follow links outside the workspace. Writes stay inside it. Budget about `5 MiB` per file and `20 MiB` of undo data per transaction. |
-
-## Explore the documentation
-
-- [Try your first edit](/mdrefit/guides/getting-started/) or [connect an MCP client](/mdrefit/guides/mcp-setup/).
-- [Find a virtual path](/mdrefit/concepts/virtual-paths/) or [query headings, metadata and links with jq](/mdrefit/guides/querying-with-jq/).
-- [Explore CLI workflows](/mdrefit/guides/cli-workflows/) for moves, merges, patches, shell pipelines and CI.
-- [Understand undo](/mdrefit/concepts/safety-and-transactions/#what-apply-and-undo-do), [prepare for an upgrade](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history) or [recover an incomplete edit](/mdrefit/concepts/safety-and-transactions/#incomplete-edits).
-- Look up [query fields and output formats](/mdrefit/reference/query-fields/), [CLI flags and exit codes](/mdrefit/reference/cli/) or [MCP tool inputs and results](/mdrefit/reference/mcp-tools/).
+| [Markdown paths](/mdrefit/concepts/virtual-paths/) | Address files, headings (H1-H6), YAML or TOML frontmatter and closing reference definitions. |
+| [Queries](/mdrefit/guides/querying-with-jq/) | Use jq to filter [fields](/mdrefit/reference/query-fields/) such as heading levels, incoming links and preview diffs. |
+| [Formatting](/mdrefit/concepts/safety-and-transactions/#formatting-fidelity-and-link-repair-guarantees) | Preserve untouched text, fenced code, indentation, the UTF-8 BOM and line endings. |
+| [Link repair](/mdrefit/guides/cli-workflows/#rename-a-file-or-directory) | Update local links, images and reference definitions, including heading anchors. Leave web URLs, `[[wikilinks]]` and site paths such as `/docs/...` alone. |
+| [Safety limits](/mdrefit/concepts/safety-and-transactions/#size-limits) | Respect `.gitignore` during scans. Reads can follow links outside the workspace. Writes stay inside it. Allow about 5 MiB per file and 20 MiB of undo data per edit. |

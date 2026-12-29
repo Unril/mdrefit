@@ -69,9 +69,22 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
 - `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch, raw]_
 
+### Shared step options
+
+| Option | Applies to | Meaning |
+| - | - | - |
+| `--to STR` | move, copy | Destination virtual path. |
+| `--before STR` | move, copy, insert | Sibling heading segment to insert before (e.g. '## Setup'). |
+| `--no-repair-links` | move, copy, insert | Opt out of automatic inbound and rebased link repair. _[default: False]_ |
+| `--include-ignored STR` | move, copy, insert, remove, update | Glob bypassing .gitignore for discovery and backlink scans. |
+| `--from-json STR` | move, copy, remove, update | Read a JSON array or NDJSON stream of path strings from file or '-'. |
+| `--from-lines STR` | move, copy, remove, update | Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines. |
+| `--select, -s STR` | copy, insert, update | Generate text from jq string results in the current draft. |
+| `--from STR` | insert, update | Draft path to query with --select. |
+
 ### mdrefit prepare move
 
-[Guide to `prepare move`](/mdrefit/guides/cli-workflows/#rename-a-file-or-directory) · [Preview options](#mdrefit-prepare)
+[Guide to `prepare move`](/mdrefit/guides/cli-workflows/#rename-a-file-or-directory) · [Shared options](#shared-step-options)
 
 ```console
 mdrefit prepare move SOURCE DESTINATION [OPTIONS]
@@ -86,18 +99,9 @@ Move or rename entries. Merging into an existing page removes the source on appl
 
 - `SOURCES`: Pass SOURCE DESTINATION for one pair or use --to for multiple sources.
 
-**Parameters**:
-
-- `--to STR`: Destination virtual path.
-- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
-- `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
-- `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
-- `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
-- `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
-
 ### mdrefit prepare copy
 
-[Guide to `prepare copy`](/mdrefit/guides/cli-workflows/#copy-content) · [Preview options](#mdrefit-prepare)
+[Guide to `prepare copy`](/mdrefit/guides/cli-workflows/#copy-content) · [Shared options](#shared-step-options)
 
 With `--select`, each source path is queried in order in the current draft and its string results are written to the destination.
 
@@ -114,19 +118,9 @@ Copy entries. Merging into an existing page keeps the source.
 
 - `SOURCES`: Pass SOURCE DESTINATION for one pair or use --to for multiple sources.
 
-**Parameters**:
-
-- `--select, -s STR`: Generate text from jq string results in the current draft.
-- `--to STR`: Destination virtual path.
-- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
-- `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
-- `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
-- `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
-- `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
-
 ### mdrefit prepare insert
 
-[Guide to `prepare insert`](/mdrefit/guides/cli-workflows/#insert-sections-and-manage-frontmatter) · [Preview options](#mdrefit-prepare)
+[Guide to `prepare insert`](/mdrefit/guides/cli-workflows/#insert-sections-and-manage-frontmatter) · [Shared options](#shared-step-options)
 
 Omit the content options to read piped text when stdin is free. `--from` and `--select` replace `--content` and `--content-file`.
 
@@ -139,17 +133,12 @@ Insert a section, new file, frontmatter or reference definitions.
 **Parameters**:
 
 - `DESTINATION, --destination`: Target section, new file, frontmatter or @references path. **[required]**
-- `--from STR`: Draft path to query with --select.
-- `--select, -s STR`: Generate text from jq string results in the current draft.
-- `--before STR`: Sibling heading segment to insert before (e.g. '## Setup').
 - `--content STR`: Markdown or frontmatter text.
 - `--content-file STR`: Read content from file or '-'.
-- `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
-- `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 
 ### mdrefit prepare remove
 
-[Guide to `prepare remove`](/mdrefit/guides/cli-workflows/#remove-content) · [Preview options](#mdrefit-prepare)
+[Guide to `prepare remove`](/mdrefit/guides/cli-workflows/#remove-content) · [Shared options](#shared-step-options)
 
 ```console
 mdrefit prepare remove [OPTIONS] [ARGS...]
@@ -161,15 +150,9 @@ Remove directories, files, sections, frontmatter or reference definitions.
 
 - `TARGETS`: Target directories, files, sections, frontmatter or @references.
 
-**Parameters**:
-
-- `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
-- `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
-- `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
-
 ### mdrefit prepare update
 
-[Guide to `prepare update`](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) · [Preview options](#mdrefit-prepare)
+[Guide to `prepare update`](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) · [Shared options](#shared-step-options)
 
 Omit the replacement options to read piped text when stdin is free. `--from` and `--select` replace `--new` and `--new-file` (and can still pair with `--old` or `--old-file`).
 
@@ -185,9 +168,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 
 **Parameters**:
 
-- `--from STR`: Draft path to query with --select.
-- `--select, -s STR`: Generate text from jq string results in the current draft.
-- `--scope CHOICE`: Replacement content scope. **[required]** _[choices: all, prose, body, heading, file_link]_
+- `--scope CHOICE`: Choose what to replace. For sections, all includes descendants and body stops at the first child heading. Use prose for visible text, heading for titles or levels and file_link for destination paths. **[required]** _[choices: all, prose, body, heading, file_link]_
 - `--old STR`: Text to replace.
 - `--old-file STR`: Read search text from file or '-'.
 - `--new STR`: Replacement text.
@@ -196,9 +177,6 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 - `--after-context STR`: Required following context.
 - `--unique`: Require exactly one match. _[default: False]_
 - `--no-repair-links`: Opt out of automatic link repair (valid only with --scope heading). _[default: False]_
-- `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
-- `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
-- `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
 
 ## mdrefit query
 
@@ -220,7 +198,7 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
 - `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
-- `--limit INT`: Max records returned.
+- `--limit INT`: Return at most N results. Omit to see them all. Only MCP supports paging.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
 - `--fail-if-any`: Exit 4 on any result (incomplete audits still exit 5 without results). _[default: False]_
 

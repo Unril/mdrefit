@@ -6,6 +6,7 @@ from importlib.metadata import version
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
+from fastmcp.skills import SkillsClientExtension
 from inline_snapshot import snapshot
 
 from mdrefit.backend import WorkspaceInfo
@@ -101,6 +102,23 @@ async def test_mcp_server_metadata_and_schema_size_ceilings(
         [tool.model_dump(mode="json", exclude_none=True) for tool in raw_tools]
     )
     assert len(total_list_json) < 15000
+
+
+async def test_skill_discovery_includes_the_portable_cli_and_mcp_guides() -> None:
+    async with Client(create_server(), extensions=[SkillsClientExtension()]) as client:
+        (entry,) = await client.list_skills()
+        assert str(entry.uri) == "skill://mdrefit/SKILL.md"
+        skill = await client.read_skill(str(entry.uri))
+
+    assert skill.name == "mdrefit"
+    references = {
+        "references/cli.md",
+        "references/jq.md",
+        "references/workflows.md",
+    }
+    assert set(skill.files) == {"SKILL.md", *references}
+    for path in references:
+        assert path.encode() in skill.files["SKILL.md"]
 
 
 async def test_mcp_tool_annotations_and_common_schema_invariants(

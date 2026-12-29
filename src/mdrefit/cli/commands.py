@@ -365,7 +365,7 @@ class QueryFlagOptions:
         int | None,
         Parameter(
             validator=validators.Number(gte=1),
-            help="Max records returned.",
+            help="Return at most N results. Omit to see them all. Only MCP supports paging.",
         ),
     ] = None
     exit_status: Annotated[
@@ -713,7 +713,14 @@ def cmd_prepare_update(
     select: _SelectText = None,
     scope: Annotated[
         UpdateScope,
-        Parameter(name_transform=str.lower, help="Replacement content scope."),
+        Parameter(
+            name_transform=str.lower,
+            help=(
+                "Choose what to replace. For sections, all includes descendants and "
+                "body stops at the first child heading. Use prose for visible text, "
+                "heading for titles or levels and file_link for destination paths."
+            ),
+        ),
     ],
     old: Annotated[
         str | None,

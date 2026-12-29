@@ -5,8 +5,9 @@ from importlib.metadata import version
 from typing import Annotated, Literal, cast
 
 import anyio
-from fastmcp import Context, FastMCP
+from fastmcp import Context, FastMCP, Skill
 from fastmcp.server.lifespan import lifespan
+from fastmcp.skills.provider import SkillCatalogProvider
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -36,11 +37,10 @@ __all__ = [
 _PAGE_BYTES = 32 * 1024
 _DEFAULT_LIMIT = 100
 _SERVER_INSTRUCTIONS = (
-    'List paths with query(select=".children[].path"). Read a section with query(root="a.md/# A"). '
-    'Use "walk_fs | files | .path" for files or "walk_nodes | sections | .path" for headings. '
-    "Pass ordered operations to prepare_edit. "
-    "Inspect .stats, .changes[].trimmed or .changes[].diff on the edit. "
-    "Review before apply_edit. Use the full ID for retries. A noop creates no ID."
+    'List with query(select=".children[].path") or read a section with query(root="a.md/# A"). '
+    'Use "walk_fs | files | .path" or "walk_nodes | sections | .path". '
+    "Review .changes[].trimmed before apply_edit. Retry by full ID. A noop has no ID. "
+    "See skill://mdrefit/SKILL.md for guidance or skill://mdrefit/references/jq.md for jq."
 )
 
 _WORKSPACE_ANNOTATIONS = ToolAnnotations(
@@ -247,8 +247,10 @@ def create_server(deps: McpDependencies | None = None) -> FastMCP:
     """Build a FastMCP server bound to default or injected workspace/backend factories."""
     resolved_deps = McpDependencies() if deps is None else deps
     fallback_state = WorkspaceState()
+    skill = Skill.from_package("mdrefit", "skills/mdrefit")
     server = FastMCP(
         "mdrefit",
+        providers=[SkillCatalogProvider([skill])],
         instructions=_SERVER_INSTRUCTIONS,
         version=version("mdrefit"),
         website_url="https://unril.github.io/mdrefit/",

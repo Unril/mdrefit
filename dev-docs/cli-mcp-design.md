@@ -96,7 +96,7 @@ All query, jq and output-format documentation lives in [query-and-preview.md](./
 - [Views and scope](./query-and-preview.md#views-and-scope) — root addressing, `./` live disambiguation, exact spelling, ignored roots and external read sources.
 - [Running queries](./query-and-preview.md#running-queries) — CLI query flags, MCP paging (`skip`/`next_skip`, 32 KiB page budget) and `.audit` diagnostics.
 - [Query output formats](./query-and-preview.md#query-output-formats) — `-F`/`--format` modes, TTY/pipe defaults, stdout/stderr separation and examples.
-- [Query record reference](./query-and-preview.md#query-record-reference) — node fields, built-in jq helpers, links and edit change records.
+- [jq catalogue](./jq.yaml) — types, fields, loading rules and functions with examples. The [query guide](./query-and-preview.md#query-record-reference) explains how the records interact.
 
 ## Preparing and previewing edits
 
@@ -317,6 +317,19 @@ Registering an edit can trigger [automatic collection](./architecture-contracts.
 
 `mdrefit mcp` starts the FastMCP stdio server via `mcp.run(show_banner=False)`. An explicit `-W` sets the [server startup default](#workspace-resolution).
 
+#### Agent skill
+
+Ship one [portable skill](../src/mdrefit/skills/mdrefit/SKILL.md) for CLI and MCP users. The server exposes the same files as read-only resources. A client with the Skills extension can discover the skill by name. A resource client can read any file directly, including the jq reference without loading the entry first.
+
+| Resource | When to read it |
+| - | - |
+| `skill://mdrefit/SKILL.md` | Decide when to use mdrefit and which reference to load. |
+| `skill://mdrefit/references/workflows.md` | Follow shared workflows through CLI examples. Use the tool schemas for MCP arguments. |
+| `skill://mdrefit/references/jq.md` | Look up every mdrefit jq function and field by input type. |
+| `skill://mdrefit/references/cli.md` | Choose input forms, shared options and output formats across commands. |
+
+Load only the packaged folder with [FastMCP's `Skill.from_package` and `SkillCatalogProvider`](https://gofastmcp.com/docs/servers/skills). Discovery and reads require no workspace or history. Keep short examples and resource pointers in the server instructions. Clients that only expose tools can use the standalone folder. Keep the [five tool schemas](#cli-vs-mcp-surface-overview) independent of the skill.
+
 ## Error formatting and exit codes
 
 MCP tool errors and CLI `--error-format json` use `MdrefitError.to_json()`. The CLI writes the following fields to stderr.
@@ -354,15 +367,11 @@ Both input flags accept a filename or `-` for stdin. Choose the form that matche
 
 Only `move`, `copy`, `update` and `remove` accept target streams. Choose exactly one source of targets per subcommand (positional, JSON or lines). An empty stream raises `ConflictError(Reason.MISSING)`. A JSON array with no records (`[]`) raises `InputError(INVALID_OPERATION)`.
 
-Select `-s 'walk_fs | files | .path' -F ndjson` for JSON file paths. For a structured edit page, extract `.items[].path` with jq. For manual copying, print file paths with `-s 'walk_fs | files | .path' -F plain` to avoid JSON quotes. With `fd` or `rg -l` on Windows use `--path-separator /` because `\` escapes characters in a [virtual address](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter). For example, `docs/[draft].md` needs `docs/\[draft\].md` on a line. The following pipelines assume simple filenames without literal brackets.
+Select `-s 'walk_fs | files | .path'` with `-F ndjson` for JSON file paths or `-F plain` for manual copying. For a structured edit page, extract `.items[].path` with jq. See [shell pipelines](../docs/src/content/docs/guides/cli-workflows.md#compose-shell-pipelines) for Windows path separators, escaping and safe handling of producer failures. The following examples assume simple filenames without literal brackets.
 
 ```sh
 # Inspect the Markdown of one section.
 mdrefit query "docs/guide.md/# Guide/## First steps" | bat -l md
-
-# Supply plain paths for a prose replacement.
-rg -l -g '*.md' 'OldTool' docs \
-  | mdrefit prepare update --from-lines - --scope prose --old OldTool --new mdrefit
 
 # Use external jq to keep the original directory structure under moved/.
 fd -e md . docs \
@@ -372,12 +381,7 @@ fd -e md . docs \
 
 **Check the producer succeeded before applying.** A failed command can leave a partial stream. Each new preparation starts from the live workspace. Earlier steps within the same request are visible. A [literal update](#matching-an-update) requires a match on every path and a move can add repairs outside the selection. Apply rechecks the saved paths and repairs. It cannot rerun an external pipeline. For a query embedded in an operation, it regenerates the text and rejects changes.
 
-Inspect `mdrefit query EDIT_ID` without a path filter. Use `-s '.changes[].operations'` to understand each change. Narrow the excerpt or [export the complete patch](./query-and-preview.md#trimmed-and-full-diffs).
-
-```sh
-mdrefit query a1b2c3d4 -s '.changes[] | select(.path == "docs/guide.md") | .trimmed' -F raw --max-lines 80
-mdrefit query a1b2c3d4 -F patch > edit.patch
-```
+Inspect `mdrefit query EDIT_ID` without a path filter. Use `-s '.changes[].operations'` to understand each change. See [preview inspection and patch export](../docs/src/content/docs/guides/cli-workflows.md#inspect-previews-recent-edits-and-export-patches) for a file-by-file review.
 
 For complete examples, see [building operations from queries](./query-and-preview.md#using-query-results), [moving only H2 FAQ sections](./architecture-scenarios.md#s21-move-queried-sections-into-a-new-file), [editing frontmatter in sequence](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter) and [multi-path removal](./architecture-scenarios.md#s30-remove-vfs-entries-in-order).
 
@@ -550,7 +554,9 @@ Share a [Console](https://rich.readthedocs.io/en/latest/console.html) factory an
 #### Startup and checks
 
 - Defer heavy CLI imports with [`__lazy_modules__`](https://peps.python.org/pep-0810/). Import `mdrefit.mcp` lazily inside `_default_serve_mcp` in `cli/context.py`. Use `create_server()` for each server instance, including schema generation. Cache the console theme in `cli/context.py` and the summary highlighter in `cli/rendering.py`.
-- [The generator](../scripts/generate_docs.py) combines [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) with the FastMCP tool list. `just docs` updates the developer CLI reference and both public references. `just docs --check` detects drift.
+- Run `just docs` to refresh references and `just docs --check` to detect drift. [The generator](../scripts/generate_docs.py) uses [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) for both CLI references and the FastMCP tool list for the MCP reference. Shared step options appear once with their applicable operations. For example, `prepare --from-json` reads operations and `prepare move --from-json` reads paths, so the two entries stay separate.
+- [jq.yaml](./jq.yaml) defines the lookup data for the [skill reference](../src/mdrefit/skills/mdrefit/references/jq.md) and the marked blocks on the [query fields page](../docs/src/content/docs/reference/query-fields.md). [Catalogue tests](../tests/test_query_catalogue.py) check coverage and evaluate examples against the adapter.
+- The generator reads both catalogues with ruamel.yaml. [examples.yaml](./examples.yaml) supplies shared commands for [CLI workflows](../docs/src/content/docs/guides/cli-workflows.md), [querying with jq](../docs/src/content/docs/guides/querying-with-jq.md) and the [skill workflows](../src/mdrefit/skills/mdrefit/references/workflows.md). [Markers in each guide](../CONTRIBUTING.md#checks-before-opening-a-pr) select and order the commands. Only the marked fence contents are generated.
 - Inject `CliDependencies` into `main` for [integration tests](../tests/cli/integration/). Use [end-to-end workflows](../tests/cli/e2e/test_workflows.py) and [query examples](../tests/cli/e2e/test_query_examples.py) for real workspaces.
 
 ### MCP implementation notes

@@ -440,6 +440,7 @@ def test_selected_virtual_root_keeps_same_line_links_and_skips_siblings() -> Non
         ("---\nname: guide\n---\n", "guide"),
         ('+++\nname = "guide"\n+++\n', "guide"),
         ("---\nname: [\n---\n", None),
+        ("---\n- guide\n---\n", None),
     ],
 )
 def test_query_defers_and_shares_metadata(block: str, value: str | None) -> None:
@@ -458,13 +459,20 @@ def test_query_defers_and_shares_metadata(block: str, value: str | None) -> None
         )
         assert selected.items == (["one", None],)
         decode.assert_not_called()
-        names = query_vfs(
+        metadata = query_vfs(
             fs,
-            VfsQuery(select="walk_nodes | .frontmatter.name"),
+            VfsQuery(select='walk_nodes | [has("frontmatter"), .frontmatter]'),
             root=VfsPath.parse("guide.md"),
         )
-        assert names.items == (value, value, None)
+        mapping = {"name": value} if value is not None else None
+        assert metadata.items == ([True, mapping], [True, mapping], [False, None])
         decode.assert_called_once()
+
+
+def test_document_without_frontmatter_has_a_null_field() -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): b"# Guide\n"})).workspace
+    query = VfsQuery(select='walk_fs | documents | [has("frontmatter"), .frontmatter]')
+    assert query_vfs(fs, query).items == ([True, None],)
 
 
 def test_heading_titles_skip_inline_parsing_until_links_or_slugs_are_requested() -> (

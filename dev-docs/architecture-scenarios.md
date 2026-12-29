@@ -104,7 +104,7 @@ tutorials/setup.md (+18 -0, new)
 +See [Linux](tutorials/setup.md#linux).
 ```
 
-For a long change, `.trimmed` clips long lines, keeps the edges of long runs of changes and marks omissions. The CLI defaults to 40 lines and 40,000 characters per excerpt. Try `--max-lines 10` to shorten it (valid range `1..500`). Use `diff` to inspect every rebased image link. With the full ID in `e1`, export the complete forward patch and the resulting receiver outside the workspace. Assume a UTF-8 LF receiver and an existing empty export directory beside the workspace.
+Try `--max-lines 10` for a [shorter excerpt](./query-and-preview.md#trimmed-and-full-diffs). Select `.diff` to inspect every rebased image link. With the full ID in `e1`, export the complete forward patch and the resulting receiver outside the workspace. Assume a UTF-8 LF receiver and an existing empty export directory beside the workspace.
 
 ```sh
 mdrefit query "$e1" -F patch > ../export/move.patch
@@ -500,10 +500,10 @@ undo_edit(e7)
 
 ```sh
 mdrefit prepare move hidden --to visible + update "guide.md/# Install" --scope heading --old Install --new Setup
-mdrefit query . -s '.audit.broken[]' --fail-if-any
+mdrefit query -1/. -s '.audit.broken[]' --fail-if-any
 ```
 
-The second step repairs the visible link to `#setup`. Undo restores the original path and fragment. In the opposite direction the second step skips the newly ignored file unless explicitly included.
+The second step repairs the visible link to `#setup`. The audit reads the projected workspace of the latest preview. After apply, undo restores the original path and fragment. In the opposite direction the second step skips the newly ignored file unless explicitly included.
 
 **Folder merge after a move.** Move `old/docs` to ignored `hidden`, then copy `hidden` into an existing `manual.md`. The named folder opts in at `hidden`. If its own `.gitignore` excludes `private.md`, only eligible siblings are appended. Moving the donors instead of copying them leaves `hidden/private.md` intact.
 

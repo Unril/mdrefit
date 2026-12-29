@@ -1,21 +1,25 @@
-"""Generate Starlight CLI and MCP reference docs from the live CLI and MCP server."""
+"""Generate references and shared workflow examples for the docs and skill."""
 
 import argparse
 import asyncio
 import json
 import re
 from pathlib import Path
-from typing import cast
+from typing import NotRequired, TypedDict, cast
 
 from fastmcp import Client
+from ruamel.yaml import YAML
 
 from mdrefit.cli import app
 from mdrefit.mcp import create_server
 
 ROOT = Path(__file__).resolve().parents[1]
 DEV_CLI_DOC_PATH = ROOT / "dev-docs" / "cli-reference.md"
-REF_DIR = ROOT / "docs" / "src" / "content" / "docs" / "reference"
+SKILL_REFS = ROOT / "src/mdrefit/skills/mdrefit/references"
+SITE_DOCS = ROOT / "docs/src/content/docs"
+REF_DIR = SITE_DOCS / "reference"
 CLI_DOC_PATH = REF_DIR / "cli.md"
+QUERY_DOC_PATH = REF_DIR / "query-fields.md"
 MCP_DOC_PATH = REF_DIR / "mcp-tools.md"
 
 
@@ -54,7 +58,17 @@ def _cli_markdown() -> str:
     normalized = re.sub(r"\n    [*-] ", "\n  - ", markdown)
     normalized = normalized.replace("\n* ", "\n- ")
     normalized = re.sub(r"\*(\[(?:choices|default): [^\n\]]+\])\*", r"_\1_", normalized)
-    return _strip_repeated_global_options(normalized)
+    normalized = normalized.replace(
+        "mdrefit COMMAND [OPTIONS]", "mdrefit [GLOBAL OPTIONS] COMMAND [OPTIONS]", 1
+    )
+    # Each command group already links to its members with a summary.
+    normalized = re.sub(
+        r"## Table of Contents\n.*?(?=\*\*Parameters\*\*:)",
+        "## Global options and commands\n\n",
+        normalized,
+        flags=re.DOTALL,
+    )
+    return _strip_repeated_global_options(_share_prepare_options(normalized))
 
 
 def render_dev_cli_markdown(markdown: str) -> str:
@@ -62,9 +76,10 @@ def render_dev_cli_markdown(markdown: str) -> str:
     text = (
         "<!-- Generated from src/mdrefit/cli/commands.py by just docs. -->\n\n"
         + markdown.replace(
-            "## Table of Contents",
+            "## Global options and commands\n\n",
+            "## Global options and commands\n\n"
             "Global options apply to every command. See the [CLI and MCP design](./cli-mcp-design.md) "
-            "for ordered steps, object queries and edit history.\n\n## Table of Contents",
+            "for ordered steps, object queries and edit history.\n\n",
         )
     )
     return (
@@ -149,45 +164,64 @@ def _strip_repeated_global_options(body: str) -> str:
     return head + cleaned.rstrip() + "\n"
 
 
-def _share_preview_options(body: str) -> str:
-    """Keep the live preview flags on prepare and link to them from its steps."""
-    header, marker, rest = body.partition("\n### mdrefit prepare ")
-    if not marker:
-        return body
+def _share_prepare_options(body: str) -> str:
+    """Group identical step help, retaining each command's own usage and exceptions."""
+    prefix, steps_start, rest = body.partition("\n### mdrefit prepare ")
+    if not steps_start:
+        raise ValueError("Cyclopts did not emit prepare steps")
     steps, end, tail = rest.partition("\n## ")
-    shared = {
-        line
-        for line in header.splitlines()
-        if line.startswith(("- `--result ", "- `--max-lines ", "- `--format,"))
-    }
-    steps = "\n".join(line for line in steps.split("\n") if line not in shared)
-    return header + marker + steps + end + tail
+    parent = set(prefix.rpartition("\n## mdrefit prepare\n")[2].splitlines())
+    by_option: dict[str, list[str]] = {}
+    for step in steps.split(steps_start):
+        command, *lines = step.splitlines()
+        for line in lines:
+            if line.startswith("- `--") and line not in parent:
+                by_option.setdefault(line, []).append(command)
+
+    table = [
+        "### Shared step options",
+        "",
+        "| Option | Applies to | Meaning |",
+        "| - | - | - |",
+    ]
+    shared = {line for line in parent if line.startswith("- `--")}
+    for line, commands in by_option.items():
+        if len(commands) > 1:
+            shared.add(line)
+            flag, help_text = line.removeprefix("- ").split(": ", 1)
+            table.append(
+                f"| {flag} | {', '.join(commands)} | {_escape_md_cell(help_text)} |"
+            )
+    local = "\n".join(line for line in steps.split("\n") if line not in shared)
+    return (
+        prefix.rstrip()
+        + "\n\n"
+        + "\n".join(table)
+        + "\n"
+        + steps_start
+        + local
+        + end
+        + tail
+    )
 
 
 def render_cli_markdown(markdown: str) -> str:
     """Render the Starlight CLI reference page from the Cyclopts app."""
-    body = markdown.lstrip().replace(
-        "mdrefit COMMAND [OPTIONS]", "mdrefit [GLOBAL OPTIONS] COMMAND [OPTIONS]", 1
+    body = (
+        markdown.partition("\n")[2]
+        .lstrip()
+        .replace(
+            "## Global options and commands\n\n",
+            "## Global options and commands\n\n"
+            "Put global options before the command, as in `mdrefit -W ./project query docs`. "
+            "See [virtual paths](/mdrefit/concepts/virtual-paths/) for selecting a section.\n\n",
+        )
     )
-    if body.startswith("# "):
-        body = body.split("\n", 1)[1].lstrip()
-    toc_start = body.find("## Table of Contents\n")
-    params_start = body.find("**Parameters**:", toc_start if toc_start >= 0 else 0)
-    header = (
-        "## Global options and commands\n\n"
-        "Put global options before the command, as in `mdrefit -W ./project query docs`. "
-        "See [virtual paths](/mdrefit/concepts/virtual-paths/) for selecting a section.\n\n"
-    )
-    if toc_start >= 0 and params_start > toc_start:
-        body = body[:toc_start] + header + body[params_start:]
-    elif params_start >= 0:
-        body = body[:params_start] + header + body[params_start:]
-    body = _share_preview_options(body)
     for command, url in _CLI_EXAMPLES.items():
         heading = f"## mdrefit {command}\n\n"
         links = f"[Guide to `{command}`]({url})"
         if command.startswith("prepare "):
-            links += " · [Preview options](#mdrefit-prepare)"
+            links += " · [Shared options](#shared-step-options)"
         extra = ""
         if command == "prepare":
             extra = (
@@ -223,6 +257,202 @@ def render_cli_markdown(markdown: str) -> str:
         + "\n\n"
         + _CLI_EXIT_CODES_MD
     )
+
+
+class Field(TypedDict):
+    type: str
+    lazy: bool | list[str]
+    kinds: NotRequired[list[str]]
+    description: str
+    examples: dict[str, object]
+
+
+class RecordType(TypedDict):
+    description: str
+    fields: dict[str, Field]
+    sample: NotRequired[str]
+    notes: NotRequired[str]
+
+
+class Helper(TypedDict):
+    input: str
+    output: str
+    description: str
+    example_root: NotRequired[str]
+    examples: dict[str, object]
+
+
+class Catalogue(TypedDict):
+    types: dict[str, RecordType]
+    functions: dict[str, Helper]
+
+
+def _loading(field: Field, *, node: bool) -> str:
+    """Distinguish fields already known for a section from deferred document reads."""
+    kinds = field.get("kinds", [])
+    lazy = field["lazy"]
+    if isinstance(lazy, bool):
+        label = "L" if lazy else "E"
+        if not node:
+            return label
+        return f"{label} · {', '.join(kinds) or 'all nodes'}"
+    eager = [kind for kind in kinds if kind not in lazy]
+    return f"E · {', '.join(eager)} / L · {', '.join(lazy)}"
+
+
+def _examples(examples: dict[str, object]) -> list[str]:
+    return [
+        f"`{expr}` → `{json.dumps(value, ensure_ascii=False)}`"
+        for expr, value in examples.items()
+    ]
+
+
+def _record_reference(name: str, record: RecordType) -> str:
+    """Keep simple lookups in the table and pipelines copyable below it."""
+    scope = "Applies to" if name == "node" else "Load"
+    lines = [
+        record["description"],
+        "",
+        f"| Field | Type | {scope} | Meaning and example |",
+        "| - | - | - | - |",
+    ]
+    pipelines: list[str] = []
+    diffs: list[str] = []
+    for key, field in record["fields"].items():
+        description = field["description"]
+        values = field["examples"].copy()
+        if name == "edit" and key in {"diff", "trimmed"}:
+            display = str(values.pop(f".{key}")).removesuffix("\n")
+            diffs.append(
+                f"**`mdrefit query EDIT_ID -s '.{key}' -F raw`**\n\n```diff\n{display}\n```"
+            )
+        examples = _examples(values)
+        if examples and "|" not in examples[0]:
+            description += " " + examples.pop(0)
+        lines.append(
+            f"| `{key}` | `{field['type']}` | {_loading(field, node=name == 'node')} | {_escape_md_cell(description)} |"
+        )
+        pipelines.extend(f"- {example}" for example in examples)
+    if pipelines:
+        target = (
+            "`guide.md`"
+            if name in {"node", "link", "audit"}
+            else "the pending move from `guide.md` to `manual.md`"
+        )
+        lines.extend(["", f"**Queries on {target}**", "", *pipelines])
+    if notes := record.get("notes"):
+        lines.extend(["", notes])
+    if diffs:
+        lines.extend(["", "\n\n".join(diffs)])
+    return "\n".join(lines)
+
+
+def _jq_sections() -> dict[str, str]:
+    """Build the same checked examples for the public site and the packaged skill."""
+    data: Catalogue = YAML(typ="safe", pure=True).load(ROOT / "dev-docs/jq.yaml")
+    sample = data["types"]["node"].get("sample", "").rstrip()
+    sections = {
+        "example": (
+            "Fields marked **E** are ready when the record is built. **L** means computed on first access. "
+            "For example, `.audit` is lazy. Once the audit finishes, its counts are ready.\n\n"
+            "Each example shows one jq result for this input. On other files, `.links[]` can emit many results. "
+            "Use `[.links[].target]` to collect them in one array. Start with only `guide.md` "
+            "(UTF-8, LF, final newline) in the workspace.\n\n"
+            f"```text\n{sample}\n```\n\n"
+            "Run `mdrefit query ROOT -s 'EXPR' -F ndjson`. Choose the root separately from the expression.\n\n"
+            "- For nodes, links and audits, use `guide.md`.\n"
+            "- For helpers, use the path shown with the example. For instance, `mdrefit query . -s 'walk_fs | files | .name' -F ndjson` starts at the workspace root.\n"
+            "- For edits, file counts and changes, run `mdrefit prepare move guide.md manual.md` and use the returned ID. Leave the move unapplied."
+        )
+    }
+    for name, record in data["types"].items():
+        sections[name] = _record_reference(name, record)
+    helpers: list[str] = []
+    for signature, helper in data["functions"].items():
+        helpers.append(
+            f"- **`{signature}`** ({helper['input']} → {helper['output']}). {helper['description']}"
+        )
+        root = helper.get("example_root", "guide.md")
+        helpers.extend(
+            f"  - On `{root}`, {example}" for example in _examples(helper["examples"])
+        )
+    sections["functions"] = "\n".join(helpers)
+    return sections
+
+
+def _site_query_reference(sections: dict[str, str]) -> str:
+    """Replace only the marked blocks, leaving guide prose and examples editable."""
+    page = QUERY_DOC_PATH.read_text(encoding="utf-8")
+    pending = sections.copy()
+
+    def replace(match: re.Match[str]) -> str:
+        name = match[1]
+        body = pending.pop(name)
+        return f"<!-- jq:{name} -->\n\n{body}\n\n<!-- /jq -->"
+
+    page = re.sub(r"<!-- jq:(\w+) -->.*?<!-- /jq -->", replace, page, flags=re.DOTALL)
+    if pending:
+        raise ValueError(f"Missing jq blocks in {QUERY_DOC_PATH}: {', '.join(pending)}")
+    return page
+
+
+def _workflow_guides() -> dict[Path, str]:
+    """Share Atlas commands while keeping each guide's prose and fence options."""
+    examples: dict[str, str] = YAML(typ="safe", pure=True).load(
+        ROOT / "dev-docs/examples.yaml"
+    )
+    used: set[str] = set()
+
+    def replace(match: re.Match[str]) -> str:
+        names = match[2].split()
+        used.update(names)
+        commands = "\n".join(examples[name].rstrip() for name in names)
+        return f"{match[1]}{commands}\n```"
+
+    guides: dict[Path, str] = {}
+    for path in (
+        SITE_DOCS / "guides/cli-workflows.md",
+        SITE_DOCS / "guides/querying-with-jq.md",
+        SKILL_REFS / "workflows.md",
+    ):
+        page = path.read_text(encoding="utf-8")
+        guides[path], count = re.subn(
+            r'^(```sh\b.* examples="([\w -]+)".*\n)(?:(?!```).*\n)*```$',
+            replace,
+            page,
+            flags=re.MULTILINE,
+        )
+        if count != page.count(" examples="):
+            raise ValueError(f"{path}: expected a sh fence with named examples")
+    if unused := examples.keys() - used:
+        raise ValueError(f"Unused workflow examples: {', '.join(sorted(unused))}")
+    return guides
+
+
+def render_skill_jq_markdown(sections: dict[str, str]) -> str:
+    """Keep the skill self-contained and omit site navigation and CLI tutorials."""
+    titles = {
+        "node": "Node fields",
+        "functions": "Built-in jq helpers",
+        "link": "Link fields",
+        "audit": "Audit fields",
+        "edit": "Edit fields",
+        "stats": "File counts",
+        "change": "File change fields",
+    }
+    blocks = [
+        "# mdrefit jq reference",
+        "Pass the jq expression in CLI `-s` or MCP `select`. The query root supplies its input. "
+        "A path or `ID/path` selects one node. A bare ID selects one edit. "
+        "Use `ID/.` for the projected workspace and `./abc` to force a live path. "
+        "Omitted keys read as `null`. Select specific fields since returning `.` can load the entire tree.",
+        "[Nodes](#node-fields) · [Functions](#built-in-jq-helpers) · [Links](#link-fields) · "
+        "[Audits](#audit-fields) · [Edits](#edit-fields) · [Stats](#file-counts) · [Changes](#file-change-fields)",
+        sections["example"],
+    ]
+    for key, title in titles.items():
+        blocks.extend((f"## {title}", sections[key]))
+    return "\n\n".join(blocks) + "\n"
 
 
 async def _get_mcp_tools() -> list[dict[str, object]]:
@@ -428,10 +658,14 @@ def main() -> None:
 
     tools = asyncio.run(_get_mcp_tools())
     cli = _cli_markdown()
+    jq = _jq_sections()
     outputs = {
         DEV_CLI_DOC_PATH: render_dev_cli_markdown(cli),
+        SKILL_REFS / "jq.md": render_skill_jq_markdown(jq),
+        QUERY_DOC_PATH: _site_query_reference(jq),
         CLI_DOC_PATH: render_cli_markdown(cli),
         MCP_DOC_PATH: render_mcp_markdown(tools),
+        **_workflow_guides(),
     }
     if args.check:
         stale = [

@@ -2461,14 +2461,14 @@ The store compares `PRAGMA user_version` with `SCHEMA_VERSION` before using the 
 - Check expression syntax and bounds before registration. Plan once. An all-skipped edit returns `NoopResult` without history. A failed operation leaves no row or workspace writes.
 - Register one effective edit. If evaluation or paging then fails, identify the retained edit by full ID so callers can retry with a narrower selection. Keep the workspace unchanged.
 - The backend chooses the direction from the [lifecycle matrix](#store-lifecycle-edge-case-matrix). Build change records from virtual `BatchPreview` and `FilePreview` descriptors without storage or physical path imports. Use `ValidatedUndo.inverse` directly for committed reviews. Inspection never registers an edit, writes workspace files, changes status or refreshes `updated_at`.
-- `.stats` reports totals. `.changes` gives one record per net file. Pair a relocation and its repairs once. Mark automatic-only files as derived. Attribute heading shifts, separators, key overwrites and link repairs to their operations. Load operation notes, `before`, `after`, `trimmed` and `diff` only when the default output or projection needs them. A path-only selection can skip rendering.
+- Pair a relocation with its repairs when compiling [change entries](./query-and-preview.md#file-change-entries-changes). Attribute heading shifts, separators, key overwrites and link repairs to their operations. Load operation notes, text images and rendered diffs only when the default output or projection needs them. A path-only selection can skip rendering.
 - Derive [forward operation descriptions](./query-and-preview.md#file-change-fields) from the reviewed step and its fingerprint. An inserted path identifies a direct copy. The fingerprint retains the root of generated text even after staging replaces the expression with literal content. Display the workspace root as `.`.
 - Name both endpoints and distinguish renaming a file, moving it into a directory and merging into an existing page. Report whether a merge removes the source, which keys it overwrites and any required heading shifts. Label the direction alongside the ID in text review.
 - Attribute operation notes and automatic repairs to the longest matching physical file prefix at each step, including intermediate names collapsed in the final batch. A directory can literally be named `# Notes` or `@references`. Its spelling alone cannot identify a document boundary.
 - Expand moved trees into file pairs and empty leaf directory pairs from `FsMove.members`. A parent implied by a child needs no extra row. Show both directory endpoints with trailing slashes, even in a mixed tree. Exclude directories from file statistics.
 - Retain identity, direction and relevant warnings on edit queries. Preparation adds whole-edit totals independently of paging. Count lines before clipping. The CLI text footer for a saved edit sums the file rows already displayed and labels a partial page `Shown`. Warn when a page hides changes. Page through records using `next_skip`.
-- Only `trimmed` clips inline. Keep one context line. Shorten long body lines around the change, marking omissions. For each run of at least eight additions or deletions, retain three lines at each end and report the omitted count. Use 40 lines by default, `max_lines` in `1..500` and a 40,000-character ceiling. Include headings and separators in the budget. Distinguish excerpts from more pages.
-- `diff` retains all changed lines, three context lines, absolute hunk positions, missing final newlines and relocations. Render complete patches from the compiled `FilePreview` byte images. For whole-file `raw`, use the staged after-image or `VirtualWorkspace.read_bytes` at the corresponding live source for unchanged or purely relocated files. Preserve BOM and line endings through CLI output. Normalized draft strings serve parsing and human excerpts.
+- Apply the [excerpt limits](./query-and-preview.md#trimmed-and-full-diffs) per file. Mark omissions within an excerpt independently of page truncation. Preserve absolute hunk positions, missing final newlines and relocations in complete diffs.
+- Render complete patches from the compiled `FilePreview` byte images. For whole-file `raw`, use the staged after-image or `VirtualWorkspace.read_bytes` at the corresponding live source for unchanged or purely relocated files. Preserve BOM and line endings through CLI output. Normalized draft strings serve parsing and human excerpts.
 - CLI `-F patch` implies `diff`. Before emitting any bytes, reject clipping, partial selection, unsupported binary changes (including NUL bytes), explicit directory effects and moves with any empty leaf. A tree whose entries are all implied by the file moves can be exported. Keep diagnostics on stderr. Applying the patch to its base must reproduce the result byte for byte in either direction.
 - `apply` and `undo` return compact `ApplyResult` values. Their MCP tools set `idempotent_hint=False` because registration and GC can change relative references.
 
@@ -2594,10 +2594,9 @@ def query_vfs(
 
 #### Query field loading
 
-The [jq adapter](./purejq-lazy-fields.md) exposes the [node fields](./query-and-preview.md#node-fields) and [edit fields](./query-and-preview.md#file-change-fields). Each lookup uses the same value whether the key is literal or computed. Avoid guessing field usage by parsing jq syntax. Whole-object export may request every key. Return ordinary JSON without parser handles or loaders.
+The [jq adapter](./purejq-lazy-fields.md) implements the types, loading rules and functions in [jq.yaml](./jq.yaml). Each lookup uses the same value whether the key is literal or computed. Avoid guessing field usage by parsing jq syntax. Whole-object export may request every key. Return ordinary JSON without parser handles or loaders.
 
-- `.children` lists immediate children. Directories expose physical entries. Documents expose frontmatter, top-level sections and closing definitions in source order, omitting absent blocks. Sections expose direct subsections. Other nodes have no children.
-- Both walks yield the starting node first. `walk_fs` descends only through directories. `walk_nodes` follows every child, including document blocks and sections. The same jq helpers run on live, projected and draft nodes.
+- Use the same child ordering, visibility rules and jq helpers for live, projected and draft nodes.
 - List a directory directly from its filtered entries. Listing names, depths and `n_bytes` with `walk_fs` needs no document state. Allocate that state on first use and compute `n_chars` and `n_lines` from cached normalized text without Markdown parsing. Opening a heading tree needs source ranges but no metadata decode or target resolution.
 - Inspect the selected file's bytes for `bom`, `newline` and `final_newline` only on demand. Share line-ending detection with `FileTextFormat.decode`. Expose mixed endings and bare CR for inspection while keeping normalized reads strict. A file without line breaks has no observed style, even though a rewrite defaults to LF.
 - Use the workspace-relative spelling for lookups when an absolute input names a path inside the workspace. Apply the same rule to drafts, projected entries, link resolution, audits and backlink keys. Preserve the requested spelling and depth origin on returned nodes. Do not follow symlinks to decide path identity or expand write permissions.
@@ -2611,22 +2610,18 @@ A backlink matches the exact canonical destination. Include self-links and repea
 
 Ordinary queries return `meta=None`. A required read of an unreadable (`IO_ERROR`), invalid-UTF-8 (`DECODE_ERROR`) or oversized (`> 5 MiB`, `FILE_TOO_LARGE`) file raises `StorageError`. All queries [follow readable links](#virtual-workspace-port-and-draft).
 
-Each `.audit` scans the subtree of the node where it is evaluated. A skipped target has `LinkStatus.SKIPPED`. The page's `meta` combines the scopes actually audited. Overlapping scopes count each source occurrence once. Two links to the same target count separately, even on one line.
+Aggregate [audit metadata](./query-and-preview.md#audit-metadata-and-mcp-pagination) by source occurrence across evaluated scopes. Two links to the same target count separately, even on one line. A skipped target has `LinkStatus.SKIPPED`. Collect diagnostics as follows.
 
-- `scanned`: number of distinct readable Markdown documents scanned across those scopes.
-- `excluded`: top-most `.gitignore`- or `exclude`-excluded directory or file `VfsPath`s (`no_ignore=True` disables `.gitignore`, still honoring `exclude` and excluding `.git/`).
-- `skipped`: `"<vfs_path>: <reason>"` strings (deduplicated by `vfs_path`) covering oversized (`> 5 MiB`), unreadable or invalid-UTF-8 files, broken filesystem links and directory cycles, including referenced targets outside `root`.
-- `total`: count of broken occurrences before projection or pagination.
+- Record only the topmost excluded `VfsPath`. With `no_ignore=True`, bypass `.gitignore` while honoring `exclude` and still excluding `.git/`.
+- Deduplicate `"<vfs_path>: <reason>"` diagnostics by path. Cover oversized, unreadable or invalid-UTF-8 files, broken filesystem links and directory cycles, including referenced targets outside `root`.
 
 #### Query records
 
-See the [field reference](./query-and-preview.md#query-record-reference). Omit inapplicable node fields. Keep explicit nulls for missing text sides, targets and fragments.
-
-Apply these rules when traversing the workspace and serializing records.
+Follow the [field catalogue](./jq.yaml) when choosing between an omitted key and an explicit null. Checking `has("frontmatter")` must work before the field is read.
 
 - Serialize `VfsPath` as a canonical string without a trailing slash and enums by value. Keep the actual parent address even when a query starts below it.
-- Count `depth_fs` from the workspace root or the selected external file or directory. Derive `depth_h` from the path below the owning document and `depth` from the sum. Selecting a section directly preserves its full ancestry. Only TOC indentation is relative to the selected root.
-- Use `Frontmatter.data()` for a plain mapping. Omit unopened, absent, malformed or non-mapping frontmatter.
+- Preserve the full ancestry of a directly selected section. Compute TOC indentation relative to the query root.
+- Register a loader on the document and its frontmatter node. Share the result of `Frontmatter.data()`, including `None`. Reading the outline needs only the block boundaries.
 - Compute slug suffixes in document order. Count occurrences only among siblings with the same level and title. Keep resolution and slug caches local to the query pass.
 
 ## Adapter surface (CLI and MCP)

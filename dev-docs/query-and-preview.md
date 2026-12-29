@@ -27,7 +27,7 @@ Within the selected workspace, `root` chooses a single object and `select` proje
 
 ## Running queries
 
-Live queries are read-only and create no state files or locks. Saved-edit queries take the workspace lock without changing history or timestamps.
+Live queries are read-only and create no state files or locks. Saved-edit queries take the workspace lock without changing history or timestamps. See [node construction](../src/mdrefit/jq/nodes.py) for how a query loads individual fields.
 
 ### CLI query options
 
@@ -36,14 +36,14 @@ Run `mdrefit query [ROOT]` with the options below. Choose at most one of `-e` an
 | Flag | Purpose |
 | - | - |
 | `-s EXPR`, `--select EXPR` | Project values from the root object with jq (replaces the natural default). |
-| `--arg NAME TEXT` | Repeatable string variable bound as `$NAME` in jq. |
+| `--arg NAME TEXT` | Repeatable string variable bound as `$NAME`. With `--arg field content`, `.[$field]` selects `.content`. |
 | `--argjson NAME JSON` | Repeatable JSON variable bound as `$NAME` in jq. |
 | `-I`, `--no-ignore` | Include `.gitignore`d entries before following links. |
 | `-E GLOB`, `--exclude GLOB` | Repeatable glob exclusion applied before following links. |
-| `--limit N` | Cap the number of emitted values. |
+| `--limit N` | Return at most N values. Omit the limit to see all results. Only MCP accepts a continuation offset. |
 | `-e`, `--exit-status` | Exit `3` when the query emits zero values unless the audit was incomplete (exit `5`). |
 | `--fail-if-any` | Exit `4` when the query emits one or more values (takes precedence over incomplete scan exit `5`). |
-| `--max-lines N` | Bound `.trimmed` excerpts for a bare edit reference (`1-500`, default `40`). Leaves `.diff` intact. |
+| `--max-lines N` | Set the per-file [excerpt limit](#trimmed-and-full-diffs) for a bare edit reference. |
 | `-F FORMAT`, `--format FORMAT` | Choose serialization (see [output formats](#query-output-formats)). |
 
 `mdrefit prepare` also accepts `--result EXPR`, `--max-lines N` and `-F FORMAT` to project and format the newly registered edit.
@@ -79,16 +79,9 @@ Response (`QueryResponse`):
 
 ### Audit metadata and MCP pagination
 
-Use `mdrefit query docs -s '.audit.broken[]' --fail-if-any` in CI. For a projected workspace, use `EDIT_ID/.`. Missing files and fragments have no backlink target. Scan outgoing occurrences to find them. A normal read fails on inaccessible data. Only an audit continues with explicit diagnostics.
+Use the [CI audit workflow](../docs/src/content/docs/guides/cli-workflows.md#audit-links-in-ci) for live files. For a projected workspace, use `EDIT_ID/.`. Missing files and fragments have no backlink target. Scan outgoing occurrences to find them. A normal read fails on inaccessible data. Only an audit continues with explicit diagnostics.
 
-Each `.audit` scans the full subtree of its input node before the result is filtered or paged. If a walk stops early, nodes whose `.audit` was never accessed add no coverage. MCP returns `meta: null` until an audit runs. The page's `meta` combines all evaluated scopes and counts a source occurrence only once when scopes overlap.
-
-| Metadata field | Value |
-| - | - |
-| `scanned` | Number of distinct readable Markdown documents scanned. |
-| `excluded` | Array of paths omitted by ignore rules or exclusions. |
-| `skipped` | Array of paths with reasons, such as a file too large to read. |
-| `total` | Number of broken occurrences found before filtering or paging. Repeated links count separately, even on one line. |
+MCP returns `meta: null` until an audit runs. The page's `meta` combines the [audit counts and diagnostics](./jq.yaml) across evaluated scopes, counting each source occurrence once even when scopes overlap. Filtering and paging affect the returned values only.
 
 MCP shows up to five examples in each `meta` diagnostic list. This limit does not trim a selected `.audit` value. If it shortens a list, `excluded_count` or `skipped_count` gives the full count. A nonempty `skipped` list means the scan was incomplete, even with zero results. Narrow the root or use the CLI for all diagnostics.
 
@@ -119,7 +112,7 @@ When `-F` is omitted, mdrefit picks a default based on the request and whether s
 
 **Color.** `plain`, `raw`, `patch` and JSON errors stay uncolored. See [global options](./cli-mcp-design.md#cli-global-options-and-workspace-selection).
 
-Compare the formats on `docs/setup.md`:
+Compare the formats on `docs/setup.md`.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F table
@@ -128,10 +121,10 @@ mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F
 # Requirements  2      requirements
 # Install       2      install
 
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
-# docs/setup.md/# Setup
-# docs/setup.md/# Setup/## Requirements
-# docs/setup.md/# Setup/## Install
+mdrefit query docs/setup.md -s 'walk_nodes | sections | .title' -F plain
+# Setup
+# Requirements
+# Install
 
 mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F ndjson
 # {"title": "Setup", "level": 1, "slug": "setup"}
@@ -147,99 +140,23 @@ mdrefit query 'docs/setup.md/# Setup/## Install' --arg field title -s '.[$field]
 
 ## Query record reference
 
+[`jq.yaml`](./jq.yaml) defines record types, fields, loading rules and helpers. Run `just docs` to update the [public reference](../docs/src/content/docs/reference/query-fields.md) and [portable skill](../src/mdrefit/skills/mdrefit/references/jq.md). Shared Project Atlas commands live in [examples.yaml](./examples.yaml).
+
 ### Node fields
 
-`.children` contains immediate children in traversal order. Directory entries lead to files and folders. A document has heading and block children. Sections contain their direct subsections. Leaves have an empty array. An untitled heading has no address. Reading its parent still includes the source.
+An untitled heading has no address. Reading its parent still includes the source. The workspace root can be queried but cannot be moved, copied or removed.
 
-Use `.children[]` for one level. Filtering by depth after a walk still visits deeper nodes. With `--arg field content`, `.[$field]` returns the same value as `.content`. Missing keys evaluate to `null` in jq.
+Selecting `.` can load a whole subtree and its backlinks. The same field can have different costs. Reading `.end_line` on a document needs its source. For a section, finding the heading has already established the range. A staged edit may need to encode changed text to determine `.n_bytes`. See [field loading](./architecture-contracts.md#query-field-loading) for the read and parsing boundaries.
 
-The **Applies to** column shows when each [node field](../src/mdrefit/jq/nodes.py) becomes available.
-
-- **E** (eager) means the value is available when the node is built. Live file sizes come from filesystem metadata. A staged edit may need to encode changed text to determine its size. Building a section already requires finding its heading and line range.
-- **L** (lazy) means the value is computed on first access and cached on that node. Returning `.` can load every field, including descendants and backlinks.
-
-| Field | Type | Applies to | Meaning |
-| - | - | - | - |
-| `path` | string | **E** · All nodes | Escaped address, relative to the workspace for internal nodes. External reads retain the external address. The workspace root is `""`. You can query it, but cannot move, copy or remove it. |
-| `kind` | string | **E** · All nodes | `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`. |
-| `name` | string | **E** · All nodes | Last address component, including heading markers for sections. Empty at the workspace root. |
-| `parent` | string | **E** · All nodes except the workspace root | Actual parent address, even for a subtree query. |
-| `depth_fs` | integer | **E** · All nodes | Filesystem steps from the workspace root. Sections and blocks inherit their document's depth. An explicit external read starts at 0 on the selected file or directory. |
-| `depth_h` | integer | **E** · All nodes | Steps within the document. Directories, files and documents have depth 0. Top-level sections, frontmatter and closing references have depth 1. Each subsection adds 1. |
-| `depth` | integer | **E** · All nodes | Total steps from the root, equal to `depth_fs + depth_h`. |
-| `children` | array | **L** · All nodes | Direct child nodes. |
-| `backlinks` | array | **L** · All nodes | Resolved links targeting exactly this node. |
-| `audit` | object | **L** · All nodes | Complete outgoing link scan for this scope, returning `broken`, `scanned`, `excluded`, `skipped` and `total`. |
-| `raw` | string | **L** · Non-directory nodes | Original line endings and spelling. A whole file retains its BOM. A section starts at its heading. Frontmatter returns the interior without delimiters. |
-| `stem` | string | **E** · `file`, `document` | File or document name without its last extension. |
-| `suffix` | string | **E** · `file`, `document` | File or document extension, including the dot when present. |
-| `n_bytes` | integer | **E** · `file`, `document` | Byte count in the selected workspace, including any BOM and original line endings. Also included in directory listings. |
-| `n_chars` | integer | **L** · `file`, `document` | Unicode code points in normalized UTF-8 text, including line breaks. A BOM contributes 0 and CRLF contributes 1. |
-| `n_lines` | integer | **L** · `file`, `document` | Logical lines, including a final unterminated line. Empty text has 0 lines. A trailing line break adds no extra blank line. |
-| `bom` | boolean | **L** · `file`, `document` | The file starts with a UTF-8 byte order mark. |
-| `newline` | string or null | **L** · `file`, `document` | Observed line endings, one of `"lf"`, `"crlf"`, `"cr"` or `"mixed"`. Null when there are no line breaks. |
-| `final_newline` | boolean | **L** · `file`, `document` | The last bytes form a line break. False for an empty file. |
-| `document` | string | **E** · `document`, `section`, `frontmatter`, `references` | Owning Markdown file. |
-| `line` | integer | **E** · `document`, `section`, `frontmatter`, `references` | First line of the node, starting at 1 for the document. |
-| `end_line` | integer | **L** · `document` / **E** · `section`, `frontmatter`, `references` | Last line of the node, including descendants. One-based and inclusive. |
-| `body_start`, `body_end` | integers or null | **L** · `document` / **E** · `section`, `frontmatter`, `references` | First and last lines of direct text, one-based and inclusive. An empty document preamble gives null bounds. Empty block and section bodies omit them. |
-| `content` | string | **L** · `document`, `section`, `frontmatter`, `references` | Whole document, section including heading and descendants, frontmatter interior or closing definitions. |
-| `body` | string | **L** · `document`, `section`, `frontmatter`, `references` | Document preamble, direct section text before child headings, frontmatter interior or closing definitions. |
-| `links` | array | **L** · `document`, `section`, `references` / **E** · `frontmatter` | Written links owned directly by this node. Frontmatter has none. Read labels, destinations and locations without opening targets. |
-| `resolved_links` | array | **L** · `document`, `section`, `references` / **E** · `frontmatter` | The same occurrences with workspace resolution and status. |
-| `frontmatter` | object or null | **L** · `document`, `frontmatter` | Parsed YAML or TOML mapping, or null on a document without frontmatter. |
-| `title` | string | **E** · `section` | Section heading text without the heading markers. |
-| `level` | integer | **E** · `section` | Section heading level, 1-6. An H3 directly under an H1 has level 3 but heading depth 2 from the document. |
-| `slug` | string | **L** · `section` | Section anchor without `#`. Duplicate anchors gain suffixes such as `-1`. |
-| `occurrence` | integer | **E** · `section` | One-based position among siblings with the same title and level. Omitted for a unique heading. |
-
-Use `.content` and `.body` for Markdown text normalized to LF without a file BOM. Direct body text includes code and lists. Use `.raw` when preserving the original spelling and line endings matters.
-
-The three format fields inspect bytes without decoding text. You can find mixed line endings and bare CR even though normalized text reads and rewrites reject them. Counts of characters and lines use decoded text without parsing Markdown.
-
-Depth stays the same when you query a workspace node directly. For `docs/setup.md/# Setup/### Install`, the depths are 2 filesystem steps and 2 heading steps, for a total of 4. The heading level is 3. To count steps from the selected node, use `.depth as $start | walk_nodes | {path, steps: (.depth - $start)}`.
+Selecting a section directly preserves its full ancestry. To count steps from the selected node, use `.depth as $start | walk_nodes | {path, steps: (.depth - $start)}`.
 
 ### Built-in jq helpers
 
-Query and generated content share these helpers. Use `walk_fs` to list paths and sizes without opening documents. To inspect headings only in selected documents, filter first, then use `walk_nodes`.
+Queries and generated content use the same [functions](./jq.yaml). [Filter files before walking headings](../docs/src/content/docs/guides/querying-with-jq.md#your-first-query) to avoid opening unrelated documents. A filter after a walk still visits deeper nodes. To prune a subtree, [test depth before recursing](../docs/src/content/docs/guides/querying-with-jq.md#filter-and-aggregate-records).
 
-```sh
-mdrefit query docs -s 'walk_fs | documents | select(.n_bytes < 10000) | walk_nodes | sections | .title'
-mdrefit query docs -s 'walk_fs | documents | select(.newline == "mixed" or .bom) | .path'
-mdrefit query docs -s 'recurse(if .depth_h < 2 then .children[] else empty end) | sections | .title'
-```
+The link helpers and `toc` share one origin. They collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. Empty slugs omit the `#`. The [origin examples](../docs/src/content/docs/guides/querying-with-jq.md#choose-where-a-link-starts) show the same target from several locations. An origin need not exist. For example, `md_link_from("guides/index.md")` on the Install section of `docs/setup.md` gives `[Install](../docs/setup.md#install)`.
 
-| Helper | Input | Behavior |
-| - | - | - |
-| `walk_fs` | Any node | Yields the current node, then descends only through directories in `.children[]` order. Files and documents are leaves. |
-| `walk_nodes` | Any node | Recursively yields the current node and every descendant in `.children[]` order. |
-| `files` | Node | Passes nodes where `.kind` is `"file"` or `"document"`. |
-| `documents` | Node | Passes nodes where `.kind` is `"document"`. |
-| `sections` | Node | Passes nodes where `.kind` is `"section"`. |
-| `frontmatter` | Node | Emits `.frontmatter` for each document with parsed frontmatter. |
-| `broken` | Resolved link record | Passes records where `.status` is `"broken_file"` or `"broken_fragment"`. |
-| `md_link` | `section`, `document` or `file` | Links to the input node. In a query, sections use `[Title](#slug)` and files use `[name](path)` from the workspace root. In generated content the link is relative to the receiving document. |
-| `md_link_from($path)` | `section`, `document` or `file` | Overrides the origin. Pass the receiving document, a directory ending in `/`, `"."` for workspace-relative links or `"/"` for absolute site paths. Use `/` separators. Leading `./` is optional. |
-| `toc` | `section` | Shorthand for `toc(6)`. |
-| `toc($level)` | `section` | Emits a bullet with `md_link` for each section up to the requested heading level. Direct children of the starting document or section are flush left. Each further step adds two spaces. |
-
-```sh
-mdrefit query docs/guide.md -s 'walk_nodes | toc(3)' -F plain
-mdrefit query 'docs/setup.md/# Setup' -s '.children[] | walk_nodes | toc' -F plain
-mdrefit query docs -s 'walk_fs | documents | md_link_from("docs/index.md")' -F plain
-```
-
-Both link helpers collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. A same-document section uses only its fragment. Empty slugs omit the `#`. The origin controls how to reach the selected target. It need not exist.
-
-| Origin for the Install section of `docs/setup.md` | Markdown |
-| - | - |
-| `md_link_from("docs/setup.md")` | `[Install](#install)` |
-| `md_link_from("docs/index.md")` or `md_link_from("docs/")` | `[Install](setup.md#install)` |
-| `md_link_from("guides/index.md")` | `[Install](../docs/setup.md#install)` |
-| `md_link_from(".")` or `md_link_from("index.md")` | `[Install](docs/setup.md#install)` |
-| `md_link_from("/")` | `[Install](/docs/setup.md#install)` |
-
-Use the last form when the workspace mirrors a site's URL tree. Link checks and repairs leave site-root URLs alone. Choose an origin inside the workspace. URLs, drive paths, absolute paths other than `"/"` and `..` components fail with `INVALID_QUERY`.
+Choose an origin inside the workspace. URLs, drive paths, absolute paths other than `"/"` and `..` components fail with `INVALID_QUERY`. Link checks and repairs leave site-root URLs alone.
 
 The target may come from an absolute read. A relative link across drives or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
 
@@ -251,87 +168,35 @@ The jq adapter reserves the variable name `__mdrefit` for the link origin and TO
 
 ### Link fields
 
-- **Direct ownership.** A preamble link belongs to its document. A heading's direct links belong to that section. An untitled heading and its descendants have no address, so their links belong to the nearest addressable section or the document. Use `walk_nodes | .links[]?` for every occurrence in a subtree.
-- **Written vs resolved.** Written links expose `source`, `document`, `label`, `target`, `fragment`, `kind` and `line`. Resolved links and backlinks add `resolved` and `status`. Self-links and repeats count individually.
-- **Exact backlinks.** A link to `docs/setup.md#install` appears only in the target section's backlinks. Use `walk_nodes | .backlinks[]?` to include descendants.
+A preamble link belongs to its document. A heading's direct links belong to that section. An untitled heading and its descendants have no address, so their links belong to the nearest addressable section or the document. Self-links and repeats count individually.
 
-`mdrefit query docs/setup.md -s 'walk_nodes | .resolved_links[]?' -F ndjson` emits one object per link. Here is the single result, expanded for readability.
+Use `walk_nodes | .links[]?` for every occurrence in a subtree. To inspect the target of each occurrence, run `mdrefit query docs/setup.md -s 'walk_nodes | .resolved_links[]?' -F ndjson`. It emits the single link shown inside [the Requirements example](../docs/src/content/docs/guides/querying-with-jq.md#compare-a-written-link-with-its-destination). See `types.link` in [jq.yaml](./jq.yaml) for its fields.
 
-```json
-{
-  "source": "docs/setup.md/# Setup/## Requirements",
-  "document": "docs/setup.md",
-  "label": "environment sample",
-  "target": "../notes/environment.txt",
-  "resolved": "notes/environment.txt",
-  "fragment": null,
-  "kind": "link",
-  "status": "ok",
-  "line": 18
-}
-```
-
-| Field | Meaning |
-| - | - |
-| `source`, `document` | Node that owns the link and the file containing it. Link records use workspace-relative addresses for workspace files, even when the query root is absolute. The owner can be a section or `@references`. |
-| `label` | Original link label. |
-| `target`, `resolved` | Written destination and resolved workspace path. `resolved` is `null` for `external` and `broken_file`. Both `broken_fragment` and `skipped` keep the resolved file path. |
-| `fragment` | Anchor without `#`, or `null` when absent. |
-| `kind` | `link`, `image` or `definition`. |
-| `status` | `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked. |
-| `line` | One-based line in the original document. |
+For the other direction, compare [backlinks to one heading and to a whole document](../docs/src/content/docs/guides/querying-with-jq.md#find-images-and-incoming-links).
 
 ### File change fields
 
-The changes and diff follow the review direction. Filter either endpoint with `.changes[] | select(.path == "b.md" or .old_path == "b.md")`. Repeated paths retain their order.
+See `types.edit`, `types.stats` and `types.change` in the [catalogue](./jq.yaml). The [rendered reference](../docs/src/content/docs/reference/query-fields.md#edit-fields) follows one move from the request through the repaired link.
 
 #### Edit record fields
 
-| Field | Type and meaning |
-| - | - |
-| `edit_id` | Full eight-character lowercase hex identifier. |
-| `status` | `pending`, `committed` or `undone`. |
-| `mode` | `preview` (forward) or `undo_preview` (inverse). |
-| `warnings` | Array of warning strings for the review. |
-| `operations` | Ordered descriptions of effective forward steps, even during undo. |
-| `stats` | Whole-edit file action counts (`modified`, `added`, `deleted`, `moved`). |
-| `changes` | Array of per-entry change records in the review direction. |
-| `diff` | Complete textual diff in the review direction. |
-| `trimmed` | [Bounded excerpts](#trimmed-and-full-diffs) for all changes in the review. |
+Selecting `.changes` builds the entries without rendering every diff. Whole-edit `.diff` and `.trimmed` reuse the corresponding per-entry values.
 
 Preparation returns `diff_stats` and `replacements` alongside the page. Apply and undo also return `replacements`. To inspect totals in a jq edit expression, use `.stats`.
 
-A direct copy in `.operations` reads `copy: docs/guide.md -> docs/manual.md`. Both generated copies and generated inserts appear as `generate: docs -> docs/index.md`. A generated update reads `update: docs/index.md/# Index/## Paths through the collection (from docs)`. These descriptions omit the filter and literal text. Use `.changes[].operations` for effects in the direction under review.
+Derive [operation labels](../docs/src/content/docs/reference/query-fields.md#edit-fields) from the reviewed steps and their [fingerprints](./architecture-contracts.md#preview-rendering-rules). Omit the filter and literal text from the labels.
 
 #### File change entries (`.changes[]`)
 
-| Field | Type and meaning |
-| - | - |
-| `path` | Workspace-relative result path, or the original path for a deletion. Empty directory rows append a trailing `/`. |
-| `old_path` | Original address of a moved entry (with a trailing `/` for an empty directory). Omitted otherwise. |
-| `action` | `add`, `modify`, `delete` or `move`. A move with repairs counts once as a move. |
-| `derived` | Boolean. True when all changes to this file are automatic. |
-| `added`, `removed` | Line counts before any clipping. Both are `0` for binary files and empty directories. |
-| `operations` | Ordered descriptions of changes to this file, including placement shifts, merged keys and link repairs. |
-| `trimmed` | A [bounded excerpt](#trimmed-and-full-diffs) computed on access. |
-| `before`, `after` | Text on either side of the change in the selected direction. `null` when absent, binary or an empty directory. |
-| `diff` | Complete textual diff in that direction. |
-
-Empty directory rows do not count toward file `.stats`. Binary files and empty directories carry `before: null`, `after: null`, `added: 0` and `removed: 0`.
+To find either endpoint of a move, use `.changes[] | select(.path == "b.md" or .old_path == "b.md")`. Keep every matching row in review order. For an exact comparison of the two text versions, select `{before, after}` instead of [review excerpts](#trimmed-and-full-diffs).
 
 ## Using query results
 
 ### Read files, sections, and frontmatter
 
-```sh
-mdrefit query docs/guide.md
-mdrefit query 'docs/guide.md/# Guide' -s '.body'
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '{title, level, body}'
-mdrefit query docs -s '.children[].path' -F plain
-mdrefit query docs -s 'walk_fs | documents | select(.frontmatter.status == "reviewed") | .path' -F plain
-```
+[Your first query](../docs/src/content/docs/guides/querying-with-jq.md#your-first-query) covers exact reads, section bodies and directory listings. [Filtering records](../docs/src/content/docs/guides/querying-with-jq.md#filter-and-aggregate-records) shows how to select documents by frontmatter.
 
-The first command preserves the BOM, line endings and any missing final newline. Invalid UTF-8 fails the read. The second command selects the introduction under `# Guide`. A section's `.body` ends at its first child heading. Its `.content` includes the heading and all descendants.
+A bare read of `docs/guide.md` preserves the BOM, line endings and any missing final newline. Invalid UTF-8 fails the read. To check for mixed endings without decoding text, use `mdrefit query docs -s 'walk_fs | documents | select(.newline == "mixed" or .bom) | .path'`.
 
 ### Traverse files, backlinks, and edit changes
 
@@ -352,17 +217,16 @@ mdrefit query -1 -s '.changes[] | select(.derived) | {path, trimmed}'
 
 ### Generate a contents list
 
-Use the [built-in jq helpers](#built-in-jq-helpers) to build tables of contents and relative link lists directly from the current draft.
+The [contents workflow](../docs/src/content/docs/guides/querying-with-jq.md#generate-a-table-of-contents) creates a section and refreshes it. These variants replace existing sections with a directory index or sibling links. Exclude the receiver from its own list.
 
 ```sh
-mdrefit query docs/guide.md -s 'walk_nodes | toc(3)' -F plain
 mdrefit prepare update 'docs/index.md/# Index/## Paths through the collection' --scope body --from docs \
   -s 'walk_fs | documents | select(.path != "docs/index.md") | "- " + md_link'
 mdrefit prepare update 'docs/guide.md/# Guide/## Next steps' --scope body --from docs/guide.md \
   -s 'walk_nodes | sections | select(.level == 2 and .title != "Next steps") | "- " + md_link'
 ```
 
-Both target headings must exist. Use `update --scope body` for plain text in a section. A generated `copy` or `insert` can create a new document, but insertion under an existing heading requires one complete subtree. Generated strings see prior steps. Preserve one verbatim, join several with LF and reject non-strings or an incomplete scan. A replacement needs at least one result. An explicit empty string clears the body.
+Both target headings must exist. Insertion under an existing heading requires one complete subtree. A generated input reads the draft at that step. Preserve one string verbatim, join several with LF and reject non-strings or an incomplete scan. A replacement needs at least one result. An explicit empty string clears the body.
 
 ## Preview and diff formats
 
@@ -388,16 +252,7 @@ The CLI exits successfully. Outside JSON, it sends the warnings to stderr and le
 
 ### Trimmed and full diffs
 
-Line counts always precede clipping. Moves include both names.
-
-| Property | `.trimmed` | `.diff` |
-| - | - | - |
-| Context lines | `1` | `3` |
-| Default / max lines per file | `40` (`--max-lines 1-500`) | Unlimited |
-| Character cap per file | `40,000` | Unlimited |
-| Long-line clipping | `200`-char limit (shows changed region with nearby context) | None |
-| Changed-run elision | Runs of `8+` lines keep `3` edge lines at each end | None |
-| `diff --git` header | Omitted | Included |
+The [edit reference](../docs/src/content/docs/reference/query-fields.md#edit-fields) compares the same change in both formats. Keep clipping limits and examples in [jq.yaml](./jq.yaml) under `types.edit`. `--max-lines` bounds each excerpt. `--limit` controls how many results the query returns. Neither changes the saved edit.
 
 ### Exporting patches and raw content
 

@@ -11,8 +11,14 @@ Run these independent recipes in a fresh copy of [Project Atlas](/mdrefit/guides
 
 Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/).
 
-```sh
-mdrefit query docs/setup.md -s 'walk_nodes | .path' -F plain
+```sh examples="list-sections"
+mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+```
+
+```text
+docs/setup.md/# Setup
+docs/setup.md/# Setup/## Requirements
+docs/setup.md/# Setup/## Install
 ```
 
 Copy a path from the result to check which pages link to that heading.
@@ -23,7 +29,7 @@ docs/guide.md
 README.md
 ```
 
-See [Querying with jq](/mdrefit/guides/querying-with-jq/) for all fields and filters.
+See [Querying with jq](/mdrefit/guides/querying-with-jq/) for examples and the [query reference](/mdrefit/reference/query-fields/) for fields and helpers.
 
 ## Rename a file or directory
 
@@ -62,8 +68,8 @@ mdrefit prepare move "docs/guide.md/# Guide/## First steps" docs/tutorials
 
 Give the destination parent and the name of the sibling that should follow the moved section. This puts `Before sharing` first. The parent can also be in another document.
 
-```sh
-mdrefit prepare move "docs/guide.md/# Guide/## Before sharing" "docs/guide.md/# Guide" --before "## First steps"
+```sh examples="reorder-section"
+mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'
 ```
 
 ## Merge documents
@@ -88,8 +94,8 @@ mdrefit prepare remove docs/operations.md/@frontmatter.yaml + move docs/operatio
 
 Copy a section into a new file and keep the original. mdrefit adjusts relative links for the new location.
 
-```sh
-mdrefit prepare copy "docs/guide.md/# Guide/## First steps" docs/tutorials/first-steps.md
+```sh examples="copy-section"
+mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md
 ```
 
 Copy also works on documents, other files, directories, frontmatter and closing reference blocks. To copy an entire document, give its path without the headings.
@@ -102,13 +108,19 @@ mdrefit prepare copy docs/guide.md guides/guide-copy.md
 
 Remove a section and its descendants. Check the preview for warnings about links that would lose their targets. You can also remove files, directories, frontmatter and closing reference blocks.
 
-```sh
-mdrefit prepare remove "docs/guide.md/# Guide/## Before sharing"
+```sh examples="remove-section"
+mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'
 ```
 
 ## Combine operations in one edit
 
-Move a folder and rename a heading in its new location. Separate steps with a standalone `+`. Each step sees all earlier changes, including link repairs.
+Separate steps with a standalone `+`. Each step sees all earlier changes, including link repairs. For example, rename a file and then change the Install heading at its new path.
+
+```sh examples="rename-and-update"
+mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation
+```
+
+Inspect `.diff` for links to `docs/install.md#installation`. For a folder move, use the same pattern with the new folder name.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials + \
@@ -144,8 +156,8 @@ Choose the example that matches your document. For TOML, use `@frontmatter.toml`
 printf 'title: Guide\nstatus: draft\n' | mdrefit prepare insert docs/guide.md/@frontmatter.yaml
 ```
 
-```sh label="Update"
-mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old "status: reviewed" --new "status: published"
+```sh label="Update" examples="update-frontmatter"
+mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'
 ```
 
 ```sh label="Remove"
@@ -189,8 +201,8 @@ mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body \
 
 Use `--unique` when a second match would be a mistake. Each target must match exactly once. A missing or ambiguous match stops the entire preparation.
 
-```sh
-mdrefit prepare update docs/setup.md --scope prose --old "installation command" --new "setup command" --unique
+```sh examples="replace-prose"
+mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique
 ```
 
 To insert text between two phrases, pass an **empty** `--old` and at least one nonempty context flag. Here `--new "local "` includes a trailing space so the result reads `Run the local installation command`.
@@ -204,7 +216,7 @@ mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body \
 
 Point the Operations link in `docs/guide.md` at the index. Supply both paths relative to the workspace root. The preview should show `[Operations](index.md)`. The link label stays unchanged.
 
-```sh
+```sh examples="retarget-link"
 mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
 ```
 
@@ -266,7 +278,7 @@ mdrefit prepare move docs/tutorials guides/tutorials
 
 Replace `MOVE_ID` below with the full preview ID. Use `mdrefit status -n 0` to [find a saved edit](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). The full ID keeps pointing to the same edit even if [stack positions change](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit).
 
-`prepare` summarizes changes and automatic repairs. Query a bare edit ID for affected paths and totals (if `--limit` hides rows, select `.stats` for the whole edit). After apply, changes describe undo (`preview` vs `undo_preview` in JSON). See [output formats](/mdrefit/reference/query-fields/#output-formats) for `.trimmed` and format defaults.
+`prepare` summarizes changes and automatic repairs. Query a bare edit ID for affected paths and totals. If `--limit` hides rows, select `.stats` for the whole edit. After apply, the preview describes undo (`undo_preview` in JSON).
 
 **Review the whole edit before applying or undoing.** List the affected files first.
 
@@ -281,7 +293,7 @@ mdrefit query MOVE_ID -s '.changes[] | select(.old_path == "docs/tutorials/index
 mdrefit query MOVE_ID/guides/tutorials/index.md
 ```
 
-`.trimmed` clips long lines and keeps the edges of long runs of changes. It defaults to 40 lines per file. Use `-s '.diff' -F raw` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
+Compare [`.trimmed` and `.diff`](/mdrefit/reference/query-fields/#edit-fields) to choose how much to review. Use `-s '.diff' -F raw` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
 
 ```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID -F patch > edit.patch
@@ -308,7 +320,11 @@ To filter [file changes](/mdrefit/reference/query-fields/#file-change-fields) in
 
 ## Audit links in CI
 
-Run `mdrefit query -s '.audit.broken[]' --fail-if-any` from the workspace root to include links written in files such as `README.md`. Use `mdrefit query docs -s '.audit.broken[]' --fail-if-any` to check only links written inside `docs`. That narrower scan can miss a broken link from `README.md` to a moved guide.
+Run `mdrefit query -s '.audit.broken[]' --fail-if-any` from the workspace root to include links written in files such as `README.md`. To check only links written inside `docs`, narrow the root. This can miss a broken link from `README.md` to a moved guide.
+
+```sh examples="audit-docs"
+mdrefit query docs -s '.audit.broken[]' --fail-if-any
+```
 
 Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. For example, in your own repository use `docs/tests/fixtures/**` (the shorter `fixtures/**` misses it). Add `--error-format json` for JSON errors on stderr.
 

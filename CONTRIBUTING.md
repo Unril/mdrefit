@@ -40,7 +40,13 @@ just check-all
 
 `just docs-build` builds the site and validates links. The npm `postbuild` hook then tests the rendered diagrams and Markdown and LLM exports. To rerun those tests against the existing `docs/dist/` output, use `node --test docs/tests/exports.test.mjs`.
 
-`just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
+`just test` checks generated docs and runs shared examples without Node.js. Use `just docs --check` for the freshness check alone. Edit the source that owns the change.
+
+- **CLI and MCP references** come from CLI help and MCP tool schemas.
+- **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
+- **Project Atlas commands shared by the guides and skill** belong in [examples.yaml](dev-docs/examples.yaml). Add `examples="list-sections read-section"` after `sh` on the opening code fence. The generator inserts the named commands in that order. Keep one-off examples in their guide.
+
+Regenerate the docs and include the changes in your commit.
 
 ```sh
 just docs

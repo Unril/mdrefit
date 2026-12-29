@@ -2,169 +2,214 @@
 
 <!-- mcp-name: io.github.Unril/mdrefit -->
 
-![mdrefit: CLI and MCP server for Markdown refactoring](docs/public/og-image.png)
+![mdrefit selects the Requirements and Install headings in docs/setup.md with a jq query.](docs/public/og-image.png)
 
-[![CI](https://github.com/Unril/mdrefit/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/ci.yml) [![Docs](https://github.com/Unril/mdrefit/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/docs.yml) [![CodeQL](https://github.com/Unril/mdrefit/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/Unril/mdrefit/actions/workflows/codeql.yml) [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/Unril/mdrefit/badge)](https://scorecard.dev/viewer/?uri=github.com/Unril/mdrefit) [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/18718/badge)](https://www.bestpractices.dev/projects/18718) [![codecov](https://codecov.io/github/Unril/mdrefit/graph/badge.svg?token=F0QU1Z8F8W)](https://codecov.io/github/Unril/mdrefit) [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Unril/mdrefit/blob/main/LICENSE)
+[![Documentation][docs-badge]][docs] [![Python 3.15+][python-badge]](https://www.python.org/) [![Linux, macOS and Windows][platforms-badge]][platforms] [![MCP stdio server][mcp-badge]][mcp-setup] [![MIT license][license-badge]](LICENSE)
 
-[![Python 3.15+](https://img.shields.io/badge/python-3.15%2B-blue)](https://www.python.org/) [![MCP](https://img.shields.io/badge/MCP-stdio%20server-6f42c1)](https://modelcontextprotocol.io/) [![Documentation](https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5)](https://unril.github.io/mdrefit/) [![Platforms](https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-black)](https://github.com/Unril/mdrefit)
+[![CI][ci-badge]][ci] [![Docs build][build-badge]][docs-build] [![CodeQL][codeql-badge]][codeql] [![Codecov][coverage-badge]][coverage] [![OpenSSF Scorecard][scorecard-badge]][scorecard] [![OpenSSF Best Practices][practices-badge]][practices]
 
-Use mdrefit from a terminal or MCP client to inspect Markdown, reorganize sections and files, and repair local links. Preview the changes before applying them. Untouched text, code blocks, indentation, BOM and line endings stay intact.
+**mdrefit** lets you work with Markdown headings like files. Query a section by its path, move it to another document, and preview the links that need to change. Apply or undo the whole edit from the CLI or an MCP client.
 
-The first release is in development. With [`uv`](https://docs.astral.sh/uv/) (which downloads and manages Python `3.15+` automatically), install from Git:
+## Install
+
+Until the first PyPI release, install from Git with [uv](https://docs.astral.sh/uv/). You need Git on your `PATH`. uv can download Python 3.15 for you.
+
+**Upgrading?** Use your previous version to finish any edits you still need. Opening an older database [clears saved edits across all workspaces][upgrade]. Your files stay in place.
 
 ```sh
 uv tool install --python 3.15 git+https://github.com/Unril/mdrefit
 mdrefit --version
 ```
 
-From a local checkout, prefix commands with `uv run --locked`. Try these read-only checks from the repository root.
+From a local checkout, use `uv run --locked mdrefit` instead. Run `mdrefit --help` for available commands or follow the [two-file tutorial][tutorial] to start from scratch.
+
+## Query Markdown
+
+Run these read-only commands from your project root. The first lists the top-level entries. The second reports broken local links and heading anchors.
 
 ```sh
-uv run --locked mdrefit query README.md
-uv run --locked mdrefit query dev-docs -s '.audit.broken[]' --fail-if-any
+mdrefit query
+mdrefit query -s '.audit.broken[]' --fail-if-any
 ```
 
-Run `mdrefit --help` for commands or follow [Getting Started](https://unril.github.io/mdrefit/guides/getting-started/) to rename a heading in a scratch project.
+For the examples below, open a [disposable copy of Project Atlas][sample]. The [sample files](tests/fixtures/workspace/) include three tutorials and several pages that link to them.
+
+To see which pages link directly to the tutorial index, select its backlinks with jq. Each row gives the source document and the line containing the link.
+
+```sh
+mdrefit query docs/tutorials/index.md -s '.backlinks[] | {document, line}' -F table
+```
+
+```text
+document                 line
+docs/index.md            3
+docs/reference/index.md  17
+notes/glossary.md        17
+README.md                27
+```
+
+A heading has its own path. Read the Install section, then list all headings in the same file.
+
+```sh
+mdrefit query "docs/setup.md/# Setup/## Install"
+mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+```
 
 ## Preview, apply, and undo
 
-`mdrefit prepare` saves a preview outside your workspace and returns an eight-character `edit_id`. Moves, copies, inserts and heading renames repair links by default. Use `--no-repair-links` to opt out.
-
-### Example: move a folder with automatic link repair, then query links
-
-Run the move with an installed `mdrefit` from a disposable copy of [the sample workspace](tests/fixtures/workspace/). Start with a vacant `guides/tutorials` destination. Stop if preparation fails.
+Move the tutorials to a new folder. In the sample, `guides/tutorials` doesn't exist yet.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-Preview output (`derived` marks files updated automatically as a side effect of repairing links for the move):
+`prepare` leaves your files unchanged. It lists three moved files and seven others with automatic link repairs (`derived`). Here are two entries and the summary.
 
 ```text
-docs/concepts/index.md (+1 -1, derived)
-docs/concepts/notes.md (+1 -1, derived)
-docs/index.md (+2 -2, derived)
-docs/operations.md (+1 -1, derived)
-docs/reference/index.md (+1 -1, derived)
-docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
 docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
-docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
-notes/glossary.md (+1 -1, derived)
 README.md (+1 -1, derived)
 Prepared 2e50d8e9 · 10 files · +16 -16
 ```
 
-Substitute your ID for `2e50d8e9`. Preparation lists affected files. Inspect the complete diff before applying. Use `-F patch` to export it. Patch export rejects binary content changes and moves that include empty directories.
+Replace `2e50d8e9` with the ID from your preview. Inspect the proposed file at its new path, then review the full diff.
 
 ```sh
-mdrefit status
+mdrefit query 2e50d8e9/guides/tutorials/index.md
 mdrefit query 2e50d8e9 -s '.diff' -F raw
 ```
 
-Apply only after reviewing all affected files.
+For example, the link in `README.md` follows the move.
+
+```diff
+-| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
++| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
+```
+
+If the changes look right, apply the edit.
 
 ```sh
 mdrefit apply 2e50d8e9
-# Applied 2e50d8e9 · 10 files
 ```
 
-To reverse the move, preview the same ID again and review the inverse before running `undo`.
+After applying, the same diff query shows what **undo** would change.
 
 ```sh
 mdrefit query 2e50d8e9 -s '.diff' -F raw
 ```
 
-If the inverse is correct, undo the move.
+To reverse the move and its link repairs, use the same ID.
 
 ```sh
 mdrefit undo 2e50d8e9
-# Undone 2e50d8e9 · 10 files
 ```
 
-Both CLI and MCP accept a full ID, a unique 3-7 character lowercase hex prefix or a position. `-1` selects the newest preview. Apply and undo keep its position. You can apply an undone edit again after mdrefit rechecks it. **Retry with the full ID** because new previews and garbage collection can shift positions.
+Run `mdrefit status` to find a saved edit. Both CLI and MCP accept the full ID, a unique prefix of 3-7 lowercase hex digits or a position such as `-1` for the newest edit. You can reapply an undone edit after mdrefit rechecks it.
 
-**Before upgrading**, finish any edits you need to apply or undo. Opening older history with this version [clears saved edits across all workspaces](https://unril.github.io/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history).
-
-For a separate read-only example, run this query from the checkout root. It lists H2 sections that link to `notes/decisions.md` in the sample workspace.
-
-```sh
-uv run --locked mdrefit -W tests/fixtures/workspace query docs --arg t notes/decisions.md -F table \
-  -s 'walk_nodes | sections | select(.level == 2 and .resolved_links[]?.resolved == $t) | {section: .path, line}'
-```
-
-```text
-section                                                       line
-docs/archive/old-guide.md/# Old guide/## Historical approach  5
-docs/concepts/index.md/# Concepts/## Example questions        32
-docs/concepts/notes.md/# Notes/## Ownership                   33
-docs/index.md/# Index/## Other material                       13
-```
+**Retry with the full ID.** Applying or undoing keeps an edit in place, but new previews and history cleanup can change which edit `-1` selects.
 
 ## CLI commands
 
-| Group | Commands |
+| Task | Command |
 | - | - |
-| Inspect | `query` |
-| Edit | `prepare` with `move`, `copy`, `insert`, `remove` or `update`. Join steps with `+` or pass an array with `--from-json`. |
-| Transactions | `apply`, `undo`, `status`, `gc` |
-| Server | `mcp` |
+| Inspect a path or saved edit | `mdrefit query` with an optional [jq expression][jq] |
+| Preview changes | `mdrefit prepare` with `move`, `copy`, `insert`, `remove` or `update` |
+| Apply or reverse an edit | `mdrefit apply` or `mdrefit undo` |
+| List or clean up saved edits | `mdrefit status` or `mdrefit gc` |
+| Start the stdio server | `mdrefit mcp` |
+
+Join steps with a standalone `+` or pass a JSON array with `prepare --from-json`. Each step sees the previous steps' changes. If every step is already satisfied, mdrefit returns `noop` without saving an edit ID.
+
+Moves, copies, inserts and heading renames repair local links by default. Use `--no-repair-links` to opt out. **Check the destination before a rename.** Moving a Markdown file onto an existing Markdown file appends the source body and merges frontmatter instead of replacing the destination.
 
 ## CLI results
 
-Use `mdrefit query` to inspect live files or a saved edit. A file or section returns its source. Use `-s 'walk_fs | files | .path' -F plain` for one file per line, `-s 'walk_nodes | sections | .path'` for headings or `-s '.changes[].path'` on an edit. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
+Results go to stdout. Errors and link audit diagnostics go to stderr. JSON edit results include `warnings`. For a complete patch, use [`-F patch` on a saved edit][patch].
 
-| Exit | Meaning |
+| Exit code | Meaning |
 | - | - |
 | `0` | Success |
-| `1` | File, storage, symlink or incomplete edit error |
+| `1` | File, storage or symlink error, or `EDIT_INCOMPLETE` |
 | `2` | Invalid input |
-| `3` | Conflict, `WORKSPACE_BUSY` lock timeout, expired or out-of-range reference, or no results with `-e` |
-| `4` | `--fail-if-any` found a match |
-| `5` | The link audit skipped files without finding breakage |
+| `3` | Conflict, expired edit, ambiguous reference, lock timeout or no matches with `-e` |
+| `4` | `--fail-if-any` found a match, even if the audit skipped paths |
+| `5` | The audit skipped paths and exit code `4` didn't apply |
 | `130` | Interrupted |
 
-See the [CLI Reference](https://unril.github.io/mdrefit/reference/cli/#exit-codes) for flags and [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci) for CI pipelines.
+For [link audits in CI][audit], check the scan counts as well as the exit code. A scan that excludes every Markdown file can report zero broken links.
 
 ## MCP server
 
-Configure your stdio client to launch `mdrefit mcp`. Set `MCP_WORKSPACE_ROOT` to the project you intend to edit and confirm the resolved path with `workspace()` before querying.
-
-The server exposes 5 lean tools (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`). Pre-release registration example:
+Configure your [Model Context Protocol](https://modelcontextprotocol.io/) client to launch `mdrefit mcp` over stdio. For example, register the server with Claude Code directly from Git.
 
 ```sh
 claude mcp add --scope user mdrefit -- uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
-See [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/) for Codex, Grok, Antigravity, Claude Desktop, and Pi configs (and post-`0.1.0` `uvx mdrefit mcp` snippets), plus the [MCP Tool Reference](https://unril.github.io/mdrefit/reference/mcp-tools/) for schemas and return shapes.
+Call `workspace()` to confirm the project root. To set a default, define `MCP_WORKSPACE_ROOT` in the server's environment. Use `query` to inspect files, `prepare_edit` to preview a change, and `apply_edit` or `undo_edit` to act on its ID. With the same workspace and state directory, you can [review an agent's edit in the CLI][agent-review].
+
+The [mdrefit agent skill](src/mdrefit/skills/mdrefit/SKILL.md) covers common CLI and MCP workflows, jq fields and functions, and CLI options. [Load it from the server or copy the folder][agent-skill] to give an agent the references on demand.
+
+See [MCP setup][mcp-setup] for other clients and the [tool reference][mcp-tools] for inputs and results.
 
 ## Platform and safety notes
 
-CLI and MCP share `~/.mdrefit/state.db` outside your workspace. `MDREFIT_STATE_DIR` overrides the state directory. Use `mdrefit status` to inspect recent edits and `mdrefit gc` to clean up history.
-
-If you see `EDIT_INCOMPLETE`, follow [the recovery steps in Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/) to check the affected files. The same guide covers formatting, symlinks, ignore rules, concurrent moves and Windows file metadata.
+- **File access.** Scans respect `.gitignore` by default. Queries and copies can read outside the workspace, including through symlinks. Writes stay inside the workspace and never follow symlinks or junctions.
+- **Formatting.** Edits preserve untouched text, fenced code, indentation, the UTF-8 BOM and line endings.
+- **History.** The CLI and MCP server share `~/.mdrefit/state.db` by default. Set `MDREFIT_STATE_DIR` to choose another directory. Undo requires [retained history][history].
+- **Recovery.** If you see `EDIT_INCOMPLETE`, [check the affected files][recovery] before continuing.
 
 ## Documentation
 
-User guides and reference:
-
-- [Documentation site](https://unril.github.io/mdrefit/) ([`llms.txt`](https://unril.github.io/mdrefit/llms.txt))
-- [Getting Started](https://unril.github.io/mdrefit/guides/getting-started/)
-- [Querying with jq](https://unril.github.io/mdrefit/guides/querying-with-jq/)
-- [CLI Workflows](https://unril.github.io/mdrefit/guides/cli-workflows/)
-- [MCP Server Setup](https://unril.github.io/mdrefit/guides/mcp-setup/)
-- [Safety, Transactions, and Recovery](https://unril.github.io/mdrefit/concepts/safety-and-transactions/)
-- [CLI Reference](https://unril.github.io/mdrefit/reference/cli/) and [MCP Tool Reference](https://unril.github.io/mdrefit/reference/mcp-tools/)
+- [Documentation site][docs] and [`llms.txt`](https://unril.github.io/mdrefit/llms.txt)
+- [CLI workflows][workflows] and [command reference][cli]
+- [Virtual paths][paths], [query fields and output formats][fields], and [querying with jq][jq]
+- [Safety, transactions and recovery][safety]
 
 ### Contributor guide
 
-| What do you need to know? | Start here |
+Start with [Contributing](CONTRIBUTING.md) for setup and checks.
+
+| Topic | Developer docs |
 | - | - |
-| What should users be able to do? | [User stories and requirements](dev-docs/use-cases.md) |
-| Why is the engine designed this way? | [Architecture, boundaries and trade-offs](dev-docs/architecture.md) |
-| What fields can I query and what will I see? | [Query data, CLI output and preview examples](dev-docs/query-and-preview.md) |
-| What must a component accept, return or reject? | [Types, protocols and behavioral contracts](dev-docs/architecture-contracts.md) |
-| How do the components interact in a specific case? | [Worked scenarios and failure paths](dev-docs/architecture-scenarios.md) |
-| What does each interface expose? | [CLI and MCP design](dev-docs/cli-mcp-design.md) and [generated CLI reference](dev-docs/cli-reference.md) |
-| Where do I make and test a change? | [Module layout](dev-docs/module-layout.md) and [performance benchmarks](dev-docs/performance.md) |
-| How does mdrefit compare with other tools? | [Markdown editing tools](dev-docs/agent-tool-comparison.md) |
-| How do releases reach users? | [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md) |
+| Product scope | [User stories and requirements](dev-docs/use-cases.md) and [comparison with other tools](dev-docs/agent-tool-comparison.md) |
+| Design | [Architecture and trade-offs](dev-docs/architecture.md), [contracts](dev-docs/architecture-contracts.md) and [worked scenarios](dev-docs/architecture-scenarios.md) |
+| Interfaces | [CLI and MCP design](dev-docs/cli-mcp-design.md), [generated CLI reference](dev-docs/cli-reference.md) and [query and preview data](dev-docs/query-and-preview.md) |
+| Implementation | [Module layout](dev-docs/module-layout.md) and [benchmarks](dev-docs/performance.md) |
+| Releases | [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md) |
+
+[docs-badge]: https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5
+[python-badge]: https://img.shields.io/badge/python-3.15%2B-blue
+[platforms-badge]: https://img.shields.io/badge/platforms-Linux%20%7C%20macOS%20%7C%20Windows-black
+[platforms]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#platform-and-filesystem-notes
+[mcp-badge]: https://img.shields.io/badge/MCP-stdio%20server-6f42c1
+[license-badge]: https://img.shields.io/badge/license-MIT-blue
+[ci-badge]: https://github.com/Unril/mdrefit/actions/workflows/ci.yml/badge.svg?branch=main
+[ci]: https://github.com/Unril/mdrefit/actions/workflows/ci.yml
+[build-badge]: https://github.com/Unril/mdrefit/actions/workflows/docs.yml/badge.svg?branch=main
+[docs-build]: https://github.com/Unril/mdrefit/actions/workflows/docs.yml
+[codeql-badge]: https://github.com/Unril/mdrefit/actions/workflows/codeql.yml/badge.svg?branch=main
+[codeql]: https://github.com/Unril/mdrefit/actions/workflows/codeql.yml
+[coverage-badge]: https://codecov.io/github/Unril/mdrefit/graph/badge.svg?token=F0QU1Z8F8W
+[coverage]: https://codecov.io/github/Unril/mdrefit
+[scorecard-badge]: https://api.scorecard.dev/projects/github.com/Unril/mdrefit/badge
+[scorecard]: https://scorecard.dev/viewer/?uri=github.com/Unril/mdrefit
+[practices-badge]: https://www.bestpractices.dev/projects/18718/badge
+[practices]: https://www.bestpractices.dev/projects/18718
+[docs]: https://unril.github.io/mdrefit/
+[tutorial]: https://unril.github.io/mdrefit/guides/getting-started/
+[sample]: https://unril.github.io/mdrefit/guides/getting-started/#example-workspace
+[jq]: https://unril.github.io/mdrefit/guides/querying-with-jq/
+[workflows]: https://unril.github.io/mdrefit/guides/cli-workflows/
+[patch]: https://unril.github.io/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches
+[audit]: https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci
+[cli]: https://unril.github.io/mdrefit/reference/cli/
+[mcp-setup]: https://unril.github.io/mdrefit/guides/mcp-setup/
+[agent-skill]: https://unril.github.io/mdrefit/guides/mcp-setup/#give-an-agent-the-mdrefit-skill
+[mcp-tools]: https://unril.github.io/mdrefit/reference/mcp-tools/
+[agent-review]: https://unril.github.io/mdrefit/guides/mcp-setup/#review-an-agents-edit-in-the-cli
+[paths]: https://unril.github.io/mdrefit/concepts/virtual-paths/
+[fields]: https://unril.github.io/mdrefit/reference/query-fields/
+[safety]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/
+[upgrade]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history
+[history]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#manage-saved-edits
+[recovery]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#incomplete-edits

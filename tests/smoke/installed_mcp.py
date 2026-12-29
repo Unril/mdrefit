@@ -8,6 +8,7 @@ from typing import cast
 
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
+from mcp.types import TextResourceContents
 
 from tests.mcp.helpers import call_ok
 
@@ -39,6 +40,13 @@ async def _check_discovery_and_reads(
     query_ann = tools["query"].annotations
     assert query_ann is not None
     assert query_ann.read_only_hint is True
+
+    jq_uri = "skill://mdrefit/references/jq.md"
+    assert client.instructions
+    assert jq_uri in client.instructions
+    (guide,) = await client.read_resource(jq_uri)
+    assert isinstance(guide, TextResourceContents)
+    assert "walk_nodes" in guide.text
 
     ws = await call_ok(client, "workspace")
     ws_path = ws["workspace"]

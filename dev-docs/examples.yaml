@@ -1,0 +1,33 @@
+# Shared Project Atlas commands. Each entry runs independently on a fresh copy.
+# Add examples="list-sections read-section" to the opening sh fence in a guide
+# or the skill's workflows.md. Run just docs to fill it. Keep jq lookups in jq.yaml.
+
+# Find and inspect targets
+list-sections: |-
+  mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+read-section: |-
+  mdrefit query 'docs/setup.md/# Setup/## Install'
+heading-backlinks: |-
+  mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}'
+subtree-backlinks: |-
+  mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}'
+audit-docs: |-
+  mdrefit query docs -s '.audit.broken[]' --fail-if-any
+
+# Prepare one edit at a time
+rename-and-update: |-
+  mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation
+reorder-section: |-
+  mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'
+copy-section: |-
+  mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md
+remove-section: |-
+  mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'
+replace-prose: |-
+  mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique
+retarget-link: |-
+  mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
+update-frontmatter: |-
+  mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'
+new-contents: |-
+  mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[] | {path, trimmed}'
