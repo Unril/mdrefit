@@ -140,6 +140,8 @@ packages = [
   "mdrefit.storage.publication",
   "mdrefit.storage.publication_session",
   "mdrefit.storage.locks",
+  "mdrefit.storage.roots",
+  "mdrefit.storage.ignores",
   "mdrefit.storage.fs_staging",
   "mdrefit.storage.compensation",
   "mdrefit.storage.batch",

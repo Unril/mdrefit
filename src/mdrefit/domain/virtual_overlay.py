@@ -1,14 +1,14 @@
 """Pure virtual entry overlay tracking creations, removals, relocations, and caches."""
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from functools import cached_property
+from enum import StrEnum
 
 from ..common import check_file_size
 from ..errors import ConflictError, Reason
 from .changes import Relocation, net_relocations
 from .paths import VfsPath, VirtualTail
-from .text import decode_utf8_text
+from .text import FileTextFormat
 from .workspace import (
     DEFAULT_LISTING,
     EditWorkspace,
@@ -44,106 +44,243 @@ def _project_via_hops(entry: VfsEntry, matched_hops: list[Relocation]) -> VfsEnt
     return VfsEntry(current, kind, entry.size)
 
 
+class _RemovalKind(StrEnum):
+    """Distinguish explicit file/directory removals from undo-time empty-dir cleanup."""
+
+    FILE = "file"
+    DIRECTORY = "directory"
+    CLEANED = "cleaned"
+
+
+@dataclass(frozen=True, slots=True)
+class _RemovedEntry:
+    kind: _RemovalKind
+    original: VfsPath | None = None
+
+
 class VirtualOverlay:
     """Track virtual file creations, removals, relocations, and cached workspace lookups."""
 
     def __init__(self, workspace: EditWorkspace) -> None:
         self.workspace = workspace
-        self.created: set[VfsPath] = set()
-        self.removed: set[VfsPath] = set()
-        self.cleaned_directories: list[VfsPath] = []
-        self.created_directories: dict[VfsPath, None] = {}
-        self.removed_directories: list[VfsPath] = []
-        self.relocations: list[Relocation] = []
+        self._created: set[VfsPath] = set()
+        self._removed: dict[VfsPath, _RemovedEntry] = {}
+        self._created_directories: dict[VfsPath, None] = {}
+        self._relocations: list[Relocation] = []
+        self._superseded_removals: dict[Relocation, dict[VfsPath, _RemovedEntry]] = {}
         self._text_cache: dict[VfsPath, str] = {}
+        self._staged: dict[tuple[str, ...], VfsEntry] | None = None
+        self._version = 0
+
+    @property
+    def created(self) -> frozenset[VfsPath]:
+        """Read-only view of files created in this draft."""
+        return frozenset(self._created)
+
+    @property
+    def removed(self) -> frozenset[VfsPath]:
+        """Read-only view of files and directories removed in this draft."""
+        return frozenset(self._removed)
+
+    @property
+    def cleaned_directories(self) -> tuple[VfsPath, ...]:
+        """Read-only view of pre-relocation empty directories cleaned during reversal."""
+        return tuple(
+            entry.original
+            for entry in self._removed.values()
+            if entry.kind is _RemovalKind.CLEANED and entry.original is not None
+        )
+
+    @property
+    def created_directories(self) -> tuple[VfsPath, ...]:
+        """Read-only view of directories explicitly created in this draft."""
+        return tuple(self._created_directories)
+
+    @property
+    def relocations(self) -> tuple[Relocation, ...]:
+        """Read-only view of active relocations recorded in this draft."""
+        return tuple(self._relocations)
+
+    @property
+    def version(self) -> int:
+        """Monotonic counter incremented on every overlay mutation."""
+        return self._version
+
+    def _invalidate_staged(self) -> None:
+        self._staged = None
+        self._version += 1
 
     @property
     def changed(self) -> bool:
         """A renamed, created or removed entry can change ignore rules."""
         return bool(
-            self.relocations or self.created or self.removed or self.created_directories
+            self._relocations
+            or self._created
+            or self._removed
+            or self._created_directories
         )
+
+    def validate_publishable(self) -> None:
+        """Reject net kind changes, including files used as implicit parents."""
+        if not self._removed:
+            return
+        staged = self._staged_entries()
+        for path, removed in self._removed.items():
+            entry = staged.get(self.workspace.path_key(path))
+            if entry is None or removed.kind is _RemovalKind.CLEANED:
+                continue
+            was_dir = removed.kind is _RemovalKind.DIRECTORY
+            if was_dir != (entry.kind is VfsEntryKind.DIRECTORY):
+                before, after = (
+                    ("directory", "file") if was_dir else ("file", "directory")
+                )
+                raise ConflictError(
+                    Reason.CONSTRAINT,
+                    f"Cannot replace removed {before} {path} with a {after} in one edit. Use separate edits.",
+                )
+
+    def _origin_kind(self, path: VfsPath) -> VfsEntryKind | None:
+        """Resolve the backing workspace entry kind at path's pre-relocation origin."""
+        origin = self.origin_of(path)
+        entry = self.workspace.resolve(origin) if origin is not None else None
+        return entry.kind if entry is not None else None
 
     def create_file(self, path: VfsPath) -> None:
         """Make a new or restored file visible even after an earlier removal."""
-        self.removed.discard(path)
-        self.created.add(path)
+        existing = self._removed.get(path)
+        if existing is not None and existing.kind is not _RemovalKind.DIRECTORY:
+            del self._removed[path]
+        self._created.add(path)
+        self._added(path)
 
     def remove_file(self, path: VfsPath) -> None:
         """Hide the file and stop advertising it as a new child."""
-        self.created.discard(path)
-        self.removed.add(path)
+        was_created = path in self._created
+        self._created.discard(path)
+        if was_created:
+            kind = self._origin_kind(path)
+            if kind is None or kind is VfsEntryKind.DIRECTORY:
+                self._invalidate_staged()
+                return
+        self._removed.setdefault(path, _RemovedEntry(_RemovalKind.FILE))
+        self._invalidate_staged()
 
     def create_directory(self, path: VfsPath) -> None:
         """Make a restored directory visible and schedule explicit creation."""
-        self.removed.discard(path)
-        self.created_directories[path] = None
+        existing = self._removed.get(path)
+        if existing is not None and existing.kind is not _RemovalKind.FILE:
+            del self._removed[path]
+        self._created_directories[path] = None
+        self._added(path)
 
     def mark_cleaned(self, path: VfsPath) -> None:
         """Hide an empty directory owned by the edit during reversal."""
-        self.removed.add(path)
-        self.cleaned_directories.append(path)
+        self._removed.setdefault(
+            path, _RemovedEntry(_RemovalKind.CLEANED, original=path)
+        )
+        self._invalidate_staged()
 
     def remove_directory(self, path: VfsPath) -> None:
-        """Hide the directory and schedule explicit deletion."""
-        self.created_directories.pop(path, None)
-        self.removed.add(path)
-        self.removed_directories.append(path)
+        """Hide the directory and schedule explicit deletion when backed by a real directory."""
+        was_created = path in self._created_directories
+        self._created_directories.pop(path, None)
+        if was_created and self._origin_kind(path) is not VfsEntryKind.DIRECTORY:
+            self._invalidate_staged()
+            return
+        existing = self._removed.get(path)
+        if existing is None or existing.kind is not _RemovalKind.FILE:
+            self._removed[path] = _RemovedEntry(_RemovalKind.DIRECTORY)
+        self._invalidate_staged()
 
     @property
     def removed_files(self) -> frozenset[VfsPath]:
         """Separate removed files from explicit and cleanup directory removals."""
-        return frozenset(self.removed).difference(
-            self.removed_directories, self.cleaned_directories
+        return frozenset(
+            path
+            for path, entry in self._removed.items()
+            if entry.kind is _RemovalKind.FILE
         )
+
+    def _mask_destination_removals(self, move: Relocation) -> None:
+        """Temporarily mask destination removals while `move` occupies the destination."""
+        dropped = {
+            path: entry
+            for path, entry in self._removed.items()
+            if path.has_prefix(move.destination)
+        }
+        if not dropped:
+            return
+        for path in dropped:
+            del self._removed[path]
+        self._superseded_removals[move] = dropped
+
+    def _restore_superseded(self, move: Relocation) -> None:
+        """Restore masked destination removals once `move` is cancelled or moved away."""
+        saved = self._superseded_removals.pop(move, None)
+        if saved is not None:
+            self._removed.update(saved)
 
     def _remap_removals(self, move: Relocation) -> None:
         # A vacated replacement tree must not mask incoming entries of the same name.
-        self.removed = {
-            move.apply(path)
-            for path in self.removed
+        self._removed = {
+            move.apply(path): entry
+            for path, entry in self._removed.items()
             if not path.has_prefix(move.destination)
         }
-        self.removed_directories = [
-            move.apply(path)
-            for path in self.removed_directories
-            if not path.has_prefix(move.destination)
-        ]
 
     def cancel_removed_move(self, path: VfsPath) -> None:
         """Charge a deleted tree to its original address before another move reuses the name."""
         original = path
+        cancelled: list[Relocation] = []
         _, hops = self._trace_origin(path)
         for move in hops:
             if move.destination != original:
                 break  # Removing a child leaves its parent's move intact.
-            self.relocations.remove(move)
+            self._relocations.remove(move)
+            cancelled.append(move)
             original = move.source
         if original != path:
             self._remap_removals(Relocation(source=path, destination=original))
+        for move in cancelled:
+            self._restore_superseded(move)
+        self._invalidate_staged()
+
+    def _is_explicitly_removed(self, path: VfsPath) -> bool:
+        """Report whether path or an ancestor was explicitly removed (excluding undo cleanup markers)."""
+        return any(
+            entry.kind is not _RemovalKind.CLEANED and path.has_prefix(removed)
+            for removed, entry in self._removed.items()
+        )
 
     def relocate_entries(self, move: Relocation) -> None:
         """Carry staged descendants, including prior deletions, to their final addresses."""
         # Check both orderings before a later removal can erase either move.
-        if any(move.overlaps_subtree(prior) for prior in self.relocations):
+        if any(move.overlaps_subtree(prior) for prior in self._relocations):
             raise ConflictError(
                 Reason.CONSTRAINT,
                 "Cannot move entries into or out of a relocated directory. Use separate edits.",
             )
-        self._remap_removals(move)
-        self.created = {move.apply(path) for path in self.created}
-        self.created_directories = dict.fromkeys(
-            move.apply(path) for path in self.created_directories
+        source_removed = self._is_explicitly_removed(move.source)
+        self._mask_destination_removals(move)
+        if not source_removed:
+            self._remap_removals(move)
+        self._created = {move.apply(path) for path in self._created}
+        self._created_directories = dict.fromkeys(
+            move.apply(path) for path in self._created_directories
         )
+        for prior in list(self._superseded_removals):
+            if prior.destination.has_prefix(move.source):
+                self._restore_superseded(prior)
         # Undo can move a restored tree out of a name already vacated by a rename.
         # Its staged entries move, but there is no second physical source.
-        if self.origin_of(move.source) is not None:
-            self.relocations.append(move)
+        if not source_removed and self.origin_of(move.source) is not None:
+            self._relocations.append(move)
+        self._invalidate_staged()
 
     def _trace_origin(self, path: VfsPath) -> tuple[VfsPath | None, list[Relocation]]:
         """Map a staged path back through active relocations and record traversed hops."""
         hops: list[Relocation] = []
-        for move in reversed(self.relocations):
+        for move in reversed(self._relocations):
             if path.has_prefix(move.destination):
                 path = path.rebased(move.destination, onto=move.source)
                 hops.append(move)
@@ -157,10 +294,73 @@ class VirtualOverlay:
 
     def _new_paths(self) -> Iterator[VfsPath]:
         """Yield draft-created files, directories, and active relocation destination roots."""
-        yield from self.created
-        yield from self.created_directories
-        for move in net_relocations(self.relocations):
+        yield from self._created
+        yield from self._created_directories
+        for move in net_relocations(self._relocations):
             yield move.destination
+
+    def _staged_entry_kind(self, path: VfsPath) -> VfsEntryKind:
+        if path in self._created_directories:
+            return VfsEntryKind.DIRECTORY
+        if path in self._created:
+            return VfsEntryKind.for_file(path)
+        origin = self.origin_of(path)
+        resolved = self.workspace.resolve(origin) if origin is not None else None
+        if resolved is not None and resolved.kind is VfsEntryKind.DIRECTORY:
+            return VfsEntryKind.DIRECTORY
+        return VfsEntryKind.for_file(path)
+
+    def _added(self, path: VfsPath) -> None:
+        """Extend an active index on insertion. Moves and removals invalidate it."""
+        self._version += 1
+        if self._staged is not None:
+            self._index_path(self._staged, path)
+
+    def _index_path(
+        self, index: dict[tuple[str, ...], VfsEntry], path: VfsPath
+    ) -> None:
+        key = self.workspace.path_key(path)
+        index[key] = VfsEntry(path, self._staged_entry_kind(path))
+        for parent in path.parent.prefixes():
+            prefix = key[: len(parent.parts)]
+            if prefix in index:
+                break
+            index[prefix] = VfsEntry(parent, VfsEntryKind.DIRECTORY)
+
+    def _staged_entries(self) -> dict[tuple[str, ...], VfsEntry]:
+        """Index exact spellings and implicit parents by their prospective disk names."""
+        if self._staged is None:
+            self._staged = {}
+            for path in self._new_paths():
+                self._index_path(self._staged, path)
+        return self._staged
+
+    def _resolve_origin_entry(
+        self,
+        origin: VfsPath,
+        matched_hops: list[Relocation],
+        *,
+        include_aliases: bool,
+        on_skipped: Callable[[VfsPath, str], None] | None,
+    ) -> VfsEntry | None:
+        entry = (
+            self.workspace.occupied_entry(origin)
+            if include_aliases
+            else self.workspace.resolve(origin, on_skipped=on_skipped)
+        )
+        if entry is None:
+            return None
+        projected = _project_via_hops(entry, matched_hops)
+        if (
+            include_aliases
+            and entry.path != origin
+            and (
+                projected.path in self._removed
+                or self.origin_of(projected.path) != entry.path
+            )
+        ):
+            return None
+        return projected
 
     def _lookup(
         self,
@@ -170,24 +370,27 @@ class VirtualOverlay:
         on_skipped: Callable[[VfsPath, str], None] | None = None,
     ) -> VfsEntry | None:
         """Resolve a physical path across overlay state and workspace, optionally returning aliases."""
-        if path in self.created_directories:
+        if path in self._created_directories:
             return VfsEntry(path, VfsEntryKind.DIRECTORY)
-        if path in self.created:
+        if path in self._created:
             return VfsEntry(path, VfsEntryKind.for_file(path))
         origin, matched_hops = (
-            (None, []) if path in self.removed else self._trace_origin(path)
+            (None, []) if path in self._removed else self._trace_origin(path)
         )
-        entry = None
-        if origin is not None:
-            entry = (
-                self.workspace.occupied_entry(origin)
-                if include_aliases
-                else self.workspace.resolve(origin, on_skipped=on_skipped)
+        if origin is not None and (
+            projected := self._resolve_origin_entry(
+                origin,
+                matched_hops,
+                include_aliases=include_aliases,
+                on_skipped=on_skipped,
             )
-        if entry is not None:
-            return _project_via_hops(entry, matched_hops)
-        if any(new.is_descendant_of(path) for new in self._new_paths()):
-            return VfsEntry(path, VfsEntryKind.DIRECTORY)
+        ):
+            return projected
+        if not self.changed or path.is_external or not path.has_physical_spelling:
+            return None
+        entry = self._staged_entries().get(self.workspace.path_key(path))
+        if entry is not None and (include_aliases or entry.path == path):
+            return entry
         return None
 
     def deleted_directories(self) -> tuple[VfsPath, ...]:
@@ -197,8 +400,8 @@ class VirtualOverlay:
         }
         return tuple(
             path
-            for path in dict.fromkeys(self.removed_directories)
-            if path not in parents
+            for path, entry in self._removed.items()
+            if entry.kind is _RemovalKind.DIRECTORY and path not in parents
         )
 
     def resolve_physical(
@@ -264,11 +467,33 @@ class VirtualOverlay:
 
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
         """Report whether two existing physical paths refer to the same tracked entry."""
+        if first in self._created or first in self._created_directories:
+            return first == second
+        if second in self._created or second in self._created_directories:
+            return False
+        if first in self._removed or second in self._removed:
+            return False
         origin_a = self.origin_of(first)
         origin_b = self.origin_of(second)
         if origin_a is None or origin_b is None:
             return False
         return self.workspace.is_same_entry(origin_a, origin_b)
+
+    def ensure_not_self_contained(
+        self,
+        source_dir: VfsPath,
+        target_path: VfsPath,
+        *,
+        action: str = "merge",
+    ) -> None:
+        """Reject placing a directory into a path inside itself or its physical alias."""
+        if target_path.has_prefix(source_dir) or any(
+            self.is_same_entry(source_dir, VfsPath(target_path.parts[:depth]))
+            for depth in range(len(target_path.parts) - 1, -1, -1)
+        ):
+            raise ConflictError(
+                Reason.CONSTRAINT, f"Cannot {action} a directory into itself"
+            )
 
     def verify_vacant_file(self, path: VfsPath) -> None:
         """Require a path to be unoccupied with an observed ancestor directory."""
@@ -317,7 +542,7 @@ class DraftFile:
 
     def as_text(self) -> str:
         if isinstance(self.content, bytes):
-            return decode_utf8_text(self.content)[0]
+            return FileTextFormat.decode(self.content)[0]
         return self.content
 
     def as_bytes(self, workspace: EditWorkspace) -> bytes:
@@ -338,11 +563,26 @@ class DraftWorkspace:
         self.overlay = overlay
         self.files = files
         self.include_ignored_glob = include_ignored_glob
+        self._base: EditWorkspace | None = None
+        self._base_version = -1
+        self._ignored_cache: dict[VfsPath, bool] = {}
 
-    @cached_property
+    @property
     def base(self) -> EditWorkspace:
-        workspace = self.overlay.workspace
-        return workspace.for_projection(self) if self.overlay.changed else workspace
+        version = self.overlay.version
+        if self._base is None or self._base_version != version:
+            self._base = (
+                self.overlay.workspace.for_projection(self)
+                if self.overlay.changed
+                else self.overlay.workspace
+            )
+            self._base_version = version
+            self._ignored_cache.clear()
+        return self._base
+
+    def relative_input(self, path: VfsPath) -> str | None:
+        """Staging changes content and names, never the workspace root."""
+        return self.overlay.workspace.relative_input(path)
 
     def _with_size(self, entry: VfsEntry) -> VfsEntry:
         file = self.files.get(entry.path)
@@ -411,7 +651,13 @@ class DraftWorkspace:
         )
 
     def is_ignored(self, path: VfsPath) -> bool:
-        return projected_is_ignored(self.base, self.overlay.resolve_physical(path))
+        base = self.base
+        cached = self._ignored_cache.get(path)
+        if cached is not None:
+            return cached
+        result = projected_is_ignored(base, self.overlay.resolve_physical(path))
+        self._ignored_cache[path] = result
+        return result
 
     def is_discovered(self, path: VfsPath) -> bool:
         return not self.is_ignored(path) or (
@@ -475,3 +721,30 @@ class DraftWorkspace:
         if (file := self.files.get(path)) is not None:
             return file.as_text()
         return self.overlay.read_workspace_text(path)
+
+    def cleanup_empty_removed_dirs(self, absent_paths: Iterable[VfsPath]) -> None:
+        """Mark ancestor directories removed once removals leave them empty in the overlay."""
+        for path in sorted(set(absent_paths), key=lambda item: -len(item.parts)):
+            if any(
+                removed.is_descendant_of(path) for removed in self.overlay.removed
+            ) and not self.list_physical(path, ALL_ENTRIES):
+                self.overlay.mark_cleaned(path)
+
+    def mark_empty_created_dirs_removed(
+        self, cleanup_dirs: tuple[VfsPath, ...]
+    ) -> None:
+        """Mark still-owned empty created directories removed bottom-up."""
+        for path in sorted(cleanup_dirs, key=lambda item: -len(item.parts)):
+            entry = self.overlay.resolve_physical(path)
+            if entry is None or entry.kind != VfsEntryKind.DIRECTORY:
+                continue
+            if not self.list_physical(path, ALL_ENTRIES):
+                self.overlay.mark_cleaned(path)
+
+    def empty_cleanup_dirs(
+        self, cleanup_dirs: tuple[VfsPath, ...]
+    ) -> tuple[VfsPath, ...]:
+        """Return the subset of owned created directories that are empty in this draft overlay."""
+        return tuple(
+            path for path in cleanup_dirs if not self.list_physical(path, ALL_ENTRIES)
+        )

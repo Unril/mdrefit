@@ -1,7 +1,7 @@
 """CLI unit tests for operations."""
 
 import pytest
-from hypothesis import given
+from hypothesis import event, given
 from pydantic import TypeAdapter, ValidationError
 
 from mdrefit.cli.operations import (
@@ -32,7 +32,7 @@ _CLI_OP_ADAPTER: TypeAdapter[CliEditOperation] = TypeAdapter(CliEditOperation)
     ],
 )
 def test_cli_rejects_retired_selection_forms(payload: dict[str, object]) -> None:
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError, match=r"paths|Extra inputs|valid list"):
         _CLI_OP_ADAPTER.validate_python(payload)
 
 
@@ -80,8 +80,8 @@ def test_transfers_reject_external_write_paths(
 
 
 def test_expand_steps_rejects_empty_paths() -> None:
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        expand_steps([CliMoveOp(op="move", paths=[], destination="b.md")])
+    with pytest.raises(ValidationError, match="at least 1"):
+        CliMoveOp(op="move", paths=[], destination="b.md")
 
 
 @pytest.mark.parametrize(
@@ -131,6 +131,11 @@ def test_cli_edit_operation_model_to_steps_typed(payload: dict[str, object]) -> 
     try:
         model = _CLI_OP_ADAPTER.validate_python(payload)
         steps = expand_steps([model])
-    except ValidationError, InputError:
+    except ValidationError:
+        event("rejected:validation")
         return
+    except InputError:
+        event("rejected:input")
+        return
+    event(f"accepted:{model.op}")
     assert len(steps) == (1 if model.op == "insert" else len(model.paths))

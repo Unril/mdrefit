@@ -8,6 +8,7 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import snapshot
 
+from mdrefit.backend import WorkspaceInfo
 from mdrefit.errors import (
     CommitError,
     ConflictError,
@@ -16,7 +17,8 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
-from mdrefit.mcp import create_server
+from mdrefit.mcp import McpDependencies, create_server
+from mdrefit.mcp.workspace import McpWorkspace
 from tests.mcp.helpers import call_error_payload
 from tests.mcp.integration.dependencies import make_deps
 
@@ -66,16 +68,12 @@ async def test_validation_counts_each_repeated_cause(
 async def test_validation_reports_omitted_causes(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    invalid: dict[str, object] = {
-        "root": 0,
-        "select": 0,
-        "limit": 0,
-        "skip": -1,
-        "heading_depth": -1,
-        "max_depth": -1,
-    }
-    error = await call_error_payload(mcp_client, "query", invalid)
-    assert error["code"] == "INVALID_QUERY"
+    error = await call_error_payload(
+        mcp_client,
+        "prepare_edit",
+        {"operations": [{"op": "move"}, {"op": "copy"}, {"op": "patch"}]},
+    )
+    assert error["code"] == "INVALID_OPERATION"
     assert "6 validation errors" in error["message"]
     assert "Showing 5 of 6 causes" in error["message"]
 
@@ -162,14 +160,12 @@ async def test_mcp_tool_annotations_and_common_schema_invariants(
 async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """Check the seven query parameters and six edit operations."""
+    """Check the five query parameters and six edit operations."""
     tools = {tool.name: tool for tool in await mcp_client.list_tools()}
     q_props = tools["query"].input_schema["properties"]
     assert set(q_props) == {
         "root",
         "select",
-        "max_depth",
-        "heading_depth",
         "skip",
         "limit",
         "workspace",
@@ -177,14 +173,6 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     assert q_props["limit"]["minimum"] == 1
     assert q_props["limit"]["maximum"] == 1000
     assert q_props["skip"]["minimum"] == 0
-    for depth_key in ("max_depth", "heading_depth"):
-        branch = [
-            item
-            for item in q_props[depth_key]["anyOf"]
-            if item.get("type") == "integer"
-        ]
-        assert branch[0]["minimum"] == 0
-
     edit_schema = tools["prepare_edit"].input_schema
     assert set(edit_schema["properties"]) == {"operations", "select", "workspace"}
     assert edit_schema["required"] == ["operations"]
@@ -219,6 +207,10 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
             "operations.0.patch.target",
         ),
         ({"operations": []}, "operations:"),
+        (
+            {"operations": [{"op": "remove", "paths": list[str]()}]},
+            "operations.0.remove.paths",
+        ),
         (
             {
                 "operations": [
@@ -256,6 +248,7 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     ids=[
         "patch-target",
         "empty-operations",
+        "empty-selection",
         "cli-only-glob",
         "copy-source",
         "move-items",
@@ -274,12 +267,15 @@ async def test_prepare_rejects_malformed_requests(
     assert calls == []
 
 
-async def test_invalid_selection_returns_a_structured_error(
-    mcp_client: Client[FastMCPTransport],
-) -> None:
-    input_err = await call_error_payload(
-        mcp_client, "query", {"select": "select(broken"}
-    )
+async def test_invalid_selection_returns_a_structured_error_before_discovery() -> None:
+    def fail_resolve(_inputs: McpWorkspace) -> WorkspaceInfo:
+        pytest.fail("workspace discovery must not run on invalid jq")
+
+    deps = McpDependencies(resolve_workspace=fail_resolve)
+    async with Client(create_server(deps)) as client:
+        input_err = await call_error_payload(
+            client, "query", {"select": "select(broken"}
+        )
     assert {key: input_err[key] for key in ("error", "code")} == snapshot(
         {"error": "InputError", "code": "INVALID_QUERY"}
     )
@@ -288,16 +284,6 @@ async def test_invalid_selection_returns_a_structured_error(
 @pytest.mark.parametrize(
     ("bad_op", "expected"),
     [
-        (
-            {"op": "remove", "paths": []},
-            snapshot(
-                {
-                    "error": "InputError",
-                    "code": "INVALID_OPERATION",
-                    "message": "INVALID_OPERATION: paths must not be empty.",
-                }
-            ),
-        ),
         (
             {"op": "update", "paths": ["guide.md"], "scope": "prose", "new": "x"},
             snapshot(
@@ -343,7 +329,6 @@ async def test_invalid_selection_returns_a_structured_error(
         ),
     ],
     ids=[
-        "empty-selection",
         "missing-old-prose",
         "empty-old-body",
         "repair-links-on-update",

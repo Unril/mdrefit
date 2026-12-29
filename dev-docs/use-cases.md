@@ -8,6 +8,7 @@ Authors and AI assistants use mdrefit to reorganize Markdown, keep links working
 
 - **Check the project.** I work in several repositories. Before my assistant edits a guide, I want to confirm which project it has open and switch if needed.
 - **Plan a rewrite.** I want to compare the setup sections across our guides, read just those sections and see which pages link to each one.
+- **Check file conventions.** I want to find unusually long pages, mixed line endings, missing final line breaks and UTF-8 byte order marks before editing a collection.
 - **Collect links.** I want to list the destinations an author wrote without opening every target. When I check those links, show me where they lead and which ones fail.
 - **Collect related material.** I want to find every FAQ section across the guides and move the ones I select into a single page without copying each one by hand.
 - **Audit a release.** I want our automated checks to tell me which links and images are broken and which files went unchecked. A partial scan should be easy to spot.

@@ -1,7 +1,7 @@
 """Check the physical read budget and transaction boundary on in-memory revisions."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import Mock
 
 import pytest
@@ -15,7 +15,7 @@ from mdrefit.domain.intents import Update, UpdateScope
 from mdrefit.domain.paths import VfsPath, VfsPathPart
 from mdrefit.domain.workspace import ListingOptions, VfsEntryKind
 from mdrefit.errors import Reason, StorageErrorCode
-from mdrefit.query import VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.batch import (
     BatchSpec,
     DirectoryAction,
@@ -23,19 +23,19 @@ from mdrefit.storage.batch import (
     FileBatch,
     FileChange,
 )
+from mdrefit.storage.compilation import compile_batch
 from mdrefit.storage.filesystem import (
     FileSystem,
     FsEntry,
     PhysicalEvidence,
     Snapshot,
     path_to_vfs,
-    verify_physical_guards,
 )
+from mdrefit.storage.ignores import IgnoreCache
 from mdrefit.storage.projection import ProjectedWorkspace
 from mdrefit.storage.workspace import (
     FileIdentity,
     FileRevision,
-    IgnoreCache,
     resolve_rename_path,
 )
 from tests.assertions import raises_conflict, raises_storage
@@ -53,11 +53,25 @@ from .support import (
 from .support import section_update as update
 
 
+def test_dir_move_rejects_symlink_inside_ignored_directory(tmp_path: Path) -> None:
+    """Moving a directory rejects ignored symlinks via move's policy without pre-traversal crashes."""
+    ws = tmp_path / "ws"
+    (ws / "dir").mkdir(parents=True)
+    (ws / ".gitignore").write_text("ignored/\n", encoding="utf-8")
+    (ws / "dir/ignored").mkdir()
+    outside = tmp_path / "outside.md"
+    outside.write_text("# Outside\n", encoding="utf-8")
+    create_symlink_or_skip(ws / "dir/ignored/link.md", outside, is_dir=False)
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
+        plan(FileSystem(ws), (move_file(PurePosixPath("dir"), PurePosixPath("moved")),))
+
+
 def test_virtual_reads_list_only_requested_dirs_and_parse_on_demand(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     folder, guide, other, opaque = map(
-        Path, ("docs", "docs/guide.md", "other/x.md", "docs/archive.md/asset.bin")
+        PurePosixPath,
+        ("docs", "docs/guide.md", "other/x.md", "docs/archive.md/asset.bin"),
     )
     raw = b"\xef\xbb\xbf# Guide\r\n\r\nBody."
     reader = CountingReader(
@@ -101,8 +115,8 @@ def test_virtual_reads_list_only_requested_dirs_and_parse_on_demand(
 
 
 def test_body_transaction_does_not_discover_unrelated_markdown() -> None:
-    path = Path("guide.md")
-    other = Path("elsewhere/unread.md")
+    path = PurePosixPath("guide.md")
+    other = PurePosixPath("elsewhere/unread.md")
     raw = b"# Guide\n\nBefore.\n"
     base = Snapshot({path: raw, other: b"# Invalid\r\n\nElsewhere.\n"})
     selected = path_to_vfs(path).child(VfsPathPart.heading("Guide", 1))
@@ -119,11 +133,15 @@ def test_body_transaction_does_not_discover_unrelated_markdown() -> None:
     undo = CountingReader(live)
     assert publish(live, committed.prepare_undo(undo).inverse) == base
     assert not any(fs.listed for fs in (reader, apply, retry, undo))
-    assert [fs.read for fs in (reader, apply, retry, undo)] == [[path]] * 4
+    for fs in (reader, apply, retry, undo):
+        assert fs.text_reads == [path]
+        assert set(fs.read) == {path}
 
 
 def test_mixed_eol_physical_move_reads_no_text_without_link_repair() -> None:
-    source, receiver, index = map(Path, ("docs/guide.md", "guide.md", "index.md"))
+    source, receiver, index = map(
+        PurePosixPath, ("docs/guide.md", "guide.md", "index.md")
+    )
     raw = b"# Guide\r\n\n[Index](../index.md)\n"
     base = Snapshot({source: raw, index: b"[Guide](docs/guide.md)\n"})
     move = (move_file(source, receiver),)
@@ -146,7 +164,9 @@ def test_mixed_eol_physical_move_reads_no_text_without_link_repair() -> None:
 def test_compile_guards_relocated_donor_read_during_format_selection() -> None:
     source, moved, created = map(VfsPath.parse, ("old.md", "moved.md", "new.md"))
     raw = b"\xef\xbb\xbf# Original\r\n"
-    reader = FileSystem(Snapshot({Path("old.md"): raw, Path("other.md"): b""}))
+    reader = FileSystem(
+        Snapshot({PurePosixPath("old.md"): raw, PurePosixPath("other.md"): b""})
+    )
     reader.workspace.resolve(VfsPath.parse("other.md"))
     spec = BatchSpec(
         relocations=(Relocation(source=source, destination=moved),),
@@ -156,18 +176,18 @@ def test_compile_guards_relocated_donor_read_during_format_selection() -> None:
         removals=freeze({}),
     )
 
-    batch = reader.compile(spec)
+    batch = compile_batch(reader, spec)
 
     (change,) = batch.files
-    assert change.path == Path("new.md")
+    assert change.path == PurePosixPath("new.md")
     assert change.after == b"\xef\xbb\xbf# New\r\n"
-    assert isinstance(batch.guards[Path("old.md")], FileRevision)
-    assert Path("other.md") not in batch.guards
+    assert isinstance(batch.guards[PurePosixPath("old.md")], FileRevision)
+    assert PurePosixPath("other.md") not in batch.guards
 
 
 def test_renamed_merge_donor_requires_exact_bytes_at_original_path() -> None:
     source, temporary = VfsPath.parse("source.md"), VfsPath.parse("temp.md")
-    reader = FileSystem(Snapshot({Path("source.md"): b"# Guide\r\n"}))
+    reader = FileSystem(Snapshot({PurePosixPath("source.md"): b"# Guide\r\n"}))
     spec = BatchSpec(
         relocations=(Relocation(source=source, destination=temporary),),
         writes=freeze({}),
@@ -177,21 +197,21 @@ def test_renamed_merge_donor_requires_exact_bytes_at_original_path() -> None:
     )
 
     with raises_conflict(Reason.MODIFIED):
-        reader.compile(spec)
+        compile_batch(reader, spec)
 
 
 def test_prefix_relocation_rewrites_destination_in_source_format_without_reading_asset() -> (
     None
 ):
-    source, destination = Path("docs"), Path("manuals") / "docs"
+    source, destination = PurePosixPath("docs"), PurePosixPath("manuals") / "docs"
     guide, asset = source / "guide.md", source / "asset.bin"
     raw = b"\xef\xbb\xbf# Guide\r\n\r\n[Parent](../index.md)"
     base = Snapshot(
         {
             guide: raw,
             asset: b"\xff",
-            Path("index.md"): b"# Index\n",
-            Path(".gitignore"): b"*.bin\n",
+            PurePosixPath("index.md"): b"# Index\n",
+            PurePosixPath(".gitignore"): b"*.bin\n",
         },
         frozenset({source / "empty"}),
     )
@@ -218,7 +238,7 @@ def test_prefix_relocation_rewrites_destination_in_source_format_without_reading
 
 
 def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     original = FileIdentity(1, 1)
     raw = b"## Installation\n\nUse Python.\n"
     base = Snapshot({path: raw}, identities={path: original})
@@ -243,8 +263,8 @@ def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
 
     validated = tx.revalidate(FileSystem(base))
     with raises_conflict(Reason.MODIFIED):
-        verify_physical_guards(
-            FileSystem(late), validated.candidate.batch.guards, all_strict=True
+        FileSystem(late).verify_physical_guards(
+            validated.candidate.batch.guards, all_strict=True
         )
     assert_original_preview()
     published = Snapshot(
@@ -290,7 +310,7 @@ def test_query_requires_exact_parent_and_leaf_names(tmp_path: Path) -> None:
     target = VfsPath.parse("docs/GUIDE.md")
     with raises_conflict(Reason.MISSING, match=r"docs/GUIDE\.md.*Docs/guide\.md"):
         query_vfs(fs.workspace, VfsQuery(), root=target)
-    assert Path("Docs/unrelated.md") not in fs.guards()
+    assert PurePosixPath("Docs/unrelated.md") not in fs.guards()
     if (tmp_path / "docs/GUIDE.md").exists():
         assert fs.workspace.occupied_entry(target) == fs.workspace.resolve(
             VfsPath.parse("Docs/guide.md")
@@ -300,7 +320,7 @@ def test_query_requires_exact_parent_and_leaf_names(tmp_path: Path) -> None:
 
 
 def test_document_self_move_without_link_repair_reads_no_documents() -> None:
-    guide, other = Path("guide.md"), Path("other.md")
+    guide, other = PurePosixPath("guide.md"), PurePosixPath("other.md")
     base = Snapshot({guide: b"# Guide\n", other: b"See [Guide](guide.md).\n"})
     reader = CountingReader(base)
     from mdrefit import engine
@@ -320,22 +340,22 @@ def test_include_ignored_glob_skips_unrelated_ignored_dirs_and_propagates_to_rel
 ):
     base = Snapshot(
         {
-            Path(".gitignore"): b".venv/\nignored.md\n",
-            Path(".venv/broken.md"): b"\xff",
-            Path("guide.md"): b"# Guide\n\nBody.\n",
-            Path("ignored.md"): b"See [Guide](guide.md).\n",
+            PurePosixPath(".gitignore"): b".venv/\nignored.md\n",
+            PurePosixPath(".venv/broken.md"): b"\xff",
+            PurePosixPath("guide.md"): b"# Guide\n\nBody.\n",
+            PurePosixPath("ignored.md"): b"See [Guide](guide.md).\n",
         }
     )
     reader = CountingReader(base)
     tx, _ = plan(
         reader,
-        (move_file(Path("guide.md"), Path("manual.md")),),
+        (move_file(PurePosixPath("guide.md"), PurePosixPath("manual.md")),),
         repair_links=True,
         include_ignored_glob="*",
     )
-    assert Path(".venv") not in reader.listed
+    assert PurePosixPath(".venv") not in reader.listed
     committed, applied = commit(base, tx)
-    assert applied.files[Path("ignored.md")] == b"See [Guide](manual.md).\n"
+    assert applied.files[PurePosixPath("ignored.md")] == b"See [Guide](manual.md).\n"
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -350,7 +370,7 @@ def test_include_ignored_glob_skips_unrelated_ignored_dirs_and_propagates_to_rel
 def test_invalid_text_is_refused_only_when_read(
     raw: bytes, code: StorageErrorCode
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     draft = VfsDraft(FileSystem(Snapshot({path: raw})).workspace)
     assert draft.resolve(path_to_vfs(path)) is not None
     with raises_storage(code):
@@ -361,7 +381,7 @@ def test_invalid_text_is_refused_only_when_read(
 def test_bytes_and_text_share_one_revision_across_a_disk_edit(
     tmp_path: Path, first: str
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     target = tmp_path / path
     raw = b"\xef\xbb\xbf# Guide\r\n"
     target.write_bytes(raw)
@@ -382,11 +402,11 @@ def test_bytes_and_text_share_one_revision_across_a_disk_edit(
 
 
 def test_changed_identity_cannot_upgrade_the_observed_entry(tmp_path: Path) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     target = tmp_path / path
     target.write_bytes(b"# Guide\n")
     fs = FileSystem(tmp_path)
-    (entry,) = fs.list_physical_directory(Path())
+    (entry,) = fs.list_physical_directory(PurePosixPath())
     staged = tmp_path / ".guide.tmp"
     staged.write_bytes(b"# Guide\n")
     os.replace(staged, target)
@@ -408,15 +428,15 @@ def test_list_directory_skips_symlinks_while_resolve_rejects_them(
 
     monkeypatch.setattr(Path, "is_symlink", fake_is_symlink)
     fs = FileSystem(tmp_path)
-    assert [entry.path for entry in fs.list_physical_directory(Path())] == [
-        Path("guide.md")
+    assert [entry.path for entry in fs.list_physical_directory(PurePosixPath())] == [
+        PurePosixPath("guide.md")
     ]
     with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
-        fs.resolve_physical(Path("alias.md"))
+        fs.resolve_physical(PurePosixPath("alias.md"))
 
 
 def test_move_records_verified_physical_evidence_on_commit() -> None:
-    old, new = Path("asset.bin"), Path("docs/asset.bin")
+    old, new = PurePosixPath("asset.bin"), PurePosixPath("docs/asset.bin")
     identity = FileIdentity(1, 17)
     base = Snapshot({old: b"\xff"}, identities={old: identity})
     tx, _ = plan(CountingReader(base), (move_file(old, new),))
@@ -436,7 +456,7 @@ def test_move_records_verified_physical_evidence_on_commit() -> None:
 
 
 def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
-    source, occupied = Path("source.md"), Path("guide.md")
+    source, occupied = PurePosixPath("source.md"), PurePosixPath("guide.md")
     vacancy = Snapshot({source: b"# Source\n"})
     occupied_snap = Snapshot({source: b"# Source\n", occupied: b"# Occupied\n"})
     moves = (move_file(source, occupied),)
@@ -445,29 +465,29 @@ def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
         tx.revalidate(FileSystem(occupied_snap))
     validated = tx.revalidate(vacancy)
     with raises_conflict(Reason.OCCUPIED):
-        verify_physical_guards(
-            FileSystem(occupied_snap), validated.candidate.batch.guards
+        FileSystem(occupied_snap).verify_physical_guards(
+            validated.candidate.batch.guards
         )
 
 
-@pytest.mark.skipif(
-    Path("A") != Path("a"),
-    reason="Case-folding alias check requires a case-insensitive host",
-)
 def test_rename_checks_an_occupied_destination_with_different_spelling() -> None:
-    source, occupied, spelled = map(Path, ("source.md", "guide.md", "GUIDE.md"))
-    base = Snapshot({source: b"# Source\n", occupied: b"# Occupied\n"})
+    source, occupied, spelled = map(
+        PurePosixPath, ("source.md", "guide.md", "GUIDE.md")
+    )
+    base = Snapshot(
+        {source: b"# Source\n", occupied: b"# Occupied\n"}, case_insensitive=True
+    )
     moves = (move_file(source, spelled),)
     with raises_conflict(Reason.OCCUPIED):
         plan(FileSystem(base), moves)
-    vacancy = Snapshot({source: b"# Source\n"})
+    vacancy = Snapshot({source: b"# Source\n"}, case_insensitive=True)
     validated = plan(FileSystem(vacancy), moves)[0].revalidate(vacancy)
     with raises_conflict(Reason.OCCUPIED):
-        verify_physical_guards(FileSystem(base), validated.candidate.batch.guards)
+        FileSystem(base).verify_physical_guards(validated.candidate.batch.guards)
 
 
 def test_moved_unloaded_descendant_keeps_its_physical_origin() -> None:
-    source, destination = Path("docs"), Path("manual")
+    source, destination = PurePosixPath("docs"), PurePosixPath("manual")
     old = source / "deeper" / "guide.md"
     reader = CountingReader(Snapshot({old: b"# Guide\n"}))
     _, candidate = plan(reader, (move_file(source, destination),), repair_links=False)
@@ -490,34 +510,38 @@ def test_physical_guards_reject_paths_outside_workspace_before_reading_gitignore
     ws.mkdir()
     fs = FileSystem(ws)
     with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
-        fs.resolve_physical(Path("../foo/bar.md"))
+        fs.resolve_physical(PurePosixPath("../foo/bar.md"))
     (tmp_path / ".gitignore").write_bytes(b"\xff\xfe")
     with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
-        fs.read_physical_bytes(Path("../outside.md"))
+        fs.read_physical_bytes(PurePosixPath("../outside.md"))
 
 
 def test_filesystem_caches_and_guards_distinguish_case_only_paths() -> None:
-    fs = FileSystem(Snapshot({Path("docs/Guide.md"): b"# Guide\n"}))
-    assert fs.read_physical_text(Path("docs/Guide.md")) == "# Guide\n"
+    fs = FileSystem(Snapshot({PurePosixPath("docs/Guide.md"): b"# Guide\n"}))
+    assert fs.read_physical_text(PurePosixPath("docs/Guide.md")) == "# Guide\n"
     with raises_storage(StorageErrorCode.IO_ERROR):
-        fs.read_physical_text(Path("docs/guide.md"))
-    assert fs.list_physical_directory(Path("docs"))
+        fs.read_physical_text(PurePosixPath("docs/guide.md"))
+    assert fs.list_physical_directory(PurePosixPath("docs"))
     with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
-        fs.list_physical_directory(Path("DOCS"))
+        fs.list_physical_directory(PurePosixPath("DOCS"))
 
-    guarded = FileSystem(Snapshot({Path("docs/guide.md"): b"# Guide\n"}))
-    assert guarded.resolve_physical(Path("docs/Guide.md")) is None
-    entry = guarded.resolve_physical(Path("docs/guide.md"))
+    guarded = FileSystem(Snapshot({PurePosixPath("docs/guide.md"): b"# Guide\n"}))
+    assert guarded.resolve_physical(PurePosixPath("docs/Guide.md")) is None
+    entry = guarded.resolve_physical(PurePosixPath("docs/guide.md"))
     assert entry is not None
     # A case-alias lookup must not overwrite a known entry's exact spelling or identity.
-    assert guarded.resolve_physical(Path("docs/Guide.md")) is None
+    assert guarded.resolve_physical(PurePosixPath("docs/Guide.md")) is None
     guard_parts = {p.parts: v for p, v in guarded.guards().items()}
     assert guard_parts[("docs", "guide.md")] == entry
 
 
 @pytest.mark.parametrize("raw", [b"foo\\\n", b"\xff\xfe"], ids=["escape", "utf8"])
 def test_snapshot_listing_validates_gitignore_rules(raw: bytes) -> None:
-    fs = FileSystem(Snapshot({Path(".gitignore"): raw, Path("guide.md"): b"# Guide\n"}))
+    fs = FileSystem(
+        Snapshot(
+            {PurePosixPath(".gitignore"): raw, PurePosixPath("guide.md"): b"# Guide\n"}
+        )
+    )
     with raises_storage(StorageErrorCode.IO_ERROR):
         fs.workspace.list_children(VfsPath())
 
@@ -525,7 +549,7 @@ def test_snapshot_listing_validates_gitignore_rules(raw: bytes) -> None:
 def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refresh() -> (
     None
 ):
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     initial = Snapshot(
         {path: b"## Installation\n\nUse Python.\n\nStore data in SQLite.\n"},
         identities={path: FileIdentity(1, 1)},
@@ -568,9 +592,9 @@ def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refre
 
 def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> None:
     source, destination, index = (
-        Path("docs/guide.md"),
-        Path("guide.md"),
-        Path("index.md"),
+        PurePosixPath("docs/guide.md"),
+        PurePosixPath("guide.md"),
+        PurePosixPath("index.md"),
     )
     base = Snapshot(
         {
@@ -619,25 +643,29 @@ def test_workspace_dot_mdrefit_is_treated_as_regular_directory(
 
     snap = Snapshot(
         {
-            Path("guide.md"): b"# Guide\n",
-            Path(".mdrefit-notes.md"): b"# Notes\n",
-            Path("docs/.mdrefit/ok.md"): b"# Nested\n",
-            Path(".mdrefit/lock"): b"",
-            Path(".mdrefit/transactions/abcd.json"): b"{}",
+            PurePosixPath("guide.md"): b"# Guide\n",
+            PurePosixPath(".mdrefit-notes.md"): b"# Notes\n",
+            PurePosixPath("docs/.mdrefit/ok.md"): b"# Nested\n",
+            PurePosixPath(".mdrefit/lock"): b"",
+            PurePosixPath(".mdrefit/transactions/abcd.json"): b"{}",
         },
-        frozenset({Path(".mdrefit"), Path(".mdrefit/transactions")}),
+        frozenset({PurePosixPath(".mdrefit"), PurePosixPath(".mdrefit/transactions")}),
     )
     for fs in (FileSystem(tmp_path), FileSystem(snap)):
-        root_names = {entry.path for entry in fs.list_physical_directory(Path())}
-        assert root_names == {
-            Path(".mdrefit"),
-            Path(".mdrefit-notes.md"),
-            Path("docs"),
-            Path("guide.md"),
+        root_names = {
+            entry.path for entry in fs.list_physical_directory(PurePosixPath())
         }
-        assert fs.read_physical_text(Path("docs/.mdrefit/ok.md")) == "# Nested\n"
-        assert fs.read_physical_text(Path(".mdrefit-notes.md")) == "# Notes\n"
-        assert fs.resolve_physical(Path(".mdrefit")) is not None
+        assert root_names == {
+            PurePosixPath(".mdrefit"),
+            PurePosixPath(".mdrefit-notes.md"),
+            PurePosixPath("docs"),
+            PurePosixPath("guide.md"),
+        }
+        assert (
+            fs.read_physical_text(PurePosixPath("docs/.mdrefit/ok.md")) == "# Nested\n"
+        )
+        assert fs.read_physical_text(PurePosixPath(".mdrefit-notes.md")) == "# Notes\n"
+        assert fs.resolve_physical(PurePosixPath(".mdrefit")) is not None
         assert any(
             entry.path == VfsPath.parse(".mdrefit/lock")
             for entry in fs.workspace.list_children(VfsPath.parse(".mdrefit"))
@@ -687,9 +715,9 @@ def test_ignore_cache_reads_gitignore_once_per_directory(
     # Exact-name glob matches an ignored directory via the unified segment matcher.
     snap = Snapshot(
         {
-            Path(".gitignore"): b"ignored_dir/\n",
-            Path("ignored_dir/note.md"): b"# Note\n",
-            Path("guide.md"): b"# Guide\n",
+            PurePosixPath(".gitignore"): b"ignored_dir/\n",
+            PurePosixPath("ignored_dir/note.md"): b"# Note\n",
+            PurePosixPath("guide.md"): b"# Guide\n",
         }
     )
     snap_fs = FileSystem(snap)
@@ -739,7 +767,10 @@ def test_linked_ignore_rules_apply_to_live_and_projected_reads(tmp_path: Path) -
 def test_ignore_file_discovery_uses_exact_spelling_in_live_and_projected_views(
     tmp_path: Path, name: str, on_disk: bool
 ) -> None:
-    files = {Path(name): b"hidden.md\n", Path("hidden.md"): b"# Hidden\n"}
+    files = {
+        PurePosixPath(name): b"hidden.md\n",
+        PurePosixPath("hidden.md"): b"# Hidden\n",
+    }
     if on_disk:
         for path, contents in files.items():
             (tmp_path / path).write_bytes(contents)
@@ -757,9 +788,15 @@ def test_ignore_file_discovery_uses_exact_spelling_in_live_and_projected_views(
 
 
 def test_projected_ignore_rules_are_local_to_each_view() -> None:
-    rules = Path(".gitignore")
+    rules = PurePosixPath(".gitignore")
     fs = FileSystem(
-        Snapshot({rules: b"old.md\n", Path("old.md"): b"", Path("new.md"): b""})
+        Snapshot(
+            {
+                rules: b"old.md\n",
+                PurePosixPath("old.md"): b"",
+                PurePosixPath("new.md"): b"",
+            }
+        )
     )
     old, new = VfsPath.parse("old.md"), VfsPath.parse("new.md")
     before = ProjectedWorkspace(fs.workspace, FileBatch())
@@ -781,7 +818,10 @@ def test_projected_ignore_rules_are_local_to_each_view() -> None:
 def test_projected_ignore_check_preserves_inherited_rules() -> None:
     fs = FileSystem(
         Snapshot(
-            {Path(".gitignore"): b"ignored/\n", Path("ignored/note.md"): b"# Note\n"}
+            {
+                PurePosixPath(".gitignore"): b"ignored/\n",
+                PurePosixPath("ignored/note.md"): b"# Note\n",
+            }
         )
     )
     note = VfsPath.parse("ignored/note.md")
@@ -793,16 +833,20 @@ def test_projected_ignore_check_preserves_inherited_rules() -> None:
 
 def test_projected_directory_replacing_file_obeys_directory_ignore_rule() -> None:
     fs = FileSystem(
-        Snapshot({Path(".gitignore"): b"drafts/\n", Path("drafts"): b"old"})
+        Snapshot(
+            {PurePosixPath(".gitignore"): b"drafts/\n", PurePosixPath("drafts"): b"old"}
+        )
     )
     path = VfsPath.parse("drafts")
     draft = VfsDraft(fs.workspace)
     draft.remove_physical_file(path)
-    draft.restore_physical_directory(path)
+    draft.namespace.create_directory(path)
     batch = FileBatch(
-        vacate=(Path("drafts"),),
+        vacate=(PurePosixPath("drafts"),),
         directories=(
-            DirectoryChange(path=Path("drafts"), action=DirectoryAction.CREATE),
+            DirectoryChange(
+                path=PurePosixPath("drafts"), action=DirectoryAction.CREATE
+            ),
         ),
     )
 
@@ -815,20 +859,30 @@ def test_projected_directory_replacing_file_obeys_directory_ignore_rule() -> Non
 def test_projected_audit_only_counts_exclusions_that_still_exist() -> None:
     fs = FileSystem(
         Snapshot(
-            {Path(".gitignore"): b"*/\n"},
-            directories=frozenset({Path("drafts.md"), Path("gone"), Path("kept")}),
+            {PurePosixPath(".gitignore"): b"*/\n"},
+            directories=frozenset(
+                {
+                    PurePosixPath("drafts.md"),
+                    PurePosixPath("gone"),
+                    PurePosixPath("kept"),
+                }
+            ),
         )
     )
     draft = VfsDraft(fs.workspace)
-    draft.remove_physical_directory(VfsPath.parse("gone"))
-    draft.remove_physical_directory(VfsPath.parse("drafts.md"))
+    draft.namespace.remove_directory(VfsPath.parse("gone"))
+    draft.namespace.remove_directory(VfsPath.parse("drafts.md"))
     draft.restore_physical_file(VfsPath.parse("drafts.md"), b"# Drafts\n")
     batch = FileBatch(
         directories=tuple(
-            DirectoryChange(path=Path(name), action=DirectoryAction.REMOVE)
+            DirectoryChange(path=PurePosixPath(name), action=DirectoryAction.REMOVE)
             for name in ("gone", "drafts.md")
         ),
-        files=(FileChange(path=Path("drafts.md"), before=None, after=b"# Drafts\n"),),
+        files=(
+            FileChange(
+                path=PurePosixPath("drafts.md"), before=None, after=b"# Drafts\n"
+            ),
+        ),
     )
 
     for view in (draft.view, ProjectedWorkspace(fs.workspace, batch)):
@@ -842,11 +896,11 @@ def test_ignored_query_root_scopes_live_and_staged_children_across_depths() -> N
     fs = FileSystem(
         Snapshot(
             {
-                Path(".gitignore"): b"ignored/\n",
-                Path("ignored/.gitignore"): b"secret.md\n",
-                Path("ignored/sub/live.md"): b"# Live\n",
-                Path("ignored/sub/secret.md"): b"# Secret\n",
-                Path("note.md"): b"# Note\n",
+                PurePosixPath(".gitignore"): b"ignored/\n",
+                PurePosixPath("ignored/.gitignore"): b"secret.md\n",
+                PurePosixPath("ignored/sub/live.md"): b"# Live\n",
+                PurePosixPath("ignored/sub/secret.md"): b"# Secret\n",
+                PurePosixPath("note.md"): b"# Note\n",
             }
         )
     )
@@ -855,20 +909,19 @@ def test_ignored_query_root_scopes_live_and_staged_children_across_depths() -> N
     draft = VfsDraft(fs.workspace)
     draft.relocate(VfsPath.parse("note.md"), note)
     batch = FileBatch(
-        files=(FileChange(path=Path(str(note)), before=None, after=b"# Note\n"),)
+        files=(
+            FileChange(path=PurePosixPath(str(note)), before=None, after=b"# Note\n"),
+        )
     )
 
     for view in (draft.view, ProjectedWorkspace(fs.workspace, batch)):
-        paths = {
-            node.path
-            for node in walk_vfs(view, VfsQuery(heading_depth=0), roots=(root,))
-        }
-        assert paths == {
-            root,
-            VfsPath.parse("ignored/.gitignore"),
-            VfsPath.parse("ignored/sub"),
-            VfsPath.parse("ignored/sub/live.md"),
-            note,
+        paths = query_vfs(view, VfsQuery(select="walk_fs | .path"), root=root)
+        assert set(paths.items) == {
+            str(root),
+            "ignored/.gitignore",
+            "ignored/sub",
+            "ignored/sub/live.md",
+            str(note),
         }
         assert view.is_ignored(note)
         assert not view.list_children(VfsPath.parse("ignored/sub"))
@@ -905,7 +958,7 @@ def test_verify_evidence_rejects_symlink_added_in_relocated_dir(
     fs_before = FileSystem(tmp_path)
     tx, _ = plan(
         fs_before,
-        (move_file(Path("old_dir"), Path("new_dir")),),
+        (move_file(PurePosixPath("old_dir"), PurePosixPath("new_dir")),),
         repair_links=False,
     )
     validated = tx.revalidate(fs_before)
@@ -959,31 +1012,65 @@ def test_nested_git_dir_excluded_and_opt_in_scoped_to_listing(
     assert not fs.workspace.list_children(root)
 
 
-def test_rename_path_gitignore_inheritance_and_file_limits(tmp_path: Path) -> None:
-    """Writes reject traversal, malformed/parent .gitignore works, and size/dir reads fail cleanly."""
+def test_rename_path_rejects_traversal(tmp_path: Path) -> None:
     ws = tmp_path / "ws"
     ws.mkdir()
     with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
         resolve_rename_path(ws.resolve(), "../outside.md")
 
+
+def test_ignore_cache_rejects_malformed_escape(tmp_path: Path) -> None:
     bad_ign_ws = tmp_path / "bad_ign"
     bad_ign_ws.mkdir()
     (bad_ign_ws / ".gitignore").write_text("trailing\\\n", encoding="utf-8")
     with raises_storage(StorageErrorCode.IO_ERROR):
-        IgnoreCache(bad_ign_ws.resolve()).is_ignored(Path("a.md"), is_dir=False)
+        IgnoreCache(bad_ign_ws.resolve()).is_ignored(
+            PurePosixPath("a.md"), is_dir=False
+        )
 
+
+def test_ignore_cache_inherits_parent_repo_rules(tmp_path: Path) -> None:
     parent = tmp_path / "repo"
     nested = parent / "ignored_sub" / "nested"
     nested.mkdir(parents=True)
     (parent / ".gitignore").write_text("ignored_sub/\n*.log\n", encoding="utf-8")
     (nested / "app.log").write_text("log", encoding="utf-8")
-    assert IgnoreCache(nested.resolve()).is_ignored(Path("app.log"), is_dir=False)
+    assert IgnoreCache(nested.resolve()).is_ignored(
+        PurePosixPath("app.log"), is_dir=False
+    )
 
+
+def test_filesystem_enforces_file_size_limit_and_directory_read_error(
+    tmp_path: Path,
+) -> None:
     real_ws = tmp_path / "limits_ws"
     (real_ws / "sub").mkdir(parents=True)
     (real_ws / "huge.bin").write_bytes(b"a" * (MAX_FILE_BYTES + 1))
     fs = FileSystem(real_ws)
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         fs.workspace.read_bytes(VfsPath.parse("huge.bin"))
-    with pytest.raises(ValueError, match="Cannot read directory"):
+    with raises_storage(StorageErrorCode.IO_ERROR, match="Cannot read directory"):
         fs.workspace.read_text(VfsPath.parse("sub"))
+
+
+def test_ignore_cache_snapshot_independent_of_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """In-memory Snapshot ignore evaluation uses a fixed synthetic root, not live cwd."""
+    dir_a = tmp_path / "cwd_a"
+    dir_b = tmp_path / "cwd_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    (dir_a / ".gitignore").write_text("*.md\n", encoding="utf-8")
+    files = {
+        PurePosixPath(".gitignore"): b"*.log\n",
+        PurePosixPath("notes.md"): b"# Notes\n",
+        PurePosixPath("debug.log"): b"log\n",
+    }
+    cache = IgnoreCache(files)
+    monkeypatch.chdir(dir_a)
+    assert cache.is_ignored(PurePosixPath("debug.log"), is_dir=False)
+    assert not cache.is_ignored(PurePosixPath("notes.md"), is_dir=False)
+    monkeypatch.chdir(dir_b)
+    assert cache.is_ignored(PurePosixPath("debug.log"), is_dir=False)
+    assert not cache.is_ignored(PurePosixPath("notes.md"), is_dir=False)

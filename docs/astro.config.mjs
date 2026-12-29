@@ -1,7 +1,8 @@
 // @ts-check
+import { satteri } from "@astrojs/markdown-satteri";
 import starlight from "@astrojs/starlight";
-import mermaid from "astro-mermaid";
 import { defineConfig } from "astro/config";
+import mermaid from "mermaid";
 import starlightCodeblocks, { linksValidatorExclude } from "starlight-codeblocks";
 import starlightGitHubAlerts from "starlight-github-alerts";
 import starlightLinksValidator from "starlight-links-validator";
@@ -33,11 +34,28 @@ const softwareSchema = {
 export default defineConfig({
   site: siteUrl,
   base: basePath,
-  integrations: [
-    mermaid({
-      autoTheme: true,
-      enableLog: false,
+  markdown: {
+    processor: satteri({
+      mdastPlugins: [{
+        name: "mermaid",
+        options: { position: true },
+        async code(node) {
+          if (node.lang !== "mermaid") return;
+          const id = `diagram-${node.position?.start.line}`;
+          const light = await mermaid.render(`${id}-light`, node.value);
+          const dark = await mermaid.render(`${id}-dark`, node.value, { config: { theme: "dark" } });
+          // Keep the fence for Markdown exports, which strip the rendered diagrams.
+          const source = node.value.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+          return {
+            type: "html",
+            value: `<div class="diagram">${light.svg}${dark.svg}</div>`
+              + `<pre hidden><code class="language-mermaid">${source}</code></pre>`,
+          };
+        },
+      }],
     }),
+  },
+  integrations: [
     starlight({
       title: "mdrefit",
       description,
@@ -54,7 +72,7 @@ export default defineConfig({
         starlightLlmsTxt({
           // Keep headings, lists and tables intact in the compact and per-topic exports.
           minify: { whitespace: false },
-          customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".scb-shell-copy"] },
+          customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".scb-shell-copy", ".diagram"] },
           promote: ["index*", "guides/**", "concepts/**", "reference/query-fields"],
           customSets: [
             {

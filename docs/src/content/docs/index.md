@@ -41,7 +41,7 @@ README.md (+1 -1, derived)
 Prepared 2e50d8e9 · 10 files · +16 -16
 ```
 
-`moved` marks a relocated file. `derived` marks an automatic repair in another file. Your files are unchanged so far. Find your pending edit with `mdrefit status`.
+`moved` marks a relocated file. `derived` marks an automatic link repair. Your files are unchanged so far. Find your pending edit with `mdrefit status`.
 
 ```sh
 $ mdrefit status
@@ -100,4 +100,4 @@ Undo needs [saved history](/mdrefit/concepts/safety-and-transactions/#manage-sav
 - [Find a virtual path](/mdrefit/concepts/virtual-paths/) or [query headings, metadata and links with jq](/mdrefit/guides/querying-with-jq/).
 - [Explore CLI workflows](/mdrefit/guides/cli-workflows/) for moves, merges, patches, shell pipelines and CI.
 - [Understand undo](/mdrefit/concepts/safety-and-transactions/#what-apply-and-undo-do), [prepare for an upgrade](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history) or [recover an incomplete edit](/mdrefit/concepts/safety-and-transactions/#incomplete-edits).
-- Look up [CLI flags and exit codes](/mdrefit/reference/cli/) or [MCP tool inputs and results](/mdrefit/reference/mcp-tools/).
+- Look up [query fields and output formats](/mdrefit/reference/query-fields/), [CLI flags and exit codes](/mdrefit/reference/cli/) or [MCP tool inputs and results](/mdrefit/reference/mcp-tools/).

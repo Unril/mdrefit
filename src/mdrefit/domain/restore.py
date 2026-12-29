@@ -29,11 +29,8 @@ def _restore(
     children = parent.children
     left = children.select(gap.left) if gap.left is not None else None
     right = children.select(gap.right) if gap.right is not None else None
-    try:
-        index = 0 if left is None else children.index(left) + 1
-        end = len(children) if right is None else children.index(right)
-    except ValueError as exc:
-        raise ConflictError(Reason.MODIFIED, "Original gap neighbor moved") from exc
+    index = 0 if left is None else children.index(left) + 1
+    end = len(children) if right is None else children.index(right)
     if index != end:
         raise ConflictError(Reason.OCCUPIED, "Original insertion gap occupied")
 

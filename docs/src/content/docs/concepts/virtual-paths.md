@@ -9,7 +9,9 @@ A virtual path (`VfsPath`) lets you select a section inside a file just as you s
 
 Match the capitalization of each file and directory exactly, even on a case-insensitive disk. Use a move to change capitalization. A copy needs a separate destination.
 
-For query and copy sources you can start at the parent directory or use an absolute path. Scans follow links outside the workspace too. Choose the root and exclusions carefully when sharing query results. Write destinations and move sources must stay inside the workspace.
+- **Reading.** Queries, copies and [generated content](/mdrefit/guides/querying-with-jq/#generate-content-in-the-cli-or-mcp) can read absolute paths and paths starting with `../`. Relative paths start at the workspace root.
+- **Writing.** Every write must stay inside the workspace. That includes the source of a move, since the original disappears.
+- **Ignored directories.** Naming an ignored directory explicitly as a query root or directory-merge source includes that directory. Nested `.gitignore` rules still apply. See [platform and filesystem notes](/mdrefit/concepts/safety-and-transactions/#platform-and-filesystem-notes) for linked paths and ignored entries.
 
 ## Find the path to a section
 

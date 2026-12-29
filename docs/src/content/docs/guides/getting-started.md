@@ -103,6 +103,7 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
    ```
 
    ```diff frame="none"
+   diff --git a/guide.md b/guide.md
    --- a/guide.md
    +++ b/guide.md
    @@ -1,3 +1,3 @@
@@ -111,6 +112,7 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
 
     Install `uv` first.
 
+   diff --git a/index.md b/index.md
    --- a/index.md
    +++ b/index.md
    @@ -1,3 +1,3 @@
@@ -134,9 +136,9 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
    Undone RENAME_ID · 2 files · 1 replacement
    ```
 
-   Run `mdrefit query guide.md` again and compare the text with the original.
+   Run `mdrefit query guide.md` and `mdrefit query index.md` to compare both files with their originals.
 
-`mdrefit status -n 0` lists saved edits, newest first. CLI and MCP accept the full ID, a unique 3-7 character lowercase hex prefix or a position. `-1` selects the newest edit even after undo. [Use the full ID for retries and reapplication](/mdrefit/concepts/safety-and-transactions/#what-apply-and-undo-do).
+Run `mdrefit status -n 0` to list saved edits newest first. See [Choose the right edit](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit) for prefixes, `-1` positions and retry rules.
 
 ## Example workspace
 

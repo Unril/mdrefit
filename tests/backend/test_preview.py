@@ -4,23 +4,32 @@ import os
 import shutil
 import subprocess
 from difflib import unified_diff
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 from unittest.mock import patch
 
 import pytest
 
+from mdrefit._compat import freeze
 from mdrefit.backend import Backend, EditResult
 from mdrefit.common import MAX_FILE_BYTES, EditRef
 from mdrefit.domain.changes import ChangeSet
-from mdrefit.domain.intents import Insert, Remove, Update, UpdateScope
+from mdrefit.domain.intents import (
+    Insert,
+    Patch,
+    PatchHunk,
+    Remove,
+    Update,
+    UpdateScope,
+)
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.preview import Review, diff_stats
-from mdrefit.errors import InputError, StorageErrorCode
+from mdrefit.errors import InputErrorCode, StorageErrorCode
 from mdrefit.jq.edits import changes
 from mdrefit.query import QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.batch import (
     UNTRACKED,
+    BatchSpec,
     DirectoryAction,
     DirectoryChange,
     FileBatch,
@@ -30,7 +39,7 @@ from mdrefit.storage.batch import (
 )
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.projection import ProjectedWorkspace
-from tests.assertions import raises_storage, snapshot_tree
+from tests.assertions import raises_input, raises_storage, snapshot_tree
 
 from .support import inspect_edit, move_file, prepare
 
@@ -52,7 +61,7 @@ def test_ops_distinguish_physical_directories_from_selectors(
     (directory / "a.md").write_bytes(b"# Guide\nRead this.\n")
     (directory / "ref.md").write_bytes(b"See [Guide](a.md).\n")
     backend = Backend.for_workspace(tmp_path)
-    source = Path("docs", folder, "a.md")
+    source = PurePosixPath("docs", folder, "a.md")
     target = source.with_name("b.md")
     update = Update(
         target=VfsPath.parse(source.as_posix()),
@@ -86,12 +95,12 @@ def test_ops_follow_updates_through_intermediate_names(
 ) -> None:
     (tmp_path / "docs" / "# Notes").mkdir(parents=True)
     source, intermediate, target = (
-        Path("a.md"),
-        Path("docs/# Notes/temp.md"),
-        Path("b.md"),
+        PurePosixPath("a.md"),
+        PurePosixPath("docs/# Notes/temp.md"),
+        PurePosixPath("b.md"),
     )
 
-    def member(path: Path) -> str:
+    def member(path: PurePosixPath) -> str:
         return path.as_posix() + suffix
 
     original = tmp_path / member(source)
@@ -123,7 +132,11 @@ def test_merge_ops_describe_the_direction_under_review(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("---\nstatus: new\n---\nSource.\n")
     (tmp_path / "b.md").write_text("---\nstatus: old\n---\nReceiver.\n")
     backend = Backend.for_workspace(tmp_path)
-    edit = prepare(backend, move_file(Path("a.md"), Path("b.md")), select=".changes[]")
+    edit = prepare(
+        backend,
+        move_file(PurePosixPath("a.md"), PurePosixPath("b.md")),
+        select=".changes[]",
+    )
     assert "Overwrite frontmatter keys in b.md: status." in edit.warnings
     backend.apply(edit.edit_id)
     inverse = inspect_edit(backend, edit.edit_id, select=".changes[]")
@@ -238,7 +251,7 @@ def test_prepare_selection_retains_identity_and_describes_the_forward_request(
 def test_invalid_selection_does_not_register_an_edit(tmp_path: Path) -> None:
     backend = Backend.for_workspace(tmp_path)
     insert = Insert(content="A", destination=VfsDestination.parse("a.md"))
-    with pytest.raises(InputError):
+    with raises_input(InputErrorCode.INVALID_QUERY):
         prepare(backend, insert, select="[")
     assert not backend.list_records()
 
@@ -249,7 +262,7 @@ def test_failed_selection_identifies_the_registered_review(
 ) -> None:
     backend = Backend.for_workspace(tmp_path)
     insert = Insert(content="A", destination=VfsDestination.parse("a.md"))
-    with pytest.raises(InputError) as error:
+    with raises_input(InputErrorCode.INVALID_QUERY) as error:
         prepare(backend, insert, select=expression)
     (saved,) = backend.list_records()
     assert str(saved.edit_id) in str(error.value)
@@ -262,7 +275,7 @@ def test_unreadable_review_side_keeps_the_move_available(tmp_path: Path) -> None
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE) as error:
         prepare(
             backend,
-            move_file(Path("large.bin"), Path("new.bin")),
+            move_file(PurePosixPath("large.bin"), PurePosixPath("new.bin")),
             repair_links=False,
             select=".changes[].before",
         )
@@ -278,7 +291,9 @@ def test_whole_record_includes_automatic_repairs_and_counts(tmp_path: Path) -> N
     (tmp_path / "guide.md").write_bytes(b"# Guide\n")
     (tmp_path / "ref.md").write_bytes(b"[guide](guide.md)\n")
     backend = Backend.for_workspace(tmp_path)
-    edit = prepare(backend, move_file(Path("guide.md"), Path("new.md")))
+    edit = prepare(
+        backend, move_file(PurePosixPath("guide.md"), PurePosixPath("new.md"))
+    )
     page = backend.query(
         edit.edit_id,
         query=VfsQuery(select='.changes[] | select(.path == "ref.md")'),
@@ -296,11 +311,11 @@ def test_diff_stats_count_signs_in_separate_hunks_and_skip_empty_files() -> None
     batch = FileBatch(
         (
             FileChange(
-                path=Path("a.md"),
+                path=PurePosixPath("a.md"),
                 before=b"-- old\nsame\n+end\n",
                 after=b"++ new\nsame\n",
             ),
-            FileChange(path=Path("empty.md"), before=None, after=b""),
+            FileChange(path=PurePosixPath("empty.md"), before=None, after=b""),
         )
     )
     assert diff_stats(batch.to_preview()) == "+1 -2"
@@ -313,7 +328,13 @@ def test_excerpt_limits_do_not_affect_line_counts_or_full_diff(
     before = "\n".join(f"old line {i}" for i in range(1, 13)) + ending
     after = before.replace("old", "new")
     batch = FileBatch(
-        (FileChange(path=Path("big.md"), before=before.encode(), after=after.encode()),)
+        (
+            FileChange(
+                path=PurePosixPath("big.md"),
+                before=before.encode(),
+                after=after.encode(),
+            ),
+        )
     )
     review = _review(batch)
     (row,) = changes(review, max_lines=40)
@@ -332,7 +353,7 @@ def test_excerpt_character_limit_still_applies_across_short_runs() -> None:
     before = "".join(f"{i}\n" + ("old" * 100 + "\n") * 7 for i in range(32))
     after = before.replace("old", "new")
     change = FileChange(
-        path=Path("many.md"), before=before.encode(), after=after.encode()
+        path=PurePosixPath("many.md"), before=before.encode(), after=after.encode()
     )
     batch = FileBatch((change,))
     (row,) = changes(_review(batch), max_lines=500)
@@ -342,7 +363,7 @@ def test_excerpt_character_limit_still_applies_across_short_runs() -> None:
 
 def test_long_line_clipped_only_in_trimmed() -> None:
     batch = FileBatch(
-        (FileChange(path=Path("long.md"), before=b"a", after=b"x" * 50000),)
+        (FileChange(path=PurePosixPath("long.md"), before=b"a", after=b"x" * 50000),)
     )
     (row,) = changes(_review(batch), max_lines=40)
     assert "+xxx" in str(row["trimmed"])
@@ -370,7 +391,9 @@ def test_excerpt_shows_change_edges(
     batch = FileBatch(
         (
             FileChange(
-                path=Path("long.md"), before=before.encode(), after=after.encode()
+                path=PurePosixPath("long.md"),
+                before=before.encode(),
+                after=after.encode(),
             ),
         )
     )
@@ -398,18 +421,20 @@ def test_move_includes_repaired_links_and_both_endpoints() -> None:
     batch = FileBatch(
         files=(
             FileChange(
-                path=Path("new/a.md"), before=b"[X](x.md)\n", after=b"[X](../x.md)\n"
+                path=PurePosixPath("new/a.md"),
+                before=b"[X](x.md)\n",
+                after=b"[X](../x.md)\n",
             ),
-            FileChange(path=Path("other.md"), before=b"old\n", after=b"new\n"),
+            FileChange(path=PurePosixPath("other.md"), before=b"old\n", after=b"new\n"),
         ),
         relocations=(
             FsMove(
-                source=Path("old"),
-                destination=Path("new"),
+                source=PurePosixPath("old"),
+                destination=PurePosixPath("new"),
                 members=(
-                    FsEntry(Path("old"), UNTRACKED, True),
-                    FsEntry(Path("old/b.md"), UNTRACKED, False),
-                    FsEntry(Path("old/a.md"), UNTRACKED, False),
+                    FsEntry(PurePosixPath("old"), UNTRACKED, True),
+                    FsEntry(PurePosixPath("old/b.md"), UNTRACKED, False),
+                    FsEntry(PurePosixPath("old/a.md"), UNTRACKED, False),
                 ),
             ),
         ),
@@ -431,15 +456,17 @@ def test_move_includes_repaired_links_and_both_endpoints() -> None:
 
 def test_deleted_member_of_moved_folder_is_not_a_rename() -> None:
     batch = FileBatch(
-        files=(FileChange(path=Path("archive/a.md"), before=b"old\n", after=None),),
+        files=(
+            FileChange(path=PurePosixPath("archive/a.md"), before=b"old\n", after=None),
+        ),
         relocations=(
             FsMove(
-                source=Path("docs"),
-                destination=Path("archive"),
+                source=PurePosixPath("docs"),
+                destination=PurePosixPath("archive"),
                 members=(
-                    FsEntry(Path("docs"), UNTRACKED, True),
-                    FsEntry(Path("docs/a.md"), UNTRACKED, False),
-                    FsEntry(Path("docs/b.md"), UNTRACKED, False),
+                    FsEntry(PurePosixPath("docs"), UNTRACKED, True),
+                    FsEntry(PurePosixPath("docs/a.md"), UNTRACKED, False),
+                    FsEntry(PurePosixPath("docs/b.md"), UNTRACKED, False),
                 ),
             ),
         ),
@@ -453,7 +480,12 @@ def test_deleted_member_of_moved_folder_is_not_a_rename() -> None:
     assert batch.file_change_counts().deleted == batch.file_change_counts().moved == 1
     workspace = ProjectedWorkspace(
         FileSystem(
-            Snapshot({Path("docs/a.md"): b"old\n", Path("docs/b.md"): b"keep\n"})
+            Snapshot(
+                {
+                    PurePosixPath("docs/a.md"): b"old\n",
+                    PurePosixPath("docs/b.md"): b"keep\n",
+                }
+            )
         ).workspace,
         batch,
     )
@@ -464,7 +496,9 @@ def test_deleted_member_of_moved_folder_is_not_a_rename() -> None:
 
 @pytest.mark.parametrize("data", [b"\x00", b"\xff"])
 def test_patch_refuses_binary(data: bytes) -> None:
-    batch = FileBatch((FileChange(path=Path("asset.bin"), before=data, after=None),))
+    batch = FileBatch(
+        (FileChange(path=PurePosixPath("asset.bin"), before=data, after=None),)
+    )
     reason = _review(batch).patch_error
     assert reason is not None
     assert "binary" in reason
@@ -474,14 +508,14 @@ def test_patch_refuses_binary(data: bytes) -> None:
 
 def test_patch_refuses_a_moved_directory_emptied_by_the_edit() -> None:
     batch = FileBatch(
-        files=(FileChange(path=Path("new/a.md"), before=b"a", after=None),),
+        files=(FileChange(path=PurePosixPath("new/a.md"), before=b"a", after=None),),
         relocations=(
             FsMove(
-                source=Path("old"),
-                destination=Path("new"),
+                source=PurePosixPath("old"),
+                destination=PurePosixPath("new"),
                 members=(
-                    FsEntry(Path("old"), UNTRACKED, True),
-                    FsEntry(Path("old/a.md"), UNTRACKED, False),
+                    FsEntry(PurePosixPath("old"), UNTRACKED, True),
+                    FsEntry(PurePosixPath("old/a.md"), UNTRACKED, False),
                 ),
             ),
         ),
@@ -491,16 +525,16 @@ def test_patch_refuses_a_moved_directory_emptied_by_the_edit() -> None:
 
 def test_patch_refuses_empty_directories_even_with_files() -> None:
     batch = FileBatch(
-        files=(FileChange(path=Path("new/a.md"), before=None, after=b"a"),),
+        files=(FileChange(path=PurePosixPath("new/a.md"), before=None, after=b"a"),),
         directories=(
-            DirectoryChange(path=Path("new"), action=DirectoryAction.CREATE),
-            DirectoryChange(path=Path("empty"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=PurePosixPath("new"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=PurePosixPath("empty"), action=DirectoryAction.CREATE),
         ),
         relocations=(
             FsMove(
-                source=Path("old"),
-                destination=Path("renamed"),
-                members=(FsEntry(Path("old"), UNTRACKED, True),),
+                source=PurePosixPath("old"),
+                destination=PurePosixPath("renamed"),
+                members=(FsEntry(PurePosixPath("old"), UNTRACKED, True),),
             ),
         ),
     )
@@ -515,14 +549,14 @@ def test_patch_refuses_empty_directories_even_with_files() -> None:
 def test_directory_rows_include_empty_text_and_counts() -> None:
     batch = FileBatch(
         directories=(
-            DirectoryChange(path=Path("old"), action=DirectoryAction.REMOVE),
-            DirectoryChange(path=Path("new"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=PurePosixPath("old"), action=DirectoryAction.REMOVE),
+            DirectoryChange(path=PurePosixPath("new"), action=DirectoryAction.CREATE),
         ),
         relocations=(
             FsMove(
-                source=Path("src"),
-                destination=Path("dst"),
-                members=(FsEntry(Path("src"), UNTRACKED, True),),
+                source=PurePosixPath("src"),
+                destination=PurePosixPath("dst"),
+                members=(FsEntry(PurePosixPath("src"), UNTRACKED, True),),
             ),
         ),
     )
@@ -551,12 +585,13 @@ def _apply_patch(directory: Path, page: EditResult) -> None:
         input=diff.encode(),
         cwd=directory,
         check=True,
+        timeout=30,
     )
 
 
 def test_patch_quotes_rename_and_rewrite_paths(tmp_path: Path) -> None:
-    source = Path('old "file".md')
-    target = Path("new\tfile.md")
+    source = PurePosixPath('old "file".md')
+    target = PurePosixPath("new\tfile.md")
     batch = FileBatch(
         files=(FileChange(path=target, before=b"old\n", after=b"new\n"),),
         relocations=(
@@ -584,12 +619,17 @@ def test_patch_quotes_rename_and_rewrite_paths(tmp_path: Path) -> None:
         cwd=tmp_path,
         check=True,
         capture_output=True,
+        timeout=30,
     )
     assert result.stdout == b"1\t1\tnew\tfile.md\0"
     if os.name == "posix":
         (tmp_path / source).write_bytes(b"old\n")
         subprocess.run(
-            [git, "apply", "-"], input=diff.encode(), cwd=tmp_path, check=True
+            [git, "apply", "-"],
+            input=diff.encode(),
+            cwd=tmp_path,
+            check=True,
+            timeout=30,
         )
         assert not (tmp_path / source).exists()
         assert (tmp_path / target).read_bytes() == b"new\n"
@@ -602,7 +642,7 @@ def test_inverse_patch_refuses_an_empty_replacement_directory(tmp_path: Path) ->
     backend = Backend.for_workspace(tmp_path)
     edit = prepare(
         backend,
-        move_file(Path("docs"), Path("archive")),
+        move_file(PurePosixPath("docs"), PurePosixPath("archive")),
         Insert(
             content=VfsPath.parse("template"),
             destination=VfsDestination(VfsPath.parse("docs")),
@@ -626,8 +666,8 @@ def test_archive_replacement_patch_tracks_both_sides(tmp_path: Path, path: str) 
     edit = prepare(
         backend,
         move_file(
-            Path(Path(path).parts[0]),
-            Path("archive.md" if path == "guide.md" else "archive"),
+            PurePosixPath(PurePosixPath(path).parts[0]),
+            PurePosixPath("archive.md" if path == "guide.md" else "archive"),
         ),
         Insert(content="new\n", destination=VfsDestination(VfsPath.parse(path))),
         patch=True,
@@ -672,7 +712,7 @@ def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> N
             old="old",
             new="new",
         ),
-        move_file(Path(source), Path(target)),
+        move_file(PurePosixPath(source), PurePosixPath(target)),
         Insert(
             content="# New\n", destination=VfsDestination(VfsPath.parse("added.md"))
         ),
@@ -714,7 +754,7 @@ def test_changes_follow_review_direction_across_apply_and_undo(tmp_path: Path) -
     backend = Backend.for_workspace(tmp_path)
     edit = prepare(
         backend,
-        move_file(Path("docs"), Path("archive")),
+        move_file(PurePosixPath("docs"), PurePosixPath("archive")),
         Update(
             target=VfsPath.parse("archive/edit.md"),
             scope=UpdateScope.BODY,
@@ -753,7 +793,9 @@ def test_projected_workspace_includes_untouched_backlinks_and_skips_removed_file
     (tmp_path / "future.md").write_bytes(b"[future](docs/b.md)\n")
     (tmp_path / "ref.md").write_bytes(b"[now](a.md)\n")
     backend = Backend.for_workspace(tmp_path)
-    edit = prepare(backend, move_file(Path("a.md"), Path("docs/b.md")))
+    edit = prepare(
+        backend, move_file(PurePosixPath("a.md"), PurePosixPath("docs/b.md"))
+    )
     ref = EditRef.parse("-1")
     path = VfsPath.parse("docs/b.md")
     links = VfsQuery(select=".backlinks[].document")
@@ -772,12 +814,12 @@ def test_projected_workspace_includes_untouched_backlinks_and_skips_removed_file
 
 
 def test_projected_audit_lists_each_exclusion_once_in_discovery_order() -> None:
-    base = FileSystem(Snapshot({Path("z.md"): b"old"}))
+    base = FileSystem(Snapshot({PurePosixPath("z.md"): b"old"}))
     batch = FileBatch(
         (
-            FileChange(path=Path("b.md"), before=None, after=b""),
-            FileChange(path=Path("a.md"), before=None, after=b"new"),
-            FileChange(path=Path("z.md"), before=b"old", after=b"changed"),
+            FileChange(path=PurePosixPath("b.md"), before=None, after=b""),
+            FileChange(path=PurePosixPath("a.md"), before=None, after=b"new"),
+            FileChange(path=PurePosixPath("z.md"), before=b"old", after=b"changed"),
         )
     )
     projected = ProjectedWorkspace(base.workspace, batch)
@@ -795,7 +837,7 @@ def test_projected_audit_lists_each_exclusion_once_in_discovery_order() -> None:
 
 
 def test_projected_reads_cannot_recover_deleted_content_from_the_live_tree() -> None:
-    path = Path("removed.md")
+    path = PurePosixPath("removed.md")
     base = FileSystem(Snapshot({path: b"secret"}))
     batch = FileBatch((FileChange(path=path, before=b"secret", after=None),))
     projected = ProjectedWorkspace(base.workspace, batch)
@@ -808,9 +850,176 @@ def test_projected_reads_cannot_recover_deleted_content_from_the_live_tree() -> 
 
 
 def test_live_escaped_root() -> None:
-    fs = FileSystem(Snapshot({Path("abc/file.md"): b"# Hello\n"})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("abc/file.md"): b"# Hello\n"})).workspace
     assert QueryRoot.parse("abc").ref == "abc"
     assert QueryRoot.parse("./abc").path == VfsPath.parse("abc")
     assert query_vfs(fs, VfsQuery(select=".path"), root=VfsPath.parse("abc")).items == (
         "abc",
     )
+
+
+@pytest.mark.parametrize("case_insensitive", [False, True])
+def test_compiled_preview_orders_paths_deterministically_regardless_of_case_sensitivity(
+    *, case_insensitive: bool
+) -> None:
+    fs = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath("README.md"): b"a\n",
+                PurePosixPath("readme.md"): b"b\n",
+                PurePosixPath("docs/setup.md"): b"c\n",
+                PurePosixPath("docs/guide.md"): b"d\n",
+            },
+            case_insensitive=case_insensitive,
+        )
+    )
+    spec = BatchSpec(
+        writes=freeze(
+            {
+                VfsPath.parse("README.md"): "a!\n",
+                VfsPath.parse("readme.md"): "b!\n",
+                VfsPath.parse("docs/setup.md"): "c!\n",
+                VfsPath.parse("docs/guide.md"): "d!\n",
+            }
+        ),
+        format_sources=freeze({}),
+        removals=freeze({}),
+        restores=freeze({}),
+    )
+    from mdrefit.storage.compilation import compile_batch
+
+    batch = compile_batch(fs, spec)
+    assert [str(item.path) for item in batch.to_preview().files] == [
+        "docs/guide.md",
+        "docs/setup.md",
+        "README.md",
+        "readme.md",
+    ]
+
+
+def test_edit_operations_query_describes_move_remove_and_patch(tmp_path: Path) -> None:
+    """jq `.operations` formats Move, Remove, and Patch intents cleanly."""
+    (tmp_path / "a.md").write_text("# A\n\nold\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("# B\n", encoding="utf-8")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        move_file(PurePosixPath("a.md"), PurePosixPath("moved.md")),
+        Remove(target=VfsPath.parse("b.md")),
+        Patch(
+            target=VfsPath.parse("moved.md"),
+            scope=UpdateScope.ALL,
+            hunks=(PatchHunk(old="old\n", new="new\n"),),
+        ),
+    )
+    assert backend.query(edit.edit_id, query=VfsQuery(select=".operations")).items == (
+        ["move: a.md -> moved.md", "remove: b.md", "patch: moved.md"],
+    )
+
+
+def test_review_line_totals_populates_counts_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Calling line_totals() caches per-file line counts so summaries/counts do not re-diff."""
+    from unittest.mock import MagicMock
+
+    from mdrefit.domain import preview as preview_mod
+    from mdrefit.domain.changes import BatchPreview, ChangeSet, FilePreview
+    from mdrefit.jq.edits import summaries
+
+    item = FilePreview(
+        path=VfsPath.parse("guide.md"),
+        before="# Guide\nold\n",
+        after="# Guide\nnew\nline\n",
+    )
+    review = preview_mod.Review(
+        effects=ChangeSet(write_set=()),
+        workspace=FileSystem(Snapshot({})).workspace,
+        batch=BatchPreview(files=(item,)),
+    )
+    spy = MagicMock(wraps=preview_mod.unified_diff)
+    monkeypatch.setattr(preview_mod, "unified_diff", spy)
+
+    assert review.line_totals() == "+2 -1"
+    rows = list(summaries(review, patch=False))
+    assert rows == [
+        {
+            "path": "guide.md",
+            "action": "modify",
+            "added": 2,
+            "removed": 1,
+            "derived": False,
+        }
+    ]
+    assert review.counts(review.entries[0]) == (2, 1)
+    assert spy.call_count == 1
+
+
+def test_review_sides_treats_utf8_with_nul_byte_as_binary() -> None:
+    """Valid UTF-8 containing a NUL byte is treated as binary on unchanged relocations."""
+    from mdrefit.domain import preview as preview_mod
+    from mdrefit.domain.changes import BatchPreview, ChangeSet, Relocation
+
+    entry = preview_mod.Entry(
+        path=VfsPath.parse("moved.txt"),
+        source=VfsPath.parse("orig.txt"),
+    )
+    snap = Snapshot({PurePosixPath("orig.txt"): b"hello\x00world\n"})
+    review = preview_mod.Review(
+        effects=ChangeSet(write_set=()),
+        workspace=FileSystem(snap).workspace,
+        batch=BatchPreview(
+            relocations=(
+                Relocation(
+                    source=VfsPath.parse("orig.txt"),
+                    destination=VfsPath.parse("moved.txt"),
+                ),
+            )
+        ),
+    )
+    assert review.sides(entry) == (None, None)
+
+
+def test_preview_physical_change_files_are_direct_and_noted() -> None:
+    """PhysicalChange.files entries stay non-derived and receive action notes."""
+    from mdrefit.domain import preview as preview_mod
+    from mdrefit.domain.changes import (
+        BatchPreview,
+        ChangeSet,
+        DerivedKind,
+        FilePreview,
+        FragmentSource,
+        PhysicalAction,
+        PhysicalChange,
+        RemovedFile,
+        TextChange,
+    )
+    from mdrefit.domain.documents import Fragment
+    from mdrefit.domain.edits import CharOffset, Edit
+
+    member = VfsPath.parse("sub/a.md")
+    review = preview_mod.Review(
+        effects=ChangeSet(
+            write_set=(
+                PhysicalChange(
+                    action=PhysicalAction.REMOVE,
+                    path=VfsPath.parse("sub"),
+                    is_directory=True,
+                    files=(RemovedFile(path=member, raw=b"x\n"),),
+                ),
+                TextChange(
+                    owner=member,
+                    final_owner=member,
+                    fragment=Fragment.PREAMBLE,
+                    source=FragmentSource("x\n"),
+                    edits=(Edit(start=CharOffset(0), end=CharOffset(1), text="y"),),
+                    derived_kind=DerivedKind.LINK_REPAIR,
+                ),
+            )
+        ),
+        workspace=FileSystem(Snapshot({})).workspace,
+        batch=BatchPreview(files=(FilePreview(path=member, before="x\n", after=None),)),
+    )
+    (entry,) = review.entries
+    assert not review.is_derived(entry)
+    assert "remove: sub/a.md" in review.notes[entry]

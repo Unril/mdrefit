@@ -8,7 +8,8 @@ import subprocess
 import sys
 from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from threading import Thread
 from types import TracebackType
 
 import pytest
@@ -46,8 +47,8 @@ from mdrefit.storage.filesystem import (
     PhysicalEvidence,
     Snapshot,
 )
-from mdrefit.storage.fs_staging import defer_sigint
-from mdrefit.storage.locks import WorkspaceLock
+from mdrefit.storage.locks import WorkspaceLock, defer_sigint, try_workspace_lock
+from mdrefit.storage.roots import lock_file_path
 from tests.assertions import (
     raises_conflict,
     raises_input,
@@ -166,13 +167,14 @@ def test_missing_short_reference_expires(tmp_path: Path, ref: str, action: str) 
     if ref != "-1":
         _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
         prepare(backend, _body_update())
+    parsed = EditRef.parse(ref)
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
         if action == "query":
-            inspect_edit(backend, EditRef.parse(ref))
+            inspect_edit(backend, parsed)
         elif action == "apply":
-            backend.apply(EditRef.parse(ref))
+            backend.apply(parsed)
         else:
-            backend.undo(EditRef.parse(ref))
+            backend.undo(parsed)
 
 
 def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
@@ -181,7 +183,7 @@ def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
     store = _make_store(tmp_path)
     backend = _make_backend(tmp_path, store)
     edit_id = prepare(backend, _body_update()).edit_id
-    db = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
+    db = store.db_path
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "CREATE TRIGGER fail_commit_update BEFORE UPDATE OF status ON transactions "
@@ -433,6 +435,7 @@ def test_status_distinguishes_interruption_from_active_publication(
     store = _make_store(tmp_path)
     backend = _make_backend(tmp_path, store)
     edit = prepare(backend, _body_update())
+    saw_active = False
     with (
         raises_transaction(TransactionCode.EDIT_INCOMPLETE),
         WorkspaceLock(tmp_path),
@@ -441,7 +444,9 @@ def test_status_distinguishes_interruption_from_active_publication(
         (active,) = backend.list_records()
         assert active.busy
         assert not active.incomplete
+        saw_active = True
         guard.mark_published()
+    assert saw_active
     (interrupted,) = backend.list_records(all_workspaces=True)
     assert interrupted.busy
     assert interrupted.incomplete
@@ -613,7 +618,7 @@ def test_stale_second_hunk_leaves_patch_pending_and_first_hunk_unwritten(
     backend = _make_backend(ws, _make_store(ws))
     patch = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python app.py.\n+Run uv run app.py.\n"
     target = VfsPath.parse("guide.md/# Guide/## Installation")
-    edit = prepare(backend, *parse_v4a(target, patch))
+    edit = prepare(backend, parse_v4a(target, patch))
     external = guide.read_bytes().replace(b"Run python app.py.", b"Run python demo.py.")
     guide.write_bytes(external)
 
@@ -635,8 +640,10 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
     store = _make_store(ws)
     backend = _make_backend(ws, store)
 
-    ops = parse_v4a(VfsPath.parse("guide.md/# Guide/## Install"), "@@\n-Old.\n+New.\n")
-    v4a = prepare(backend, *ops)
+    patch = parse_v4a(
+        VfsPath.parse("guide.md/# Guide/## Install"), "@@\n-Old.\n+New.\n"
+    )
+    v4a = prepare(backend, patch)
     backend.apply(v4a.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Guide\n\n## Install\n\nNew.\n"
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -810,7 +817,7 @@ def test_case_only_rename_preserves_bytes_and_spelling_through_undo(
     ws = tmp_path / "ws"
     _write_text(ws / "guide.md", "# Guide\n")
     backend = _make_backend(ws, _make_store(ws))
-    move = move_file(Path("guide.md"), Path("GUIDE.md"))
+    move = move_file(PurePosixPath("guide.md"), PurePosixPath("GUIDE.md"))
     remove = Remove(target=move.destination.path)
     assert isinstance(
         backend.prepare((Step(operation=remove),)), backend_mod.NoopResult
@@ -852,7 +859,7 @@ def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
     ws = tmp_path / "ws"
     _write_text(ws / "docs/tutorials/guide.md", "# Guide\n")
     backend = _make_backend(ws, _make_store(ws))
-    move = move_file(Path("docs/tutorials"), Path("learning"))
+    move = move_file(PurePosixPath("docs/tutorials"), PurePosixPath("learning"))
     pending = prepare(backend, move)
     index = ws / "index.md"
     _write_text(index, "[Guide](docs/tutorials/guide.md)\n")
@@ -887,7 +894,9 @@ def test_folder_merge_undo_rejects_later_insert_in_appended_section(
     handbook = ws / "handbook.md"
     _write_text(handbook, "")
     backend = _make_backend(ws, _make_store(ws))
-    merge = prepare(backend, move_file(Path("notes"), Path("handbook.md")))
+    merge = prepare(
+        backend, move_file(PurePosixPath("notes"), PurePosixPath("handbook.md"))
+    )
     backend.apply(merge.edit_id)
     faq = prepare(
         backend,
@@ -954,21 +963,31 @@ def test_backend_import_keeps_heavy_dependencies_lazy() -> None:
     """Listing YAML and TOML documents and their headings needs no metadata decoders."""
     script = r"""
 import sys
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import mdrefit.backend
-from mdrefit.query import query_vfs, walk_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 
-lazy = {"ruamel", "tomlkit", "purejq", "rich", "cyclopts", "fastmcp"}
-assert not (lazy | {"markdown_it"}) & sys.modules.keys()
+lazy = {"ruamel", "tomlkit", "purejq", "rich", "cyclopts", "fastmcp", "markdown_it"}
+
+def assert_unloaded():
+    loaded = lazy & sys.modules.keys()
+    assert not loaded, loaded
+
+assert_unloaded()
 fs = FileSystem(Snapshot({
-    Path("a.md"): b"---\nkey: value\n---\n# A\n",
-    Path("b.md"): b'+++\nkey = "value"\n+++\n# B\n',
+    PurePosixPath("a.md"): b"---\nkey: value\n---\n# A\n",
+    PurePosixPath("b.md"): b'+++\nkey = "value"\n+++\n# B\n',
 }))
 assert len(query_vfs(fs.workspace).items) == 2
-assert len(list(walk_vfs(fs.workspace))) == 6
-assert not lazy & sys.modules.keys(), lazy & sys.modules.keys()
+assert_unloaded()
+lazy.remove("purejq")
+assert query_vfs(fs.workspace, VfsQuery(select="walk_fs | documents | .path")).items == ("a.md", "b.md")
+assert_unloaded()
+lazy.remove("markdown_it")
+assert query_vfs(fs.workspace, VfsQuery(select="walk_nodes | sections | .title")).items == ("A", "B")
+assert_unloaded()
 """
     result = subprocess.run(
         [sys.executable, "-c", script],
@@ -989,7 +1008,7 @@ def test_update_context_counts_toward_undo_payload_limit() -> None:
     after_ctx = "b" * 500_000
     base = Snapshot(
         {
-            Path(
+            PurePosixPath(
                 f"doc{i}.md"
             ): f"# Doc\n\nid-{i} {before_ctx}alpha{after_ctx}\n".encode()
             for i in range(3)
@@ -1082,3 +1101,34 @@ def test_undo_detects_kind_change_and_recreated_removed_entries(
     with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
         backend.undo(rm.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Foreign\n"
+
+
+def test_try_workspace_lock_skips_busy_but_surfaces_corrupt_lock_entry(
+    tmp_path: Path,
+) -> None:
+    """try_workspace_lock yields False when busy, but propagates tampered lock anchors."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    resolved = ws.resolve()
+    other_thread_acquired: list[bool] = []
+
+    def probe() -> None:
+        with try_workspace_lock(resolved) as acq:
+            other_thread_acquired.append(acq)
+
+    with WorkspaceLock(resolved):
+        worker = Thread(target=probe)
+        worker.start()
+        worker.join()
+    assert other_thread_acquired == [False]
+
+    anchor = lock_file_path(resolved)
+    anchor.parent.mkdir(parents=True, exist_ok=True)
+    anchor.write_bytes(b"tampered")
+    with (
+        raises_storage(
+            StorageErrorCode.INVALID_WORKSPACE, match="Unsafe workspace lock"
+        ),
+        try_workspace_lock(resolved),
+    ):
+        pass

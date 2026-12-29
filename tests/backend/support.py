@@ -1,6 +1,12 @@
-"""Shared in-memory fixtures and publication helpers for rewrite tests."""
+"""Shared in-memory fixtures and publication helpers for rewrite tests.
 
-from pathlib import Path
+`publish()` simulates batch effects over an in-memory `Snapshot` for fast rewrite tests;
+disk-level invariants (atomic staging, TOCTOU guards, symlinks, casing, and rollback)
+are verified separately against real temporary workspaces in `test_publication.py` and
+`test_compensation.py`.
+"""
+
+from pathlib import PurePosixPath
 
 from mdrefit import engine
 from mdrefit.backend import Backend, EditResult, PreparedEdit
@@ -12,7 +18,6 @@ from mdrefit.domain.intents import (
     Update,
     UpdateContext,
     UpdateScope,
-    is_hunk_group,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import (
@@ -27,15 +32,14 @@ from mdrefit.storage.batch import (
     DirectoryAction,
     DirectoryChange,
     FileChange,
+    FsMove,
     LiveInventory,
 )
 from mdrefit.storage.filesystem import (
     FileSystem,
     Snapshot,
     path_to_vfs,
-    verify_physical_guards,
 )
-from mdrefit.storage.publication import publication_phases
 from mdrefit.storage.workspace import FileIdentity
 
 
@@ -44,14 +48,13 @@ def _steps(
     repair_links: bool,
     include_ignored_glob: str | None,
 ) -> tuple[Step, ...]:
-    grouped = (operations,) if is_hunk_group(operations) else operations
     return tuple(
         Step(
             operation=op,
             repair_links=repair_links,
             include_ignored_glob=include_ignored_glob,
         )
-        for op in grouped
+        for op in operations
     )
 
 
@@ -96,25 +99,30 @@ def plan(
 
 
 class CountingReader(FileSystem):
-    """In-memory FileSystem spy counting directory listings and text reads."""
+    """Track directory listings and byte requests, including those for decoded text."""
 
     def __init__(self, base: Snapshot) -> None:
         super().__init__(base)
-        self.listed: list[Path] = []
-        self.read: list[Path] = []
+        self.listed: list[PurePosixPath] = []
+        self.read: list[PurePosixPath] = []
+        self.text_reads: list[PurePosixPath] = []
 
-    def raw_direct_children(self, path: Path) -> list[Path]:
+    def raw_direct_children(self, path: PurePosixPath) -> list[PurePosixPath]:
         self.listed.append(path)
         return super().raw_direct_children(path)
 
-    def read_physical_text(self, path: Path) -> str:
+    def read_physical_bytes(self, path: PurePosixPath) -> bytes:
         self.read.append(path)
+        return super().read_physical_bytes(path)
+
+    def read_physical_text(self, path: PurePosixPath) -> str:
+        self.text_reads.append(path)
         return super().read_physical_text(path)
 
 
 def guide_snapshot(text: str) -> Snapshot:
     """Create a fresh, UTF-8 guide.md workspace for update scenarios."""
-    return Snapshot({Path("guide.md"): text.encode()})
+    return Snapshot({PurePosixPath("guide.md"): text.encode()})
 
 
 def section_update(
@@ -148,7 +156,7 @@ def commit_published(
             reader.resolve_physical(change.path)
         else:
             reader.read_physical_bytes(change.path)
-    created: dict[Path, FileIdentity] = {}
+    created: dict[PurePosixPath, FileIdentity] = {}
     for directory in batch.directories:
         entry = reader.resolve_physical(directory.path)
         if directory.action is DirectoryAction.CREATE:
@@ -172,7 +180,7 @@ def commit_published(
 def _new_parents_in_moved_trees(
     candidate: CommitCandidate,
     revisions: LiveInventory,
-) -> dict[Path, FileIdentity]:
+) -> dict[PurePosixPath, FileIdentity]:
     """Include implicit directories in relocation evidence just as disk publication does."""
     return {
         parent: UNTRACKED
@@ -205,89 +213,66 @@ def commit_validated(
     return commit_published(validated, published), published
 
 
-def move_file(source: Path, destination: Path) -> Move:
+def move_file(source: PurePosixPath, destination: PurePosixPath) -> Move:
     return Move(
         source=path_to_vfs(source),
         destination=VfsDestination(path_to_vfs(destination)),
     )
 
 
-def _apply_relocations(
-    files: dict[Path, bytes],
-    directories: set[Path],
-    identities: dict[Path, FileIdentity],
-    changes: CommitCandidate,
+def _apply_move(
+    files: dict[PurePosixPath, bytes],
+    directories: set[PurePosixPath],
+    identities: dict[PurePosixPath, FileIdentity],
+    move: FsMove,
 ) -> None:
-    for move in changes.batch.relocations:
-        moved_files: dict[Path, bytes] = {}
-        moved_dirs: set[Path] = set()
-        moved_ids: dict[Path, FileIdentity] = {}
-        for member in move.members:
-            old = member.path
-            new = move.map_path(old)
-            if old in identities:
-                moved_ids[new] = identities.pop(old)
-            if member.is_directory:
-                if old in directories:
-                    directories.remove(old)
-                    moved_dirs.add(new)
-            elif old in files:
-                moved_files[new] = files.pop(old)
-        files.update(moved_files)
-        directories.update(moved_dirs)
-        identities.update(moved_ids)
+    for member in move.members:
+        old = member.path
+        new = move.map_path(old)
+        if old in identities:
+            identities[new] = identities.pop(old)
+        if not member.is_directory:
+            files[new] = files.pop(old)
+        elif old in directories:
+            directories.remove(old)
+            directories.add(new)
 
 
-def _apply_directory_cleanup(
-    files: dict[Path, bytes],
-    directories: set[Path],
-    identities: dict[Path, FileIdentity],
-    changes: CommitCandidate,
-) -> None:
-    for directory in changes.batch.directories:
-        if directory.action is DirectoryAction.REMOVE:
-            directories.discard(directory.path)
-            identities.pop(directory.path, None)
+def publish(base: Snapshot, changes: CommitCandidate) -> Snapshot:
+    __tracebackhide__ = True
+    FileSystem(base).verify_physical_guards(changes.batch.guards, all_strict=True)
+    files = dict(base.files)
+    directories = set(base.directories)
+    identities = dict(base.identities)
+    for path in changes.batch.vacate:
+        files.pop(path, None)
+        directories.discard(path)
+        identities.pop(path, None)
+    for action in changes.batch.order:
+        match action:
+            case FsMove():
+                _apply_move(files, directories, identities, action)
+            case DirectoryChange(path=path, action=DirectoryAction.CREATE):
+                directories.add(path)
+            case DirectoryChange(path=path):
+                directories.discard(path)
+                identities.pop(path, None)
+            case FileChange(path=path, before=before, after=after):
+                assert files.get(path) == before
+                if after is None:
+                    files.pop(path)
+                    identities.pop(path, None)
+                else:
+                    files[path] = after
     for path in sorted(changes.batch.cleanup, key=lambda p: -len(p.parts)):
         if not any(f.is_relative_to(path) for f in files) and not any(
             d.is_relative_to(path) and d != path for d in directories
         ):
             directories.discard(path)
             identities.pop(path, None)
-
-
-def _apply_writes(
-    files: dict[Path, bytes],
-    directories: set[Path],
-    identities: dict[Path, FileIdentity],
-    directory_changes: tuple[DirectoryChange, ...],
-    file_changes: tuple[FileChange, ...],
-) -> None:
-    for directory in directory_changes:
-        if directory.action is DirectoryAction.CREATE:
-            directories.add(directory.path)
-    for change in file_changes:
-        assert files.get(change.path) == change.before
-        if change.after is None:
-            files.pop(change.path)
-            identities.pop(change.path, None)
-        else:
-            files[change.path] = change.after
-
-
-def publish(base: Snapshot, changes: CommitCandidate) -> Snapshot:
-    __tracebackhide__ = True
-    verify_physical_guards(FileSystem(base), changes.batch.guards, all_strict=True)
-    files = dict(base.files)
-    directories = set(base.directories)
-    identities = dict(base.identities)
-    phases = publication_phases(changes.batch)
-    _apply_writes(files, directories, identities, phases.early_dirs, phases.early_files)
-    for path in changes.batch.vacate:
-        files.pop(path, None)
-        directories.discard(path)
-        identities.pop(path, None)
-    _apply_relocations(files, directories, identities, changes)
-    _apply_writes(files, directories, identities, phases.late_dirs, phases.late_files)
-    _apply_directory_cleanup(files, directories, identities, changes)
-    return Snapshot(files, frozenset(directories), identities)
+    return Snapshot(
+        files,
+        frozenset(directories),
+        identities,
+        case_insensitive=base.case_insensitive,
+    )

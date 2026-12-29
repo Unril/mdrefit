@@ -411,10 +411,10 @@ def _v4a_candidate(draw: st.DrawFn) -> str:
 def test_v4a_parse_arbitrary_input_typed_errors(raw: str) -> None:
     """Arbitrary V4A patch strings either produce updates or raise INVALID_OPERATION."""
     target_path = VfsPath.parse("guide.md")
-    updates: tuple[object, ...] | None = None
+    parsed = None
     error_code: InputErrorCode | None = None
     try:
-        updates = parse_v4a(target_path, raw)
+        parsed = parse_v4a(target_path, raw)
     except InputError as exc:
         error_code = exc.code
     if error_code is not None:
@@ -422,5 +422,5 @@ def test_v4a_parse_arbitrary_input_typed_errors(raw: str) -> None:
         assert error_code is InputErrorCode.INVALID_OPERATION
         return
     event("v4a:parsed")
-    assert updates is not None
-    assert len(updates) >= 1
+    assert parsed is not None
+    assert len(parsed.hunks) >= 1

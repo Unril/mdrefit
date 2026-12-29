@@ -187,12 +187,7 @@ def test_dependabot_tracks_uv_docs_npm_and_workflow_pins() -> None:
     assert docs_npm["groups"] == {
         "docs-minor-and-patch": {"patterns": ["*"], "update-types": ["minor", "patch"]}
     }
-    assert docs_npm["ignore"] == [
-        {
-            "dependency-name": "typescript",
-            "update-types": ["version-update:semver-major"],
-        }
-    ]
+    assert not docs_npm.get("ignore")
     for item in updates:
         assert item["schedule"]["interval"] == "weekly"
 

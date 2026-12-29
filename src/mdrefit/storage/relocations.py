@@ -1,7 +1,8 @@
 """Compile logical renames into disjoint physical moves and original-path deletions."""
 
+from collections.abc import Mapping
 from itertools import combinations
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
 
 from .._compat import freeze
@@ -9,28 +10,18 @@ from ..domain.changes import FileDigest, Relocation, net_relocations
 from ..domain.paths import VfsPath
 from ..errors import ConflictError, Reason
 from .batch import BatchSpec, FsEntry, FsMove, same_physical_entry
-from .workspace import has_exact_prefix, vfs_to_path
+from .workspace import filename_key, path_to_vfs, vfs_to_path
 
 if TYPE_CHECKING:
     from .filesystem import FileSystem
 
-__all__ = ["compile_relocations", "physical_origin"]
-
-
-def physical_origin(path: Path, relocations: tuple[FsMove, ...]) -> Path | None:
-    """Return None for a vacated name. Check the exact destination first for case-only renames."""
-    for move in relocations:
-        if has_exact_prefix(path, move.destination):
-            return move.original_path(path)
-        if has_exact_prefix(path, move.source):
-            return None
-    return path
+__all__ = ["compile_relocations"]
 
 
 def _endpoint_aliases(
     fs: FileSystem,
-    first: Path,
-    second: Path,
+    first: PurePosixPath,
+    second: PurePosixPath,
     first_entry: FsEntry | None,
     second_entry: FsEntry | None,
 ) -> bool:
@@ -39,20 +30,28 @@ def _endpoint_aliases(
     left, right = first.parts[:shared], second.parts[:shared]
     if left == right:
         return True
-    if any(a.casefold() != b.casefold() for a, b in zip(left, right, strict=True)):
+    if any(
+        filename_key(a) != filename_key(b) for a, b in zip(left, right, strict=True)
+    ):
         return False
     entry_a = (
-        first_entry if len(first.parts) == shared else fs.resolve_physical(Path(*left))
+        first_entry
+        if len(first.parts) == shared
+        else fs.resolve_physical(PurePosixPath(*left))
     )
     entry_b = (
         second_entry
         if len(second.parts) == shared
-        else fs.resolve_physical(Path(*right))
+        else fs.resolve_physical(PurePosixPath(*right))
     )
-    return entry_a is None or entry_b is None or same_physical_entry(entry_a, entry_b)
+    if entry_a is None or entry_b is None:
+        return fs.path_key(PurePosixPath(*left)) == fs.path_key(PurePosixPath(*right))
+    return entry_a.path == entry_b.path or (
+        entry_a.is_directory and same_physical_entry(entry_a, entry_b)
+    )
 
 
-type _RelocationEndpoint = tuple[FsEntry, Path, FsEntry | None]
+type _RelocationEndpoint = tuple[FsEntry, PurePosixPath, FsEntry | None]
 
 
 def _check_relocation_pair(
@@ -80,8 +79,28 @@ def _check_relocation_pair(
         )
 
 
+def _is_vacated_alias(
+    occupied: FsEntry,
+    dst: PurePosixPath,
+    vacate: frozenset[PurePosixPath],
+    removals: Mapping[VfsPath, FileDigest | None],
+    removed_directories: frozenset[VfsPath],
+) -> bool:
+    """Allow relocation into an alias whose current occupant is removed before the rename."""
+    if dst in vacate or occupied.path in vacate:
+        return True
+    if occupied.path == dst:
+        return False
+    vfs = path_to_vfs(occupied.path)
+    return vfs in removed_directories if occupied.is_directory else vfs in removals
+
+
 def _checked_endpoints(
-    fs: FileSystem, moves: tuple[Relocation, ...], vacate: frozenset[Path]
+    fs: FileSystem,
+    moves: tuple[Relocation, ...],
+    vacate: frozenset[PurePosixPath],
+    removals: Mapping[VfsPath, FileDigest | None],
+    removed_directories: frozenset[VfsPath],
 ) -> dict[Relocation, _RelocationEndpoint]:
     """Validate the entire group before a deletion can hide an overlap."""
     resolved: dict[Relocation, _RelocationEndpoint] = {}
@@ -94,8 +113,10 @@ def _checked_endpoints(
         occupied = fs.occupied_path(dst)
         if (
             occupied is not None
-            and occupied.path.parts != src.parts
-            and dst not in vacate
+            and occupied.path != src
+            and not _is_vacated_alias(
+                occupied, dst, vacate, removals, removed_directories
+            )
         ):
             raise ConflictError(
                 Reason.CONSTRAINT,
@@ -108,22 +129,30 @@ def _checked_endpoints(
 
 
 def compile_relocations(
-    fs: FileSystem, spec: BatchSpec, *, vacate: frozenset[Path]
-) -> tuple[tuple[FsMove, ...], frozendict[VfsPath, FileDigest | None]]:
+    fs: FileSystem, spec: BatchSpec, *, vacate: frozenset[PurePosixPath]
+) -> tuple[
+    tuple[FsMove, ...],
+    frozendict[VfsPath, FileDigest | None],
+    frozendict[VfsPath, VfsPath],
+]:
     """Capture surviving inventories and redirect deletions to their physical origins."""
     if not spec.relocations:
-        return (), spec.removals
-    endpoints = _checked_endpoints(fs, spec.relocations, vacate)
+        return (), spec.removals, frozendict()
+    endpoints = _checked_endpoints(
+        fs, spec.relocations, vacate, spec.removals, frozenset(spec.removed_directories)
+    )
     removals = dict(spec.removals)
+    redirected: dict[VfsPath, VfsPath] = {}
     moves: list[FsMove] = []
     for move, (entry, destination, _) in endpoints.items():
         source = entry.path
         if move.destination in removals:
-            fs.read_physical_bytes(source)
+            fs.guard_file(source)
             removals[move.source] = removals.pop(move.destination)
+            redirected[move.destination] = move.source
             continue
         members = tuple(fs.walk_entries(source))
         if not members:
             raise ConflictError(Reason.MISSING, f"Physical source missing: {source}")
         moves.append(FsMove(source=source, destination=destination, members=members))
-    return tuple(moves), freeze(removals)
+    return tuple(moves), freeze(removals), freeze(redirected)

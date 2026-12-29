@@ -3,7 +3,7 @@
 __lazy_modules__ = [
     "mdrefit.backend",
     "mdrefit.cli.rendering",
-    "mdrefit.jq.selection",
+    "mdrefit.domain.changes",
     "mdrefit.query",
 ]
 
@@ -17,22 +17,31 @@ from ..backend import (
     PreparedEdit,
     TransactionSummary,
 )
+from ..domain.changes import UNRESOLVED_REFERENCE_PREFIX
 from ..errors import InputError, InputErrorCode
-from ..jq.selection import string_values
-from ..query import QueryMeta, QueryPage
+from ..query import QueryMeta, QueryPage, string_values
 from .context import CliContext
 from .rendering import (
     build_table,
     edit_summary,
     file_summary,
+    format_status_json_rows,
     format_status_table_rows,
     review_label,
     review_totals,
     summary_highlighter,
-    text_warnings,
 )
 
-QueryFormat = Literal["ndjson", "json", "table", "plain", "text", "patch", "raw"]
+__all__ = [
+    "QueryFormat",
+    "choose_format",
+    "emit_apply_result",
+    "emit_gc",
+    "emit_page",
+    "emit_status",
+]
+
+type QueryFormat = Literal["ndjson", "json", "table", "plain", "text", "patch", "raw"]
 
 
 def choose_format(
@@ -56,6 +65,33 @@ def choose_format(
     return fmt
 
 
+def _text_warnings(page: EditResult | ApplyResult) -> list[str]:
+    """Keep distinct review warnings visible even in a workspace with many broken links."""
+    limit = 5
+    visible: list[str] = []
+    unresolved = 0
+    for warning in page.warnings:
+        if warning.startswith(UNRESOLVED_REFERENCE_PREFIX):
+            unresolved += 1
+            if unresolved > limit:
+                continue
+        visible.append(warning)
+    if unresolved > limit:
+        extra = unresolved - limit
+        label = (
+            "1 more unresolved reference"
+            if extra == 1
+            else f"{extra} more unresolved references"
+        )
+        hint = (
+            f"See all unresolved references with mdrefit query {page.edit_id} -F json"
+            if isinstance(page, EditResult)
+            else "Run mdrefit query -s '.audit.broken[]' --fail-if-any to audit the current workspace."
+        )
+        visible.append(f"{label}. {hint}")
+    return visible
+
+
 def _emit_warnings(ctx: CliContext, warnings: Sequence[str]) -> None:
     """Emit edit or scan warnings strictly to stderr."""
     for warning in warnings:
@@ -64,7 +100,7 @@ def _emit_warnings(ctx: CliContext, warnings: Sequence[str]) -> None:
 
 def _emit_review_diagnostics(ctx: CliContext, page: EditResult, *, text: bool) -> None:
     """Text preparations already include the edit summary on stdout."""
-    _emit_warnings(ctx, text_warnings(page) if text else page.warnings)
+    _emit_warnings(ctx, _text_warnings(page) if text else page.warnings)
     if not text or not isinstance(page, PreparedEdit):
         ctx.write_diagnostic(review_label(page))
 
@@ -88,16 +124,16 @@ def _emit_query_meta(ctx: CliContext, meta: QueryMeta) -> None:
 
 
 def emit_apply_result(
-    ctx: CliContext, result: ApplyResult, *, output_format: str
+    ctx: CliContext, result: ApplyResult, *, fmt: Literal["text", "json"]
 ) -> None:
     """Emit compact ApplyResult as JSON or short human summary."""
-    if output_format == "json":
+    if fmt == "json":
         ctx.write_stdout_json(result.to_dict())
         return
     ctx.write_stdout_text(
         edit_summary(result) + "\n", highlighter=summary_highlighter()
     )
-    _emit_warnings(ctx, text_warnings(result))
+    _emit_warnings(ctx, _text_warnings(result))
 
 
 def _emit_strings(ctx: CliContext, page: QueryPage[object], fmt: QueryFormat) -> None:
@@ -134,12 +170,12 @@ def _emit_summary(ctx: CliContext, page: QueryPage[object]) -> None:
 def _export_patch(ctx: CliContext, page: QueryPage[object]) -> None:
     if not isinstance(page, EditResult) or page.truncated:
         raise InputError(
-            InputErrorCode.INVALID_OPERATION,
+            InputErrorCode.INVALID_QUERY,
             "Patch export requires a complete edit.",
         )
     if page.patch_error:
         raise InputError(
-            InputErrorCode.INVALID_OPERATION,
+            InputErrorCode.INVALID_QUERY,
             f"{page.patch_error} Review the edit and use apply or undo by ID.",
         )
     rows = cast(tuple[Mapping[str, str], ...], page.items)
@@ -202,27 +238,6 @@ def _select_status_rows(
     return selected, len(indexed) - len(selected)
 
 
-def _format_status_json_rows(
-    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
-) -> list[dict[str, object]]:
-    """Build structured JSON rows for mdrefit status."""
-    return [
-        {
-            "ref": None if all_workspaces else f"-{idx}",
-            "edit_id": s.edit_id,
-            "workspace_root": s.workspace_root,
-            "status": s.status.value,
-            "busy": s.busy,
-            "incomplete": s.incomplete,
-            "diff_stats": s.diff_stats,
-            "created_at": s.created_at.isoformat(),
-            "updated_at": s.updated_at.isoformat(),
-            "uncertain_paths": list(s.uncertain_paths),
-        }
-        for idx, s in selected
-    ]
-
-
 def emit_status(
     ctx: CliContext,
     summaries: Sequence[TransactionSummary],
@@ -235,7 +250,7 @@ def emit_status(
     selected, omitted = _select_status_rows(summaries, limit)
     if fmt == "json":
         ctx.write_stdout_json(
-            _format_status_json_rows(selected, all_workspaces=all_workspaces)
+            format_status_json_rows(selected, all_workspaces=all_workspaces)
         )
     else:
         table = build_table(
@@ -249,11 +264,9 @@ def emit_status(
             )
 
 
-def emit_gc(
-    ctx: CliContext, removed: int, output_format: Literal["text", "json"]
-) -> None:
+def emit_gc(ctx: CliContext, removed: int, fmt: Literal["text", "json"]) -> None:
     """Report the number of expired transactions removed by this invocation."""
-    if output_format == "json":
+    if fmt == "json":
         ctx.write_stdout_json({"removed": removed})
     else:
         ctx.write_stdout_text(f"Removed {removed} transaction(s).\n")

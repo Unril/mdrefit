@@ -111,14 +111,14 @@ docs/index.md/# Index/## Other material                       13
 
 ## CLI results
 
-Use `mdrefit query` to inspect live files or a saved edit. A file or section returns its source. Use `-s 'walk_nodes | .path' -F plain` for one path per line or `-s '.changes[].path'` on an edit. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
+Use `mdrefit query` to inspect live files or a saved edit. A file or section returns its source. Use `-s 'walk_fs | files | .path' -F plain` for one file per line, `-s 'walk_nodes | sections | .path'` for headings or `-s '.changes[].path'` on an edit. Results go to stdout. Errors and broken-link scan diagnostics go to stderr. JSON edit results include a `warnings` field.
 
 | Exit | Meaning |
 | - | - |
 | `0` | Success |
 | `1` | File, storage, symlink or incomplete edit error |
 | `2` | Invalid input |
-| `3` | Conflict, expired or out-of-range reference, or no results with `-e` |
+| `3` | Conflict, `WORKSPACE_BUSY` lock timeout, expired or out-of-range reference, or no results with `-e` |
 | `4` | `--fail-if-any` found a match |
 | `5` | The link audit skipped files without finding breakage |
 | `130` | Interrupted |

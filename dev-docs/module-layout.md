@@ -20,19 +20,19 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | Module | Ownership |
 | - | - |
 | `domain/edits.py` | `CharOffset`, `Edit`, `Edits`, `shift_offset`, `inverse`, and `compose` |
-| `domain/text.py` | Shared UTF-8 decoding for staged and stored bytes, `Span`, line splitting/offsets, blank separators, and span merging helpers |
+| `domain/text.py` | Shared UTF-8 decoding and `FileTextFormat` for staged and stored bytes, `Span`, line splitting/offsets, blank separators, and span merging helpers |
 | `domain/frontmatter.py` | `FrontmatterFormat` and immutable `Frontmatter`, YAML and TOML parsing, source-preserving shallow merge and reversal of touched keys ([frontmatter](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter)) |
 | `domain/paths.py` | `VfsPath`, path parts, destinations, escaping and glob matching ([address syntax](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter)) |
 | `domain/workspace.py` | `VfsEntry`, vacant destinations, listing and discovery, `VirtualWorkspace` and `EditWorkspace` ([workspace contracts](./architecture-contracts.md#virtual-workspace-port-and-draft)) |
 | `domain/markdown.py` | CommonMark blocks, `ParsedSource` coordinates, heading hierarchy, ranges and closing reference spans |
 | `domain/links.py` | `LinkScan`, protected spans, relative URL spelling and decoded path validation ([reference resolution](./architecture-contracts.md#reference-resolution)) |
-| `domain/intents.py` | `Move`, `Insert`, `Remove`, `Update` intents, `Step` and its options, `UpdateScope` and target/backlink predicates ([operations](./architecture-contracts.md#operations)) |
+| `domain/intents.py` | `Move`, `Insert`, `Remove`, `Update`, `Patch` intents, `Step` (`payload_bytes` and options), `UpdateScope` and target/backlink predicates ([operations](./architecture-contracts.md#operations)) |
 | `domain/documents.py` | Editable tree, source reuse, fragment traversal and address collection ([document model](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter)) |
-| `domain/changes.py` | `ChangeSet` aggregates ordered effects and computes undo costs. `Relocation.apply` maps one subtree. `DraftOutputs.moved_cleanup_dirs` tracks owned cleanup paths through successive moves. See the structural evidence ([changesets](./architecture-contracts.md#logical-changesets-and-immutable-transactions)) |
+| `domain/changes.py` | `ChangeSet` aggregates ordered effects and computes undo costs. `Relocation.apply` maps one subtree. `DraftOutputs.moved_cleanup_dirs` and `surviving_restored_files` track owned paths through successive moves. See the structural evidence ([changesets](./architecture-contracts.md#logical-changesets-and-immutable-transactions)) |
 | `domain/v4a.py` | V4A patch parser (`parse_v4a`, `resolve_hunks`, `anchor_context`; MIT notice retained) ([V4A translation](./architecture-contracts.md#update-examples-and-v4a-translation)) |
 | `domain/link_checks.py` | Resolve workspace targets, spell heading fragments and check shared merge definitions ([reference resolution](./architecture-contracts.md#reference-resolution)) |
 | `domain/references.py` | `ReferenceIndex` binds links, plans forward repairs and checks unchanged links during reversal ([reference resolution](./architecture-contracts.md#reference-resolution)) |
-| `domain/virtual_overlay.py` | `VirtualOverlay` tracks file and directory membership across steps, cancels renames of deleted trees before paths can be reused and supplies current paths to `DraftWorkspace` for filtered reads |
+| `domain/virtual_overlay.py` | `VirtualOverlay` tracks file and directory membership across steps, cancels renames of deleted trees before paths can be reused and supplies current paths to `DraftWorkspace` for filtered reads and empty-directory cleanup |
 | `domain/draft.py` | `VfsDraft` owns the [editable workspace](./architecture-contracts.md#virtual-workspace-port-and-draft), including its read view, document mutation and retry. `StepChanges` records one operation and completes deferred evidence in order. |
 | `domain/updates.py` | Shared scope and prose exclusions for counting and applying text updates |
 | `domain/matching.py` | Pure scope-aware literal and contextual text-slice matching and postimage checks |
@@ -43,15 +43,15 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | `domain/staging.py` | `stage()` applies one ordered step to a draft and returns its `ChangeSet`. Build the reference index only when needed ([request boundaries](./architecture.md#request-boundaries)) |
 | `domain/replay.py` | `stage_inverse` reverses one committed step, including saved destination edits before a physical move back ([operations & compensation](./architecture-contracts.md#operations-and-compensation)) |
 | `domain/verification.py` | Check reviewed context and patch hunks before applying. Verify each committed step against the draft during retry, including section ownership, text, anchors and links ([live input checks](./architecture-contracts.md#live-input-checks)). |
-| `domain/preview.py` | Combine logical changes and `BatchPreview` into file and directory records. Keep deletion and restoration at the same path distinct. Count changes, mark omissions in excerpts and check full diff representability. |
+| `domain/preview.py` | `PreviewMode` and `Review` combine logical changes and `BatchPreview` into file and directory records. Keep deletion and restoration at the same path distinct. Count changes once, mark omissions in excerpts and check full diff representability. |
 
 ### Read-only query layer (`src/mdrefit/query.py`)
 
 | Module | Ownership |
 | - | - |
-| `query.py` | Resolve [query roots](./query-and-preview.md#views-and-scope). `VfsQuery` validates options, compiles the filter and pages results. `GeneratedContent` reuses filters across steps while reading fresh draft data. |
+| `query.py` | Resolve [query roots](./query-and-preview.md#views-and-scope) and evaluate VFS and review queries (`query_vfs`, `query_review`). `VfsQuery` validates options, compiles the filter and pages results. `GeneratedContent` reuses filters across steps while reading fresh draft data. |
 | `jq/selection.py` | Compile and evaluate one expression with bindings and shared Markdown helpers. |
-| `jq/records.py`, `jq/nodes.py`, `jq/links.py`, `jq/edits.py` | Expose deferred node and review fields to jq. Keep purejq compatibility local to this adapter. |
+| `jq/_compat.py`, `jq/records.py`, `jq/nodes.py`, `jq/links.py`, `jq/edits.py` | Expose deferred node and review fields to jq. Keep `purejq` comparison compatibility local to `jq/_compat.py`. |
 
 ### Physical storage and publication (`src/mdrefit/storage/`)
 
@@ -61,24 +61,26 @@ On publication, storage preserves BOM and line endings (LF by default for new fi
 
 | Module | Ownership |
 | - | - |
-| `storage/workspace.py` | Default workspace discovery, explicit directory validation, canonical root checks, `path_to_vfs`/`vfs_to_path`, `~/.mdrefit/` paths, `FileIdentity`/`FileRevision`, and `IgnoreCache` ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
-| `storage/batch.py` | `FileBatch` verifies published results and finalizes `PhysicalEvidence`. `FsMove` maps paths in both directions. `FileChange` and `DirectoryChange` check their observed results. See the batch and format contracts ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
+| `storage/roots.py` | Default workspace discovery, `WorkspaceSource`/`WorkspaceInfo`, explicit directory validation, canonical root keys, and `~/.mdrefit/` state/lock paths ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
+| `storage/ignores.py` | `IgnoreCache` for ancestor and per-directory `.gitignore` rules over disk roots (using a fixed synthetic root for snapshots) |
+| `storage/workspace.py` | `path_to_vfs`/`vfs_to_path`, reserved component and symlink/junction checks, `resolve_rename_path`, disk casing helpers, and `FileIdentity`/`FileRevision` reads ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
+| `storage/batch.py` | `FileBatch` verifies published results and finalizes `PhysicalEvidence`. `FsMove` and `physical_origin` map paths in both directions. `FileChange` and `DirectoryChange` check their observed results. See the batch and format contracts ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
 | `storage/projection.py` | Reuse indexed moves and writes for projected query roots. Derive committed roots from publication evidence. |
 | `storage/relocations.py` | `compile_relocations` reduces move chains, validates endpoints and captures surviving moves. Redirect deletions to their original sources. |
-| `storage/locks.py` | `WorkspaceLock` and cancellation/compensation helpers (lazy `anyio` and `filelock` imports) |
-| `storage/fs_staging.py` | `StagedFile`, `DirectoryTracker`, `defer_sigint`, staging writes, guards, and owned-dir cleanup ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
+| `storage/locks.py` | `WorkspaceLock`, `defer_sigint`, and cancellation/compensation helpers (lazy `anyio` and `filelock` imports) |
+| `storage/fs_staging.py` | `StagedFile`, `DirectoryTracker`, staging writes, guards, and owned-dir cleanup ([storage](./architecture-contracts.md#physical-storage-and-guarded-publication)) |
 | `storage/compilation.py` | Assemble a `FileBatch` from compiled moves, directory changes and encoded files. Trace changes to their original guards. |
 | `storage/publication_session.py` | `PublicationSession` owns verified writes and renames, file identities and completed actions for one publication attempt |
 | `storage/compensation.py` | `BatchCompensator` reverses verified actions and reports [incomplete restoration](./architecture-contracts.md#operations-and-compensation) |
-| `storage/publication.py` | `publication_phases` orders writes around renames for both disk and snapshot workspaces. `BatchPublisher` executes the guarded [disk writes](./architecture-contracts.md#physical-storage-and-guarded-publication) under `defer_sigint()`. |
-| `storage/filesystem.py` | `Snapshot`, `FileSystem` and its `Workspace` adapter. Each projection has independent ignore rules and shares physical observations. Move capture and verification share `FileSystem.walk_entries`, including ignored entries. See [storage](./architecture-contracts.md#physical-storage-and-guarded-publication). |
+| `storage/publication.py` | `BatchPublisher` follows `FileBatch.order` for [guarded disk writes](./architecture-contracts.md#physical-storage-and-guarded-publication) under `defer_sigint()`. Snapshot tests consume the same order. |
+| `storage/filesystem.py` | `Snapshot`, `FileSystem` and its `Workspace` adapter. Each projection has independent ignore rules and shares physical observations. `FileSystem` owns `walk_entries`, `verify_physical_guards` and `verify_fs_relocation`. See [storage](./architecture-contracts.md#physical-storage-and-guarded-publication). |
 
 ### Physical persistence (`src/mdrefit/persistence/`)
 
 | Module | Ownership |
 | - | - |
 | `persistence/__init__.py` | Shared `normalize_utc` helper keeping `store.py` and `codec.py` acyclic |
-| `persistence/codec.py` | Validated [SQLite payloads](./architecture-contracts.md#sqlite-storage), `TextChange.source` deduplication, blob ordinals and path containment |
+| `persistence/codec.py` | Validated [SQLite payloads](./architecture-contracts.md#sqlite-storage), `FragmentSource` (`TextChange.source`) deduplication, blob ordinals and path containment |
 | `persistence/store.py` | `SCHEMA_VERSION` and [schema reset](./architecture-contracts.md#schema-reset), ordered history, `PublicationGuard` and `SqliteTransactionStore` with [guarded state changes](./architecture-contracts.md#publication-guard) and [retention](./architecture-contracts.md#history-retention-and-garbage-collection) |
 
 ### Orchestration (package root)
@@ -86,7 +88,7 @@ On publication, storage preserves BOM and line endings (LF by default for new fi
 | Module | Ownership |
 | - | - |
 | `engine.py` | [Immutable transactions](./architecture-contracts.md#logical-changesets-and-immutable-transactions). `plan` returns `NoopResult` when every step skips. Each `ReviewedStep` keeps the step, effects and fingerprint together through commit, verification and undo. |
-| `backend.py` | `EditBackend`, live reads without importing history or publication, `Backend.query`, `EditResult`/`ApplyResult`, reference resolution under `WorkspaceLock`, live or projected reads and separate review totals, pending undo, guarded publication, reapplication and error translation ([orchestration](./architecture-contracts.md#orchestration-stores-and-preview)) |
+| `backend.py` | `EditBackend`, `dispatch_query` (routing live reads directly to `query_vfs` without opening history and saved edits through `Backend.query`), `EditResult`/`ApplyResult`, reference resolution under `WorkspaceLock`, live or projected reads and separate review totals, pending undo, guarded publication, reapplication and error translation ([orchestration](./architecture-contracts.md#orchestration-stores-and-preview)) |
 
 ### Adapter layer
 
@@ -115,7 +117,7 @@ flowchart TD
     accTitle: mdrefit intra-package import graph
     accDescr: Acyclic dependency flow from adapters through backend orchestration into pure domain, query, storage, and persistence subpackages.
     Adapters["cli/ / mcp/ / operations.py"] --> Backend["backend.py"]
-    Adapters --> Query["query.py"]
+    Adapters --> Query["query.py / jq/"]
     Backend --> Query
     Adapters --> Domain["domain/"]
     Backend --> Persistence["persistence/"]
@@ -143,7 +145,7 @@ flowchart TD
 
 - Eight layers match the package layout directly: `primitives`, `domain`, `storage`, `engine`, `persistence`, `backend`, `query`, and `adapters`.
 - `persistence/` implements `TransactionStore` without importing `backend.py`. Shared identifiers and errors live in the primitives layer.
-- Pure virtual modules (`domain/`, `query.py`, `jq/`), `operations.py`, `mcp/`, `cli/{commands,inputs,operations,output}.py`, `common.py` and `errors.py` exclude `pathlib` and `storage/`. The CLI context can read local file arguments.
+- Pure virtual modules (`domain/`, `query.py`, `jq/`), `operations.py`, `mcp/`, `cli/{commands,inputs,operations,output,rendering}.py`, `common.py` and `errors.py` exclude `pathlib` and `storage/`. The CLI context can read local file arguments.
 - `engine.py` excludes `pathlib`. It evaluates generated inputs through the read-only query layer on the current projection, enforces the undo budget and pairs verified effects with batch previews. Storage verifies physical identities and file contents.
 - `domain/preview.py` consumes the ordered `ChangeSet` values and one net `BatchPreview`. The engine supplies virtual values so query and preview need no engine or storage imports.
 - `domain/staging.py` and `domain/replay.py` are independent siblings under `engine.py`; `domain/updates.py` separates `Update` execution from `VfsDraft`.

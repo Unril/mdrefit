@@ -31,13 +31,11 @@ Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same 
 | - | - |
 | `root` | Optional · `string` · Default `""` · Path or ID[/path], ./ forces live |
 | `select` | Optional · `string` or `null` · Default `null` · jq filter on one node or edit |
-| `max_depth` | Optional · `integer` (>= 0) or `null` · Default `null` |
-| `heading_depth` | Optional · `integer` (>= 0) or `null` · Default `null` |
 | `skip` | Optional · `integer` (>= 0) · Default `0` |
 | `limit` | Optional · `integer` (1 to 1000) · Default `100` |
 | `workspace` | Optional · `string` or `null` · Default `null` |
 
-`max_depth` limits directory traversal. `heading_depth` limits heading traversal. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
+Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
 
 ## `prepare_edit`
 
@@ -86,7 +84,7 @@ Read each source independently and insert its content or query results.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
 | `destination` | **Required** · `string` |
 | `before` | Optional · `string` or `null` · Default `null` |
 | `repair_links` | Optional · `boolean` · Default `true` |
@@ -119,7 +117,7 @@ Relocate each writable source in request order.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
 | `destination` | **Required** · `string` |
 | `before` | Optional · `string` or `null` · Default `null` |
 | `repair_links` | Optional · `boolean` · Default `true` |
@@ -130,6 +128,8 @@ Relocate each writable source in request order.
 Patch a document after frontmatter, a direct section body or @references.
 
 [Patch a section with MCP](/mdrefit/guides/mcp-setup/#patch-a-section)
+
+Start a hunk with `@@` or `@@ anchor text`. The first hunk may omit the header. Prefix context lines with a space, removals with `-` and additions with `+`. Only the last hunk may end with `*** End of File`.
 
 | Parameter | Description |
 | - | - |
@@ -145,7 +145,7 @@ Remove writable targets in request order.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
 | `op` | **Required** · `"remove"` |
 
 ### `UpdateOp`
@@ -154,9 +154,11 @@ Replace matching text or a complete fragment in the selected scope.
 
 [CLI example for `prepare update`](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits)
 
+`repair_links` is accepted only when `scope` is `"heading"`. Setting `scope` to `"all"` on a section requires `old`.
+
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
 | `op` | **Required** · `"update"` |
 | `scope` | **Required** · [`UpdateScope`](#updatescope) |
 | `old` | Optional · `string` or `null` · Default `null` · Required for prose and `file_link`. Omit for a whole fragment. |
@@ -171,12 +173,20 @@ Values: `"all"`, `"prose"`, `"body"`, `"heading"`, `"file_link"`
 
 ## Results and errors
 
-Tools return JSON objects. Invalid inputs, conflicts and storage errors raise structured `MdrefitError` diagnostics. If inspection or reset cannot resolve a workspace, the tool returns `workspace: null`, `source: "unresolved"` and an `error` message.
+Tools return JSON objects. Invalid input, conflicts and storage failures produce structured errors.
 
-| Tool | Key response fields |
+| Tool | Successful result |
 | - | - |
-| `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
-| `query` | `items` (natural results or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `.audit`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
-| `prepare_edit` | `edit_id`, `mode`, `items`, `truncated`, `next_skip`, `warnings` and whole-edit `stats`, `diff_stats` and `replacements`. If every step is already satisfied, only `status="noop"` and `warnings`. |
-| `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
-| `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements`, `warnings` |
+| `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
+| `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
+| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If every step skips, only `status: "noop"` and `warnings` are returned. |
+| `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
+| `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements` and `warnings` |
+
+**Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
+
+**Direction.** A bare committed ID previews undo (`"undo_preview"`). A path under that ID reads the applied workspace (`"preview"`). Pending and undone IDs preview the forward edit.
+
+**Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
+
+**Workspace.** `scope` identifies the default or the client conversation. `source` is one of `override`, `server`, `env`, `client`, `client_cwd`, `cwd` or `unresolved`. If inspection or reset cannot find a workspace, the tool returns a null `workspace`, `source: "unresolved"` and an `error` message.

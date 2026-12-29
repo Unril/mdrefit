@@ -102,6 +102,12 @@ def test_workspace_selection_precedence(
     with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
         McpWorkspace(argument="ws", server=str(tmp_path)).resolve()
     assert McpWorkspace(server="ws").resolve().root == ws.resolve()
+    assert (
+        McpWorkspace(server="ws", client_roots=(tmp_path.resolve().as_uri(),))
+        .resolve()
+        .source
+        == "server"
+    )
     assert McpWorkspace(client_roots=("bad",)).resolve().source == "env"
 
     monkeypatch.delenv("MCP_WORKSPACE_ROOT")
@@ -160,4 +166,7 @@ def test_multiple_client_roots_require_a_cwd_match(
     monkeypatch.chdir(ws)
     info = request.resolve()
     assert info.root == ws.resolve()
+    from mdrefit.backend import WorkspaceSource
+
+    assert info.source is WorkspaceSource.CLIENT_CWD
     assert info.source == "client_cwd"

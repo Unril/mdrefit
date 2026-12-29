@@ -3,14 +3,18 @@
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = ["purejq", "purejq.errors"]
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from functools import partial
+from typing import TYPE_CHECKING
 
 import purejq
 from purejq.errors import Halt, JqError, JqParseError
 
 from ..errors import InputError, InputErrorCode
+
+if TYPE_CHECKING:
+    # Dataclass creation inspects annotations before a query needs the interpreter.
+    from purejq import Program
 
 __all__ = [
     "Selection",
@@ -29,40 +33,54 @@ def string_values(items: Iterable[object], *, hint: str) -> Iterator[str]:
         yield item
 
 
-type _Stage = Callable[[object], Iterator[object]]
-
 # Keep these filters local to the compiled program so jq bindings and user
 # definitions compose normally, without modifying purejq's process-wide builtins.
 _MARKDOWN = r"""
+def walk_fs: recurse(if .kind == "directory" then .children[] else empty end);
 def walk_nodes: recurse(.children[]);
 def files: select(.kind == "file" or .kind == "document");
 def documents: select(.kind == "document");
 def sections: select(.kind == "section");
 def frontmatter: documents | .frontmatter // empty;
 def broken: select(.status == "broken_file" or .status == "broken_fragment");
-def md_link($output):
-    def relative:
-        def parts: split("\\") | join("") | split("/");
-        ((.document // .path) | parts) as $target |
-        (($output // "") | parts | .[:-1]) as $base |
+def md_link_from($origin):
+    def workspace_path:
+        if $__mdrefit.source == null then .
+        elif $__mdrefit.relative == null then error("Cannot link across drives")
+        else $__mdrefit.relative + "/" + ltrimstr($__mdrefit.source) end;
+    def path_parts:
+        gsub("\\\\\\\\"; "\u0000") | gsub("\\\\\\["; "[") | gsub("\\\\\\]"; "]") |
+        if contains("\\") then error("Use '/' between path segments in md_link_from: " + .) else . end |
+        split("/") | map(select(. != "" and . != ".") | gsub("\u0000"; "\\"));
+    def relative($target; $base):
         (reduce range(0; ($base | length)) as $i
             (0; if . == $i and $target[$i] == $base[$i] then . + 1 else . end)) as $shared |
         ("../" * (($base | length) - $shared) // "") + ($target[$shared:] | map(@uri) | join("/"));
     def escape_label:
+        gsub("[ \t]*\r?\n+[ \t]*"; " ") |
         if test("[\\\\\\[\\]*_~<>&`]") then
             split("") | map(. as $char |
                 if ("\\[]*_~<>&`" | contains($char)) then "\\" + . else . end
             ) | join("")
         else . end;
+    def href:
+        if .kind == "section" and $origin == null then ""
+        else
+            ((.document // .path) | workspace_path | path_parts) as $target |
+            (($origin // ".") | path_parts) as $out |
+            if $origin == "/" and $target[0] == ".." then error("Site link target is outside the workspace")
+            elif $origin == "/" then "/" + ($target | map(@uri) | join("/"))
+            elif ($origin // "" | endswith("/")) then relative($target; $out)
+            elif .kind == "section" and $out == $target then ""
+            else relative($target; $out[:-1]) end
+        end;
     select(.kind == "section" or .kind == "document" or .kind == "file") |
-    (if .kind == "section" and ($output == null or $output == .document) then ""
-     else relative end) as $path |
-    "[" + ((.title // .name) | escape_label) + "](" + $path +
-        (if .slug != null then "#" + .slug else "" end) + ")";
-def md_link: md_link(null);
+    "[" + ((.title // .name) | escape_label) + "](" + href +
+        (if (.slug // "") != "" then "#" + .slug else "" end) + ")";
+def md_link: md_link_from($__mdrefit.output);
 def toc($level):
     select(.kind == "section" and .level <= $level) |
-    ("  " * ([0, .heading_depth - 1] | max) // "") + "- " + md_link;
+    ("  " * ([0, .depth_h - $__mdrefit.depth_h - 1] | max) // "") + "- " + md_link;
 def toc: toc(6);
 """
 
@@ -71,7 +89,8 @@ def toc: toc(6);
 class Selection:
     """A compiled jq filter with query-local bindings."""
 
-    program: _Stage
+    program: Program
+    variables: Mapping[str, object]
 
     @classmethod
     def compile(
@@ -81,18 +100,38 @@ class Selection:
         variables: Mapping[str, object] | None = None,
     ) -> Selection:
         """Compile once, without inspecting the interpreter's syntax tree."""
+        if variables and "__mdrefit" in variables:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "Variable __mdrefit is reserved for Markdown helpers.",
+            )
         try:
             program = purejq.compile(_MARKDOWN + expression)
-            return cls(program=partial(program.run, vars=variables or {}))
+            return cls(program=program, variables=variables or {})
         except (JqParseError, JqError, RecursionError) as err:
             raise InputError(
                 InputErrorCode.INVALID_QUERY, f"Invalid jq query {expression!r}: {err}"
             ) from err
 
-    def run(self, record: object) -> Iterator[object]:
-        """Run one filter and translate explicit jq termination and evaluation errors."""
+    def run(
+        self,
+        record: Mapping[str, object],
+        *,
+        output: str | None = None,
+        source: str | None = None,
+        relative: str | None = None,
+    ) -> Iterator[object]:
+        """Bind the origin and TOC indentation for this invocation of the filter."""
+        context = {
+            "output": output,
+            "depth_h": record.get("depth_h", 0),
+            "source": source,
+            "relative": relative,
+        }
         try:
-            yield from self.program(record)
+            yield from self.program.run(
+                record, vars={**self.variables, "__mdrefit": context}
+            )
         except Halt as err:
             raise InputError(
                 InputErrorCode.INVALID_QUERY,

@@ -51,7 +51,33 @@ def test_validated_mcp_requests_expand_to_steps_or_typed_errors(
         reason = exc.reason
     else:
         event("mcp_op:valid")
-        assert steps
+        if model.op == "insert" or model.op == "patch":
+            assert len(steps) == 1
+        else:
+            assert len(steps) == len(model.paths)
         return
     event("mcp_op:conflict")
     assert reason in (Reason.AMBIGUOUS, Reason.CONSTRAINT)
+
+
+def test_operation_paths_normalize_dot_and_dot_slash() -> None:
+    from mdrefit.domain.intents import Insert, Move, Remove
+    from mdrefit.operations import ContentQuery, CopyOp, MoveOp, RemoveOp
+
+    assert ContentQuery(root=".", select=".title").to_source().root == VfsPath()
+    assert ContentQuery(root="./.", select=".title").to_source().root == VfsPath()
+    assert ContentQuery(root="./docs/a.md", select=".title").to_source().root == (
+        VfsPath.parse("docs/a.md")
+    )
+    copy_root = expand_steps([CopyOp(op="copy", paths=["."], destination="out")])
+    assert isinstance(copy_root[0].operation, Insert)
+    assert copy_root[0].operation.content == VfsPath()
+    copy_rel = expand_steps([CopyOp(op="copy", paths=["./a.md"], destination="out.md")])
+    assert isinstance(copy_rel[0].operation, Insert)
+    assert copy_rel[0].operation.content == VfsPath.parse("a.md")
+    move_rel = expand_steps([MoveOp(op="move", paths=["./a.md"], destination="b.md")])
+    assert isinstance(move_rel[0].operation, Move)
+    assert move_rel[0].operation.source == VfsPath.parse("a.md")
+    rm_rel = expand_steps([RemoveOp(op="remove", paths=["./a.md"])])
+    assert isinstance(rm_rel[0].operation, Remove)
+    assert rm_rel[0].operation.target == VfsPath.parse("a.md")

@@ -4,7 +4,7 @@ import json
 import logging
 import sqlite3
 from contextlib import closing
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -31,6 +31,7 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
+from mdrefit.persistence import normalize_utc
 from mdrefit.persistence import store as history
 from mdrefit.persistence.store import (
     SCHEMA_VERSION,
@@ -42,7 +43,7 @@ from mdrefit.storage.filesystem import (
     PhysicalEvidence,
 )
 from mdrefit.storage.locks import WorkspaceLock
-from mdrefit.storage.workspace import state_db_path
+from mdrefit.storage.roots import state_db_path
 from tests.assertions import raises_input, raises_storage, raises_transaction
 from tests.backend.support import inspect_edit, prepare
 
@@ -232,7 +233,7 @@ def test_verified_rollback_clears_busy_before_publication(
 
     with monkeypatch.context() as mp:
         mp.setattr(FileSystem, "publish", fail_publish)
-        with pytest.raises(CommitError):
+        with pytest.raises(CommitError, match="rolled back cleanly"):
             _make_backend(ws, raw_store).apply(first.edit_id)
     assert raw_store.list_records()[0].busy is False
 
@@ -305,6 +306,23 @@ def test_store_reset_schema_fails_closed_on_non_empty_unrecognized_table(
         conn.commit()
     with raises_storage(StorageErrorCode.STORE_ERROR):
         _make_store(ws, db_path=legacy_db)
+
+
+def test_store_reset_schema_allows_empty_unrecognized_table(
+    ws: Path,
+    tmp_path: Path,
+) -> None:
+    """Empty unrecognized transactions table resets cleanly without raising OperationalError."""
+    legacy_db = tmp_path / "state" / "empty_legacy.db"
+    legacy_db.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(legacy_db)) as conn:
+        conn.execute(
+            "CREATE TABLE transactions (edit_id TEXT PRIMARY KEY, is_busy INT)"
+        )
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+    store = _make_store(ws, db_path=legacy_db)
+    assert store.list_records() == ()
 
 
 def test_store_publication_wraps_sqlite_error_on_undo(ws: Path, tmp_path: Path) -> None:
@@ -382,9 +400,16 @@ def test_commit_refreshes_status_totals_across_restart(tmp_path: Path) -> None:
     _, pending = store.require(review.edit_id)
     assert isinstance(pending, PendingTransaction)
     edit_id, _ = store.register(pending, diff_stats="+0 -0")
-    assert store.list_records()[0].diff_stats == "+0 -0"
+    pending_summary = next(
+        row for row in store.list_records() if row.edit_id == edit_id
+    )
+    assert pending_summary.status is TransactionStatus.PENDING
+    assert pending_summary.diff_stats == "+0 -0"
     backend.apply(edit_id)
-    assert _make_store(tmp_path).list_records()[0].diff_stats == "+1 -1"
+    reopened = _make_store(tmp_path)
+    committed = next(row for row in reopened.list_records() if row.edit_id == edit_id)
+    assert committed.status is TransactionStatus.COMMITTED
+    assert committed.diff_stats == "+1 -1"
 
 
 @pytest.mark.parametrize(
@@ -698,6 +723,31 @@ def test_transactions_readable_view_formats_jsonb_and_timestamps(
     assert json.loads(payload)["k"] == "pending"
 
 
+def test_transactions_readable_orders_by_raw_utc_timestamp(
+    ws: Path,
+    tmp_path: Path,
+) -> None:
+    """`transactions_readable` orders by transactions.created_at rather than the truncated local alias."""
+    store = _make_store(ws, db_path=tmp_path / "state.db")
+    backend = _make_backend(ws, store)
+    first = prepare(backend, _body_update())
+    second = prepare(backend, _body_update())
+    # Put an earlier sub-second timestamp on the higher rowid so ordering by
+    # the truncated local-time alias (tie -> rowid DESC) would return second first.
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute(
+            "UPDATE transactions SET created_at = ? WHERE edit_id = ?",
+            ("2026-12-01T12:00:00.900000+00:00", str(first.edit_id)),
+        )
+        conn.execute(
+            "UPDATE transactions SET created_at = ? WHERE edit_id = ?",
+            ("2026-12-01T12:00:00.100000+00:00", str(second.edit_id)),
+        )
+        conn.commit()
+        rows = conn.execute("SELECT edit_id FROM transactions_readable").fetchall()
+    assert [row[0] for row in rows] == [str(first.edit_id), str(second.edit_id)]
+
+
 def test_global_pressure_prunes_old_before_recent_and_skips_active_writers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -798,3 +848,34 @@ def test_size_collection_counts_binary_and_ignores_free_pages(
     another = prepare(backend, _body_update())
     assert not another.warnings
     assert _row_count(store.db_path, fresh.edit_id) == 1
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        pytest.param(
+            datetime(2026, 6, 1, 12, 0, 0),  # noqa: DTZ001
+            datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+            id="naive",
+        ),
+        pytest.param(
+            datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+            datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+            id="utc",
+        ),
+        pytest.param(
+            datetime(
+                2026, 6, 1, 14, 30, 0, tzinfo=timezone(timedelta(hours=2, minutes=30))
+            ),
+            datetime(2026, 6, 1, 12, 0, 0, tzinfo=UTC),
+            id="offset",
+        ),
+    ],
+)
+def test_normalize_utc_converts_naive_and_offset_timestamps(
+    value: datetime, expected: datetime
+) -> None:
+    """normalize_utc attaches UTC to naive timestamps and converts aware offsets to UTC."""
+    result = normalize_utc(value)
+    assert result == expected
+    assert result.tzinfo is UTC

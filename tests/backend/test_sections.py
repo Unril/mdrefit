@@ -1,6 +1,6 @@
 """Core section move, copy, reorder, duplicate disambiguation, and separator cleanup tests."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -28,8 +28,32 @@ from tests.assertions import raises_conflict
 from .support import commit, commit_validated, move_file, plan, publish
 
 
+def test_trim_donor_tails_before_setext_heading_keeps_separator() -> None:
+    """Moving a section before a Setext heading does not fuse into a Setext underline."""
+    base = Snapshot(
+        {
+            PurePosixPath("doc.md"): (
+                b"# A\n\n## B\n\nBody\n\n## MoveMe\n\nMoved\n\nC\n===\n"
+            ),
+            PurePosixPath("out.md"): b"# Out\n",
+        }
+    )
+    tx, _ = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse("doc.md/# A/## MoveMe"),
+                destination=VfsDestination(VfsPath.parse("out.md")),
+            ),
+        ),
+    )
+    committed, applied = commit(base, tx)
+    assert b"Body\n\nC\n===" in applied.files[PurePosixPath("doc.md")]
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
 def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
-    donor, receiver = Path("guide.md"), Path("tutorials.md")
+    donor, receiver = PurePosixPath("guide.md"), PurePosixPath("tutorials.md")
     base = Snapshot({donor: b"## Setup\n\nInstructions.\n"})
     source = path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2))
     move = Move(source=source, destination=VfsDestination(path_to_vfs(receiver)))
@@ -51,7 +75,7 @@ def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
 
 @pytest.mark.parametrize("directory", [False, True], ids=["document", "directory"])
 def test_reviewed_vacant_rename_never_becomes_another_move(directory: bool) -> None:
-    source, target = Path("guide.md"), Path("manual.md")
+    source, target = PurePosixPath("guide.md"), PurePosixPath("manual.md")
     base = Snapshot({source: b"# Guide\n"})
     move = Move(
         source=path_to_vfs(source),
@@ -79,8 +103,8 @@ def test_copy_inserts_duplicate_section_without_cancelling(
     receiver_after: bytes | None,
     with_identities: bool,
 ) -> None:
-    donor = Path("guide.md")
-    receiver = Path("faq.md")
+    donor = PurePosixPath("guide.md")
+    receiver = PurePosixPath("faq.md")
     source = path_to_vfs(donor).child(VfsPathPart.heading("FAQ", 2))
     raw = b"## FAQ\n\nAnswers.\n"
     identities = (
@@ -112,8 +136,8 @@ def test_copy_inserts_duplicate_section_without_cancelling(
 
 
 def test_copy_fresh_into_inferred_parent_and_undo_preserves_empty_file() -> None:
-    donor = Path("a.md")
-    receiver = Path("b.md")
+    donor = PurePosixPath("a.md")
+    receiver = PurePosixPath("b.md")
     raw = b"## FAQ\n\nAnswers.\n"
     base = Snapshot({donor: raw, receiver: b"# Guide\n\n"})
     tx, tx_cand = plan(
@@ -141,7 +165,7 @@ def test_copy_fresh_into_inferred_parent_and_undo_preserves_empty_file() -> None
 
 
 def test_insert_before_sibling_and_append_at_eof_undo_independently() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     setup = b"# Guide\n\n## Setup\n\n"
     steps = b"### Steps\n\nFollow these.\n\n"
     tips = "### Tips\n\nStart here.\n\n"
@@ -168,7 +192,7 @@ def test_insert_before_sibling_and_append_at_eof_undo_independently() -> None:
 
 
 def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot(
         {
             path: b"# Guide\n\n## One\n\nText one.\n\n## Two\n\nText two.\n\n## Three\n\nText three.\n"
@@ -227,7 +251,7 @@ def test_move_refuses_repeated_destination_reordered_after_preview(
     heading: bytes,
     expected_order: tuple[bytes, bytes, bytes],
 ) -> None:
-    donor, receiver = Path("donor.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("guide.md")
     subtree = b"## Setup\n\nConfigure.\n"
     first, second = heading + b"First.\n\n", heading + b"Second.\n\n"
     base = Snapshot({donor: subtree, receiver: prefix + first + second})
@@ -245,7 +269,7 @@ def test_move_refuses_repeated_destination_reordered_after_preview(
 
 
 def test_move_allows_receiver_drift_with_unrelated_repeated_headings() -> None:
-    donor, receiver = Path("donor.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("guide.md")
     unrelated = b"# Other\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n\n"
     guide = b"# Guide\n\n## End\n\nKeep.\n"
     subtree = b"## Setup\n\nConfigure.\n"
@@ -267,8 +291,8 @@ def test_move_allows_receiver_drift_with_unrelated_repeated_headings() -> None:
 
 
 def test_transfer_preserves_independent_edits_and_rejects_modified_subtree() -> None:
-    source = Path("guide.md")
-    receiver = Path("tutorial.md")
+    source = PurePosixPath("guide.md")
+    receiver = PurePosixPath("tutorial.md")
     base = Snapshot(
         {source: b"Intro.\n\n## Setup\n\nInstructions.\n\n### Child\n\nMore.\n"}
     )
@@ -293,7 +317,7 @@ def test_transfer_preserves_independent_edits_and_rejects_modified_subtree() -> 
 
 
 def test_preview_pins_existing_move_forms_in_request_order() -> None:
-    source, target = Path("guide.md"), Path("docs/manual.md")
+    source, target = PurePosixPath("guide.md"), PurePosixPath("docs/manual.md")
     base = Snapshot(
         {source: b"# Guide\n\n## Setup\n\n## Use\n\n## End\n"},
         frozenset({target.parent}),
@@ -341,7 +365,10 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
 
 def test_review_warns_about_automatic_subtree_releveling() -> None:
     base = Snapshot(
-        {Path("a.md"): b"# Setup\n\n### Child\n", Path("b.md"): b"# Guide\n"}
+        {
+            PurePosixPath("a.md"): b"# Setup\n\n### Child\n",
+            PurePosixPath("b.md"): b"# Guide\n",
+        }
     )
     move = Move(
         source=VfsPath.parse("a.md/# Setup"),
@@ -354,7 +381,9 @@ def test_review_warns_about_automatic_subtree_releveling() -> None:
 
 
 def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
-    donor, receiver, unrelated = map(Path, ("donor.md", "receiver.md", "unrelated.md"))
+    donor, receiver, unrelated = map(
+        PurePosixPath, ("donor.md", "receiver.md", "unrelated.md")
+    )
     base = Snapshot(
         {
             donor: b"## One\n\n###### Child\n\n## Two\n",
@@ -418,7 +447,7 @@ def test_transfer_preserves_levels_within_h6_without_depth_warnings() -> None:
 def test_group_tail_cleanup_preserves_exact_lifecycle(
     ordered_moves: list[tuple[str, str]], middle: str, remaining: bytes
 ) -> None:
-    guide, receiver = Path("guide.md"), Path("receiver.md")
+    guide, receiver = PurePosixPath("guide.md"), PurePosixPath("receiver.md")
     base = Snapshot(
         {
             guide: (
@@ -449,7 +478,11 @@ def test_group_tail_cleanup_preserves_exact_lifecycle(
 def test_donor_tail_cleanup_uses_the_surviving_section_address(
     destination: str, repeated_ancestor: bool
 ) -> None:
-    guide, receiver, index = Path("guide.md"), Path("receiver.md"), Path("index.md")
+    guide, receiver, index = (
+        PurePosixPath("guide.md"),
+        PurePosixPath("receiver.md"),
+        PurePosixPath("index.md"),
+    )
     child = b"### Keep\n\n" if repeated_ancestor else b""
     first, second = (
         b"## Notes\n\nFirst.\n\n",
@@ -494,7 +527,7 @@ def test_donor_tail_cleanup_uses_the_surviving_section_address(
 
 
 def test_extraction_cleans_the_tail_before_the_next_reorder() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     alpha = b"## Alpha\n\nFirst.\n\n"
     bravo = b"## Bravo\n\nSecond.\n\n"
     base = Snapshot({guide: alpha + bravo + b"## Charlie\n\nThird.\n"})
@@ -520,7 +553,7 @@ def test_extraction_cleans_the_tail_before_the_next_reorder() -> None:
 def test_receiver_separator_retry_uses_its_final_range(
     extract_extra: bool, repair_on_tail: bool
 ) -> None:
-    donor, receiver = Path("donor.md"), Path("receiver.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("receiver.md")
     tail = b"[Second](donor.md#charlie)." if repair_on_tail else b"Second."
     base = Snapshot(
         {
@@ -572,7 +605,7 @@ def test_receiver_separator_retry_uses_its_final_range(
 def test_receiver_separator_retry_keeps_independent_prose_but_requires_its_line() -> (
     None
 ):
-    donor, receiver = Path("donor.md"), Path("receiver.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("receiver.md")
     base = Snapshot(
         {donor: b"## Charlie\n\nCharlie.\n", receiver: b"## Notes\n\nLast."}
     )
@@ -601,7 +634,11 @@ def test_receiver_separator_retry_keeps_independent_prose_but_requires_its_line(
 
 
 def test_grouped_split_and_merge_one_final_change_per_path() -> None:
-    donor, first, second = Path("guide.md"), Path("one.md"), Path("two.md")
+    donor, first, second = (
+        PurePosixPath("guide.md"),
+        PurePosixPath("one.md"),
+        PurePosixPath("two.md"),
+    )
     base = Snapshot({donor: b"Intro.\n\n## One\n\nFirst.\n\n## Two\n\nSecond.\n"})
     moves = tuple(
         Move(
@@ -640,7 +677,9 @@ def test_grouped_split_and_merge_one_final_change_per_path() -> None:
 
 
 def test_split_with_duplicate_parent_uses_current_donor_address() -> None:
-    donor, child_file, parent_file = map(Path, ("guide.md", "child.md", "parent.md"))
+    donor, child_file, parent_file = map(
+        PurePosixPath, ("guide.md", "child.md", "parent.md")
+    )
     base = Snapshot(
         {donor: b"# Parent\n\nFirst.\n\n# Parent\n\nSecond.\n\n## Child\n\nChild.\n"}
     )
@@ -670,7 +709,7 @@ def test_split_with_duplicate_parent_uses_current_donor_address() -> None:
 
 
 def test_group_can_undo_child_added_to_an_earlier_receiver() -> None:
-    first, second, receiver = map(Path, ("parent.md", "child.md", "out.md"))
+    first, second, receiver = map(PurePosixPath, ("parent.md", "child.md", "out.md"))
     parent, child = VfsPathPart.heading("Parent", 1), VfsPathPart.heading("Child", 2)
     base = Snapshot({first: b"# Parent\n\nParent.\n", second: b"## Child\n\nChild.\n"})
     moves = (
@@ -697,7 +736,7 @@ def test_group_can_undo_child_added_to_an_earlier_receiver() -> None:
 
 
 def test_retry_ignores_ambiguity_in_inverse_only_donor_gap() -> None:
-    donor, receiver = Path("source.md"), Path("out.md")
+    donor, receiver = PurePosixPath("source.md"), PurePosixPath("out.md")
     base = Snapshot(
         {
             donor: b"Intro.\n\n## Same\n\nFirst.\n\n## Take\n\nMove.\n\n## Same\n\nSecond.\n"
@@ -736,7 +775,7 @@ def test_retry_ignores_ambiguity_in_inverse_only_donor_gap() -> None:
 def test_same_slot_section_move_in_group_is_skipped(
     original: bytes, keep_part: VfsPathPart
 ) -> None:
-    donor, receiver = Path("guide.md"), Path("out.md")
+    donor, receiver = PurePosixPath("guide.md"), PurePosixPath("out.md")
     operations = (
         Move(
             source=path_to_vfs(donor).child(keep_part),
@@ -763,7 +802,7 @@ def test_same_slot_section_move_in_group_is_skipped(
 def test_duplicate_sibling_after_drift_refuses_undo(
     initial: bytes, inserted: str
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot({path: initial})
     tx, _ = plan(
         base,
@@ -794,14 +833,17 @@ def test_duplicate_sibling_after_drift_refuses_undo(
 def test_invalid_structural_destination_refused(
     destination: str, expected_reason: Reason
 ) -> None:
-    base = Snapshot({Path("existing.md"): b"# Guide\n"}, frozenset({Path("folder.md")}))
+    base = Snapshot(
+        {PurePosixPath("existing.md"): b"# Guide\n"},
+        frozenset({PurePosixPath("folder.md")}),
+    )
     with raises_conflict(expected_reason):
         plan(
             base,
             (
                 Insert(
                     content="## Notes\n",
-                    destination=VfsDestination(path_to_vfs(Path(destination))),
+                    destination=VfsDestination(path_to_vfs(PurePosixPath(destination))),
                 ),
             ),
         )
@@ -809,7 +851,7 @@ def test_invalid_structural_destination_refused(
 
 @pytest.mark.parametrize("moving", [True, False], ids=["move", "insert"])
 def test_missing_destination_heading_does_not_create_a_document(moving: bool) -> None:
-    base = Snapshot({Path("guide.md"): b"# Guide\n\n## Notes\n"})
+    base = Snapshot({PurePosixPath("guide.md"): b"# Guide\n\n## Notes\n"})
     destination = VfsDestination(VfsPath.parse("missing.md/# Parent"))
     operation = (
         Move(source=VfsPath.parse("guide.md/# Guide/## Notes"), destination=destination)
@@ -821,7 +863,7 @@ def test_missing_destination_heading_does_not_create_a_document(moving: bool) ->
 
 
 def test_rebased_copy_at_eof_inserts_rebased_copy() -> None:
-    donor, target = Path("guide.md"), Path("docs/guide.md")
+    donor, target = PurePosixPath("guide.md"), PurePosixPath("docs/guide.md")
     base = Snapshot(
         {donor: b"# Guide\n\n[doc](asset.md)", target: b"# Guide\n\n[doc](../asset.md)"}
     )
@@ -843,10 +885,10 @@ def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing(
 ):
     gap_base = Snapshot(
         {
-            Path(
+            PurePosixPath(
                 "src.md"
             ): b"# Src\n\n## One\n\n1.\n\n## Two\n\n2.\n\n## Three\n\n3.\n",
-            Path("dst.md"): b"# Dst\n",
+            PurePosixPath("dst.md"): b"# Dst\n",
         }
     )
     mv_tx, _ = plan(
@@ -861,7 +903,7 @@ def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing(
     mv_committed, mv_live = commit(gap_base, mv_tx)
     shifted = Snapshot(
         dict(mv_live.files)
-        | {Path("src.md"): b"# Src\n\n## One\n\n1.\n\n## Renamed\n\n3.\n"}
+        | {PurePosixPath("src.md"): b"# Src\n\n## One\n\n1.\n\n## Renamed\n\n3.\n"}
     )
     with raises_conflict(Reason.MISSING):
         mv_committed.prepare_undo(shifted)

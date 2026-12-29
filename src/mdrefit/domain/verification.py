@@ -8,9 +8,11 @@ from .changes import (
     ChangeSet,
     ConsumedDocument,
     DerivedKind,
+    FrontmatterChange,
     PhysicalAction,
     PhysicalChange,
     PlacedSection,
+    ReferencePhase,
     Relocation,
     ReplayMode,
     SubtreeChange,
@@ -20,7 +22,8 @@ from .changes import (
 from .documents import Document, Fragment, collect_addresses
 from .draft import VfsDraft
 from .edits import CharOffset, apply_edits
-from .intents import MoveKind, Step, Update, UpdateScope
+from .frontmatter import Frontmatter
+from .intents import MoveKind, Patch, Step, UpdateScope
 from .link_checks import verify_anchor_slugs, verify_link_destinations
 from .links import relabeled_destinations
 from .matching import (
@@ -104,7 +107,7 @@ def _verify_reviewed_context(step: Step, preview: ChangeSet, live: ChangeSet) ->
     for old, new in zip(preview.write_set, live.write_set, strict=True):
         if not isinstance(old, TextChange) or not isinstance(new, TextChange):
             continue
-        if isinstance(step.operation, tuple) and old.derived_kind is None:
+        if isinstance(step.operation, Patch) and old.derived_kind is None:
             _verify_hunks(step.operation, old, new)
         elif (
             old.derived_kind == DerivedKind.LINK_REPAIR
@@ -137,21 +140,14 @@ def _hunk_sites(change: TextChange) -> list[tuple[VfsPath, Fragment, int]]:
     return sites
 
 
-def _verify_hunks(
-    updates: tuple[Update, ...], old: TextChange, new: TextChange
-) -> None:
+def _verify_hunks(patch: Patch, old: TextChange, new: TextChange) -> None:
     """Recheck V4A hunks on whole documents, section bodies and reference blocks."""
     # An empty section can need a heading separator before the first hunk.
     if old.fragment is Fragment.HEADING or old.source == new.source:
         return
     if old.fragment is Fragment.DOCUMENT and _hunk_sites(old) != _hunk_sites(new):
         raise ConflictError(Reason.MODIFIED, "Reviewed V4A section changed")
-    anchors = frozenset(
-        anchor
-        for update in updates
-        if update.context and update.context.hunk
-        for anchor in update.context.hunk.anchors
-    )
+    anchors = frozenset(anchor for hunk in patch.hunks for anchor in hunk.anchors)
     for reviewed, current in zip(old.edits, new.edits, strict=True):
         _verify_hunk_position(
             old.before_slice(reviewed), new.before_slice(current), anchors
@@ -174,16 +170,14 @@ def _verify_hunk_position(
 def indexed_paths(
     draft: VfsDraft,
     changes: ChangeSet,
-    *,
-    inverse: bool,
-    retry: bool = False,
+    phase: ReferencePhase,
 ) -> tuple[VfsPath, ...]:
     """Bind indexed references to staged inputs or their surviving published files."""
-    referenced = changes.referenced_paths(inverse=inverse, retry=retry)
+    referenced = changes.referenced_paths(phase)
     owners = dict.fromkeys(
         draft.physical_file(path) for path in referenced if path.has_occurrence
     )
-    if not inverse:
+    if phase is ReferencePhase.APPLY:
         return tuple(owners)
     # Undo has already reversed later renames. Restored donors have no live postimage.
     return tuple(
@@ -246,10 +240,11 @@ def _verify_text_changes(
 def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
     """Check one postimage before reconstructing the preceding step."""
     draft.load_documents(
-        draft.resolve_operand_files(effects.referenced_paths(inverse=True, retry=True)),
+        draft.resolve_operand_files(effects.referenced_paths(ReferencePhase.RETRY)),
         discover_links=False,
     )
     merged = any(isinstance(change, ConsumedDocument) for change in effects.write_set)
+    frontmatter_images: dict[VfsPath, Frontmatter | None] = {}
     for change in reversed(effects.write_set):
         if isinstance(change, ConsumedDocument):
             draft.namespace.verify_vacant_file(change.path)
@@ -258,6 +253,14 @@ def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
                 draft.reference_documents(),
                 (item.after for item in change.merged_anchors),
             )
+        elif isinstance(change, FrontmatterChange):
+            if change.document in frontmatter_images:
+                current = frontmatter_images[change.document]
+            else:
+                doc = draft.resolve_owner(change.document)
+                assert isinstance(doc, Document)
+                current = doc.frontmatter
+            frontmatter_images[change.document] = change.inverse().apply(current)
         elif (
             isinstance(change, SubtreeChange)
             and isinstance(change.after, PlacedSection)

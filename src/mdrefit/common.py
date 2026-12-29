@@ -14,9 +14,21 @@ from .errors import (
     TransactionError,
 )
 
+__all__ = [
+    "MAX_FILE_BYTES",
+    "MAX_TRIMMED_LINES",
+    "MAX_UNDO_PAYLOAD_BYTES",
+    "REFERENCES_NAME",
+    "EditId",
+    "EditRef",
+    "check_file_size",
+    "check_undo_budget",
+]
+
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_UNDO_PAYLOAD_BYTES = 20 * 1024 * 1024
-UNRESOLVED_REFERENCE_PREFIX = "Unresolved reference "
+MAX_TRIMMED_LINES = 500
+REFERENCES_NAME = "@references"
 
 
 def check_file_size(size_bytes: int) -> None:
@@ -25,6 +37,15 @@ def check_file_size(size_bytes: int) -> None:
         raise StorageError(
             StorageErrorCode.FILE_TOO_LARGE,
             f"file exceeds {MAX_FILE_BYTES // (1024 * 1024)} MiB",
+        )
+
+
+def check_undo_budget(size_bytes: int, detail: str) -> None:
+    """Enforce the shared per-transaction undo payload budget."""
+    if size_bytes > MAX_UNDO_PAYLOAD_BYTES:
+        raise StorageError(
+            StorageErrorCode.FILE_TOO_LARGE,
+            f"{detail} exceeds {MAX_UNDO_PAYLOAD_BYTES // (1024 * 1024)} MiB undo limit",
         )
 
 

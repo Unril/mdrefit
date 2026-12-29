@@ -21,7 +21,7 @@ from .documents import (
 )
 from .draft import VfsDraft
 from .edits import CharOffset, Edit, shift_offset
-from .markdown import OpenFence
+from .markdown import COMMONMARK_DEPTH, OpenFence
 from .paths import VfsPath, VfsPathPart
 from .text import missing_blank_separator
 
@@ -59,7 +59,7 @@ def fit_section(
     lower = parent.heading.level + 1 if isinstance(parent, Section) else 1
     if index < len(parent.children):
         lower = max(lower, parent.children[index].heading.level)
-    upper = parent.children[index - 1].heading.level if index else 6
+    upper = parent.children[index - 1].heading.level if index else COMMONMARK_DEPTH
     level = min(max(node.heading.level, lower), upper)
     if level != node.heading.level:
         previous = node.heading.level
@@ -234,10 +234,8 @@ class TransferFinalizer:
                 continue
             if doc.references:
                 continue
-            if (
-                doc.open_fence(doc.insertion_offset(parent, len(parent.children)))
-                is not None
-            ):
+            offset = doc.insertion_offset(parent, len(parent.children))
+            if offset < len(doc.markdown()) or doc.open_fence(offset) is not None:
                 continue
             end = CharOffset(len(text))
             start = CharOffset(len(text.rstrip("\n")) + 1)

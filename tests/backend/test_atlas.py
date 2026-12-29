@@ -1,6 +1,6 @@
 """Reorganize the Atlas fixture in memory, leaving every original file on disk."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -13,21 +13,21 @@ from tests.assertions import raises_conflict
 
 from .support import commit, commit_validated, plan, publish
 
-OPS = Path("docs/operations.md")
-HANDBOOK = Path("docs/reference/handbook.md")
+OPS = PurePosixPath("docs/operations.md")
+HANDBOOK = PurePosixPath("docs/reference/handbook.md")
 
 
 @pytest.fixture
-def atlas(atlas_snapshot: Snapshot) -> dict[Path, bytes]:
+def atlas(atlas_snapshot: Snapshot) -> dict[PurePosixPath, bytes]:
     return dict(atlas_snapshot.files)
 
 
 def _transfer(
-    source: Path,
+    source: PurePosixPath,
     parent: str,
     title: str,
     *,
-    destination: Path,
+    destination: PurePosixPath,
     under: str | None = None,
 ) -> Move:
     parts = (VfsPathPart.heading(under, 1),) if under else ()
@@ -44,11 +44,11 @@ def _transfer(
 
 
 def _round_trip(
-    files: dict[Path, bytes],
+    files: dict[PurePosixPath, bytes],
     *moves: Move,
     warning: str | None = None,
     repair_links: bool = True,
-) -> dict[Path, bytes]:
+) -> dict[PurePosixPath, bytes]:
     base = Snapshot(files)
     tx, tx_cand = plan(base, moves, repair_links=repair_links)
     if warning is None:
@@ -78,10 +78,10 @@ def _round_trip(
 
 
 def test_split_keeps_fenced_examples_and_rebases_real_links(
-    atlas: dict[Path, bytes],
+    atlas: dict[PurePosixPath, bytes],
 ) -> None:
-    moving = Path("docs/tutorials/moving.md")
-    splitting = Path("docs/tutorials/splitting.md")
+    moving = PurePosixPath("docs/tutorials/moving.md")
+    splitting = PurePosixPath("docs/tutorials/splitting.md")
     applied = _round_trip(
         atlas,
         _transfer(OPS, "Operations", "Move a guide", destination=moving),
@@ -103,7 +103,7 @@ def test_split_keeps_fenced_examples_and_rebases_real_links(
 
 
 def test_merge_keeps_frontmatter_and_orders_three_donors(
-    atlas: dict[Path, bytes],
+    atlas: dict[PurePosixPath, bytes],
 ) -> None:
     atlas[HANDBOOK] = b"# Handbook\n"
     moves = (
@@ -142,7 +142,7 @@ def test_merge_keeps_frontmatter_and_orders_three_donors(
     "reverse", [False, True], ids=["donor-first", "receiver-first"]
 )
 def test_ordered_transfer_can_use_a_file_as_donor_and_receiver(
-    atlas: dict[Path, bytes], reverse: bool
+    atlas: dict[PurePosixPath, bytes], reverse: bool
 ) -> None:
     middle = HANDBOOK.with_name("configuration.md")
     atlas[HANDBOOK] = b"# Handbook\n"
@@ -166,22 +166,24 @@ def test_ordered_transfer_can_use_a_file_as_donor_and_receiver(
 
 
 def _move_then_link(
-    atlas: dict[Path, bytes], target: str
+    atlas: dict[PurePosixPath, bytes], target: str
 ) -> tuple[CommittedTransaction, Snapshot]:
-    receiver = Path("docs/new/moving.md")
+    receiver = PurePosixPath("docs/new/moving.md")
     base = Snapshot(atlas)
     move = _transfer(OPS, "Operations", "Move a guide", destination=receiver)
     tx, _ = plan(base, (move,), repair_links=True)
     committed, live = commit(base, tx)
     with_late = Snapshot(
         dict(live.files)
-        | {Path("docs/late.md"): f"[New tutorial]({target})\n".encode()}
+        | {PurePosixPath("docs/late.md"): f"[New tutorial]({target})\n".encode()}
     )
     return committed, with_late
 
 
 @pytest.mark.parametrize("target", ["new/", "new/moving.md?view=print"])
-def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -> None:
+def test_undo_warns_on_plain_late_links(
+    atlas: dict[PurePosixPath, bytes], target: str
+) -> None:
     committed, with_late = _move_then_link(atlas, target)
     inverse = committed.prepare_undo(with_late).inverse
     assert (
@@ -190,14 +192,16 @@ def test_undo_warns_on_plain_late_links(atlas: dict[Path, bytes], target: str) -
     )
 
 
-def test_undo_refuses_unreviewed_fragment_repairs(atlas: dict[Path, bytes]) -> None:
+def test_undo_refuses_unreviewed_fragment_repairs(
+    atlas: dict[PurePosixPath, bytes],
+) -> None:
     committed, with_late = _move_then_link(atlas, "new/moving.md#move-a-guide")
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(with_late)
 
 
 def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() -> None:
-    receiver = Path("docs/setup.md")
+    receiver = PurePosixPath("docs/setup.md")
     base = {
         OPS: b"\xef\xbb\xbf# Operations\r\n\r\nSetup\r\n-----\r\n\r\nKeep this  \r\nLast line",
         receiver: b"# Receiver\n",
@@ -213,7 +217,7 @@ def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() ->
 
 
 def test_split_undo_recovers_crlf_when_donor_has_no_lines_left() -> None:
-    receiver = Path("docs/setup.md")
+    receiver = PurePosixPath("docs/setup.md")
     base = {
         OPS: b"\xef\xbb\xbfSetup\r\n-----\r\n\r\nLast line",
         receiver: b"# Receiver\n",
@@ -246,12 +250,14 @@ def test_insert_after_unclosed_fence_refuses_with_line_number() -> None:
 def test_merge_binds_duplicate_slugs_in_final_order(order: tuple[str, str]) -> None:
     files = {HANDBOOK: b"# Handbook\n\n"}
     for name in order:
-        files[Path(f"{name}.md")] = f"# Guide\n\n## Examples\n\n{name}\n\n".encode()
-    index = Path("index.md")
+        files[PurePosixPath(f"{name}.md")] = (
+            f"# Guide\n\n## Examples\n\n{name}\n\n".encode()
+        )
+    index = PurePosixPath("index.md")
     files[index] = b"[a](a.md#examples) [b](b.md#examples)\n"
     moves = (
         _transfer(
-            Path(f"{name}.md"),
+            PurePosixPath(f"{name}.md"),
             "Guide",
             "Examples",
             destination=HANDBOOK,

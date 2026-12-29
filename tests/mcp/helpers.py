@@ -9,7 +9,7 @@ from mcp.types import TextContent
 
 
 async def call_ok(
-    client: Client[FastMCPTransport],
+    client: Client[Any],
     name: str,
     args: dict[str, object] | None = None,
     *,

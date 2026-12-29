@@ -8,7 +8,7 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 
 from mdrefit.mcp import create_server
-from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
+from mdrefit.storage.roots import WORKSPACE_ROOT_ENV
 
 
 @pytest.fixture

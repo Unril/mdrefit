@@ -8,7 +8,9 @@ from ._compat import register_record
 if TYPE_CHECKING:
     from _collections_abc import dict_items, dict_values
 
-_PENDING = object()
+__all__ = ["LazyRecord"]
+
+_PENDING = sentinel("_PENDING")
 
 
 @final

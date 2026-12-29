@@ -1,6 +1,6 @@
 """Section extraction, slug preservation, grouped detach, and multi-section placement tests."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -24,7 +24,7 @@ from .support import commit, commit_validated, plan, publish
 
 
 def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
-    guide, directory = Path("guide.md"), Path("docs")
+    guide, directory = PurePosixPath("guide.md"), PurePosixPath("docs")
     base = Snapshot(
         {guide: b"# Guide\n\n### Intro\n\nA.\n\n### Notes\n\nB.\n"},
         frozenset({directory}),
@@ -71,8 +71,8 @@ def test_extraction_uses_original_slug_and_preserves_depth_in_both_destination_f
     destination: str, final: str
 ) -> None:
     guide, directory = (
-        Path("guide.md"),
-        Path(destination if not destination.endswith(".md") else "docs"),
+        PurePosixPath("guide.md"),
+        PurePosixPath(destination if not destination.endswith(".md") else "docs"),
     )
     original = b"\xef\xbb\xbf# Guide\r\n\r\n### Notes\r\n\r\nFirst.\r\n\r\n### Notes ###\r\n\r\nLast.\r\n\r\n##### Detail\r\n\r\n```\r\n### Not a heading\r\n```"
     base = Snapshot({guide: original}, frozenset({directory}))
@@ -87,13 +87,13 @@ def test_extraction_uses_original_slug_and_preserves_depth_in_both_destination_f
         ),
     )
     occupied = Snapshot(
-        dict(base.files) | {Path(final): b"# Occupied\n"}, base.directories
+        dict(base.files) | {PurePosixPath(final): b"# Occupied\n"}, base.directories
     )
     with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(occupied)
     committed, applied = commit(base, tx)
     assert (
-        applied.files[Path(final)]
+        applied.files[PurePosixPath(final)]
         == b"\xef\xbb\xbf### Notes ###\r\n\r\nLast.\r\n\r\n##### Detail\r\n\r\n```\r\n### Not a heading\r\n```"
     )
     assert (
@@ -117,11 +117,11 @@ def test_extraction_uses_original_slug_and_preserves_depth_in_both_destination_f
 def test_extraction_refuses_unsafe_or_occupied_filename(
     title: str, destination: str, donor_name: str, occupied: bool, reason: Reason
 ) -> None:
-    donor = Path(donor_name)
+    donor = PurePosixPath(donor_name)
     files = {donor: f"## {title}\n\nContent.\n".encode()}
     if occupied:
-        files[Path("docs/notes.md")] = b"# Existing\n"
-    base = Snapshot(files, frozenset({Path("docs")}))
+        files[PurePosixPath("docs/notes.md")] = b"# Existing\n"
+    base = Snapshot(files, frozenset({PurePosixPath("docs")}))
     move = Move(
         source=VfsPath.parse(f"{donor_name}/## {title}"),
         destination=VfsDestination(VfsPath.parse(destination)),
@@ -131,7 +131,7 @@ def test_extraction_refuses_unsafe_or_occupied_filename(
 
 
 def test_repeated_heading_is_resolved_after_the_previous_extraction() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     base = Snapshot({guide: b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"})
     moves = tuple(
         Move(
@@ -142,8 +142,8 @@ def test_repeated_heading_is_resolved_after_the_previous_extraction() -> None:
     )
     transaction, _ = plan(base, moves)
     committed, applied = commit(base, transaction)
-    assert applied.files[Path("first.md")] == b"## Notes\n\nFirst.\n\n"
-    assert applied.files[Path("second.md")] == b"## Notes\n\nSecond.\n"
+    assert applied.files[PurePosixPath("first.md")] == b"## Notes\n\nFirst.\n\n"
+    assert applied.files[PurePosixPath("second.md")] == b"## Notes\n\nSecond.\n"
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
@@ -163,7 +163,7 @@ def test_repeated_heading_is_resolved_after_the_previous_extraction() -> None:
     ],
 )
 def test_extraction_preserves_section_bytes(source: str, section: bytes) -> None:
-    guide, receiver = Path("guide.md"), Path("notes.md")
+    guide, receiver = PurePosixPath("guide.md"), PurePosixPath("notes.md")
     base = Snapshot({guide: b"# Guide\n\n" + section})
     move = Move(
         source=VfsPath.parse(source),
@@ -179,10 +179,10 @@ def test_extraction_preserves_section_bytes(source: str, section: bytes) -> None
 @pytest.mark.parametrize("destination", ["notes.md", "docs"])
 @pytest.mark.parametrize("heading", ["# Notes", "### Notes"])
 def test_extraction_rejects_a_list_owned_root(heading: str, destination: str) -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     base = Snapshot(
         {guide: f"# Guide\n\n- {heading}\n\n  Content.\n".encode()},
-        frozenset({Path("docs")}),
+        frozenset({PurePosixPath("docs")}),
     )
     parent = "# Guide/" if heading.startswith("##") else ""
     move = Move(
@@ -194,8 +194,10 @@ def test_extraction_rejects_a_list_owned_root(heading: str, destination: str) ->
 
 
 def test_grouped_extraction_refuses_colliding_slugs() -> None:
-    files = {Path(filename): b"## Notes\n" for filename in ("first.md", "second.md")}
-    base = Snapshot(files, frozenset({Path("docs")}))
+    files = {
+        PurePosixPath(filename): b"## Notes\n" for filename in ("first.md", "second.md")
+    }
+    base = Snapshot(files, frozenset({PurePosixPath("docs")}))
     moves = tuple(
         Move(
             source=VfsPath.parse(f"{path}/## Notes"),
@@ -208,7 +210,7 @@ def test_grouped_extraction_refuses_colliding_slugs() -> None:
 
 
 def test_adjacent_extractions_restore_per_step_gaps_in_reverse_order() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     original = b"# Guide\n\n## Intro\n\nIntro body.\n\n## Install\n\nInstall body.\n\n## Configure\n\nConfigure body.\n\n## Verify\n\nVerify body.\n\n## Reference\n\nReference body.\n"
     base = Snapshot({guide: original})
     order = ("Verify", "Install", "Configure")
@@ -265,8 +267,12 @@ def test_adjacent_extractions_restore_per_step_gaps_in_reverse_order() -> None:
 def test_s21_multi_section_extraction_into_absent_file_preserves_levels_and_undoes() -> (
     None
 ):
-    a, b, index = Path("docs/a.md"), Path("docs/b.md"), Path("index.md")
-    faq = Path("docs/faq.md")
+    a, b, index = (
+        PurePosixPath("docs/a.md"),
+        PurePosixPath("docs/b.md"),
+        PurePosixPath("index.md"),
+    )
+    faq = PurePosixPath("docs/faq.md")
     base = Snapshot(
         {
             a: b"# A\n\n## FAQ\n\nAnswer A.\n",
@@ -296,7 +302,11 @@ def test_s21_multi_section_extraction_into_absent_file_preserves_levels_and_undo
 
 
 def test_s21_multi_section_extraction_retains_independent_edits() -> None:
-    a, b, setup = Path("a.md"), Path("b.md"), Path("docs/setup.md")
+    a, b, setup = (
+        PurePosixPath("a.md"),
+        PurePosixPath("b.md"),
+        PurePosixPath("docs/setup.md"),
+    )
     base = Snapshot(
         {
             a: b"# A\n\n## Install\n\nInstall steps.\n",

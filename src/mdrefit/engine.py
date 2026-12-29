@@ -5,28 +5,27 @@ from dataclasses import dataclass, field, replace
 from typing import Literal
 
 from ._compat import freeze
-from .common import MAX_UNDO_PAYLOAD_BYTES
+from .common import check_undo_budget
 from .domain.changes import (
     ChangeSet,
     ConsumedDocument,
     FileChangeStats,
     FileDigest,
-    FrontmatterChange,
     PhysicalAction,
     PhysicalChange,
+    ReferencePhase,
     UndoScope,
+    surviving_restored_files,
 )
 from .domain.draft import VfsDraft
 from .domain.intents import (
-    Insert,
     QuerySource,
     Step,
-    Update,
     operation_targets,
 )
 from .domain.paths import VfsPath
 from .domain.preview import Review, diff_stats
-from .domain.replay import reverse_frontmatter, stage_inverse
+from .domain.replay import stage_inverse
 from .domain.staging import stage
 from .domain.verification import (
     indexed_paths,
@@ -39,8 +38,6 @@ from .errors import (
     ConflictError,
     InputError,
     Reason,
-    StorageError,
-    StorageErrorCode,
 )
 from .query import GeneratedContent
 from .storage.batch import (
@@ -49,6 +46,7 @@ from .storage.batch import (
     PhysicalEvidence,
     WriteOrderSpec,
 )
+from .storage.compilation import compile_batch
 from .storage.filesystem import FileSystem, Snapshot, session
 
 __all__ = [
@@ -73,8 +71,8 @@ def _build_batch_spec(
     cleanup_dirs: tuple[VfsPath, ...] = (),
 ) -> BatchSpec:
     """Translate pure virtual draft outputs and logical ChangeSet into storage-neutral BatchSpec."""
+    draft.namespace.validate_publishable()
     outputs = draft.outputs()
-    removed_dirs = set(outputs.removed_directories)
     donor_digests = base.capture_exact_files(
         origin
         for change in effects.write_set
@@ -86,7 +84,6 @@ def _build_batch_spec(
     removals = {
         path: donor_digests.get(draft.namespace.origin_of(path) or path)
         for path in outputs.removed_files
-        if path not in removed_dirs
     }
     known = frozenset(
         outputs.documents.keys() | outputs.raw_files.keys() | outputs.removed_files
@@ -98,8 +95,11 @@ def _build_batch_spec(
         restores=outputs.raw_files,
         relocations=outputs.relocations,
         created_directories=outputs.created_directories,
-        removed_directories=outputs.removed_directories
-        + outputs.moved_cleanup_dirs(cleanup_dirs),
+        removed_directories=tuple(
+            dict.fromkeys(
+                outputs.removed_directories + outputs.moved_cleanup_dirs(cleanup_dirs)
+            )
+        ),
         cleanup_dirs=cleanup_dirs,
         absent_guards=effects.restore_paths(),
         write_dependencies=tuple(
@@ -169,7 +169,7 @@ class ReviewFingerprint:
             merge_donor_digests=donor_digests,
             ambiguous_base={
                 path.relocated(sources): FileDigest.of(draft.step_input_bytes(path))
-                for path in indexed_paths(draft, effects, inverse=False)
+                for path in indexed_paths(draft, effects, ReferencePhase.APPLY)
             },
         )
 
@@ -260,18 +260,8 @@ class ReviewedStep:
     def operation_bytes(self) -> int:
         """Count saved query expressions, literal inputs and generated Markdown."""
         source = self.fingerprint.source
-        total = len(source.select.encode("utf-8")) if source is not None else 0
-        for op in self.step.operations:
-            if isinstance(op, Insert) and isinstance(op.content, str):
-                total += len(op.content.encode("utf-8"))
-            elif isinstance(op, Update):
-                if op.old is not None:
-                    total += len(op.old.encode("utf-8"))
-                total += len(op.replacement.encode("utf-8"))
-                if op.context is not None:
-                    total += len(op.context.before.encode("utf-8"))
-                    total += len(op.context.after.encode("utf-8"))
-        return total
+        select_bytes = len(source.select.encode("utf-8")) if source is not None else 0
+        return select_bytes + self.step.payload_bytes()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -292,21 +282,21 @@ class PendingTransaction:
         total = summary.undo_bytes() + sum(
             step.operation_bytes() for step in self.steps
         )
-        if total > MAX_UNDO_PAYLOAD_BYTES:
-            raise StorageError(
-                StorageErrorCode.FILE_TOO_LARGE,
-                f"Transaction undo payload exceeds {MAX_UNDO_PAYLOAD_BYTES // (1024 * 1024)} MiB limit",
-            )
+        check_undo_budget(total, "Transaction undo payload")
         spec = _build_batch_spec(draft, summary, fs)
-        batch = fs.compile(spec)
-        if indexed_origins:
-            unchanged = {
+        batch = compile_batch(fs, spec)
+        unchanged = (
+            {
                 path: origin
                 for path in draft.documents.keys() - draft.view.files.keys()
                 if (origin := draft.namespace.origin_of(path)) in indexed_origins
             }
-            if unchanged:
-                batch = fs.guard_unchanged(batch, unchanged)
+            if indexed_origins
+            else {}
+        )
+        restored = surviving_restored_files(item.effects for item in self.steps)
+        if unchanged or restored:
+            batch = fs.guard_unchanged(batch, unchanged, restored=restored)
         candidate = CommitCandidate(effects=summary, batch=batch)
         if not candidate.has_writes:
             raise ConflictError(
@@ -329,7 +319,9 @@ class PendingTransaction:
         generation = GeneratedContent()
         for reviewed in self.steps:
             staged = reviewed.replay(draft, generation)
-            indexed_origins.update(indexed_paths(draft, staged.effects, inverse=True))
+            indexed_origins.update(
+                indexed_paths(draft, staged.effects, ReferencePhase.UNDO)
+            )
             actual.append(staged)
         pending = PendingTransaction(steps=tuple(actual))
         return pending, pending.compile(draft, fs, indexed_origins)
@@ -395,11 +387,7 @@ class CommittedTransaction:
         """Check postimages without requiring the original first restoration gap."""
         fs = session(live)
         scope = self._verified_scope(fs)
-        draft, _ = self._reverse(fs, scope, retry=True)
-        # Retry stops before reversing the first step. Later steps already verified their keys.
-        for change in reversed(self.steps[0].effects.write_set):
-            if isinstance(change, FrontmatterChange):
-                reverse_frontmatter(draft, change)
+        self._reverse(fs, scope, retry=True)
 
     def prepare_undo(self, live: Snapshot | FileSystem) -> ValidatedUndo:
         """Validate all inverse transitions before compiling their net writes."""
@@ -411,11 +399,11 @@ class CommittedTransaction:
             draft,
             summary,
             fs,
-            cleanup_dirs=draft.empty_cleanup_dirs(scope.cleanup_dirs),
+            cleanup_dirs=draft.view.empty_cleanup_dirs(scope.cleanup_dirs),
         )
         candidate = CommitCandidate(
             effects=summary,
-            batch=fs.compile(spec, prior=self.evidence),
+            batch=compile_batch(fs, spec, prior=self.evidence),
         )
         return ValidatedUndo(committed=self, inverse=candidate)
 
@@ -425,8 +413,14 @@ class CommittedTransaction:
         draft = VfsDraft(fs.workspace)
         inverse: list[ChangeSet] = []
         for position, reviewed in enumerate(reversed(self.steps), start=1):
-            paths = indexed_paths(draft, reviewed.effects, inverse=True, retry=retry)
-            fs.verify_evidence_postimages(self.evidence, paths)
+            phase = ReferencePhase.RETRY if retry else ReferencePhase.UNDO
+            paths = indexed_paths(draft, reviewed.effects, phase)
+            fs.verify_evidence_postimages(
+                self.evidence,
+                paths,
+                reason=Reason.AMBIGUOUS,
+                message="Repeated heading cannot be identified after revision drift",
+            )
             draft.restore_definition_owners(reviewed.effects)
             if retry:
                 draft.begin_step(
@@ -441,22 +435,17 @@ class CommittedTransaction:
     def _verified_scope(self, fs: FileSystem) -> UndoScope:
         """Check committed identities and capture directory ownership once for this pass."""
         scope = fs.verify_evidence(self.evidence)
-        summary = self.summary
-        created: list[VfsPath] = []
-        removed_dirs: list[VfsPath] = []
-        for change in summary.write_set:
-            if isinstance(change, PhysicalChange):
-                if change.action is PhysicalAction.RESTORE:
-                    created.extend(item.path for item in change.files)
-                else:
-                    removed_dirs.extend(change.directories)
-        if created:
-            fs.verify_evidence_postimages(
-                self.evidence,
-                created,
-                reason=Reason.MODIFIED,
-                message="Created file changed or is missing",
-            )
+        fs.verify_created_files(
+            self.evidence,
+            surviving_restored_files(item.effects for item in self.steps),
+        )
+        removed_dirs = tuple(
+            directory
+            for change in self.summary.write_set
+            if isinstance(change, PhysicalChange)
+            and change.action is PhysicalAction.REMOVE
+            for directory in change.directories
+        )
         # A rebuilt parent can survive on disk. Hide it once its replacement children are gone.
         return replace(scope, absent_paths=(*scope.absent_paths, *removed_dirs))
 
@@ -486,7 +475,7 @@ def plan(
         )
         result = stage(draft, step)
         if not result.write_set:
-            skipped.append(f"{next(operation_targets(step.operations))} (noop)")
+            skipped.append(f"{next(operation_targets(step.operation))} (noop)")
             continue
         saved.append(
             ReviewedStep(

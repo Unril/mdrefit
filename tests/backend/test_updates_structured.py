@@ -1,6 +1,6 @@
 """ALL scope, heading, Setext/H6, frontmatter, multi-document Update, and suggestion tests."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -12,19 +12,36 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.errors import Reason
+from mdrefit.errors import InputErrorCode, Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
-from tests.assertions import raises_conflict
+from tests.assertions import raises_conflict, raises_input
 
 from .support import commit, move_file, plan, publish
 from .support import guide_snapshot as snapshot
 
 
+def test_body_update_with_unclosed_fence_reports_fence_error() -> None:
+    """Replacing a body before a sibling heading with an unclosed fence raises fence error."""
+    base = Snapshot({PurePosixPath("doc.md"): b"# A\n\nOld.\n\n# B\n"})
+    with raises_conflict(Reason.CONSTRAINT, match="unclosed code fence"):
+        plan(
+            base,
+            (
+                Update(
+                    target=VfsPath.parse("doc.md/# A"),
+                    scope=UpdateScope.BODY,
+                    old=None,
+                    new="```py\nprint(1)\n",
+                ),
+            ),
+        )
+
+
 def test_all_scope_updates_heading_and_its_body() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = snapshot("# SQLite\n\nSQLite\n")
     operation = Update(
         target=path_to_vfs(path),
@@ -56,7 +73,7 @@ def test_all_scope_updates_heading_and_its_body() -> None:
 def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
     source: bytes, heading: str, old: str, new: str, expected: bytes
 ) -> None:
-    base = Snapshot({Path("a.md"): source})
+    base = Snapshot({PurePosixPath("a.md"): source})
     tx, _ = plan(
         base,
         (
@@ -69,7 +86,7 @@ def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
         ),
     )
     committed, live = commit(base, tx)
-    assert live.files[Path("a.md")] == expected
+    assert live.files[PurePosixPath("a.md")] == expected
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
@@ -82,7 +99,7 @@ def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
 def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
     corrupted: bytes,
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot({path: b"## Dup\n\nBody\n\n## Dup\n\nOther\n"})
     op = Update(
         target=VfsPath.parse("guide.md/## Dup[1]"),
@@ -96,7 +113,7 @@ def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
 
 
 def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     base = Snapshot(
         {guide: b"---\ntitle: Old\n---\n\n# Guide\n\nBody text.\n\n## Sub\n"}
     )
@@ -119,7 +136,7 @@ def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
     "scope", [UpdateScope.BODY, UpdateScope.ALL], ids=["body", "all"]
 )
 def test_update_frontmatter_yaml_supports_body_and_all(scope: UpdateScope) -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     base = Snapshot(
         {guide: b"---\ntitle: Old\n---\n\n# Guide\n\nBody text.\n\n## Sub\n"}
     )
@@ -143,7 +160,7 @@ def test_update_frontmatter_yaml_supports_body_and_all(scope: UpdateScope) -> No
 
 
 def test_update_heading_level_respects_hierarchy_and_h6() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     level_base = Snapshot({guide: b"# Top\n\n## Mid\n\n#### Leaf\n"})
     lvl_tx, _ = plan(
         level_base,
@@ -185,13 +202,13 @@ def test_full_document_insert_into_vacant_path_and_undo() -> None:
         ),
     )
     committed, ins_live = commit(base, ins_tx)
-    assert ins_live.files[Path("new.md")] == full_doc.encode()
+    assert ins_live.files[PurePosixPath("new.md")] == full_doc.encode()
     committed.verify_applied(ins_live)
     assert publish(ins_live, committed.prepare_undo(ins_live).inverse) == base
 
 
 def test_move_merges_donor_frontmatter_and_restores_on_undo() -> None:
-    donor, recv = Path("donor.md"), Path("recv.md")
+    donor, recv = PurePosixPath("donor.md"), PurePosixPath("recv.md")
     merge_base = Snapshot(
         {
             donor: b"---\ntitle: Guide\n---\n\n# Donor\n\nPayload.\n",
@@ -207,9 +224,9 @@ def test_move_merges_donor_frontmatter_and_restores_on_undo() -> None:
     assert restored.files == merge_base.files
 
 
-def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
+def test_missing_heading_suggests_up_to_five_candidates() -> None:
     """ConflictError(MISSING) suggests exactly 5 candidate VfsPaths in the document."""
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     headings = "\n\n".join(f"## Note {i}\n\nBody {i}." for i in range(1, 8))
     base = Snapshot({guide: f"# Guide\n\n{headings}\n".encode()})
     with raises_conflict(Reason.MISSING) as exc:
@@ -237,7 +254,7 @@ def test_f13_missing_heading_suggests_up_to_five_candidates() -> None:
 )
 def test_setext_heading_level_update_and_undo(old: str, new: str) -> None:
     """R16: Update(scope=HEADING) supports Setext level changes and restores cleanly on undo."""
-    doc = Path("a.md")
+    doc = PurePosixPath("a.md")
     base = Snapshot({doc: b"Title\n=====\n\nBody.\n"})
     tx, _ = plan(
         base,
@@ -258,7 +275,7 @@ def test_setext_heading_level_update_and_undo(old: str, new: str) -> None:
 
 def test_heading_level_edit_uses_matched_spans_not_substrings() -> None:
     """F04: ATX '#' in title stays title-only; Setext underline with context edits level only."""
-    atx_doc = Path("atx.md")
+    atx_doc = PurePosixPath("atx.md")
     atx_base = Snapshot({atx_doc: b"## C# Guide\n\nBody.\n"})
     tx_sharp, _ = plan(
         atx_base,
@@ -288,7 +305,7 @@ def test_heading_level_edit_uses_matched_spans_not_substrings() -> None:
     _, live_hash_space = commit(atx_base, tx_hash_space)
     assert live_hash_space.files[atx_doc] == b"## C## Guide\n\nBody.\n"
 
-    setext_doc = Path("setext.md")
+    setext_doc = PurePosixPath("setext.md")
     setext_base = Snapshot({setext_doc: b"A --- B\n---\n\nBody.\n"})
     tx_setext, _ = plan(
         setext_base,
@@ -312,7 +329,7 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     None
 ):
     """F08 & F15: Multi-match heading+body updates refresh paths only on headings and accumulate counts."""
-    doc = Path("doc.md")
+    doc = PurePosixPath("doc.md")
     base = Snapshot({doc: b"# Foo\n\nFoo one.\n\n## Foo Sub\n\nFoo two.\n"})
     tx, _ = plan(
         base,
@@ -358,8 +375,8 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
 
     mixed_base = Snapshot(
         {
-            Path("doc.md"): b"---\ntitle: Alpha\n---\n\nOld text.\n",
-            Path("other.md"): b"# Other\n\nOld text and Old text.\n",
+            PurePosixPath("doc.md"): b"---\ntitle: Alpha\n---\n\nOld text.\n",
+            PurePosixPath("other.md"): b"# Other\n\nOld text and Old text.\n",
         }
     )
     _mixed_tx, mixed_cand = plan(
@@ -444,9 +461,9 @@ def test_update_scope_and_metadata_constraint_errors(
 ) -> None:
     base = Snapshot(
         {
-            Path("doc.md"): b"# Guide\n\nBody.\n",
-            Path("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
-            Path("data.bin"): b"\x00\x01",
+            PurePosixPath("doc.md"): b"# Guide\n\nBody.\n",
+            PurePosixPath("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
+            PurePosixPath("data.bin"): b"\x00\x01",
         }
     )
     with raises_conflict(expected_reason):
@@ -454,10 +471,10 @@ def test_update_scope_and_metadata_constraint_errors(
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.PROSE, UpdateScope.ALL])
-def test_c10_multi_document_update_lifecycle_counts_and_scoped_undo(
+def test_multi_document_update_lifecycle_counts_and_scoped_undo(
     scope: UpdateScope,
 ) -> None:
-    a, b = Path("docs/a.md"), Path("docs/b.md")
+    a, b = PurePosixPath("docs/a.md"), PurePosixPath("docs/b.md")
     base = Snapshot(
         {
             a: b"# OldTool\n\nUse OldTool and `OldTool`.\n",
@@ -509,8 +526,8 @@ def test_ordered_updates_resolve_each_scope_and_own_each_match(
 ) -> None:
     base = Snapshot(
         {
-            Path("a.md"): b"# A\n\nOld.\n",
-            Path("b.md"): b"# B\n\nOld.\n",
+            PurePosixPath("a.md"): b"# A\n\nOld.\n",
+            PurePosixPath("b.md"): b"# B\n\nOld.\n",
         }
     )
     if target_a == target_b:
@@ -537,13 +554,13 @@ def test_ordered_updates_resolve_each_scope_and_own_each_match(
     )
     _, updated = commit(base, tx)
     assert updated.files == {
-        Path("a.md"): b"# A\n\nNew.\n",
-        Path("b.md"): b"# B\n\nNew.\n",
+        PurePosixPath("a.md"): b"# A\n\nNew.\n",
+        PurePosixPath("b.md"): b"# B\n\nNew.\n",
     }
 
 
 def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
-    doc = Path("guide.md")
+    doc = PurePosixPath("guide.md")
     base = Snapshot({doc: b"# Old\n\nBody.\n"})
     operation = Update(
         target=VfsPath.parse("guide.md"),
@@ -558,7 +575,7 @@ def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
 
 
 def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
-    multi_base = Snapshot({Path("a.md"): b"# A\n\nhello\n"})
+    multi_base = Snapshot({PurePosixPath("a.md"): b"# A\n\nhello\n"})
     operations = tuple(
         Update(
             target=VfsPath.parse(name),
@@ -573,7 +590,7 @@ def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
 
 
 def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
-    base = Snapshot({Path("doc.md"): b"---\ntitle: Hi\n---\n\n# Guide\n"})
+    base = Snapshot({PurePosixPath("doc.md"): b"---\ntitle: Hi\n---\n\n# Guide\n"})
     with raises_conflict(Reason.OCCUPIED):
         plan(
             base,
@@ -604,7 +621,7 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
 ):
     base = Snapshot(
         {
-            Path("doc.md"): (
+            PurePosixPath("doc.md"): (
                 b"# Guide\n\n## Installation\n\nSteps.\n\n"
                 b"## Notes\n\nA.\n\n## Notes\n\nB.\n\n## Changelog\n\nC.\n"
             ),
@@ -639,3 +656,114 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
         )
     assert "doc.md/# Guide/## Notes[1]" in str(dup_err.value)
     assert "doc.md/# Guide/## Notes[2]" in str(dup_err.value)
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected_reason"),
+    [
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md"),
+                scope=UpdateScope.FILE_LINK,
+                old="",
+                new="b.md",
+            ),
+            InputErrorCode.INVALID_OPERATION,
+            id="file-link-empty-old",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md"),
+                scope=UpdateScope.FILE_LINK,
+                old="a.md",
+                new="",
+            ),
+            Reason.CONSTRAINT,
+            id="file-link-root-endpoint",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md"),
+                scope=UpdateScope.HEADING,
+                old="Guide",
+                new="Manual",
+            ),
+            Reason.CONSTRAINT,
+            id="heading-scope-on-document",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md/@frontmatter.yaml"),
+                scope=UpdateScope.BODY,
+                old="",
+                new="extra: 1\n",
+            ),
+            Reason.CONSTRAINT,
+            id="metadata-empty-old-without-context",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md/# Guide"),
+                scope=UpdateScope.ALL,
+                old=None,
+                new="# Replaced\n",
+            ),
+            Reason.CONSTRAINT,
+            id="whole-all-on-section",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md/# Guide"),
+                scope=UpdateScope.PROSE,
+                old=None,
+                new="Body.\n",
+            ),
+            Reason.CONSTRAINT,
+            id="whole-prose-omitting-old",
+        ),
+        pytest.param(
+            Update(
+                target=VfsPath.parse("guide.md/@references"),
+                scope=UpdateScope.PROSE,
+                old="[a]: a.md",
+                new="[a]: b.md",
+            ),
+            Reason.CONSTRAINT,
+            id="references-prose-scope",
+        ),
+    ],
+)
+def test_update_validation_rejects_invalid_target_scope_combinations(
+    operation: Update, expected_reason: Reason | InputErrorCode
+) -> None:
+    """Update rejects unsupported target/scope/empty-old combinations cleanly."""
+    base = snapshot("---\ntitle: Guide\n---\n# Guide\n\nBody.\n\n[a]: a.md\n")
+    if isinstance(expected_reason, InputErrorCode):
+        with raises_input(expected_reason):
+            plan(base, (operation,))
+    else:
+        with raises_conflict(expected_reason):
+            plan(base, (operation,))
+
+
+def test_cross_file_move_keeps_blank_line_before_donor_references() -> None:
+    """Donor tail trimming preserves blank separation before closing reference definitions."""
+    donor = PurePosixPath("donor.md")
+    dest = PurePosixPath("dest.md")
+    base = Snapshot(
+        {
+            donor: b"# Donor\n\n## Keep\n\nSee [r].\n\n## Move\n\nMoved.\n\n[r]: https://example.com\n",
+            dest: b"# Dest\n",
+        }
+    )
+    move = Move(
+        source=VfsPath.parse("donor.md/# Donor/## Move"),
+        destination=VfsDestination(VfsPath.parse("dest.md/# Dest")),
+    )
+    tx, _ = plan(base, (move,))
+    committed, live = commit(base, tx)
+    assert (
+        live.files[donor]
+        == b"# Donor\n\n## Keep\n\nSee [r].\n\n[r]: https://example.com\n"
+    )
+    assert publish(live, committed.prepare_undo(live).inverse) == base

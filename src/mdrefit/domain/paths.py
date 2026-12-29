@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from difflib import get_close_matches
 from functools import lru_cache
 
+from ..common import REFERENCES_NAME
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .frontmatter import FrontmatterFormat
+from .text import is_escaped
 
 __all__ = [
     "VfsDestination",
@@ -39,11 +41,12 @@ _METADATA_NAMES = {fmt.name_in_document: fmt for fmt in FrontmatterFormat}
 def heading_key(title: str, level: int) -> tuple[str, int]:
     """Keep multiline Setext titles on one virtual path component."""
     if "\n" in title or "\r" in title:
-        lines = title.splitlines()
+        lines = re.split(r"\r\n|\n|\r", title)
         for index, line in enumerate(lines[:-1]):
             # A final unescaped backslash or trailing spaces mark a hard break.
-            escaped_break = (len(line) - len(line.rstrip("\\"))) % 2
-            lines[index] = line[:-1] if escaped_break else line.rstrip(" ")
+            lines[index] = (
+                line[:-1] if is_escaped(line, len(line)) else line.rstrip(" ")
+            )
         title = " ".join(lines)
     return title, level
 
@@ -78,14 +81,7 @@ def _unescape_part(name: str) -> str:
 
 def _has_unescaped_trailing_slash(text: str) -> bool:
     """Report whether text ends with a single unescaped trailing `/` after a nonempty prefix."""
-    if len(text) <= 1 or not text.endswith("/"):
-        return False
-    backslashes = 0
-    idx = len(text) - 2
-    while idx >= 0 and text[idx] == "\\":
-        backslashes += 1
-        idx -= 1
-    return backslashes % 2 == 0
+    return len(text) > 1 and text.endswith("/") and not is_escaped(text, len(text) - 1)
 
 
 def address_parts(text: str) -> Iterator[tuple[str, int | None]]:
@@ -138,6 +134,8 @@ def validate_glob(pattern: str | None) -> str | None:
         pattern.startswith("/")
         or "\\" in pattern
         or "\x00" in pattern
+        or "\r" in pattern
+        or "\n" in pattern
         or has_drive_prefix(pattern)
         or ".." in pattern.split("/")
     ):
@@ -162,7 +160,7 @@ def escape_part(name: str) -> str:
 def _glob_pattern_parts(pattern: str) -> tuple[str, ...]:
     """Normalize slash-separated glob segments, collapsing consecutive `**` wildcards."""
     parts: list[str] = []
-    for part in pattern.replace("\\", "/").split("/"):
+    for part in pattern.split("/"):
         if not part or part == ".":
             continue
         if part == "**" and parts and parts[-1] == "**":
@@ -278,7 +276,7 @@ class VfsPathPart:
     @property
     def is_references(self) -> bool:
         """Select the unindexed document-level definitions block."""
-        return self.name == "@references" and self.occurrence is None
+        return self.name == REFERENCES_NAME and self.occurrence is None
 
     @property
     def is_virtual(self) -> bool:
@@ -351,7 +349,14 @@ class VfsPath:
         """Convert a relative POSIX path string, stripping '.' and empty segments while rejecting roots and '..'."""
         if not text or text == ".":
             return cls()
-        if text.startswith(("/", "\\")) or "\x00" in text or has_drive_prefix(text):
+        if (
+            text.startswith(("/", "\\"))
+            or "\\" in text
+            or "\x00" in text
+            or "\r" in text
+            or "\n" in text
+            or has_drive_prefix(text)
+        ):
             raise InputError(
                 InputErrorCode.INVALID_PATH, f"Unsafe workspace path: {text}"
             )
@@ -521,12 +526,12 @@ class VfsPath:
             if (
                 part.is_anchor
                 or part.name in (".", "..")
-                or (not part.is_virtual and has_drive_prefix(part.name))
+                or (not part.is_physical and not part.is_virtual)
             ):
                 raise InputError(
                     InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
                 )
-        if trailing and any(part.is_virtual or not part.is_physical for part in parts):
+        if trailing and any(part.is_virtual for part in parts):
             raise InputError(
                 InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
             )
@@ -547,10 +552,6 @@ class VfsPath:
                 prefix.append(VfsPathPart(".."))
                 text = text[3:]
         path = cls.parse(text)
-        if any(not part.is_physical and not part.is_virtual for part in path.parts):
-            raise InputError(
-                InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
-            )
         return cls((*prefix, *path.parts)) if prefix else path
 
     def __str__(self) -> str:

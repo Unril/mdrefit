@@ -32,7 +32,7 @@ from more_itertools import split_at
 from pydantic import ValidationError
 
 from ..backend import dispatch_query
-from ..common import EditRef
+from ..common import MAX_TRIMMED_LINES, EditRef
 from ..domain.intents import UpdateScope
 from ..errors import (
     InputError,
@@ -220,8 +220,8 @@ class PreviewFlagOptions:
     max_lines: Annotated[
         int | None,
         Parameter(
-            validator=validators.Number(gte=1, lte=500),
-            help="Limit trimmed diffs to 1-500 lines (default 40).",
+            validator=validators.Number(gte=1, lte=MAX_TRIMMED_LINES),
+            help=f"Limit trimmed diffs to 1-{MAX_TRIMMED_LINES} lines (default 40).",
         ),
     ] = None
     output_format: Annotated[
@@ -257,6 +257,15 @@ class _Plan:
     options: PreviewFlagOptions | None
 
 
+def _report_missing_command(ctx: CliContext) -> ExitCode:
+    return ctx.report_message_error(
+        "missing command. Use mdrefit --help.",
+        code="INVALID_OPERATION",
+        error_name="InputError",
+        exit_code=ExitCode.INVALID_INPUT,
+    )
+
+
 @app.meta.default
 def _meta(
     *tokens: Annotated[str, Parameter(show=False, allow_leading_hyphen=True)],
@@ -277,26 +286,32 @@ def _meta(
     ] = ColorMode.AUTO,
 ) -> object:
     """Global options shared by all mdrefit commands."""
-    parent = active_context()
+    parent_raw = CLI_CONTEXT.get()
+    parent = parent_raw or CliContext()
     ctx = CliContext(
         workspace=workspace,
         error_format=error_format,
         color=color,
         deps=parent.deps,
     )
-    CLI_CONTEXT.set(ctx)
-    if not tokens:
-        return ctx.report_message_error(
-            "missing command. Use mdrefit --help.",
-            code="INVALID_OPERATION",
-            error_name="InputError",
-            exit_code=ExitCode.INVALID_INPUT,
-        )
-    if tokens[0] == "prepare":
-        return _prepare_chain(ctx, tokens[1:])
-    out = ctx.make_console(markup=True)
-    err = ctx.make_console(for_stderr=True, markup=True)
-    return app(tokens, console=out, error_console=err)
+    failed = False
+    token = CLI_CONTEXT.set(ctx)
+    try:
+        if not tokens:
+            return _report_missing_command(ctx)
+        if tokens[0] == "prepare":
+            return _prepare_chain(ctx, tokens[1:])
+        out = ctx.make_console(markup=True)
+        err = ctx.make_console(for_stderr=True, markup=True)
+        return app(tokens, console=out, error_console=err)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        # Under main(), keep the parsed CliContext active across exception unwind so
+        # main()'s error handler sees --error-format and --color before resetting it.
+        if not failed or parent_raw is None:
+            CLI_CONTEXT.reset(token)
 
 
 @Parameter(name="*")
@@ -304,28 +319,13 @@ def _meta(
 class QueryFlagOptions:
     """Shared filtering, projection, formatting, and exit-status flags for query."""
 
-    max_depth: Annotated[
-        int | None,
-        Parameter(
-            name=["--max-depth", "-d"],
-            validator=validators.Number(gte=0),
-            help="Limit filesystem traversal (0 stays at the root). Heading depth is separate.",
-        ),
-    ] = None
-    heading_depth: Annotated[
-        int | None,
-        Parameter(
-            validator=validators.Number(gte=0),
-            help="Limit heading traversal (0 omits child headings). Selected fields can still require parsing.",
-        ),
-    ] = None
     no_ignore: _NoIgnoreOpt = False
     exclude: _ExcludeOpt = ()
     max_lines: Annotated[
         int | None,
         Parameter(
-            validator=validators.Number(gte=1, lte=500),
-            help="Excerpt size for .trimmed on edits (default 40).",
+            validator=validators.Number(gte=1, lte=MAX_TRIMMED_LINES),
+            help=f"Excerpt size for .trimmed on edits, 1-{MAX_TRIMMED_LINES} lines (default 40).",
         ),
     ] = None
     select: Annotated[
@@ -333,7 +333,7 @@ class QueryFlagOptions:
         Parameter(
             name=["--select", "-s"],
             allow_leading_hyphen=True,
-            help="jq expression over the addressed object. Use walk_nodes for descendants.",
+            help="jq expression over the addressed object. Use walk_fs for the file tree or walk_nodes to include headings.",
         ),
     ] = None
     arg: Annotated[
@@ -381,7 +381,7 @@ class QueryFlagOptions:
         bool,
         Parameter(
             negative="",
-            help="Exit 4 on any result, or 5 on an incomplete audit without results.",
+            help="Exit 4 on any result (incomplete audits still exit 5 without results).",
         ),
     ] = False
 
@@ -403,8 +403,6 @@ class QueryFlagOptions:
             )
         return VfsQuery(
             patch=fmt == "patch",
-            max_depth=self.max_depth,
-            heading_depth=self.heading_depth,
             select=self.select,
             vars=parse_jq_vars(self.arg, self.argjson),
             no_ignore=self.no_ignore,
@@ -426,7 +424,7 @@ def cmd_query(
       mdrefit query docs/guide.md
       mdrefit query docs -s '.audit.broken[]' --fail-if-any
       mdrefit query -1 -s '.changes[].path' -F plain
-      mdrefit query docs -s 'walk_nodes | documents | .path' -F plain
+      mdrefit query docs -s 'walk_fs | documents | .path' -F plain
     """
     ctx = active_context()
     opts = options or QueryFlagOptions()
@@ -459,7 +457,9 @@ def cmd_prepare_default(
     *,
     from_json: Annotated[
         str | None,
-        Parameter(help="Read a nonempty JSON array of operations from file or '-'."),
+        Parameter(
+            help="Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'."
+        ),
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> _Plan:
@@ -563,11 +563,9 @@ def _edit_text(
                 f"Use --from and --select together instead of {label} or {label}-file.",
             )
         return ContentQuery(root=root, select=select)
-    text = active_context().resolve_text_arg(
+    return active_context().resolve_text_arg(
         value, file, allow_stdin=allow_stdin, required=True, label=label
     )
-    assert text is not None
-    return text
 
 
 def _transfer(
@@ -668,12 +666,15 @@ def _resolve_simple_targets(
     targets: Sequence[str],
     from_json: str | None,
     from_lines: str | None,
+    *,
+    check_stdin: bool = True,
 ) -> list[str]:
     """Resolve positional, --from-json, or --from-lines targets into a list of strings."""
-    validate_single_stdin(
-        ("--from-json", from_json),
-        ("--from-lines", from_lines),
-    )
+    if check_stdin:
+        validate_single_stdin(
+            ("--from-json", from_json),
+            ("--from-lines", from_lines),
+        )
     if sum((bool(targets), from_json is not None, from_lines is not None)) != 1:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
@@ -740,7 +741,14 @@ def cmd_prepare_update(
         bool,
         Parameter(negative="", help="Require exactly one match."),
     ] = False,
-    no_repair_links: _NoRepairLinksOpt = False,
+    no_repair_links: Annotated[
+        bool,
+        Parameter(
+            name="--no-repair-links",
+            negative="",
+            help="Opt out of automatic link repair (valid only with --scope heading).",
+        ),
+    ] = False,
     include_ignored: _IgnoreGlobOpt = None,
     from_json: _FromJsonOpt = None,
     from_lines: _FromLinesOpt = None,
@@ -749,15 +757,17 @@ def cmd_prepare_update(
     """Prepare scoped, contextual, or whole-fragment text replacements."""
     ctx = active_context()
     stdin_claimed = validate_single_stdin(
-        ("--from-json -", from_json),
-        ("--from-lines -", from_lines),
-        ("--old-file -", old_file),
-        ("--new-file -", new_file),
+        ("--from-json", from_json),
+        ("--from-lines", from_lines),
+        ("--old-file", old_file),
+        ("--new-file", new_file),
     )
     new_text = _edit_text(
         new, new_file, from_root, select, allow_stdin=not stdin_claimed, label="--new"
     )
-    target_list = _resolve_simple_targets(ctx, targets, from_json, from_lines)
+    target_list = _resolve_simple_targets(
+        ctx, targets, from_json, from_lines, check_stdin=False
+    )
     old_text = ctx.resolve_text_arg(
         old, old_file, allow_stdin=False, required=False, label="--old"
     )
@@ -790,7 +800,7 @@ def _run_tx_command(
     ref = EditRef.parse(edit_id)
     backend = ctx.deps.open_backend(ctx.workspace)
     result = backend.apply(ref) if action == "apply" else backend.undo(ref)
-    emit_apply_result(ctx, result, output_format=output_format)
+    emit_apply_result(ctx, result, fmt=output_format)
     return ExitCode.SUCCESS
 
 
@@ -861,7 +871,7 @@ def cmd_gc(
         str | None,
         Parameter(
             allow_leading_hyphen=True,
-            help="Time since last state change (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.",
+            help="Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.",
         ),
     ] = None,
     output_format: Annotated[
@@ -922,12 +932,7 @@ def main(
     tokens = sys.argv[1:] if argv is None else list(argv)
     initial_ctx = CliContext(deps=CliDependencies() if deps is None else deps)
     if not tokens:
-        return initial_ctx.report_message_error(
-            "missing command. Use mdrefit --help.",
-            code="INVALID_OPERATION",
-            error_name="InputError",
-            exit_code=ExitCode.INVALID_INPUT,
-        )
+        return _report_missing_command(initial_ctx)
     ctx_token = CLI_CONTEXT.set(initial_ctx)
     try:
         out = initial_ctx.make_console(markup=True)

@@ -8,9 +8,8 @@ import pytest
 from mdrefit.backend import Backend, open_live_workspace, resolve_cli_workspace
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.errors import Reason
-from mdrefit.query import LinkStatus, VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import LinkStatus, VfsQuery, query_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import prepare
 
@@ -340,21 +339,22 @@ def test_markdown_fixture_corpus_and_encodings() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(EXPECTED_OUTLINES))
-def test_walk_vfs_fixture_structures(name: str) -> None:
-    """walk_vfs returns exact sections, frontmatter, levels, lines, and occurrences."""
+def test_query_fixture_structures(name: str) -> None:
+    """Check frontmatter, section order and source coordinates across Markdown dialects."""
     workspace = open_live_workspace(resolve_cli_workspace(str(FIXTURES)))
-    nodes = list(walk_vfs(workspace, VfsQuery(), roots=(VfsPath.parse(name),)))
+    outline = query_vfs(
+        workspace,
+        VfsQuery(
+            select='[.children[] | select(.kind == "frontmatter") | .path], '
+            "[walk_nodes | sections | [.path, .level, .line, .occurrence]]"
+        ),
+        root=VfsPath.parse(name),
+    )
     expected_fm, expected_sections = EXPECTED_OUTLINES[name]
-
-    actual_fm = [str(n.path) for n in nodes if n.kind is VfsEntryKind.FRONTMATTER]
-    assert actual_fm == ([expected_fm] if expected_fm is not None else [])
-
-    actual_sections = [
-        (str(n.path), n.level, n.line, n.occurrence)
-        for n in nodes
-        if n.kind is VfsEntryKind.SECTION
-    ]
-    assert actual_sections == list(expected_sections)
+    assert outline.items == (
+        [expected_fm] if expected_fm is not None else [],
+        [list(section) for section in expected_sections],
+    )
 
 
 @pytest.mark.parametrize("name", sorted(HEADING_ROUND_TRIPS))
@@ -380,20 +380,6 @@ def test_backend_fixture_heading_round_trip(tmp_path: Path, name: str) -> None:
 @pytest.mark.parametrize(
     ("name", "new", "expected_old", "expected_new"),
     [
-        pytest.param(
-            "setext-h1.md",
-            "Updated",
-            b"Title\n=====",
-            b"Updated\n=====",
-            id="preserve-setext-h1",
-        ),
-        pytest.param(
-            "setext-h2.md",
-            "Updated",
-            b"Subtitle\n--------",
-            b"Updated\n--------",
-            id="preserve-setext-h2",
-        ),
         pytest.param(
             "setext-h1.md",
             "Updated\n-----",

@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from mdrefit.backend import EditBackend, WorkspaceInfo
+from mdrefit.backend import EditBackend, WorkspaceInfo, WorkspaceSource
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError, StorageError, StorageErrorCode
 from mdrefit.mcp import McpDependencies
@@ -15,7 +15,6 @@ type Calls = list[tuple[str, str | None, object]]
 def make_deps(
     workspaces: dict[str, dict[str, str]],
     *,
-    default_workspace: str | None = None,
     fallback_workspace: str | None = None,
     error: MdrefitError | None = None,
 ) -> tuple[McpDependencies, Calls]:
@@ -23,13 +22,17 @@ def make_deps(
 
     def resolve(inputs: McpWorkspace) -> WorkspaceInfo:
         if inputs.argument is not None:
-            info = WorkspaceInfo(root=Path(inputs.argument), source="argument")
+            info = WorkspaceInfo(
+                root=Path(inputs.argument), source=WorkspaceSource.ARGUMENT
+            )
         elif inputs.override is not None:
-            info = WorkspaceInfo(root=Path(inputs.override), source="override")
-        elif inputs.server is not None:
-            info = WorkspaceInfo(root=Path(inputs.server), source="server")
+            info = WorkspaceInfo(
+                root=Path(inputs.override), source=WorkspaceSource.OVERRIDE
+            )
         elif fallback_workspace is not None:
-            info = WorkspaceInfo(root=Path(fallback_workspace), source="cwd")
+            info = WorkspaceInfo(
+                root=Path(fallback_workspace), source=WorkspaceSource.CWD
+            )
         else:
             raise StorageError(
                 StorageErrorCode.INVALID_WORKSPACE, "No workspace configured."
@@ -60,5 +63,4 @@ def make_deps(
         open_workspace=open_ws,
         open_backend=open_be,
         resolve_workspace=resolve,
-        default_workspace=default_workspace,
     ), calls

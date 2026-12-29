@@ -1,7 +1,7 @@
 """Verify D2 physical-identity and logical-survival boundaries on real disk publication."""
 
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import Never
 
@@ -43,7 +43,10 @@ def _commit_on_disk(root: Path, tx: PendingTransaction) -> CommittedTransaction:
 def _move_linked_page(root: Path) -> CommittedTransaction:
     (root / "old.md").write_bytes(b"[img](asset.png)\n")
     (root / "ref.md").write_bytes(b"[doc](old.md)\n")
-    tx, _ = plan(FileSystem(root), (move_file(Path("old.md"), Path("nested/new.md")),))
+    tx, _ = plan(
+        FileSystem(root),
+        (move_file(PurePosixPath("old.md"), PurePosixPath("nested/new.md")),),
+    )
     return _commit_on_disk(root, tx)
 
 
@@ -200,7 +203,7 @@ def test_relocation_refreshes_rewritten_member_identity_for_undo(
     ref = root / "ref.md"
     assert dst.read_bytes() == b"[img](../asset.png)\n"
     assert ref.read_bytes() == b"[doc](nested/new.md)\n"
-    assert set(committed.evidence.created) == {Path("nested")}
+    assert set(committed.evidence.created) == {PurePosixPath("nested")}
 
     inverse = committed.prepare_undo(FileSystem(root))
     FileSystem(root).publish(inverse.inverse.batch)
@@ -241,7 +244,7 @@ def test_created_directory_identity_guard_blocks_undo_after_replace(
     root = tmp_path.resolve()
     tx = _plan_extraction(root)
     committed = _commit_on_disk(root, tx)
-    assert set(committed.evidence.created) == {Path("tutorials")}
+    assert set(committed.evidence.created) == {PurePosixPath("tutorials")}
 
     tutorials = root / "tutorials"
     extracted_bytes = (tutorials / "setup.md").read_bytes()

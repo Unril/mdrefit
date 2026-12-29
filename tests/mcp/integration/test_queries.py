@@ -3,7 +3,6 @@
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-from fastmcp.exceptions import ToolError
 from inline_snapshot import snapshot
 
 from tests.mcp.helpers import call_error_payload, call_ok
@@ -13,8 +12,8 @@ from tests.mcp.helpers import call_error_payload, call_ok
 async def test_reject_out_of_range_limit(
     mcp_client: Client[FastMCPTransport], limit: int
 ) -> None:
-    with pytest.raises(ToolError, match="limit"):
-        await mcp_client.call_tool("query", {"limit": limit})
+    error = await call_error_payload(mcp_client, "query", {"limit": limit})
+    assert error["code"] == "INVALID_QUERY"
 
 
 async def test_query_rejects_nonfinite_projection(

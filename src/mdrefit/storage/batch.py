@@ -1,11 +1,10 @@
 """Storage-neutral BatchSpec IR, physical batch types, and opaque PhysicalEvidence records."""
 
-from codecs import BOM_UTF8
-from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import InitVar, dataclass, field, replace
 from enum import StrEnum
-from pathlib import Path
-from typing import Literal
+from graphlib import CycleError, TopologicalSorter
+from pathlib import PurePosixPath
 
 from .._compat import freeze
 from ..domain.changes import (
@@ -17,9 +16,10 @@ from ..domain.changes import (
     UndoScope,
 )
 from ..domain.paths import VfsPath
-from ..domain.text import decode_utf8_text
+from ..domain.text import FileTextFormat
 from ..domain.workspace import VfsEntry, VfsEntryKind
 from ..errors import (
+    CommitError,
     ConflictError,
     Reason,
     StorageError,
@@ -30,7 +30,6 @@ from .workspace import (
     FilePermissions,
     FileRevision,
     case_only_name_change,
-    has_exact_prefix,
     path_to_vfs,
 )
 
@@ -45,16 +44,32 @@ __all__ = [
     "FileBatch",
     "FileChange",
     "FileGuard",
-    "FileTextFormat",
     "FsEntry",
     "FsMove",
     "LiveInventory",
+    "PathKey",
     "PhysicalEvidence",
+    "RestoredPublicationError",
     "StoredInventory",
     "WriteDependency",
     "WriteOrderSpec",
+    "index_path_changes",
+    "physical_origin",
     "same_physical_entry",
 ]
+
+
+def physical_origin(
+    path: PurePosixPath, relocations: tuple[FsMove, ...]
+) -> PurePosixPath | None:
+    """Return None for a vacated name. Check the exact destination first for case-only renames."""
+    for move in relocations:
+        if path.is_relative_to(move.destination):
+            return move.original_path(path)
+        if path.is_relative_to(move.source):
+            return None
+    return path
+
 
 UNTRACKED = FileIdentity(0, 0)
 
@@ -87,7 +102,7 @@ class BatchSpec:
 class FsEntry:
     """Observed regular file or directory record bound to its physical identity."""
 
-    path: Path
+    path: PurePosixPath
     identity: FileIdentity
     is_directory: bool
 
@@ -107,26 +122,6 @@ class FsEntry:
         if self.is_directory:
             return VfsEntry(path, VfsEntryKind.DIRECTORY)
         return VfsEntry(path, VfsEntryKind.for_file(path), size=size)
-
-
-@dataclass(frozen=True, slots=True)
-class FileTextFormat:
-    """UTF-8 BOM and uniform line-ending policy preserved across edits (LF default)."""
-
-    bom: bool = False
-    newline: Literal["\n", "\r\n"] = "\n"
-
-    @classmethod
-    def decode(cls, raw: bytes) -> tuple[str, FileTextFormat]:
-        """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings to LF text and its original format."""
-        text, bom, newline = decode_utf8_text(raw)
-        return text, cls(bom, newline)
-
-    def encode(self, text: str) -> bytes:
-        """Restore the captured UTF-8 BOM and line-ending style onto LF text."""
-        return (BOM_UTF8 if self.bom else b"") + text.replace(
-            "\n", self.newline
-        ).encode()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -159,14 +154,15 @@ class CommittedFileAction(StrEnum):
 class CommittedFile:
     """Compact per-file commit summary stored in PhysicalEvidence."""
 
-    path: Path
+    path: PurePosixPath
     action: CommittedFileAction
     format: FileTextFormat
 
 
-type LiveInventory = Mapping[Path, FsEntry | FileRevision | None]
-type StoredInventory = Mapping[Path, FsEntry | FileGuard | None]
-type CreatedDirectories = Mapping[Path, FileIdentity]
+type PathKey = Callable[[PurePosixPath], PurePosixPath]
+type LiveInventory = Mapping[PurePosixPath, FsEntry | FileRevision | None]
+type StoredInventory = Mapping[PurePosixPath, FsEntry | FileGuard | None]
+type CreatedDirectories = Mapping[PurePosixPath, FileIdentity]
 
 
 class DirectoryAction(StrEnum):
@@ -180,7 +176,7 @@ class DirectoryAction(StrEnum):
 class DirectoryChange:
     """Explicitly create or remove a workspace directory."""
 
-    path: Path
+    path: PurePosixPath
     action: DirectoryAction
 
     def matches_observed(self, rev: FsEntry | FileRevision | FileGuard | None) -> bool:
@@ -204,8 +200,8 @@ def same_physical_entry(first: FsEntry | None, second: FsEntry | None) -> bool:
 class FsMove:
     """Planned relocation of a file or directory subtree with captured member identities."""
 
-    source: Path
-    destination: Path
+    source: PurePosixPath
+    destination: PurePosixPath
     members: tuple[FsEntry, ...]
 
     @property
@@ -213,35 +209,30 @@ class FsMove:
         """The old name can still reach the destination on a case-insensitive volume."""
         return case_only_name_change(self.source, self.destination)
 
-    def map_path(self, path: Path) -> Path:
+    def map_path(self, path: PurePosixPath) -> PurePosixPath:
         """Project a path under source to its destination position, raising if outside source."""
         return self.destination / path.relative_to(self.source)
 
-    def map_parts(self, parts: tuple[str, ...]) -> tuple[str, ...]:
-        """Rewrite a path-part tuple rooted at source onto destination."""
-        return self.destination.parts + parts[len(self.source.parts) :]
-
-    def original_path(self, path: Path) -> Path:
+    def original_path(self, path: PurePosixPath) -> PurePosixPath:
         """Recover the pre-move spelling of a path under the destination."""
         return self.source / path.relative_to(self.destination)
 
     def refresh_identities(
         self,
-        written: set[tuple[str, ...]],
-        observed: Mapping[tuple[str, ...], FsEntry | FileRevision | None],
+        written: set[PurePosixPath],
+        observed: LiveInventory,
     ) -> FsMove:
         """Project the verified net writes back to the source spelling for inverse guards."""
-        members = {member.path.parts: member for member in self.members}
-        for parts in written:
-            path = Path(*parts)
+        members = {member.path: member for member in self.members}
+        for path in written:
             if not path.is_relative_to(self.destination):
                 continue
             original = self.original_path(path)
-            entry = observed[parts]
+            entry = observed[path]
             if entry is None:
-                members.pop(original.parts, None)
+                members.pop(original, None)
             else:
-                members[original.parts] = FsEntry(
+                members[original] = FsEntry(
                     original,
                     entry.identity,
                     isinstance(entry, FsEntry) and entry.is_directory,
@@ -267,27 +258,24 @@ class FsMove:
         }
 
     def is_inverse_of(self, move: FsMove) -> bool:
-        """Check reversed source/destination path parts and matching relocated member identities."""
+        """Check reversed source/destination paths and matching relocated member identities."""
         return (
-            self.source.parts == move.destination.parts
-            and self.destination.parts == move.source.parts
+            self.source == move.destination
+            and self.destination == move.source
             and {(e.path.as_posix(), e.is_directory): e.identity for e in self.members}
             == move.destination_inventory()
         )
 
     def verify_result(
         self,
-        observed: Mapping[tuple[str, ...], FsEntry | FileRevision | FileGuard | None],
-        written: set[tuple[str, ...]],
+        observed: LiveInventory | StoredInventory,
+        written: set[PurePosixPath],
     ) -> None:
         """Confirm source absence and unchanged member identities, skipping paths in written."""
         if (
             not self.changes_case_only
-            and self.source.parts not in written
-            and (
-                self.source.parts not in observed
-                or observed[self.source.parts] is not None
-            )
+            and self.source not in written
+            and (self.source not in observed or observed[self.source] is not None)
         ):
             raise StorageError(
                 StorageErrorCode.INVALID_WORKSPACE,
@@ -295,9 +283,9 @@ class FsMove:
             )
         for member in self.members:
             path = self.map_path(member.path)
-            if path.parts in written:
+            if path in written:
                 continue
-            if not member.matches_observed(observed.get(path.parts)):
+            if not member.matches_observed(observed.get(path)):
                 raise StorageError(
                     StorageErrorCode.INVALID_WORKSPACE,
                     f"Relocated entry not verified: {path}",
@@ -308,10 +296,10 @@ class FsMove:
 class FileChange:
     """Expected raw byte transition for one file, using None for absence or deletion."""
 
-    path: Path
+    path: PurePosixPath
     before: bytes | None
     after: bytes | None
-    format: FileTextFormat = FileTextFormat()
+    format: FileTextFormat = field(default_factory=FileTextFormat)
 
     @property
     def action(self) -> CommittedFileAction:
@@ -337,8 +325,8 @@ class FileChange:
 class WriteDependency:
     """Publish the receiver before changing its donor."""
 
-    donor: Path
-    receiver: Path
+    donor: PurePosixPath
+    receiver: PurePosixPath
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -350,14 +338,14 @@ class PhysicalEvidence:
     relocations: tuple[FsMove, ...] = ()
     cleanup_warnings: tuple[str, ...] = ()
     files: tuple[CommittedFile, ...] = ()
-    absent_guards: tuple[Path, ...] = ()
+    absent_guards: tuple[PurePosixPath, ...] = ()
 
     def __post_init__(self) -> None:
         """Freeze observed mappings so callers cannot mutate retained physical evidence."""
         object.__setattr__(self, "revisions", freeze(self.revisions))
         object.__setattr__(self, "created", freeze(self.created))
 
-    def undo_scope(self, owned: list[Path]) -> UndoScope:
+    def undo_scope(self, owned: Iterable[PurePosixPath]) -> UndoScope:
         """Keep verified directories eligible for cleanup and drop vanished parents."""
         absent = (set(self.absent_guards) - self.created.keys()).union(owned)
         return UndoScope(
@@ -365,18 +353,27 @@ class PhysicalEvidence:
             cleanup_dirs=tuple(path_to_vfs(path) for path in owned),
         )
 
-    def replacements(self, move: FsMove) -> dict[Path, FsEntry | FileGuard]:
+    def replacements(
+        self, move: FsMove, *, path_key: PathKey
+    ) -> dict[PurePosixPath, FsEntry | FileGuard]:
         """Only committed creations can occupy a vacated name before undo."""
+        source = path_key(move.source)
+
+        def under_source(path: PurePosixPath) -> bool:
+            return not path.is_relative_to(move.destination) and path_key(
+                path
+            ).is_relative_to(source)
+
         entries = {
             path: entry
             for path, entry in self.revisions.items()
-            if entry is not None and has_exact_prefix(path, move.source)
+            if entry is not None and under_source(path)
         }
         entries.update(
             {
                 path: FsEntry(path, identity, True)
                 for path, identity in self.created.items()
-                if has_exact_prefix(path, move.source)
+                if under_source(path)
             }
         )
         return entries
@@ -396,6 +393,40 @@ class PhysicalEvidence:
             )
 
 
+class RestoredPublicationError(CommitError):
+    """Verified rollback recreated guarded entries with fresh physical identities."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        path: str | None,
+        cleanup_warnings: tuple[str, ...],
+        entries: Mapping[PurePosixPath, FsEntry],
+    ) -> None:
+        super().__init__(message, path=path, cleanup_warnings=cleanup_warnings)
+        self._entries = entries
+
+    def refresh_evidence(self, evidence: PhysicalEvidence) -> PhysicalEvidence:
+        """Retain the committed digests, permissions and ownership boundaries for retry."""
+        revisions = dict(evidence.revisions)
+        created = dict(evidence.created)
+        for restored in self._entries.values():
+            path = restored.path
+            if (entry := revisions.get(path)) is not None:
+                revisions[path] = replace(entry, identity=restored.identity)
+            if path in created:
+                created[path] = restored.identity
+        written = set(self._entries)
+        relocations = tuple(
+            move.refresh_identities(written, self._entries)
+            for move in evidence.relocations
+        )
+        return replace(
+            evidence, revisions=revisions, created=created, relocations=relocations
+        )
+
+
 def _decode_preview_side(raw: bytes | None) -> tuple[str | None, int | None]:
     """Keep BOM and line endings intact for lossless patch export."""
     if raw is None:
@@ -408,7 +439,7 @@ def _decode_preview_side(raw: bytes | None) -> tuple[str | None, int | None]:
         return None, len(raw)
 
 
-type _PreviewMoves = tuple[tuple[VfsPath, VfsPath], ...]
+type _PreviewMoves = tuple[Relocation, ...]
 
 
 def _preview_relocations(
@@ -417,8 +448,8 @@ def _preview_relocations(
     writes: tuple[FileChange, ...],
 ) -> tuple[_PreviewMoves, _PreviewMoves, dict[VfsPath, VfsPath]]:
     """Keep directory rows for leaves empty on either side of the edit."""
-    files: list[tuple[VfsPath, VfsPath]] = []
-    directories: list[tuple[VfsPath, VfsPath]] = []
+    files: list[Relocation] = []
+    directories: list[Relocation] = []
     deleted_sources: dict[VfsPath, VfsPath] = {}
     before: set[VfsPath] = set()
     after = {
@@ -434,9 +465,11 @@ def _preview_relocations(
                 continue
             after.add(dst.parent)
             entries = directories if member.is_directory else files
-            entries.append((src, dst))
+            entries.append(Relocation(source=src, destination=dst))
     empty = tuple(
-        (src, dst) for src, dst in directories if src not in before or dst not in after
+        move
+        for move in directories
+        if move.source not in before or move.destination not in after
     )
     return tuple(files), empty, deleted_sources
 
@@ -462,6 +495,100 @@ def _preview_files(
     return tuple(previews)
 
 
+type _Action = FileChange | DirectoryChange | FsMove
+
+
+def index_path_changes(
+    actions: Iterable[_Action],
+) -> tuple[dict[PurePosixPath, int], dict[PurePosixPath, int]]:
+    """Index the actions that introduce and vacate names. A rename does both."""
+    creates: dict[PurePosixPath, int] = {}
+    removes: dict[PurePosixPath, int] = {}
+    for i, action in enumerate(actions):
+        match action:
+            case FsMove(source=source, destination=target):
+                removes[source] = creates[target] = i
+            case DirectoryChange():
+                if action.action is DirectoryAction.CREATE:
+                    creates[action.path] = i
+                else:
+                    removes[action.path] = i
+            case FileChange():
+                if action.before is None:
+                    creates[action.path] = i
+                elif action.after is None:
+                    removes[action.path] = i
+    return creates, removes
+
+
+def _order_directory_entries(
+    order: TopologicalSorter[int],
+    actions: tuple[_Action, ...],
+    creates: dict[PurePosixPath, int],
+    removes: dict[PurePosixPath, int],
+) -> None:
+    """A parent arrives before its children and leaves after them."""
+    for path, i in removes.items():
+        parent = next((p for p in path.parents if p in removes), None)
+        if parent is not None:
+            order.add(removes[parent], i)
+    for i, action in enumerate(actions):
+        path = action.destination if isinstance(action, FsMove) else action.path
+        order.add(i, *(creates[p] for p in path.parents if p in creates))
+
+
+def _order_name_reuse(
+    order: TopologicalSorter[int],
+    path_key: PathKey,
+    creates: dict[PurePosixPath, int],
+    removes: dict[PurePosixPath, int],
+) -> None:
+    """Wait for a name and all its parents to become available, including aliases."""
+    if not removes:
+        return
+    vacancies = {path_key(path): i for path, i in removes.items()}
+    for path, i in creates.items():
+        key = path_key(path)
+        for prefix in (key, *key.parents):
+            blocker = vacancies.get(prefix)
+            if blocker is not None and blocker != i:
+                order.add(i, blocker)
+
+
+def _publication_order(batch: FileBatch, path_key: PathKey) -> tuple[_Action, ...]:
+    """Sort actual actions once, preserving receiver priority among independent files."""
+    receivers = {dep.receiver for dep in batch.dependencies}
+    files = (
+        sorted(batch.files, key=lambda f: f.path not in receivers)
+        if receivers
+        else batch.files
+    )
+    actions: tuple[_Action, ...] = (*batch.directories, *files, *batch.relocations)
+    if len(actions) < 2 and not receivers:
+        return actions
+
+    # Indices avoid hashing file bytes and entire move inventories.
+    order: TopologicalSorter[int] = TopologicalSorter()
+    writes = {f.path: i for i, f in enumerate(files, start=len(batch.directories))}
+    creates, removes = index_path_changes(actions)
+    _order_directory_entries(order, actions, creates, removes)
+    for move in batch.relocations:
+        # A rewrite can target the renamed file itself as well as a child.
+        if move.destination in writes:
+            order.add(writes[move.destination], creates[move.destination])
+    for dep in batch.dependencies:
+        order.add(writes[dep.donor], writes[dep.receiver])
+    _order_name_reuse(order, path_key, creates, removes)
+
+    try:
+        return tuple(actions[i] for i in order.static_order())
+    except CycleError as error:
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Circular file write and case-alias dependency. Use separate edits.",
+        ) from error
+
+
 @dataclass(frozen=True, slots=True)
 class FileBatch:
     """Guarded publication plan combining byte edits, relocations, directories, dependencies, and guards."""
@@ -472,11 +599,14 @@ class FileBatch:
     guards: LiveInventory = field(default_factory=frozendict)
     directories: tuple[DirectoryChange, ...] = ()
     cleanup: CreatedDirectories = field(default_factory=frozendict)
-    vacate: tuple[Path, ...] = ()
-    unchanged: Mapping[Path, FileGuard] = field(default_factory=frozendict)
+    vacate: tuple[PurePosixPath, ...] = ()
+    unchanged: Mapping[PurePosixPath, FileGuard] = field(default_factory=frozendict)
+    path_key: InitVar[PathKey] = PurePosixPath
+    order: tuple[_Action, ...] = field(init=False, repr=False)
 
-    def __post_init__(self) -> None:
-        """Freeze observed guard and cleanup mappings so later mutation cannot alter the batch."""
+    def __post_init__(self, path_key: PathKey) -> None:
+        """Resolve the order before registration and retain no live filesystem session."""
+        object.__setattr__(self, "order", _publication_order(self, path_key))
         object.__setattr__(self, "guards", freeze(self.guards))
         object.__setattr__(self, "cleanup", freeze(self.cleanup))
         object.__setattr__(self, "unchanged", freeze(self.unchanged))
@@ -485,16 +615,16 @@ class FileBatch:
         """Return True only when the batch schedules no writes, moves, directory changes, or cleanup."""
         return not (self.files or self.relocations or self.directories or self.cleanup)
 
-    def written_parts(self) -> set[tuple[str, ...]]:
+    def written_paths(self) -> set[PurePosixPath]:
         """Collect exact file and directory spellings that override relocated entries."""
-        return {change.path.parts for change in self.files} | {
-            directory.path.parts for directory in self.directories
+        return {change.path for change in self.files} | {
+            directory.path for directory in self.directories
         }
 
     def file_change_counts(self) -> FileChangeStats:
         """Count each relocated file once, even when its links also change."""
         moved_dests = {
-            move.map_path(member.path).parts
+            move.map_path(member.path)
             for move in self.relocations
             for member in move.members
             if not member.is_directory
@@ -505,9 +635,9 @@ class FileBatch:
         for change in self.files:
             action = change.action
             if action is CommittedFileAction.DELETED:
-                moved_dests.discard(change.path.parts)
+                moved_dests.discard(change.path)
                 deleted += 1
-            elif change.path.parts in moved_dests:
+            elif change.path in moved_dests:
                 continue
             elif action is CommittedFileAction.CREATED:
                 added += 1
@@ -564,14 +694,13 @@ class FileBatch:
 
     def verify_result(self, revisions: LiveInventory | StoredInventory) -> None:
         """Verify all planned file, directory and relocation outcomes by exact spelling."""
-        observed = {path.parts: revision for path, revision in revisions.items()}
         for change in self.files:
-            _verify_observed_entry(change, observed, "Publication")
+            _verify_observed_entry(change, revisions, "Publication")
         for directory in self.directories:
-            _verify_observed_entry(directory, observed, "Directory")
-        written = self.written_parts()
+            _verify_observed_entry(directory, revisions, "Directory")
+        written = self.written_paths()
         for move in self.relocations:
-            move.verify_result(observed, written)
+            move.verify_result(revisions, written)
 
     def _refresh_relocations(
         self, revisions: LiveInventory, created: CreatedDirectories
@@ -579,11 +708,11 @@ class FileBatch:
         """Include explicit writes and newly owned parent directories inside relocated trees."""
         if not self.relocations:
             return ()
-        written = self.written_parts()
-        observed = {path.parts: entry for path, entry in revisions.items()}
+        written = self.written_paths()
+        observed: dict[PurePosixPath, FsEntry | FileRevision | None] = dict(revisions)
         for path, identity in created.items():
-            written.add(path.parts)
-            observed[path.parts] = FsEntry(path, identity, True)
+            written.add(path)
+            observed[path] = FsEntry(path, identity, True)
         return tuple(
             move.refresh_identities(written, observed) for move in self.relocations
         )
@@ -621,12 +750,12 @@ class FileBatch:
 
 def _verify_observed_entry(
     change: FileChange | DirectoryChange,
-    observed: Mapping[tuple[str, ...], FsEntry | FileRevision | FileGuard | None],
+    observed: LiveInventory | StoredInventory,
     label: str,
 ) -> None:
     """Confirm one observed entry exists and satisfies its expected post-write predicate."""
     path = change.path
-    if path.parts not in observed or not change.matches_observed(observed[path.parts]):
+    if path not in observed or not change.matches_observed(observed[path]):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE, f"{label} result differs: {path}"
         )

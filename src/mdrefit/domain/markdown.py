@@ -11,7 +11,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
 from operator import attrgetter
@@ -299,6 +299,15 @@ class ParsedSource:
             )
         )
 
+    @cached_property
+    def _heading_starts(self) -> tuple[LineIndex, ...]:
+        return tuple(heading.start for heading in self.headings)
+
+    def heading_index_at(self, line: LineIndex) -> int | None:
+        """Return the index of the heading owning zero-based `line`, or None in the preamble."""
+        index = bisect_right(self._heading_starts, line) - 1
+        return index if index >= 0 else None
+
     def parent_indices(self) -> Iterator[int | None]:
         """Yield the nearest preceding shallower heading for each heading in order."""
         parents: list[int] = []
@@ -309,7 +318,7 @@ class ParsedSource:
             parents.append(index)
 
     @property
-    def list_item_openers(self) -> dict[LineIndex, tuple[LineIndex, ...]]:
+    def _list_item_openers(self) -> Mapping[LineIndex, tuple[LineIndex, ...]]:
         """Map each list-item start line index to its enclosing opener line indexes."""
         return self._lists[1]
 
@@ -404,7 +413,12 @@ class ParsedSource:
         heading = self.headings[0]
         if "\n" in stripped:
             first_line = heading.title.splitlines()[0] if heading.title else ""
-            title_start = text.find(first_line)
+            trimmed_line0 = stripped.splitlines()[0].rstrip(" \t")
+            trimmed_first = first_line.rstrip(" \t")
+            if trimmed_first and trimmed_line0.endswith(trimmed_first):
+                title_start = len(trimmed_line0) - len(trimmed_first)
+            else:
+                title_start = text.find(first_line)
             last_nl = stripped.rfind("\n")
             return (title_start, last_nl), (last_nl + 1, len(stripped))
         marker = re.search(rf"#{{{heading.level}}}(?=[ \t]|$)", text)
@@ -474,7 +488,7 @@ class ParsedSource:
             )
             for edit in edits
         )
-        live = after.list_item_openers
+        live = after._list_item_openers
 
         def project(line: LineIndex) -> LineIndex:
             """Map a pre-edit line index to its shifted post-edit line index."""
@@ -489,6 +503,6 @@ class ParsedSource:
 
         return all(
             live.get(project(line)) == tuple(map(project, parents))
-            for line, parents in self.list_item_openers.items()
+            for line, parents in self._list_item_openers.items()
             if line >= heading.body_start and untouched(line)
         )

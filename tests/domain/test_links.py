@@ -1,11 +1,17 @@
 import pytest
 
-from mdrefit.domain.documents import Document
+from mdrefit.domain.documents import Document, Fragment
 from mdrefit.domain.draft import VfsDraft
-from mdrefit.domain.link_checks import effective_definitions
+from mdrefit.domain.link_checks import (
+    DefinitionTarget,
+    DefinitionTargetKind,
+    Occurrence,
+    effective_definitions,
+)
 from mdrefit.domain.links import (
     LinkKind,
     rebase_spelling,
+    relabeled_destinations,
     scan_links,
     target_path,
 )
@@ -116,9 +122,9 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
 
     # Angle-bracket target with spaces and directory trailing slash are preserved.
     angle, use_angle = rebase_spelling(
-        "old.md",
-        "docs/dir/my file.md",
-        "docs",
+        target="old.md",
+        final="docs/dir/my file.md",
+        parent="docs",
         inline=True,
         angle=True,
     )
@@ -126,20 +132,43 @@ def test_escaped_brackets_multiline_destinations_and_relative_rewrite_formatting
     assert use_angle is True
 
     trailing, _ = rebase_spelling(
-        "old/",
-        "docs/tutorials",
-        "docs",
+        target="old/",
+        final="docs/tutorials",
+        parent="docs",
         inline=True,
     )
     assert trailing == "tutorials/"
 
     assert rebase_spelling(
-        "../../docs/guide.md",
-        "docs/guide.md",
-        "docs/tutorials",
+        target="../../docs/guide.md",
+        final="docs/guide.md",
+        parent="docs/tutorials",
         inline=True,
         preserve_valid=False,
     ) == ("../guide.md", False)
+
+
+@pytest.mark.parametrize(
+    ("final", "should_encode"),
+    [
+        ("a&amp;b.md", True),
+        ("a&copy;b.md", True),
+        ("a&#35;b.md", True),
+        ("r&d.md", False),
+    ],
+)
+def test_rebase_spelling_encodes_html_entities_without_escaping_plain_ampersands(
+    final: str, should_encode: bool
+) -> None:
+    rebased, use_angle = rebase_spelling(
+        target="old.md", final=final, parent="", inline=True, encode=True
+    )
+    assert use_angle is False
+    assert target_path(rebased, "") == final
+    if should_encode:
+        assert "%" in rebased
+    else:
+        assert rebased == final
 
 
 def test_commonmark_uses_store_normalized_reference_labels_for_links_and_images() -> (
@@ -214,7 +243,9 @@ def test_link_exclusions_and_definitions_follow_document_edits() -> None:
         "guide.md",
         "icon.png",
     ]
-    assert effective_definitions(path, document) == {"ASSET": ("icon.png", "", False)}
+    assert effective_definitions(path, document) == {
+        "ASSET": DefinitionTarget(DefinitionTargetKind.LOCAL, "icon.png")
+    }
 
 
 def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
@@ -252,3 +283,91 @@ def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
         repairs.verify(documents)
     draft.splice_links(repairs.edits)
     repairs.verify(documents)
+
+
+def test_same_document_angle_bracketed_fragment_keeps_angle_brackets() -> None:
+    """Rewriting a same-document angle-bracketed fragment link preserves `<...>`."""
+    path = VfsPath.parse("doc.md")
+    doc = Document.parse("[x](<#a b>)\n")
+    (link,) = doc.analysis().links
+    occ = Occurrence(
+        owner=doc,
+        fragment=Fragment.PREAMBLE,
+        document=path,
+        link=link,
+        resolved_posix="doc.md",
+        target=path,
+    )
+    assert occ.destination(path, path, "#a b") == "<#a b>"
+    assert occ.destination(path, VfsPath.parse("other.md"), "#a b") == "<other.md#a b>"
+
+
+def test_backslash_spelling_rejected_from_target_path_and_flagged_for_audit() -> None:
+    """Escaped/literal backslashes stay out of target_path but remain detectable for audit."""
+    from mdrefit.domain.links import is_backslash_relative_spelling
+
+    assert target_path(r"a\\b.md", "") is None
+    assert is_backslash_relative_spelling(r"a\\b.md") is True
+    assert is_backslash_relative_spelling(r"dir\file.md") is True
+    assert is_backslash_relative_spelling("https://example.com/a\\b") is False
+    assert is_backslash_relative_spelling(r"\abs\path.md") is False
+
+
+def test_relabeled_destinations_rejects_nested_image_link() -> None:
+    """Nested image-in-link returns {} so modified nested image URLs are never silently accepted."""
+    before = "[![old](img.png)](page.md)\n"
+    after = "[![new](other.png)](page.md)\n"
+    assert relabeled_destinations(before, after) == {}
+
+
+def test_colon_segment_relative_resolution_and_rebasing() -> None:
+    """RFC 3986 §4.2: `./12:00.md` resolves and rebasing prefixes `./` when first segment has `:`."""
+    assert target_path("./12:00.md", "") == "12:00.md"
+    assert target_path("12:00.md", "") is None
+    spelled, use_angle = rebase_spelling(
+        target="old.md", final="12:00.md", parent="", inline=True
+    )
+    assert spelled == "./12:00.md"
+    assert use_angle is False
+    from mdrefit.domain.link_checks import resolve_local_path
+
+    (link,) = scan_links("[t](./C:/foo.md)\n")
+    assert resolve_local_path(link, VfsPath.parse("doc.md")) is None
+
+
+def test_rebase_spelling_encodes_control_chars_and_keeps_nbsp() -> None:
+    """ASCII control chars percent-encode; NBSP survives without failing CommonMark validation."""
+    encoded, _ = rebase_spelling(
+        target="old.md", final="a\x01b.md", parent="", inline=True
+    )
+    assert "%01" in encoded
+    nbsp, use_angle = rebase_spelling(
+        target="old.md", final="a\xa0b.md", parent="", inline=True
+    )
+    assert nbsp == "a\xa0b.md"
+    assert use_angle is False
+
+
+def test_colon_and_percent_encoding_round_trip() -> None:
+    """Percent-encoded colon targets keep `./` prefix and round-trip through target_path."""
+    spelled, use_angle = rebase_spelling(
+        target="../foo:bar%20baz.md",
+        final="foo:bar baz.md",
+        parent="",
+        inline=True,
+    )
+    assert spelled == "./foo%3Abar baz.md"
+    assert use_angle is True
+    assert target_path(spelled, "") == "foo:bar baz.md"
+    assert target_path("foo%3Abar.md", "") == "foo:bar.md"
+    assert target_path("foo:bar.md", "") is None
+    assert target_path("%43%3A/file.md", "docs") is None
+
+
+def test_scan_links_skips_toml_frontmatter_and_shifts_offsets_and_lines() -> None:
+    """TOML +++ frontmatter does not hide or misposition body links."""
+    source = '+++\ntitle = "[skip](ignored.md)"\n+++\n[keep](real.md)\n'
+    (link,) = scan_links(source)
+    assert link.spelling == "real.md"
+    assert source[link.start : link.end] == "real.md"
+    assert link.line == 4

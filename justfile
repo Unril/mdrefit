@@ -12,15 +12,16 @@ args := if os() == "windows" { "@($args | Select-Object -Skip 1); exit ($LASTEXI
 setup:
     uv sync --locked --all-groups
 
-_update-deps:
+_update-python:
     uv sync --upgrade --all-groups
-    npm --prefix docs update
+
+_update-dprint:
     dprint config update
 
 # Update Python and npm lockfiles, dprint plugins and Astro (interactive).
 [group('maintenance')]
 [working-directory('docs')]
-update: _update-deps
+update: _update-python docs-update _update-dprint
     npx --yes @astrojs/upgrade
 
 # Remove only the local .venv. Run just setup to rebuild it.
@@ -154,6 +155,11 @@ workflows:
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}
 
+# Update only the site's npm dependencies within their declared version ranges.
+[group('documentation')]
+docs-update:
+    npm --prefix docs update
+
 # Ensure docs/node_modules exists (installs from lockfile when missing).
 [script("uv", "run", "--no-project", "--isolated", "python", "-I")]
 _docs-ensure:
@@ -173,12 +179,12 @@ icons: _docs-ensure
     npm --prefix docs run generate:og
     uv run --locked pngquant --speed 1 --quality 92-98 --force --ext .png -- docs/public/og-image.png docs/public/icon.png
 
-# Type-check Starlight docs config and content schemas with astro check.
+# Sync Astro content and check TypeScript and annotated JavaScript.
 [group('documentation')]
 docs-check: _docs-ensure
     npm --prefix docs run check
 
-# Build and validate the site. Install locked npm dependencies if missing.
+# Build the site, validate links and test diagrams and Markdown exports.
 [group('documentation')]
 docs-build: _docs-ensure
     npm --prefix docs run build

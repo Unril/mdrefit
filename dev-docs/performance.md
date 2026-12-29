@@ -34,13 +34,19 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Heading paths and line numbers with jq | 100 or 500 sections, each with a child heading, list and fenced example |
 | Update, preview/apply/undo | One section body in the same 100- or 500-section documents |
 | Copy and move, preview/apply/undo | One subtree between two documents with 300 sections each |
-| Directory rename, preview/apply/undo | 20 or 100 referring documents and an outbound relative link |
+| Directory rename, preview/apply/undo | 20 or 100 referring documents |
 | Group archive, preview/apply/undo | Five interlinked files and one index pointing to all five |
 | V4A patch, preview/apply/undo | Replace a checklist item and insert a sibling in a guide with 100 preceding sections |
 | Heading move, preview/apply/undo | Extract Authentication from a 100-section guide to a new subdirectory and repair links in both directions |
 | Literal replacement, preview/apply/undo | 20 or 100 files with prose, inline code and a fenced example (`UpdateScope.PROSE` replaces prose while skipping inline code and fences). |
 
-Edit workflows include full diff rendering, real file publication, correctness checks and restoration of the original bytes. Fixture construction is outside the measurement. Each test reuses one `Backend.for_workspace(root)` against the same warmed workspace. The heading query projects section paths and line numbers from a single document in `FileSystem`. Earlier tree-rendering measurements used different output and cannot serve as direct timing comparisons. These measurements cover the engine locally, including disk I/O, and exclude MCP transport and model latency.
+Fixture setup is outside the measurement. The timed work depends on the workflow.
+
+- Edit tests reuse one `Backend.for_workspace(root)` on a warmed workspace. They render the full diff, publish real files, check the result and restore the original bytes.
+- The ignore scan and heading query reuse a `VfsQuery` and construct a fresh `FileSystem` on each iteration. The scan selects `walk_fs | documents | .path`. The heading query returns section paths and line numbers from one document.
+- The paragraph benchmarks scan in-memory strings.
+
+The measurements exclude MCP transport and model latency. Earlier tree and ignore benchmarks traversed different nodes or produced different output. Compare timings only for equivalent workloads.
 
 The baseline measured a version that deleted the transaction after successful undo. Under the [retained history design](./architecture.md#persistence-expiration-and-independent-undo), each new preview adds a record that survives undo until GC. Report the starting history size and any GC during future runs so readers can compare results.
 
@@ -73,7 +79,7 @@ Use the workload that triggers the symptom. Compare call counts before changing 
 | - | - |
 | Folder rename slows down with many referring pages | Look for repeated parsing and link scans of unchanged documents within one pass. Check that link-free pages skip parsing and that revision reads use the observed file size. |
 | Replacement cost grows rapidly with match count | Check whether each match rebuilds the entire address map or walks every section. Collect offsets in one forward pass and refresh addresses only when headings or paths change. |
-| A shallow listing reads Markdown | Start with a directory root, `--heading-depth 0` and only `path`, `kind` and `size`. Expect zero document reads. A section root or line coordinates require reading and parsing the document. Coordinates alone should not add body text to the result. Check [field loading](./architecture-contracts.md#query-field-loading) before adding a cache. |
+| A file listing reads Markdown | Start with a directory root, `walk_fs` and only `path`, `kind` and `n_bytes`. Expect zero content reads. Format fields need bytes, line and character counts need text, and sections need Markdown parsing. Check [field loading](./architecture-contracts.md#query-field-loading) before adding a cache. |
 | Directory traversal repeats filesystem work | Look for repeated metadata calls and ignore-rule parsing. Reuse observations within a pass while retaining live checks before each visible write. |
 | A short CLI pipeline spends most of its time starting up | Profile imports separately. Keep MCP startup and optional renderers off the plain data path. |
 

@@ -1,7 +1,8 @@
 """Uniform and grouped Remove, directory cleanup, and transaction state-transition tests."""
 
+import os
 from dataclasses import FrozenInstanceError
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -33,8 +34,8 @@ from .support import commit, plan, publish
 
 def _commit_extraction_with_dir(
     base: Snapshot,
-    donor: Path,
-    dest: Path,
+    donor: PurePosixPath,
+    dest: PurePosixPath,
     dir_id: FileIdentity,
     source_addr: str,
 ) -> tuple[CommittedTransaction, Snapshot]:
@@ -67,11 +68,13 @@ def _commit_extraction_with_dir(
     return committed, applied
 
 
-@pytest.mark.parametrize("target", [Path("docs/obsolete.md"), Path("docs/logo.png")])
-def test_s30_remove_file_warns_and_restores_verbatim(target: Path) -> None:
-    doc = Path("docs/obsolete.md")
-    asset = Path("docs/logo.png")
-    index = Path("index.md")
+@pytest.mark.parametrize(
+    "target", [PurePosixPath("docs/obsolete.md"), PurePosixPath("docs/logo.png")]
+)
+def test_s30_remove_file_warns_and_restores_verbatim(target: PurePosixPath) -> None:
+    doc = PurePosixPath("docs/obsolete.md")
+    asset = PurePosixPath("docs/logo.png")
+    index = PurePosixPath("index.md")
     doc_raw = b"\xef\xbb\xbf# Obsolete\r\n\r\nOld.\r\n"
     asset_raw = b"\x89PNG\xff\x00\x01"
     base = Snapshot(
@@ -96,20 +99,20 @@ def test_s30_remove_file_warns_and_restores_verbatim(target: Path) -> None:
 
 
 def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> None:
-    legacy_md = Path("docs/legacy/old.md")
-    legacy_bin = Path("docs/legacy/icon.bin")
-    legacy_ignored = Path("docs/legacy/secret.tmp")
-    empty_sub = Path("docs/legacy/empty_sub")
-    index = Path("index.md")
+    legacy_md = PurePosixPath("docs/legacy/old.md")
+    legacy_bin = PurePosixPath("docs/legacy/icon.bin")
+    legacy_ignored = PurePosixPath("docs/legacy/secret.tmp")
+    empty_sub = PurePosixPath("docs/legacy/empty_sub")
+    index = PurePosixPath("index.md")
     base = Snapshot(
         {
             legacy_md: b"# Old\n\nBody.\n",
             legacy_bin: b"\xff\xfe",
             legacy_ignored: b"ignored",
-            Path(".gitignore"): b"*.tmp\n",
+            PurePosixPath(".gitignore"): b"*.tmp\n",
             index: b"See [Old](docs/legacy/old.md).\n",
         },
-        frozenset({Path("docs/legacy"), empty_sub}),
+        frozenset({PurePosixPath("docs/legacy"), empty_sub}),
     )
     with raises_conflict(Reason.CONSTRAINT) as ignored_err:
         plan(base, (Remove(target=VfsPath.parse("docs/legacy")),))
@@ -127,7 +130,7 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
     )
     # Drift inside directory before apply fails revalidation.
     drifted = Snapshot(
-        dict(base.files) | {Path("docs/legacy/extra.md"): b"# New\n"},
+        dict(base.files) | {PurePosixPath("docs/legacy/extra.md"): b"# New\n"},
         base.directories,
     )
     with raises_conflict(Reason.MODIFIED):
@@ -137,26 +140,26 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
     assert legacy_md not in live.files
     assert legacy_bin not in live.files
     assert legacy_ignored not in live.files
-    assert Path("docs/legacy") not in live.directories
+    assert PurePosixPath("docs/legacy") not in live.directories
     assert empty_sub not in live.directories
     committed.verify_applied(live)
 
     inverse = committed.prepare_undo(live).inverse
     restored = publish(live, inverse)
     assert restored == base
-    assert Path("docs/legacy") in restored.directories
+    assert PurePosixPath("docs/legacy") in restored.directories
     assert empty_sub in restored.directories
 
 
 def test_s30_remove_enforces_size_cap_and_rejects_workspace_root() -> None:
-    oversized = Snapshot({Path("huge.bin"): b"x" * (MAX_FILE_BYTES + 1)})
+    oversized = Snapshot({PurePosixPath("huge.bin"): b"x" * (MAX_FILE_BYTES + 1)})
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(oversized, (Remove(target=VfsPath.parse("huge.bin")),))
 
     chunk = MAX_FILE_BYTES
     cumulative = Snapshot(
         {
-            Path(f"dir/part{i}.bin"): b"x" * chunk
+            PurePosixPath(f"dir/part{i}.bin"): b"x" * chunk
             for i in range(MAX_UNDO_PAYLOAD_BYTES // chunk + 1)
         }
     )
@@ -164,12 +167,12 @@ def test_s30_remove_enforces_size_cap_and_rejects_workspace_root() -> None:
         plan(cumulative, (Remove(target=VfsPath.parse("dir")),))
 
     with raises_conflict(Reason.CONSTRAINT):
-        plan(Snapshot({Path("a.md"): b"# A\n"}), (Remove(target=VfsPath()),))
+        plan(Snapshot({PurePosixPath("a.md"): b"# A\n"}), (Remove(target=VfsPath()),))
 
 
 def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
-    guide = Path("guide.md")
-    other = Path("other.md")
+    guide = PurePosixPath("guide.md")
+    other = PurePosixPath("other.md")
     base = Snapshot(
         {
             guide: (
@@ -217,7 +220,7 @@ def test_s30_grouped_remove_restores_adjacent_siblings() -> None:
 def test_s30_second_removal_skips_a_path_deleted_by_the_first(
     first: str, second: str
 ) -> None:
-    base = Snapshot({Path("docs/a.md"): b"# Guide\n\n## Sub\n"})
+    base = Snapshot({PurePosixPath("docs/a.md"): b"# Guide\n\n## Sub\n"})
     first_remove = Remove(target=VfsPath.parse(first))
     tx, _ = plan(base, (first_remove, Remove(target=VfsPath.parse(second))))
     assert tuple(item.step.operation for item in tx.steps) == (first_remove,)
@@ -227,35 +230,37 @@ def test_s30_second_removal_skips_a_path_deleted_by_the_first(
 
 def test_file_batch_is_empty_accounts_for_cleanup_and_directories() -> None:
     assert FileBatch(()).is_empty()
-    assert not FileBatch((), cleanup={Path("docs"): FileIdentity(1, 2)}).is_empty()
+    assert not FileBatch(
+        (), cleanup={PurePosixPath("docs"): FileIdentity(1, 2)}
+    ).is_empty()
     assert not FileBatch(
         (),
         directories=(
-            DirectoryChange(path=Path("docs"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=PurePosixPath("docs"), action=DirectoryAction.CREATE),
         ),
     ).is_empty()
 
 
-def test_created_directories_projected_on_logical_undo_with_f03() -> None:
-    donor = Path("guide.md")
-    dest = Path("tutorials/setup.md")
+def test_created_directories_projected_on_logical_undo() -> None:
+    donor = PurePosixPath("guide.md")
+    dest = PurePosixPath("tutorials/setup.md")
     dir_id = FileIdentity(1, 77)
     base = Snapshot({donor: b"# Guide\n\n## Setup\n\nSteps.\n"})
     committed, applied = _commit_extraction_with_dir(
         base, donor, dest, dir_id, "guide.md/# Guide/## Setup"
     )
     inv = committed.prepare_undo(FileSystem(applied)).inverse
-    assert inv.batch.cleanup == {Path("tutorials"): dir_id}
+    assert inv.batch.cleanup == {PurePosixPath("tutorials"): dir_id}
     # Populated created dir is NOT scheduled for cleanup.
     populated = Snapshot(
-        dict(applied.files) | {Path("tutorials/other.md"): b"# Keep\n"},
+        dict(applied.files) | {PurePosixPath("tutorials/other.md"): b"# Keep\n"},
         applied.directories,
         identities=applied.identities,
     )
     assert committed.prepare_undo(FileSystem(populated)).inverse.batch.cleanup == {}
     # Adding a link to tutorials/ warns on undo rather than blocking it.
     linked = Snapshot(
-        dict(applied.files) | {Path("index.md"): b"[Dir](tutorials/)\n"},
+        dict(applied.files) | {PurePosixPath("index.md"): b"[Dir](tutorials/)\n"},
         applied.directories,
         identities=applied.identities,
     )
@@ -266,7 +271,7 @@ def test_created_directories_projected_on_logical_undo_with_f03() -> None:
 def test_immutable_transaction_type_states_preserve_pending_and_commit_cleanly() -> (
     None
 ):
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot(
         {path: b"## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"},
         identities={path: FileIdentity(1, 1)},
@@ -328,7 +333,11 @@ def test_s30_ordered_section_removal_resolves_the_remaining_tree(
     first: str, second: str
 ) -> None:
     base = Snapshot(
-        {Path("guide.md"): b"# Guide\n\n## Notes\n\nBody.\n\n### Child\n\nSub.\n"}
+        {
+            PurePosixPath(
+                "guide.md"
+            ): b"# Guide\n\n## Notes\n\nBody.\n\n### Child\n\nSub.\n"
+        }
     )
     tx, _ = plan(
         base,
@@ -336,12 +345,12 @@ def test_s30_ordered_section_removal_resolves_the_remaining_tree(
     )
     assert len(tx.steps) == (2 if first.endswith("Child") else 1)
     committed, applied = commit(base, tx)
-    assert applied.files == {Path("guide.md"): b"# Guide\n\n"}
+    assert applied.files == {PurePosixPath("guide.md"): b"# Guide\n\n"}
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
 
 def test_s30_grouped_remove_allows_distinct_case_differing_sibling_headings() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     base = Snapshot(
         {guide: b"# Guide\n\n## Alpha\n\nA.\n\n## alpha\n\nB.\n\n## Keep\n\nK.\n"}
     )
@@ -356,11 +365,9 @@ def test_s30_grouped_remove_allows_distinct_case_differing_sibling_headings() ->
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-def test_undo_logical_foreign_replaced_created_dir_does_not_falsely_trigger_f03() -> (
-    None
-):
-    donor = Path("guide.md")
-    dest = Path("tutorials/setup.md")
+def test_undo_logical_foreign_replaced_created_dir_raises_modified() -> None:
+    donor = PurePosixPath("guide.md")
+    dest = PurePosixPath("tutorials/setup.md")
     orig_dir_id = FileIdentity(1, 77)
     foreign_dir_id = FileIdentity(1, 88)
     base = Snapshot({donor: b"# Guide\n\n## Setup\n\nSteps.\n"})
@@ -369,52 +376,58 @@ def test_undo_logical_foreign_replaced_created_dir_does_not_falsely_trigger_f03(
     )
     # Replaced tutorials/ with a foreign directory triggers MODIFIED in verify_evidence.
     replaced = Snapshot(
-        dict(applied.files) | {Path("index.md"): b"[Dir](tutorials/)\n"},
-        frozenset({Path("tutorials")}),
-        identities={Path("tutorials"): foreign_dir_id},
+        dict(applied.files) | {PurePosixPath("index.md"): b"[Dir](tutorials/)\n"},
+        frozenset({PurePosixPath("tutorials")}),
+        identities={PurePosixPath("tutorials"): foreign_dir_id},
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(replaced))
 
 
 def test_removing_empty_non_ignored_directory_succeeds() -> None:
-    empty_base = Snapshot({}, frozenset({Path("empty_dir")}))
+    empty_base = Snapshot({}, frozenset({PurePosixPath("empty_dir")}))
     empty_tx, _ = plan(empty_base, (Remove(target=VfsPath.parse("empty_dir")),))
     _, empty_live = commit(empty_base, empty_tx)
-    assert Path("empty_dir") not in empty_live.directories
+    assert PurePosixPath("empty_dir") not in empty_live.directories
 
 
 def test_undo_deleted_opaque_file_rejects_external_recreation() -> None:
-    base = Snapshot({Path("asset.bin"): b"\x00\x01\x02"})
+    base = Snapshot({PurePosixPath("asset.bin"): b"\x00\x01\x02"})
     rm_tx, _ = plan(base, (Remove(target=VfsPath.parse("asset.bin")),))
     committed, live = commit(base, rm_tx)
-    tampered = Snapshot(dict(live.files) | {Path("asset.bin"): b"\xff\xfe"})
+    tampered = Snapshot(dict(live.files) | {PurePosixPath("asset.bin"): b"\xff\xfe"})
     with raises_conflict(Reason.OCCUPIED):
         committed.prepare_undo(tampered)
 
 
-@pytest.mark.parametrize("occurrence", [1, 2])
-def test_remove_repeated_sibling_heading_undoes_cleanly(occurrence: int) -> None:
-    doc = Path("doc.md")
+@pytest.mark.parametrize(
+    ("occurrence", "remaining"),
+    [(1, b"# Doc\n\n## Notes\n\nSecond.\n"), (2, b"# Doc\n\n## Notes\n\nFirst.\n")],
+)
+def test_remove_repeated_sibling_heading_undoes_cleanly(
+    occurrence: int, remaining: bytes
+) -> None:
+    doc = PurePosixPath("doc.md")
     base = Snapshot({doc: b"# Doc\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"})
     tx, _ = plan(
         base,
         (Remove(target=VfsPath.parse(f"doc.md/# Doc/## Notes[{occurrence}]")),),
     )
     committed, live = commit(base, tx)
+    assert live.files[doc].rstrip(b"\n") == remaining.rstrip(b"\n")
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 @pytest.mark.skipif(
-    Path("A") != Path("a"),
-    reason="Case-insensitive include_ignored_glob check applies only on case-insensitive hosts",
+    os.name != "nt",
+    reason="Case-insensitive include_ignored_glob check applies only on Windows",
 )
 def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
     base = Snapshot(
         {
-            Path(".gitignore"): b"BUILD/\n",
-            Path("a.md"): b"# A\n",
-            Path("BUILD/doc.md"): b"# Build\n\n[A](../a.md)\n",
+            PurePosixPath(".gitignore"): b"BUILD/\n",
+            PurePosixPath("a.md"): b"# A\n",
+            PurePosixPath("BUILD/doc.md"): b"# Build\n\n[A](../a.md)\n",
         }
     )
     rm_tx, _ = plan(
@@ -423,7 +436,7 @@ def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
         include_ignored_glob="build/**",
     )
     _, removed_live = commit(base, rm_tx)
-    assert Path("BUILD/doc.md") not in removed_live.files
+    assert PurePosixPath("BUILD/doc.md") not in removed_live.files
 
     mv_tx, _ = plan(
         base,
@@ -436,4 +449,61 @@ def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
         include_ignored_glob="build/**",
     )
     _, moved_live = commit(base, mv_tx)
-    assert moved_live.files[Path("BUILD/doc.md")] == b"# Build\n\n[A](../b.md)\n"
+    assert (
+        moved_live.files[PurePosixPath("BUILD/doc.md")] == b"# Build\n\n[A](../b.md)\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("files", "operation", "expected_ref", "expected_other"),
+    [
+        (
+            {
+                PurePosixPath("doc.md"): b"# ![Alt][img]\n\n[img]: logo.png\n",
+                PurePosixPath("ref.md"): b"[Go](doc.md#alt)\n",
+                PurePosixPath("logo.png"): b"png",
+            },
+            Remove(target=VfsPath.parse("doc.md/@references")),
+            b"[Go](doc.md#altimg)\n",
+            None,
+        ),
+        (
+            {
+                PurePosixPath("doc.md"): b"# Setup\n\nFirst.\n\n# Setup\n\nSecond.\n",
+                PurePosixPath("ref.md"): b"[Second](doc.md#setup-1)\n",
+            },
+            Remove(target=VfsPath.parse("doc.md/# Setup[1]")),
+            b"[Second](doc.md#setup)\n",
+            None,
+        ),
+        (
+            {
+                PurePosixPath("doc.md"): b"# Setup\n\nFirst.\n\n# Setup\n\nSecond.\n",
+                PurePosixPath("ref.md"): b"[Second](doc.md#setup-1)\n",
+            },
+            Move(
+                source=VfsPath.parse("doc.md/# Setup[1]"),
+                destination=VfsDestination(VfsPath.parse("other.md")),
+            ),
+            b"[Second](doc.md#setup)\n",
+            b"# Setup\n\nFirst.\n\n",
+        ),
+    ],
+    ids=["remove-references", "remove-duplicate-heading", "move-duplicate-heading"],
+)
+def test_anchor_shift_records_change_repairs_and_undoes(
+    files: dict[PurePosixPath, bytes],
+    operation: Remove | Move,
+    expected_ref: bytes,
+    expected_other: bytes | None,
+) -> None:
+    ref = PurePosixPath("ref.md")
+    base = Snapshot(files)
+    tx, _ = plan(base, (operation,))
+    assert tx.steps[0].effects.anchor_changes
+    committed, applied = commit(base, tx)
+    assert applied.files[ref] == expected_ref
+    if expected_other is not None:
+        assert applied.files[PurePosixPath("other.md")] == expected_other
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files

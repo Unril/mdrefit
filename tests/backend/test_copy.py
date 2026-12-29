@@ -1,6 +1,6 @@
 """Backend lifecycle tests for uniform copy across sections, documents, files, directories, and frontmatter."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -118,7 +118,9 @@ def test_later_move_repairs_the_copy_without_writing_through_the_donor_link(
         content=VfsPath.parse("library/guide.md"),
         destination=VfsDestination(VfsPath.parse("copy.md")),
     )
-    pending = prepare(backend, copy, move_file(Path("a.md"), Path("b.md")))
+    pending = prepare(
+        backend, copy, move_file(PurePosixPath("a.md"), PurePosixPath("b.md"))
+    )
     backend.apply(pending.edit_id)
     assert (ws / "copy.md").read_bytes() == b"[Read](b.md)\n"
     assert donor.read_bytes() == b"[Read](../a.md)\n"
@@ -130,9 +132,9 @@ def test_later_move_repairs_the_copy_without_writing_through_the_donor_link(
 
 def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -> None:
     """Copying a Markdown document clones full content, rebases external links, keeps #frag local, and undoes."""
-    src = Path("notes/decisions.md")
-    dst = Path("copy.md")
-    guide = Path("docs/guide.md")
+    src = PurePosixPath("notes/decisions.md")
+    dst = PurePosixPath("copy.md")
+    guide = PurePosixPath("docs/guide.md")
     base = Snapshot(
         {
             src: (
@@ -172,12 +174,12 @@ def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -
 
 def test_copy_document_to_vacant_inherits_crlf_and_undoes_cleanly() -> None:
     """Copied Markdown documents inherit donor CRLF/BOM on disk and still verify cleanly on undo."""
-    src = Path("notes/doc.md")
-    dst = Path("sub/doc.md")
+    src = PurePosixPath("notes/doc.md")
+    dst = PurePosixPath("sub/doc.md")
     base = Snapshot(
         {
             src: b"\xef\xbb\xbf# Doc\r\n\r\nSee [A](../a.md).\r\n",
-            Path("a.md"): b"# A\n",
+            PurePosixPath("a.md"): b"# A\n",
         }
     )
     tx, _ = plan(
@@ -198,11 +200,13 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
     """Copying a document nests under an existing dir or merges into an existing doc without deleting donor."""
     base = Snapshot(
         {
-            Path("notes/a.md"): b"---\ntitle: A\n---\n\n# Alpha\n\nSee [B](b.md).\n",
-            Path("notes/b.md"): b"# Beta\n",
-            Path("docs/handbook.md"): b"# Handbook\n\nIntro.\n",
+            PurePosixPath(
+                "notes/a.md"
+            ): b"---\ntitle: A\n---\n\n# Alpha\n\nSee [B](b.md).\n",
+            PurePosixPath("notes/b.md"): b"# Beta\n",
+            PurePosixPath("docs/handbook.md"): b"# Handbook\n\nIntro.\n",
         },
-        directories=frozenset({Path("archive")}),
+        directories=frozenset({PurePosixPath("archive")}),
     )
 
     # Into existing directory -> nests as archive/a.md.
@@ -216,8 +220,10 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
         ),
     )
     committed_dir, live_dir = commit(base, tx_dir)
-    assert Path("archive/a.md") in live_dir.files
-    assert "[B](../notes/b.md)" in live_dir.files[Path("archive/a.md")].decode("utf-8")
+    assert PurePosixPath("archive/a.md") in live_dir.files
+    assert "[B](../notes/b.md)" in live_dir.files[PurePosixPath("archive/a.md")].decode(
+        "utf-8"
+    )
     assert publish(live_dir, committed_dir.prepare_undo(live_dir).inverse) == base
 
     tx_merge, _ = plan(
@@ -232,8 +238,8 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
         ),
     )
     committed_merge, live_merge = commit(base, tx_merge)
-    assert Path("notes/a.md") in live_merge.files
-    handbook = live_merge.files[Path("docs/handbook.md")].decode("utf-8")
+    assert PurePosixPath("notes/a.md") in live_merge.files
+    handbook = live_merge.files[PurePosixPath("docs/handbook.md")].decode("utf-8")
     assert handbook.startswith("---\ntitle: A\n---\n# Handbook")
     assert "## Alpha" in handbook
     assert "[B](../notes/b.md)" in handbook
@@ -243,7 +249,10 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
 def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
     """Copying an opaque binary file duplicates exact bytes into a vacant path or existing dir."""
     raw = b"\x89PNG\r\n\x1a\n\x00\x01\x02"
-    base = Snapshot({Path("img/logo.png"): raw}, directories=frozenset({Path("out")}))
+    base = Snapshot(
+        {PurePosixPath("img/logo.png"): raw},
+        directories=frozenset({PurePosixPath("out")}),
+    )
 
     tx, _ = plan(
         base,
@@ -255,14 +264,17 @@ def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
         ),
     )
     committed, live = commit(base, tx)
-    assert live.files[Path("out/logo.png")] == raw
-    assert live.files[Path("img/logo.png")] == raw
+    assert live.files[PurePosixPath("out/logo.png")] == raw
+    assert live.files[PurePosixPath("img/logo.png")] == raw
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_copy_ignored_directory_requires_matching_glob() -> None:
     base = Snapshot(
-        {Path(".gitignore"): b"ignored/\n", Path("ignored/note.md"): b"# Note\n"}
+        {
+            PurePosixPath(".gitignore"): b"ignored/\n",
+            PurePosixPath("ignored/note.md"): b"# Note\n",
+        }
     )
     copy = Insert(
         content=VfsPath.parse("ignored"),
@@ -275,21 +287,21 @@ def test_copy_ignored_directory_requires_matching_glob() -> None:
 
     tx, _ = plan(base, (copy,), include_ignored_glob="ignored/**")
     _, live = commit(base, tx)
-    assert live.files[Path("backup/note.md")] == b"# Note\n"
+    assert live.files[PurePosixPath("backup/note.md")] == b"# Note\n"
 
 
 def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -> None:
     """Copying a directory clones discovered entries, preserves intra-copy links, rebases external links, and undoes."""
     base = Snapshot(
         {
-            Path(".gitignore"): b"*.tmp\n",
-            Path(
+            PurePosixPath(".gitignore"): b"*.tmp\n",
+            PurePosixPath(
                 "docs/tutorials/index.md"
             ): b"# Tutorials\n\n[First](first.md) and [Ref](../ref.md).\n",
-            Path("docs/tutorials/first.md"): b"# First\n\nSteps.\n",
-            Path("docs/tutorials/asset.bin"): b"\x00\xff",
-            Path("docs/tutorials/ignored.tmp"): b"skip me",
-            Path("docs/ref.md"): b"# Ref\n",
+            PurePosixPath("docs/tutorials/first.md"): b"# First\n\nSteps.\n",
+            PurePosixPath("docs/tutorials/asset.bin"): b"\x00\xff",
+            PurePosixPath("docs/tutorials/ignored.tmp"): b"skip me",
+            PurePosixPath("docs/ref.md"): b"# Ref\n",
         }
     )
 
@@ -305,10 +317,12 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
     committed, live = commit(base, tx)
 
     # Original directory untouched; ignored file skipped; links inside copy preserved & external rebased.
-    assert Path("docs/tutorials/index.md") in live.files
-    assert Path("guides/tutorials/ignored.tmp") not in live.files
-    assert live.files[Path("guides/tutorials/asset.bin")] == b"\x00\xff"
-    copied_index = live.files[Path("guides/tutorials/index.md")].decode("utf-8")
+    assert PurePosixPath("docs/tutorials/index.md") in live.files
+    assert PurePosixPath("guides/tutorials/ignored.tmp") not in live.files
+    assert live.files[PurePosixPath("guides/tutorials/asset.bin")] == b"\x00\xff"
+    copied_index = live.files[PurePosixPath("guides/tutorials/index.md")].decode(
+        "utf-8"
+    )
     assert "[First](first.md)" in copied_index
     assert "[Ref](../../docs/ref.md)" in copied_index
 
@@ -317,7 +331,7 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
 
     # Adding an external file inside the copied directory rejects undo.
     drifted = Snapshot(
-        dict(live.files) | {Path("guides/tutorials/extra.md"): b"# Extra\n"}
+        dict(live.files) | {PurePosixPath("guides/tutorials/extra.md"): b"# Extra\n"}
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(drifted)
@@ -326,13 +340,13 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
 def test_directory_copy_charges_repaired_markdown_and_binary_files_together() -> None:
     raw = b"x" * MAX_FILE_BYTES
     files = {
-        Path(f"source/{i}.bin"): raw
+        PurePosixPath(f"source/{i}.bin"): raw
         for i in range(MAX_UNDO_PAYLOAD_BYTES // MAX_FILE_BYTES)
     }
     guide = b"# Guide\n\n[Ref](../ref.md)\n"
-    files[Path("source/0.bin")] = raw[: -len(guide)]
-    files[Path("source/guide.md")] = guide
-    files[Path("ref.md")] = b"# Ref\n"
+    files[PurePosixPath("source/0.bin")] = raw[: -len(guide)]
+    files[PurePosixPath("source/guide.md")] = guide
+    files[PurePosixPath("ref.md")] = b"# Ref\n"
     copy = Insert(
         content=VfsPath.parse("source"),
         destination=VfsDestination(VfsPath.parse("nested/target")),
@@ -347,9 +361,9 @@ def test_copy_directory_into_existing_document_merges_without_removing_source() 
     """Copying a directory into an existing Markdown document clones direct .md files without deleting them."""
     base = Snapshot(
         {
-            Path("notes/a.md"): b"# A\n\nBody A.\n",
-            Path("notes/b.md"): b"See [A](a.md#a).\n\n# B\n\nBody B.\n",
-            Path("handbook.md"): b"# Handbook\n\n",
+            PurePosixPath("notes/a.md"): b"# A\n\nBody A.\n",
+            PurePosixPath("notes/b.md"): b"See [A](a.md#a).\n\n# B\n\nBody B.\n",
+            PurePosixPath("handbook.md"): b"# Handbook\n\n",
         }
     )
     tx, _ = plan(
@@ -362,9 +376,9 @@ def test_copy_directory_into_existing_document_merges_without_removing_source() 
         ),
     )
     committed, live = commit(base, tx)
-    for path in (Path("notes/a.md"), Path("notes/b.md")):
+    for path in (PurePosixPath("notes/a.md"), PurePosixPath("notes/b.md")):
         assert live.files[path] == base.files[path]
-    text = live.files[Path("handbook.md")].decode("utf-8")
+    text = live.files[PurePosixPath("handbook.md")].decode("utf-8")
     assert "## A\n\nBody A.\n\nSee [A](notes/a.md#a).\n\n## B" in text
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
@@ -397,7 +411,7 @@ def _frontmatter_transfer(
 def test_frontmatter_transfer_and_undo(
     move: bool, expected_source: bytes, before: bytes, after: bytes
 ) -> None:
-    donor, receiver = Path("a.md"), Path("b.md")
+    donor, receiver = PurePosixPath("a.md"), PurePosixPath("b.md")
     base = Snapshot({donor: b"---\ntitle: Alpha\n---\n\n# A\n", receiver: before})
     operation = _frontmatter_transfer(
         VfsPath.parse("a.md/@frontmatter.yaml"),
@@ -414,16 +428,19 @@ def test_frontmatter_transfer_and_undo(
 def test_frontmatter_self_transfer_requires_an_existing_block(move: bool) -> None:
     path = VfsPath.parse("a.md/@frontmatter.yaml")
     step = Step(operation=_frontmatter_transfer(path, path, move=move))
-    base = Snapshot({Path("a.md"): b"---\ntitle: Alpha\n---\n"})
+    base = Snapshot({PurePosixPath("a.md"): b"---\ntitle: Alpha\n---\n"})
     assert engine.plan(base, (step,)) == engine.NoopResult(warnings=(f"{path} (noop)",))
     with raises_conflict(Reason.MISSING):
-        engine.plan(Snapshot({Path("a.md"): b"# A\n"}), (step,))
+        engine.plan(Snapshot({PurePosixPath("a.md"): b"# A\n"}), (step,))
 
 
 @pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
 def test_frontmatter_transfer_rejects_format_mismatch(move: bool) -> None:
     base = Snapshot(
-        {Path("a.md"): b"---\ntitle: Alpha\n---\n\n# A\n", Path("b.md"): b"# B\n"}
+        {
+            PurePosixPath("a.md"): b"---\ntitle: Alpha\n---\n\n# A\n",
+            PurePosixPath("b.md"): b"# B\n",
+        }
     )
     operation = _frontmatter_transfer(
         VfsPath.parse("a.md/@frontmatter.yaml"),
@@ -448,7 +465,7 @@ def test_copy_invalid_endpoints_rejected(
     source: str, dest: str, before: VfsPathPart | None, expected_reason: Reason
 ) -> None:
     """Invalid uniform copy endpoints raise clear typed ConflictErrors."""
-    base = Snapshot({Path("docs/a.md"): b"# A\n"})
+    base = Snapshot({PurePosixPath("docs/a.md"): b"# A\n"})
     with raises_conflict(expected_reason):
         plan(
             base,
@@ -517,15 +534,15 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
     """F01: Multiple physical copies and mixed physical+merge copies never cross-corrupt links."""
     base = Snapshot(
         {
-            Path(
+            PurePosixPath(
                 "docs/dir/index.md"
             ): b"# Index\n\nSee [Other](other.md) and [Ref](../ref.md).\n",
-            Path("docs/dir/other.md"): b"# Other\n",
-            Path("docs/ref.md"): b"# Ref\n",
-            Path(
+            PurePosixPath("docs/dir/other.md"): b"# Other\n",
+            PurePosixPath("docs/ref.md"): b"# Ref\n",
+            PurePosixPath(
                 "docs/a.md"
             ): b"# A\n\n## Sub\n\nSee [Self](a.md#a) and [Sub](#sub).\n",
-            Path("docs/handbook.md"): b"# Handbook\n",
+            PurePosixPath("docs/handbook.md"): b"# Handbook\n",
         }
     )
     # 1. Grouped directory copy to two destinations in one batch.
@@ -543,10 +560,10 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
         ),
     )
     committed, live = commit(base, tx)
-    assert live.files[Path("copy1/index.md")] == (
+    assert live.files[PurePosixPath("copy1/index.md")] == (
         b"# Index\n\nSee [Other](other.md) and [Ref](../docs/ref.md).\n"
     )
-    assert live.files[Path("copy2/index.md")] == (
+    assert live.files[PurePosixPath("copy2/index.md")] == (
         b"# Index\n\nSee [Other](other.md) and [Ref](../docs/ref.md).\n"
     )
     assert publish(live, committed.prepare_undo(live).inverse) == base
@@ -568,10 +585,10 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
         ),
     )
     committed2, live2 = commit(base, tx2)
-    assert live2.files[Path("copy/a.md")] == (
+    assert live2.files[PurePosixPath("copy/a.md")] == (
         b"# A\n\n## Sub\n\nSee [Self](a.md#a) and [Sub](#sub).\n"
     )
-    handbook = live2.files[Path("docs/handbook.md")].decode("utf-8")
+    handbook = live2.files[PurePosixPath("docs/handbook.md")].decode("utf-8")
     assert "copy/a.md" not in handbook
     assert "[Self](a.md#a)" in handbook
     assert publish(live2, committed2.prepare_undo(live2).inverse) == base
@@ -579,7 +596,7 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
 
 def test_copy_opaque_binary_to_markdown_path_rejected() -> None:
     """F02: Copying a non-Markdown file to a vacant .md destination is rejected before commit."""
-    base = Snapshot({Path("a.bin"): b"\x00\x01\xff"})
+    base = Snapshot({PurePosixPath("a.bin"): b"\x00\x01\xff"})
     with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
@@ -595,8 +612,8 @@ def test_copy_opaque_binary_to_markdown_path_rejected() -> None:
 @pytest.mark.parametrize(
     "edited",
     [
-        pytest.param(b"# Doc\r\n\r\nBody.\r\n", id="bom"),
-        pytest.param(b"\xef\xbb\xbf# Doc\n\nBody.\n", id="line-endings"),
+        pytest.param(b"# Doc\r\n\r\nBody.\r\n", id="bom-removed"),
+        pytest.param(b"\xef\xbb\xbf# Doc\n\nBody.\n", id="line-endings-changed"),
     ],
 )
 def test_copy_retry_and_undo_refuse_format_drift(
@@ -645,11 +662,11 @@ def test_copy_section_into_existing_directory_derives_slug_and_undoes(
     """G4: Copying a section into an existing directory extracts to <dir>/<slug>.md like move."""
     base = Snapshot(
         {
-            Path("docs/guide.md"): b"# Guide\n\n"
+            PurePosixPath("docs/guide.md"): b"# Guide\n\n"
             + prior_section
             + b"## Setup\n\nSee [Ref](ref.md).\n",
-            Path("docs/ref.md"): b"# Ref\n",
-            Path("out/existing.md"): b"# Existing\n",
+            PurePosixPath("docs/ref.md"): b"# Ref\n",
+            PurePosixPath("out/existing.md"): b"# Existing\n",
         }
     )
     tx, _ = plan(
@@ -663,7 +680,11 @@ def test_copy_section_into_existing_directory_derives_slug_and_undoes(
     )
     committed, live = commit(base, tx)
     assert (
-        live.files[Path("out", filename)] == b"## Setup\n\nSee [Ref](../docs/ref.md).\n"
+        live.files[PurePosixPath("out", filename)]
+        == b"## Setup\n\nSee [Ref](../docs/ref.md).\n"
     )
-    assert live.files[Path("docs/guide.md")] == base.files[Path("docs/guide.md")]
+    assert (
+        live.files[PurePosixPath("docs/guide.md")]
+        == base.files[PurePosixPath("docs/guide.md")]
+    )
     assert publish(live, committed.prepare_undo(live).inverse) == base

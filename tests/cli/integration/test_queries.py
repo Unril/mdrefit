@@ -1,11 +1,13 @@
 """CLI integration tests for queries."""
 
 import json
+from dataclasses import replace
+from io import BytesIO, TextIOWrapper
 
 import pytest
 from inline_snapshot import snapshot
 
-from mdrefit.cli import ExitCode
+from mdrefit.cli import ExitCode, main
 from tests.cli.helpers import make_cli
 
 _RICH_DOCS: dict[str, str | bytes] = {
@@ -33,13 +35,15 @@ def test_literal_and_selected_strings(arguments: list[str], expected: str) -> No
     assert cli.out.getvalue() == expected
 
 
-def test_directory_defaults_to_direct_children_only() -> None:
-    cli = make_cli(_RICH_DOCS)
+def test_piped_directory_defaults_to_direct_children_as_ndjson() -> None:
+    cli = make_cli({"docs/asset.bin": b"\x00\xff", "docs/sub/page.md": "# Nested\n"})
     assert cli.run(["query", "docs"]) == ExitCode.SUCCESS
-    assert [json.loads(row)["path"] for row in cli.out.getvalue().splitlines()] == [
-        "docs/asset.bin",
-        "docs/guide.md",
-    ]
+    assert [json.loads(row) for row in cli.out.getvalue().splitlines()] == snapshot(
+        [
+            {"path": "docs/asset.bin", "kind": "file", "n_bytes": 2},
+            {"path": "docs/sub", "kind": "directory"},
+        ]
+    )
 
 
 def test_terminal_directory_listing() -> None:
@@ -72,13 +76,13 @@ def test_empty_audit_with_exclusions_explains_how_to_inspect_skipped_scope() -> 
 
 
 @pytest.mark.parametrize(
-    ("fmt", "selector"),
+    ("fmt", "selector", "expected_hint"),
     [
-        ("plain", "{p: .path}"),
-        ("table", ".path"),
-        ("raw", "empty"),
-        ("raw", ".children"),
-        ("raw", '"one", "two"'),
+        ("plain", "{p: .path}", "expected string values"),
+        ("table", ".path", "table"),
+        ("raw", "empty", "raw"),
+        ("raw", ".children", "expected string values"),
+        ("raw", '"one", "two"', "raw"),
     ],
     ids=[
         "plain-rejects-objects",
@@ -88,12 +92,15 @@ def test_empty_audit_with_exclusions_explains_how_to_inspect_skipped_scope() -> 
         "raw-rejects-multiple",
     ],
 )
-def test_query_rejects_incompatible_result_shape(fmt: str, selector: str) -> None:
+def test_query_rejects_incompatible_result_shape(
+    fmt: str, selector: str, expected_hint: str
+) -> None:
     bad = make_cli(_RICH_DOCS)
     assert (
         bad.run(["query", "docs", "-s", selector, "-F", fmt]) == ExitCode.INVALID_INPUT
     )
     assert bad.out.getvalue() == ""
+    assert expected_hint in bad.err.getvalue().lower()
 
 
 @pytest.mark.parametrize(
@@ -173,22 +180,24 @@ def test_raw_refuses_a_truncated_stream() -> None:
         is ExitCode.INVALID_INPUT
     )
     assert cli.out.getvalue() == ""
+    assert "raw" in cli.err.getvalue().lower()
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "expected_hint"),
     [
-        ["docs", "--max-lines", "12"],
-        ["docs", "-s", ".path", "-F", "text"],
-        ["docs", "--exit-status", "--fail-if-any"],
-        ["-1/.", "-F", "patch"],
+        (["docs", "--max-lines", "12"], "--max-lines"),
+        (["docs", "-s", ".path", "-F", "text"], "text"),
+        (["docs", "--exit-status", "--fail-if-any"], "--fail-if-any"),
+        (["-1/.", "-F", "patch"], "patch"),
     ],
 )
 def test_incompatible_options_fail_before_opening_a_workspace(
-    arguments: list[str],
+    arguments: list[str], expected_hint: str
 ) -> None:
     cli = make_cli()
     assert cli.run(["query", *arguments]) == ExitCode.INVALID_INPUT
+    assert expected_hint in cli.err.getvalue().lower()
     assert cli.calls == []
 
 
@@ -249,6 +258,7 @@ def test_clean_links_return_success() -> None:
         clean.run(["query", "-s", ".audit.broken[]", "--fail-if-any"])
         == ExitCode.SUCCESS
     )
+    assert "scanned=1" in clean.err.getvalue()
 
 
 def test_forced_color_preserves_raw_content(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -270,6 +280,36 @@ def test_colored_json(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "# Guide" in json_cli.out.getvalue()
 
 
+def test_colored_ndjson_on_narrow_encoding_pipe_writes_utf8_with_ansi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--color always on a cp1252 non-TTY pipe emits ANSI escapes and UTF-8 bytes safely."""
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    raw_buf = BytesIO()
+    pipe = TextIOWrapper(raw_buf, encoding="cp1252")
+    cli = make_cli({"a.md": "# Café\n", "b.md": "# 日本語\n"}, is_tty=False)
+    deps = replace(cli.deps, stdout=pipe)
+    code = main(
+        [
+            "--color",
+            "always",
+            "query",
+            "-s",
+            "walk_nodes | sections | {path, title}",
+            "-F",
+            "ndjson",
+        ],
+        deps=deps,
+    )
+    pipe.flush()
+    assert code is ExitCode.SUCCESS
+    rendered = raw_buf.getvalue().decode("utf-8")
+    assert "\x1b[" in rendered
+    assert "Café" in rendered
+    assert "日本語" in rendered
+
+
 def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
     """--no-ignore/-I, --exclude/-E, and valid --arg/--argjson filter results end-to-end."""
     docs: dict[str, str | bytes] = {
@@ -285,8 +325,6 @@ def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
             [
                 "query",
                 "docs",
-                "--heading-depth",
-                "0",
                 "-E",
                 "**/skip.md",
                 "-s",
@@ -305,17 +343,15 @@ def test_query_flags_no_ignore_exclude_and_jq_vars() -> None:
             [
                 "query",
                 "docs",
-                "--heading-depth",
-                "0",
                 "-I",
                 "--arg",
                 "want",
                 "ignored.md",
                 "--argjson",
                 "depth",
-                "1",
+                "2",
                 "-s",
-                ".children[] | select(.name == $want and .fs_depth == $depth) | .path",
+                ".children[] | select(.name == $want and .depth_fs == $depth) | .path",
                 "-F",
                 "plain",
             ]

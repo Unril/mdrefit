@@ -1,36 +1,39 @@
 """Exercise written and resolved occurrences, exact backlinks and scoped audits."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import cast
 
 import pytest
 
+from mdrefit.domain.intents import Move
 from mdrefit.domain.links import LinkKind
-from mdrefit.domain.paths import VfsPath
+from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import StorageErrorCode
-from mdrefit.query import LinkStatus, VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import LinkStatus, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from tests.assertions import raises_storage
 
-from .support import CountingReader
+from .support import CountingReader, commit, plan, publish
 
 
 def _backlinks_snapshot() -> Snapshot:
     return Snapshot(
         {
-            Path("docs/target.md"): (
+            PurePosixPath("docs/target.md"): (
                 b"# Target\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"
             ),
-            Path("docs/ref.md"): (
+            PurePosixPath("docs/ref.md"): (
                 b"# Ref\n\n"
                 b"[Doc](target.md) [N1](target.md#notes) [N2](target.md#notes-1) "
                 b"[Img](../assets/logo.png) [Self](ref.md)\n"
             ),
-            Path("docs/index.md"): b"# Index\n\n[Sub](sub/page.md)\n",
-            Path("docs/sub/page.md"): b"# Page\n",
-            Path("assets/logo.png"): b"png",
+            PurePosixPath("docs/index.md"): b"# Index\n\n[Sub](sub/page.md)\n",
+            PurePosixPath("docs/sub/page.md"): b"# Page\n",
+            PurePosixPath("assets/logo.png"): b"png",
         },
-        frozenset({Path("docs"), Path("docs/sub"), Path("assets")}),
+        frozenset(
+            {PurePosixPath("docs"), PurePosixPath("docs/sub"), PurePosixPath("assets")}
+        ),
     )
 
 
@@ -38,7 +41,7 @@ def _backlinks_snapshot() -> Snapshot:
 def unreadable_fs(query_snapshot: Snapshot) -> Workspace:
     return FileSystem(
         Snapshot(
-            dict(query_snapshot.files) | {Path("docs/bad.md"): b"\xff\xfe"},
+            dict(query_snapshot.files) | {PurePosixPath("docs/bad.md"): b"\xff\xfe"},
             query_snapshot.directories,
         )
     ).workspace
@@ -94,8 +97,8 @@ def test_backward_fragment_uses_the_already_scanned_headings() -> None:
     reader = CountingReader(
         Snapshot(
             {
-                Path("a.md"): b"# *A*\n[other](b.md)",
-                Path("b.md"): b"[back](a.md#a)",
+                PurePosixPath("a.md"): b"# *A*\n[other](b.md)",
+                PurePosixPath("b.md"): b"[back](a.md#a)",
             }
         )
     )
@@ -103,17 +106,18 @@ def test_backward_fragment_uses_the_already_scanned_headings() -> None:
         reader.workspace, VfsQuery(select="walk_nodes | .resolved_links[]? | .status")
     )
     assert links.items == ("ok", "ok")
-    assert reader.read == [Path("a.md"), Path("b.md")]
+    assert reader.read == [PurePosixPath("a.md"), PurePosixPath("b.md")]
 
 
 def test_broken_link_pages_include_full_audit_metadata() -> None:
     fs = FileSystem(
         Snapshot(
             {
-                Path(
+                PurePosixPath(
                     "a.md"
                 ): b"[one](a.txt) [two](b.txt) [three](c.txt) [late](z.md#bad)\n",
-                Path("z.md"): b"\xff",
+                PurePosixPath("sub/nested.md"): b"[nested](absent.txt)\n",
+                PurePosixPath("z.md"): b"\xff",
             }
         )
     ).workspace
@@ -129,7 +133,8 @@ def test_broken_link_pages_include_full_audit_metadata() -> None:
     assert audit.items == ("b.txt",)
     assert audit.next_skip == 2
     assert audit.meta is not None
-    assert audit.meta.total == 3
+    assert audit.meta.scanned == 2
+    assert audit.meta.total == 4
     assert len(audit.meta.skipped) == 1
     assert audit.meta.skipped[0].startswith("z.md:")
 
@@ -226,7 +231,7 @@ def test_backlinks_across_nodes_use_one_scan_and_exact_owners() -> None:
         ["docs/target.md/# Target/## Notes[1]", ["N1"]],
         ["docs/target.md/# Target/## Notes[2]", ["N2"]],
     )
-    assert reader.read.count(Path("docs/ref.md")) == 1
+    assert reader.read.count(PurePosixPath("docs/ref.md")) == 1
     assert query_vfs(
         reader.workspace,
         VfsQuery(select=".backlinks[].label"),
@@ -238,9 +243,9 @@ def test_sibling_audits_have_independent_diagnostics_and_combined_metadata() -> 
     fs = FileSystem(
         Snapshot(
             {
-                Path("src/a.md"): b"[unreadable](../bad.md#slug)",
-                Path("src/b.md"): b"[missing](missing.md)",
-                Path("bad.md"): b"\xff",
+                PurePosixPath("src/a.md"): b"[unreadable](../bad.md#slug)",
+                PurePosixPath("src/b.md"): b"[missing](missing.md)",
+                PurePosixPath("bad.md"): b"\xff",
             }
         )
     ).workspace
@@ -261,7 +266,12 @@ def test_sibling_audits_have_independent_diagnostics_and_combined_metadata() -> 
 
 def test_audit_cannot_hide_a_later_ordinary_resolution_failure() -> None:
     fs = FileSystem(
-        Snapshot({Path("a.md"): b"[unreadable](bad.md#slug)", Path("bad.md"): b"\xff"})
+        Snapshot(
+            {
+                PurePosixPath("a.md"): b"[unreadable](bad.md#slug)",
+                PurePosixPath("bad.md"): b"\xff",
+            }
+        )
     ).workspace
     with raises_storage(StorageErrorCode.DECODE_ERROR, match=r"bad\.md"):
         query_vfs(
@@ -275,19 +285,19 @@ def test_skipped_referenced_target_and_badge_link() -> None:
     """Unreadable referenced targets classify as SKIPPED; broken badge links classify as BROKEN_FILE."""
     snap = Snapshot(
         {
-            Path("bad.md"): b"\xff\xfe",
-            Path("sub/page.md"): (
+            PurePosixPath("bad.md"): b"\xff\xfe",
+            PurePosixPath("sub/page.md"): (
                 b"# Page\n\n"
                 b"## Setup\n\n"
                 b"[BadEnc](../bad.md#sec) [SelfOk](#setup) [SelfBad](#nope) "
                 b"[Encoded](my%20doc.md) [Ext](https://example.com)\n"
             ),
-            Path("sub/my doc.md"): b"# My Doc\n",
-            Path(".hidden.md"): b"# Hidden\n",
-            Path("README.md"): b"[![Badge](img.png)](docs/missing.md)\n",
-            Path("img.png"): b"png",
+            PurePosixPath("sub/my doc.md"): b"# My Doc\n",
+            PurePosixPath(".hidden.md"): b"# Hidden\n",
+            PurePosixPath("README.md"): b"[![Badge](img.png)](docs/missing.md)\n",
+            PurePosixPath("img.png"): b"png",
         },
-        frozenset({Path("sub")}),
+        frozenset({PurePosixPath("sub")}),
     )
     fs = FileSystem(snap).workspace
     broken = query_vfs(
@@ -308,8 +318,8 @@ def test_skipped_referenced_target_and_badge_link() -> None:
             root=VfsPath.parse("sub"),
         )
 
-    nodes = {n.path: n for n in walk_vfs(fs, VfsQuery(heading_depth=0))}
-    assert nodes[VfsPath.parse(".hidden.md")].stem == ".hidden"
+    hidden = query_vfs(fs, VfsQuery(select=".stem"), root=VfsPath.parse(".hidden.md"))
+    assert hidden.items == (".hidden",)
 
     readme_broken = query_vfs(
         fs,
@@ -326,11 +336,13 @@ def test_backslash_reserved_links_and_indexed_heading_root() -> None:
     """Backslash and reserved links are BROKEN_FILE, escaping is EXTERNAL, and indexed roots scan once."""
     snap = Snapshot(
         {
-            Path("links.md"): (
+            PurePosixPath("links.md"): (
                 b"# Links\n\n[Win](dir\\file.md) [Res](CON) [Esc](../../outside.md)\n"
             ),
-            Path("dup.md"): (b"# Top\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"),
-            Path("ref.md"): b"[Second](dup.md#notes-1)\n",
+            PurePosixPath("dup.md"): (
+                b"# Top\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"
+            ),
+            PurePosixPath("ref.md"): b"[Second](dup.md#notes-1)\n",
         }
     )
     fs = FileSystem(snap).workspace
@@ -373,11 +385,11 @@ def test_section_root_broken_links_does_not_leak_sibling_skipped() -> None:
     """A section audit ignores unreadable targets linked by siblings."""
     base = Snapshot(
         {
-            Path(
+            PurePosixPath(
                 "doc.md"
             ): b"# Doc\n\n## Good\n\n[Ok](target.md)\n\n## Sibling\n\n[Bad](bad.md#sec)\n",
-            Path("target.md"): b"# Target\n",
-            Path("bad.md"): b"\xff\xfe",
+            PurePosixPath("target.md"): b"# Target\n",
+            PurePosixPath("bad.md"): b"\xff\xfe",
         }
     )
     res = query_vfs(
@@ -400,7 +412,7 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
 
     base = Snapshot(
         {
-            Path("doc.md"): (
+            PurePosixPath("doc.md"): (
                 b"# Doc\n\n"
                 b"[Drive](./C:foo.md) "
                 b"[Ctrl](a%0Ab.md) "
@@ -410,7 +422,7 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
                 b"[Frag](missing/%23%20Heading#frag) "
                 b"[Fm](doc.md/@frontmatter.yaml)\n"
             ),
-            Path("other.md"): b"# Other\n",
+            PurePosixPath("other.md"): b"# Other\n",
         }
     )
     fs = FileSystem(base).workspace
@@ -433,5 +445,146 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
         ),
         repair_links=True,
     )
-    assert tx is not None
-    assert cand is not None
+    assert [move.destination for move in cand.batch.relocations] == [
+        PurePosixPath("moved.md")
+    ]
+    assert cand.batch.files == ()
+    assert len(tx.steps) == 1
+
+
+def test_untitled_headings_report_broken_links_and_backlinks_order_independently() -> (
+    None
+):
+    """C03: untitled headings and their descendants report nearest addressable source."""
+    base = Snapshot(
+        {
+            PurePosixPath("doc.md"): (
+                b"# \n\n"
+                b"[broken1](missing1.md) [ok](target.md)\n\n"
+                b"## Titled Child\n\n"
+                b"[broken2](missing2.md)\n\n"
+                b"# Real\n\n"
+                b"## \n\n"
+                b"[broken3](missing3.md)\n"
+            ),
+            PurePosixPath("target.md"): b"# Target\n",
+        }
+    )
+    fs = FileSystem(base).workspace
+    audit = query_vfs(fs, VfsQuery(select=".audit.broken[] | [.source, .target]"))
+    assert audit.items == (
+        ["doc.md", "missing1.md"],
+        ["doc.md", "missing2.md"],
+        ["doc.md/# Real", "missing3.md"],
+    )
+    assert audit.meta is not None
+    assert audit.meta.total == 3
+
+    backlinks = query_vfs(
+        fs,
+        VfsQuery(select=".backlinks[] | [.source, .target]"),
+        root=VfsPath.parse("target.md"),
+    )
+    assert backlinks.items == (["doc.md", "target.md"],)
+
+    # Order independence: auditing before inspecting section resolved_links keeps canonical sources,
+    # and vice versa, including across two consecutive untitled headings.
+    both = query_vfs(
+        FileSystem(base).workspace,
+        VfsQuery(
+            select='[.audit.broken[2].source, (.children[] | select(.title == "Real") | .audit.broken[0].source)]'
+        ),
+        root=VfsPath.parse("doc.md"),
+    )
+    assert both.items == (["doc.md/# Real", "doc.md/# Real"],)
+
+    nested_untitled = Snapshot(
+        {
+            PurePosixPath("doc.md"): (
+                b"# Real\n\n[direct](missing-direct.md)\n\n"
+                b"## \n\n### \n\n[deep](missing-deep.md)\n\n"
+                b"#### Titled\n\n[leaf](missing-leaf.md)\n"
+            ),
+        }
+    )
+    reversed_order = query_vfs(
+        FileSystem(nested_untitled).workspace,
+        VfsQuery(
+            select="[[.children[0].resolved_links[].source], [.audit.broken[].source]]",
+        ),
+        root=VfsPath.parse("doc.md"),
+    )
+    assert reversed_order.items == (
+        [
+            ["doc.md/# Real"],
+            ["doc.md/# Real", "doc.md/# Real", "doc.md/# Real"],
+        ],
+    )
+
+
+def test_backlinks_short_circuit_on_frontmatter_and_references_without_scanning() -> (
+    None
+):
+    """Backlinks on @frontmatter/@references return [] without scanning other files."""
+    reader = CountingReader(
+        Snapshot(
+            {
+                PurePosixPath("doc.md"): (
+                    b"---\ntitle: Doc\n---\n# Doc\n\n[ref]: other.md\n"
+                ),
+                PurePosixPath("other.md"): b"# Other\n\n[back](doc.md)\n",
+            }
+        )
+    )
+    for target in ("doc.md/@frontmatter.yaml", "doc.md/@references"):
+        page = query_vfs(
+            reader.workspace,
+            VfsQuery(select=".backlinks"),
+            root=VfsPath.parse(target),
+        )
+        assert page.items == ([],)
+    assert PurePosixPath("other.md") not in reader.read
+
+
+def test_overlapping_audits_count_repeated_same_line_links_by_position() -> None:
+    """Repeated identical broken links on one line stay distinct and deduplicate across scopes."""
+    fs = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath("doc.md"): (
+                    b"# Real\n\n[dup](missing.md) [dup](missing.md)\n"
+                ),
+            }
+        )
+    ).workspace
+    page = query_vfs(
+        fs,
+        VfsQuery(select="[.audit.total, .children[0].audit.total]"),
+        root=VfsPath.parse("doc.md"),
+    )
+    assert page.items == ([2, 2],)
+    assert page.meta is not None
+    assert page.meta.total == 2
+
+
+def test_move_doc_with_escaped_backslash_link_across_dirs_and_undo() -> None:
+    """Cross-dir move + undo never crashes on `[x](a\\\\b.md)`, while audit reports it."""
+    base = Snapshot({PurePosixPath("doc.md"): b"# Doc\n\n[x](a\\\\b.md)\n"})
+    tx, _ = plan(
+        base,
+        (
+            Move(
+                source=VfsPath.parse("doc.md"),
+                destination=VfsDestination(VfsPath.parse("sub/moved.md")),
+            ),
+        ),
+        repair_links=True,
+    )
+    committed, applied = commit(base, tx)
+    assert PurePosixPath("sub/moved.md") in applied.files
+    audit = query_vfs(
+        FileSystem(applied).workspace,
+        VfsQuery(select=".audit.broken[] | [.status, .target]"),
+    )
+    assert audit.items == (["broken_file", r"a\\b.md"],)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base

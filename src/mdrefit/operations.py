@@ -46,7 +46,7 @@ class EditOperation(_StrictModel):
 
     @abstractmethod
     def to_steps(self) -> Iterator[Step]:
-        """Expand this request in target order, preserving atomic groups."""
+        """Expand this request into single-operation steps in target order."""
 
     def _step(self, operation: Operation, *, repair_links: bool | None = True) -> Step:
         return Step(
@@ -61,6 +61,14 @@ class EditOperation(_StrictModel):
         return None
 
 
+def _parse_operation_path(text: str, *, read_only: bool) -> VfsPath:
+    """Normalize leading ./ and workspace-root . consistently with QueryRoot.parse."""
+    normalized = text.removeprefix("./")
+    if normalized == ".":
+        return VfsPath()
+    return VfsPath.parse_read(normalized) if read_only else VfsPath.parse(normalized)
+
+
 class ContentQuery(_StrictModel):
     """Generate Markdown from string results in the current draft."""
 
@@ -69,12 +77,14 @@ class ContentQuery(_StrictModel):
 
     def to_source(self) -> QuerySource:
         """Preserve the selection until the engine reaches this step."""
-        root = VfsPath.parse_read(self.root.removeprefix("./"))
-        return QuerySource(root=root, select=self.select)
+        return QuerySource(
+            root=_parse_operation_path(self.root, read_only=True),
+            select=self.select,
+        )
 
 
 class _PathsOp(EditOperation):
-    paths: list[str]
+    paths: list[str] = Field(min_length=1)
 
     def targets(self, *, read_only: bool = False) -> tuple[VfsPath, ...]:
         """Preserve request order and duplicates for sequential draft resolution."""
@@ -82,8 +92,9 @@ class _PathsOp(EditOperation):
             raise InputError(
                 InputErrorCode.INVALID_OPERATION, "paths must not be empty."
             )
-        parse = VfsPath.parse_read if read_only else VfsPath.parse
-        return tuple(parse(path) for path in self.paths)
+        return tuple(
+            _parse_operation_path(path, read_only=read_only) for path in self.paths
+        )
 
 
 class _TransferOp(_PathsOp):
@@ -234,7 +245,7 @@ class UpdateOp(_PathsOp):
 def expand_steps(
     operations: Sequence[EditOperation],
 ) -> tuple[Step, ...]:
-    """Expand selections in request order and keep a patch's hunks atomic."""
+    """Expand validated requests into ordered single-operation steps."""
     if not operations:
         raise InputError(
             InputErrorCode.INVALID_OPERATION, "Provide at least one operation."

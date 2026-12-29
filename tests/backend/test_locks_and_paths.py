@@ -2,7 +2,7 @@
 
 import sys
 from asyncio import CancelledError
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 import pytest
@@ -10,19 +10,19 @@ from filelock import FileLock
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from mdrefit.domain.text import FileTextFormat
 from mdrefit.errors import (
     StorageErrorCode,
     TransactionCode,
 )
 from mdrefit.storage import locks
-from mdrefit.storage.filesystem import (
-    FileTextFormat,
-)
 from mdrefit.storage.locks import WorkspaceLock
-from mdrefit.storage.workspace import (
+from mdrefit.storage.roots import (
     LOCKS_DIR_NAME,
     global_state_dir,
     lock_file_path,
+)
+from mdrefit.storage.workspace import (
     resolve_rename_path,
 )
 from tests.assertions import raises_storage, raises_transaction
@@ -245,3 +245,67 @@ def test_file_text_format_rejects_bad_eol_and_utf8(
     """FileTextFormat.decode rejects mixed/bare-CR line endings and invalid UTF-8."""
     with raises_storage(expected_code):
         FileTextFormat.decode(raw)
+
+
+def test_directory_tracker_rejects_case_aliased_parent_and_uses_exact_prefix(
+    folding_workspace: Path,
+) -> None:
+    from mdrefit.storage.fs_staging import DirectoryTracker
+
+    root = folding_workspace.resolve()
+    (root / "docs").mkdir()
+    resolved = resolve_rename_path(root, "Docs/sub/a.md")
+    assert resolved.relative_to(root).parts == ("Docs", "sub", "a.md")
+    tracker = DirectoryTracker()
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        tracker.ensure_parents(root, resolve_rename_path(root, "Docs/a.md"))
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        tracker.ensure_parents(root, resolved)
+
+    tracker.ensure_parents(root, resolve_rename_path(root, "Alpha/nested/a.md"))
+    tracker.cleanup_below(root, PurePosixPath("alpha"))
+    assert (root / "Alpha" / "nested").is_dir()
+
+
+def test_probe_case_folding_ignores_unicode_expansion_like_sharp_s(
+    tmp_path: Path,
+) -> None:
+    """Unicode swapcase expansion like ß -> SS does not disable case-folding detection."""
+    from mdrefit.storage.filesystem import FileSystem
+
+    expected = FileSystem(tmp_path).folds_case_at(PurePosixPath())
+    ws = tmp_path / "unicode_ws"
+    ws.mkdir()
+    (ws / "straße.md").write_bytes(b"sharp s\n")
+    (ws / "normal.md").write_bytes(b"ascii\n")
+    assert FileSystem(ws).folds_case_at(PurePosixPath()) is expected
+
+    ws_non_ascii_first = tmp_path / "non_ascii_ws"
+    ws_non_ascii_first.mkdir()
+    (ws_non_ascii_first / "ß").write_bytes(b"only non-ascii\n")
+    (ws_non_ascii_first / "normal.md").write_bytes(b"ascii\n")
+    assert FileSystem(ws_non_ascii_first).folds_case_at(PurePosixPath()) is expected
+
+
+def test_explicit_workspace_expansion_error_uses_caller_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MCP explicit_workspace errors name 'workspace' instead of CLI '--workspace'."""
+    from mdrefit.storage.roots import (
+        WorkspaceSource,
+        explicit_workspace,
+        resolve_cli_workspace,
+    )
+
+    def fail_expanduser(_self: Path) -> Path:
+        raise RuntimeError("Could not determine home directory")
+
+    monkeypatch.setattr(Path, "expanduser", fail_expanduser)
+    with raises_storage(
+        StorageErrorCode.INVALID_WORKSPACE, match="Cannot expand workspace"
+    ):
+        explicit_workspace("~/proj", source=WorkspaceSource.ARGUMENT)
+    with raises_storage(
+        StorageErrorCode.INVALID_WORKSPACE, match="Cannot expand --workspace"
+    ):
+        resolve_cli_workspace("~/proj")

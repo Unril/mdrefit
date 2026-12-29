@@ -4,16 +4,15 @@ import json
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
-from mdrefit.domain.intents import Step
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError
 from mdrefit.persistence.store import TransactionSummary
-from tests.fakes import FakeBackend, snapshot_workspace
+from tests.fakes import FakeBackend, PrepareCall, snapshot_workspace
 
 DEFAULT_CLI_DOCS: dict[str, str | bytes] = {
     "docs/guide.md": (
@@ -37,15 +36,12 @@ class CliHarness:
     def run(self, argv: list[str]) -> ExitCode:
         return main(argv, deps=self.deps)
 
-    def prepared_call(
-        self,
-    ) -> tuple[tuple[Step, ...], str | None, bool, int | None, int | None]:
+    def prepared_call(self) -> PrepareCall:
         __tracebackhide__ = True
         [(action, _root, payload)] = self.calls
         assert action == "prepare"
-        return cast(
-            tuple[tuple[Step, ...], str | None, bool, int | None, int | None], payload
-        )
+        assert isinstance(payload, PrepareCall)
+        return payload
 
 
 def make_cli(

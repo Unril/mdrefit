@@ -14,9 +14,9 @@ def test_generated_index_and_section_refresh_retain_forward_sources(
     (docs / "setup.md").write_bytes(b"# Setup\n")
     (tmp_path / "index.md").write_bytes(b"# Guides\nOld\n# Notes\nKeep\n")
     cli = DiskCli(tmp_path)
-    links = 'walk_nodes | documents | md_link("index.md")'
+    links = "walk_fs | documents | md_link"
     copy = ("copy", "docs/setup.md", "--to", "backup.md")
-    generate = ("copy", "docs", "-s", links, "--to", "new.md")
+    generate = ("copy", "docs", "-s", links, "--to", "lists/new.md")
     refresh = (
         "update",
         "index.md/# Guides",
@@ -32,13 +32,14 @@ def test_generated_index_and_section_refresh_retain_forward_sources(
     )
     expected = [
         "copy: docs/setup.md -> backup.md",
-        "generate: docs -> new.md",
+        "generate: docs -> lists/new.md",
         "update: index.md/# Guides (from docs)",
     ]
     assert preview["items"] == expected
     edit_id = preview["edit_id"]
     cli.text("apply", edit_id)
-    assert (tmp_path / "new.md").read_bytes() == b"[setup.md](docs/setup.md)"
+    assert (tmp_path / "backup.md").read_bytes() == b"# Setup\n"
+    assert (tmp_path / "lists/new.md").read_bytes() == b"[setup.md](../docs/setup.md)"
     assert (
         tmp_path / "index.md"
     ).read_bytes() == b"# Guides\n[setup.md](docs/setup.md)\n# Notes\nKeep\n"

@@ -146,6 +146,10 @@ DEFAULT_LISTING = ListingOptions()
 class VirtualWorkspace(Protocol):
     """Read-only physical-entry seam (DIRECTORY/DOCUMENT/FILE only; zero Markdown parsing)."""
 
+    def relative_input(self, path: VfsPath) -> str | None:
+        """Return a workspace-relative spelling for a read address, or None across drives."""
+        ...
+
     def resolve(
         self,
         path: VfsPath,
@@ -238,6 +242,10 @@ class EditWorkspace(VirtualWorkspace, Protocol):
         """Report whether workspace globs fold case."""
         ...
 
+    def path_key(self, path: VfsPath) -> tuple[str, ...]:
+        """Compare planned names using each parent directory's spelling rules."""
+        ...
+
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
         """Report whether two existing physical paths refer to the same tracked entry."""
         ...
@@ -262,7 +270,7 @@ def bypass_matches(
 
 
 def explicit_root(workspace: VirtualWorkspace, path: VfsPath) -> VfsPath | None:
-    """Opt in to a named ignored folder, preserving the rules inside it."""
+    """Opt in to a named ignored path (folder or file), preserving rules inside it."""
     return path if path.parts and workspace.is_ignored(path) else None
 
 

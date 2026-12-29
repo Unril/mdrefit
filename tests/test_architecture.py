@@ -12,18 +12,18 @@ def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
         sorted((src_root / "domain").glob("*.py"))
         + sorted((src_root / "jq").glob("*.py"))
         + sorted((src_root / "mcp").glob("*.py"))
+        + [p for p in sorted((src_root / "cli").glob("*.py")) if p.name != "context.py"]
         + [
             src_root / name
             for name in (
+                "__init__.py",
+                "__main__.py",
+                "_compat.py",
                 "common.py",
                 "errors.py",
                 "engine.py",
                 "query.py",
                 "operations.py",
-                "cli/commands.py",
-                "cli/inputs.py",
-                "cli/operations.py",
-                "cli/output.py",
             )
         ]
     )

@@ -2,15 +2,15 @@
 
 This document is the authoritative specification for `mdrefit`'s layer protocols, value types, unified error taxonomy, Mermaid class diagrams, operation matrices, and live validation rules. It is organized by architectural layer rather than concrete source filenames.
 
-**Upgrade warning.** Upgrading to schema 15 resets all history, including incomplete edits, once the store rules out active publication.
+**Upgrade warning.** Upgrading to schema 16 resets all history, including incomplete edits, once the store rules out active publication.
 
 Companion docs:
 
 - [Engine architecture](./architecture.md): conceptual invariants and lifecycle rules ([objective](./architecture.md#objective), [design decisions and deliberate non-goals](./architecture.md#design-decisions-and-deliberate-non-goals), [risks and limits](./architecture.md#risks-and-limits))
 - [Use cases](./use-cases.md): user-facing workflows
 - [Architecture scenarios](./architecture-scenarios.md): component sequences (`S01`--`S30`)
-- [Query and preview](./query-and-preview.md) defines the records available to selection and shows rendered results.
-- [CLI and MCP design](./cli-mcp-design.md) covers commands, tool signatures, shared operations, MCP patch input, flags, exit codes and pipelines.
+- [Query, jq and output formats](./query-and-preview.md) defines query roots, jq fields and helpers, output formats, previews and examples.
+- [CLI and MCP design](./cli-mcp-design.md) covers CLI/MCP commands, workspace resolution, tool signatures, shared operations, MCP patch input, history, exit codes and pipelines.
 - [Module layout](./module-layout.md): concrete package mapping
 
 ## Contents
@@ -39,16 +39,16 @@ Companion docs:
 
 | Layer / concern | Key symbols | Section |
 | - | - | - |
-| Errors & IDs | `EditId`, `MdrefitError`, `Reason`, `ConflictError`, `InputError` (`InputErrorCode`), `StorageError` (`StorageErrorCode`), `TransactionError` (`TransactionCode`), `CommitError` | [Unified error taxonomy](#unified-error-taxonomy) |
-| Domain & frontmatter | `Fragment`, `VfsPathPart`, `VirtualTail`, `VfsPath`, `FrontmatterFormat`, `Frontmatter`, `Heading`, `Sections`, `Section`, `Document` | [Virtual addresses, document model, and frontmatter](#virtual-addresses-document-model-and-frontmatter) |
+| Errors & IDs | [`EditRef`, `EditId`](../src/mdrefit/common.py), `MdrefitError`, `Reason`, `ConflictError`, `InputError` (`InputErrorCode`), `StorageError` (`StorageErrorCode`), `TransactionError` (`TransactionCode`), `CommitError` | [Unified error taxonomy](#unified-error-taxonomy) |
+| Domain & frontmatter | `Fragment`, `VfsPathPart`, `VirtualTail`, [`VfsPath`](../src/mdrefit/domain/paths.py), `FrontmatterFormat`, `Frontmatter`, `Heading`, `Sections`, `Section`, [`Document`](../src/mdrefit/domain/documents.py) | [Virtual addresses, document model, and frontmatter](#virtual-addresses-document-model-and-frontmatter) |
 | Coordinates & evidence | `CharOffset`, `LineIndex`, `LineNumber`, `Span`, `Edit`, `TextSlice`, `GapEvidence`, `PlacedSection` | [Source coordinates and logical evidence](#source-coordinates-and-logical-evidence) |
 | Virtual workspace & draft | `VfsEntryKind`, `VfsEntry`, `VirtualWorkspace`, `EditWorkspace`, `VfsDraft` | [Virtual workspace port and draft](#virtual-workspace-port-and-draft) |
 | References & links | `LinkKind`, `Link`, `Occurrence`, `TextSplice`, `LinkRepairs`, `RepairPlan`, `ReferenceIndex`, `verify_anchor_slugs` | [Reference resolution](#reference-resolution) |
-| Operations & V4A | `Step`, `VfsDestination`, `Move`, `Insert`, `Remove`, `UpdateScope`, `HunkConstraints`, `UpdateContext`, `Update`, `MoveKind`, `ResolvedMove`, `parse_v4a` | [Operations](#operations), [Move endpoints](#move-endpoints), [Update scope](#update-scope), [Update examples and V4A translation](#update-examples-and-v4a-translation) |
-| Changesets & tx states | `TextChange`, `FrontmatterChange`, `ConsumedDocument`, `SubtreeChange`, `Relocation`, `PhysicalChange`, `ChangeSet`, `CommitCandidate`, `ReviewFingerprint`, `PendingTransaction`, `ValidatedCommit`, `CommittedTransaction`, `ValidatedUndo`, `plan` | [Logical changesets and immutable transactions](#logical-changesets-and-immutable-transactions) |
-| Physical storage & IR | `MAX_FILE_BYTES`, `MAX_UNDO_PAYLOAD_BYTES`, `BatchSpec`, `WriteOrderSpec`, `FileTextFormat`, `FileGuard`, `FileRevision`, `FsMove`, `FileBatch`, `PhysicalEvidence`, `Workspace`, `WorkspaceLock`, `FileSystem` | [Physical storage and guarded publication](#physical-storage-and-guarded-publication) |
+| Operations & V4A | `Step`, `VfsDestination`, `Move`, `Insert`, `Remove`, `UpdateScope`, `UpdateContext`, `Update`, `PatchHunk`, `Patch`, `MoveKind`, `ResolvedMove`, `parse_v4a` | [Operations](#operations), [Move endpoints](#move-endpoints), [Update scope](#update-scope), [Update examples and V4A translation](#update-examples-and-v4a-translation) |
+| Changes and transaction states | `TextChange`, `FrontmatterChange`, `ConsumedDocument`, `SubtreeChange`, `Relocation`, `PhysicalChange`, `ChangeSet`, `CommitCandidate`, `ReviewFingerprint`, `PendingTransaction`, `ValidatedCommit`, `CommittedTransaction`, `ValidatedUndo`, `plan` | [Logical changesets and immutable transactions](#logical-changesets-and-immutable-transactions) |
+| Physical storage and publication | `MAX_FILE_BYTES`, `MAX_UNDO_PAYLOAD_BYTES`, `BatchSpec`, `WriteOrderSpec`, `FileTextFormat`, `FileGuard`, `FileRevision`, `FsMove`, [`FileBatch`](../src/mdrefit/storage/batch.py), `PhysicalEvidence`, `Workspace`, `WorkspaceLock`, [`FileSystem`](../src/mdrefit/storage/filesystem.py) | [Physical storage and guarded publication](#physical-storage-and-guarded-publication) |
 | Backend, SQLite store & preview | `DEFAULT_TRANSACTION_TTL`, `SCHEMA_VERSION`, `PublicationGuard`, `TransactionStore`, `SqliteTransactionStore`, `ApplyStatus`, `FileChangeStats`, `EditResult`, `PreparedEdit`, `ApplyResult`, `EditBackend`, `Backend` | [Orchestration, stores, and preview](#orchestration-stores-and-preview) |
-| Read-only queries | `QueryRoot`, `LinkStatus`, `ResolvedLinkTarget`, `VfsQuery`, `VfsNode`, `QueryMeta`, `QueryPage`, `walk_vfs`, `query_vfs` | [Read-only VFS query layer](#read-only-vfs-query-layer) |
+| Read-only queries | `QueryRoot`, `LinkStatus`, `ResolvedLinkTarget`, `VfsQuery`, `VfsNode`, `QueryMeta`, `QueryPage`, `query_vfs` | [Read-only VFS query layer](#read-only-vfs-query-layer) |
 
 ## Class diagrams
 
@@ -59,7 +59,7 @@ Composition shows ownership. Dashed arrows show use or protocol implementation. 
 ```mermaid
 classDiagram
     accTitle: Pure virtual domain and operation contracts
-    accDescr: VirtualWorkspace port, VfsDraft, Document with Frontmatter, Sections, ReferenceIndex, and the four backend operations.
+    accDescr: VirtualWorkspace port, VfsDraft, Document with Frontmatter, Sections, ReferenceIndex, and the five backend operations.
     class VirtualWorkspace {
         <<interface>>
         +resolve(path, on_skipped)
@@ -73,6 +73,7 @@ classDiagram
         +is_same_entry(first, second)
         +occupied_entry(path)
         +encode_text(text, format_source)
+        +path_key(path)
     }
     EditWorkspace --|> VirtualWorkspace
     class Staging {
@@ -135,6 +136,8 @@ classDiagram
     Operation <|.. Insert
     Operation <|.. Remove
     Operation <|.. Update
+    Operation <|.. Patch
+    Patch --> "1..*" PatchHunk
     Move --> VfsPath : source
     Move --> VfsDestination
     Insert --> VfsDestination
@@ -143,7 +146,7 @@ classDiagram
     Update --> VfsPath : target
     Update --> UpdateScope
     Update --> "0..1" UpdateContext
-    V4A ..> Update : translates patch
+    V4A ..> Patch : translates patch
 ```
 
 Index links in document preamble, section bodies and closing definitions, and exclude YAML and TOML frontmatter from reference discovery and `FILE_LINK` repair even when a metadata value looks like a Markdown link.
@@ -181,7 +184,6 @@ classDiagram
         +sweep_expired()
     }
     class FileSystem {
-        +compile()
         +verify_evidence()
         +publish()
     }
@@ -194,7 +196,7 @@ classDiagram
     Backend --> TransactionStore : manages history
     Backend --> Engine : plans edits
     Backend --> FileSystem : publishes
-    Engine --> FileSystem : compiles and verifies
+    Engine --> FileSystem : verifies evidence
     TransactionStore ..> PublicationGuard : guards one record
     FileSystem *-- Workspace : workspace
     Workspace ..|> EditWorkspace
@@ -225,7 +227,7 @@ classDiagram
 
 ## Unified error taxonomy
 
-All domain, storage, and transaction errors inherit from one root `MdrefitError` and carry a typed `StrEnum` code (never untyped message prefixes):
+`EditRef.parse` accepts three to eight lowercase hexadecimal characters or a negative stack position such as `-1`. Malformed input raises `InputError`. A full eight-character ID needs no prefix search. Resolve prefixes and stack positions against retained IDs under the workspace lock. A missing match raises `EDIT_EXPIRED` and multiple matches raise `ConflictError(Reason.AMBIGUOUS)`.
 
 ```py
 class EditRef(str):
@@ -248,8 +250,11 @@ class EditId(EditRef):
     def parse(cls, text: str) -> EditId: ...
     @staticmethod
     def is_valid(text: str) -> bool: ...
+```
 
+Expected domain, storage and transaction errors share `MdrefitError`. Use the typed `StrEnum` code to classify failures independently of the message.
 
+```py
 class MdrefitError(Exception):
     """Root exception for all expected mdrefit domain, storage, and transaction failures."""
 
@@ -393,8 +398,11 @@ class Fragment(StrEnum):
     REFERENCES = "references"
 
     def read(self, owner: Owner) -> str: ...
+```
 
+**Paths.** A `VfsPath` combines physical components with an optional address inside a Markdown document.
 
+```py
 @dataclass(frozen=True, slots=True)
 class VfsPathPart:
     """Select a child by name and disambiguate rare duplicate sibling headings."""
@@ -442,6 +450,8 @@ class VfsPath:
     def parse(cls, text: str) -> VfsPath: ...
     @classmethod
     def parse_read(cls, text: str) -> VfsPath: ...
+    @classmethod
+    def from_posix(cls, text: str) -> VfsPath: ...
     @property
     def is_external(self) -> bool: ...
     @property
@@ -460,8 +470,10 @@ class VfsPath:
     def relocated(self, mapping: Mapping[VfsPath, VfsPath]) -> VfsPath: ...
     def owning_file(self, known: frozenset[VfsPath]) -> VfsPath: ...
     def split_virtual(self, *, start: int = 1) -> tuple[VfsPath, VirtualTail]: ...
-    def matches_glob(self, pattern: str) -> bool: ...
-    def glob_may_match_under(self, pattern: str) -> bool: ...
+    def matches_glob(self, pattern: str, *, case_insensitive: bool = False) -> bool: ...
+    def glob_may_match_under(
+        self, pattern: str, *, case_insensitive: bool = False
+    ) -> bool: ...
     def __str__(self) -> str: ...
 
 
@@ -521,7 +533,9 @@ class Heading:
     def atx(cls, title: str, level: int = 1) -> Heading: ...
     @property
     def name(self) -> str: ...
-    def with_source(self, source: str) -> Heading: ...
+    def with_source(
+        self, source: str, *, allow_level_change: bool = False
+    ) -> Heading: ...
     def at_level(self, level: int) -> Heading: ...
 
 
@@ -541,8 +555,11 @@ class Sections:
     def remove(self, section: Section) -> None: ...
     def walk(self) -> Iterator[Section]: ...
     def render(self) -> str: ...
+```
 
+**Sections and documents.** A section owns its heading, direct body and children. The document owns the preamble, top-level sections, frontmatter and closing definitions.
 
+```py
 @dataclass(eq=False, slots=True)
 class Section:
     """Keep a movable subtree together as its virtual address changes."""
@@ -584,7 +601,12 @@ class Document:
     def reparse(self, rendered: str) -> Document: ...
     def validate_reparse(self, reparsed: Document, *, structural: bool) -> str: ...
     def apply_splice(
-        self, owner: Owner, fragment: Fragment, edits: Edits, *, allow_level_change: bool = False
+        self,
+        owner: Owner,
+        fragment: Fragment,
+        edits: Edits,
+        *,
+        allow_level_change: bool = False,
     ) -> str | None: ...
     def replace_markdown(self, result: str) -> None: ...
     def markdown(self) -> str: ...
@@ -601,7 +623,7 @@ Key document and parsing invariants:
 - `VfsPath.parse` uses POSIX-style `/` separators on all platforms, including Windows:
   - `""` represents the workspace root, and a single unescaped trailing `/` on physical paths is normalized away.
   - Literal `/`, `\`, `[`, and `]` characters escape as `\/`, `\\`, `\[`, and `\]`. In a multiline Setext heading, each soft or hard line break contributes a space to the visible title. Use that title in selectors. Generate the link anchor from the title using the usual slug rules.
-  - `VfsPath.parse_read` accepts native absolute paths and leading `../` components for query roots, generated inputs and copy sources. `VfsPath.parse` keeps mutation targets workspace-relative, including both ends of a move. Reject empty interior components, `.`, interior `..`, malformed escapes, zero occurrences and trailing separators on virtual entries. Each ordinary physical segment decodes to one filename without slashes or backslashes.
+  - `VfsPath.parse_read` accepts slash-separated absolute paths (such as `/home/me/notes.md` or `C:/notes/guide.md`) and leading `../` components for query roots, generated inputs and copy sources. `VfsPath.parse` keeps mutation targets workspace-relative, including both ends of a move. Reject empty interior components, `.`, interior `..`, malformed escapes, zero occurrences and trailing separators on virtual entries. Each ordinary physical segment decodes to one filename without slashes or backslashes.
   - Address headings by level markers, one space and parsed title. Follow the actual ancestor chain across skipped levels and preserve the original ATX or Setext spelling separately. Number siblings of the same title and level from one. Physical segments reject occurrence indexes.
   - Untitled headings remain in the Markdown tree and count toward slug numbering. They have no path, so address listings and suggestions omit their branches. Unrelated named sections remain editable. If an edit needs an address inside an untitled branch for replay or placement evidence, reject it with `CONSTRAINT`.
   - Heading segments and the document leaves `@frontmatter.yaml`, `@frontmatter.toml` and `@references` are virtual. Physical entries have no virtual segment.
@@ -795,6 +817,9 @@ class VirtualWorkspace(Protocol):
     def is_ignored(self, path: VfsPath) -> bool: ...
     def read_text(self, path: VfsPath) -> str: ...
     def read_bytes(self, path: VfsPath) -> bytes: ...
+    def relative_input(self, path: VfsPath) -> str | None:
+        """Return a workspace-relative spelling for a read address, or None across drives."""
+        ...
 
 
 class EditWorkspace(VirtualWorkspace, Protocol):
@@ -814,6 +839,7 @@ class EditWorkspace(VirtualWorkspace, Protocol):
     def encode_text(self, text: str, *, format_source: VfsPath | None) -> bytes: ...
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool: ...
     def occupied_entry(self, path: VfsPath) -> VfsEntry | None: ...
+    def path_key(self, path: VfsPath) -> tuple[str, ...]: ...
 
 
 class VfsDraft:
@@ -835,12 +861,7 @@ class VfsDraft:
     def changes(self) -> ChangeSet: ...  # Effects of the current step
 
 
-def stage(
-    draft: VfsDraft,
-    step: Step,
-    *,
-    discover_links: bool = False,
-) -> ChangeSet: ...
+def stage(draft: VfsDraft, step: Step) -> ChangeSet: ...
 ```
 
 `FileSystem.workspace` provides live reads through `Workspace`. `DraftWorkspace` and `ProjectedWorkspace` expose the same `VirtualWorkspace` contract for edits in progress and saved previews.
@@ -855,8 +876,9 @@ def stage(
 - Only workspace entries can be changed. Reject mutation through a symlink or junction with `SYMLINK_UNSUPPORTED`. Keep external and linked inputs out of the set of writable backlink owners. Recheck copy inputs on replay. Undo affects the independent copy.
 - Scope `IgnoreCache` to one scan. Reuse `igittigitt.IgnoreParser` for the same inherited rules, folding case on Windows. Load ancestors first and each directory's rules before descending so deeper negations take effect. Reject unreadable or invalid UTF-8 ignore files and incomplete trailing escapes in non-comment rules with `StorageError(IO_ERROR)`. Treating the rules as empty could expose excluded files.
 - `include_ignored_glob` and `exclude_globs` share one glob dialect: workspace-relative POSIX `/` separators supporting `*`, `**`, `?`, and `[seq]`, case-folded on Windows matching `.gitignore` (`igittigitt`). Blank, leading `/`, drive-prefixed, backslash-separator, `..`-escaping, or malformed patterns raise `InputError(InputErrorCode.INVALID_GLOB)`.
-- `read_text` decodes document UTF-8 LF text; `read_bytes` reads raw file bytes within `MAX_FILE_BYTES`. Both raise `ValueError` on directories (programming error after `resolve()`), `StorageError(IO_ERROR)` on missing or unreadable files, and `StorageError(FILE_TOO_LARGE)` above `MAX_FILE_BYTES`. `read_text` also raises `StorageError(DECODE_ERROR)` on invalid UTF-8.
+- `read_text` decodes document UTF-8 LF text; `read_bytes` reads raw file bytes within `MAX_FILE_BYTES`. Both raise `StorageError(IO_ERROR)` on missing, unreadable, or directory paths, and `StorageError(FILE_TOO_LARGE)` above `MAX_FILE_BYTES`. `read_text` also raises `StorageError(DECODE_ERROR)` on invalid UTF-8.
 - `resolve` checks exact spelling. When a parent permits traversal but denies listing, a read may use the known name accepted by the filesystem. Writes still require verified spelling. `occupied_entry` returns the actual entry reached by the filesystem, including its original spelling. A case-folded string match alone cannot prove occupancy. Reuse directory names within a read pass and check live names again at publication. The `case_insensitive` flag controls glob matching and listing order.
+- For names that do not exist yet, use the parent directory's case behavior and a common lowercase comparison for each component. Keep distinct spellings such as `Straße.md` and `STRASSE.md` separate. This estimate guides planning only. On disk, verify the actual spelling and identity and create new entries exclusively.
 - `is_same_entry` compares physical identities. Collapse consecutive renames of the same entry. Reject overlapping physical moves, including relocating a directory and independently relocating one of its members. Updates and removals inside the moved directory still apply. Verify subtree membership before publication in either direction. Upper layers never inspect physical paths or file identities.
 - Each query root supplies its own immutable `ListingOptions`. Draft and preview listings omit removed or replaced physical children before filtering or reporting diagnostics. Only the projected entry can count as scanned, skipped or excluded. A renamed file takes its kind from the destination suffix. Directories remain directories regardless of their name. Read nested `.gitignore` files from the projection and apply rules to the destination path and kind. Preserve live workspace order.
 
@@ -876,9 +898,8 @@ def stage(
 - Use the draft view to list and walk directories. Use query traversal for Markdown children. Bind a selected section with its parent and document for the current revision. Capture placement and restoration gaps from the affected documents and refresh addresses after detaching a section.
 - A copy owns an independent tree. Bind links in the donor and map original owners to their clones without rendering and reparsing the document. Exclude read-only inputs from repair targets even when a later step reuses cached documents. For a physical copy, capture the complete inventory once after repairs, charging all files against the edit's undo budget.
 - `GapEvidence.capture` and `PlacedSection.capture` read neighbors from the same address map. Reuse the receiving document and parent while inserting donor content. Rebuild the map when section ownership, titles or numbering change.
-- `resolve` returns `None` only for a valid vacancy, raising `ConflictError(Reason.MISSING)` on `<opaque>/@frontmatter.*`, missing intermediate headings, or invalid paths.
-- `list_children` returns frontmatter, root sections and the closing references block in document order. Sections list their direct children. File and block leaves have no children.
-- `read_text` reads document text, rendered section subtree, frontmatter interior or closing definitions; it refuses directories and opaque files.
+- `VfsDraft.resolve` looks up edit operands, including headings and blocks inside documents. It returns `None` for an absent leaf when allowed. A missing intermediate heading or an address inside an opaque file raises `ConflictError(Reason.MISSING)`.
+- `VfsDraft.read_text` reads a document, rendered section subtree, frontmatter interior or closing definitions. It refuses directories and opaque files.
 
 Single-pass caching assumes no concurrent external mutations during one `prepare`, `apply`, `undo` or `query` pass. Invalidate affected cached entries between steps:
 
@@ -943,6 +964,7 @@ class LinkRepairs:
 
     edits: tuple[TextSplice, ...] = ()
     warnings: tuple[str, ...] = ()
+    expected: tuple[_Expected, ...] = ()  # Internal post-edit link expectations
 
     def verify(self, documents: ReferenceDocuments) -> None: ...
 
@@ -954,12 +976,14 @@ class RepairPlan:
     documents: ReferenceDocuments
     path_mapping: Mapping[VfsPath, VfsPath] = field(default_factory=frozendict)
     splices: Sequence[TextSplice] = ()
-    clones: Mapping[Owner, Owner] = field(default_factory=frozendict)
+    clone_sources: Mapping[Owner, Owner] = field(default_factory=frozendict)
     copy_mappings: Mapping[Owner, Mapping[VfsPath, VfsPath]] = field(
         default_factory=frozendict
     )
-    merged: Mapping[VfsPath, tuple[VfsPath, Owner]] = field(default_factory=frozendict)
-    appends: FragmentAppends = field(default_factory=frozendict)
+    merged: Mapping[VfsPath, MergedDocument] = field(default_factory=frozendict)
+    appends: Mapping[tuple[VfsPath, Fragment], AppendedFragment] = field(
+        default_factory=frozendict
+    )
     retired_sections: tuple[Section, ...] = ()
     inverse: bool = False
 
@@ -974,7 +998,13 @@ class ReferenceIndex:
         self, lookup: PhysicalLookup, documents: ReferenceDocuments
     ) -> None: ...
     def explicit(
-        self, documents: ReferenceDocuments, owner: Owner, update: Update
+        self,
+        documents: ReferenceDocuments,
+        owner: Owner,
+        old: VfsPath,
+        new: VfsPath,
+        *,
+        target_is_references: bool = False,
     ) -> tuple[TextSplice, ...]: ...
     def evaluate(
         self, lookup: PhysicalLookup, plan: RepairPlan, *, repair_links: bool
@@ -1001,7 +1031,7 @@ Key reference rules:
 
 | Case | Reference resolution behavior |
 | - | - |
-| `query_vfs` with `.backlinks`, `.audit` or `.resolved_links` in `select` | Resolve VFS links. Open target documents for slugs only on non-empty `#fragment` targets of `DOCUMENT` entries. |
+| A query evaluates `.backlinks`, `.audit` or `.resolved_links`, including via a computed key or whole-object export | Resolve VFS links. Open target documents for slugs only on non-empty `#fragment` targets of `DOCUMENT` entries. |
 | Section moves, extractions, merges, removals and heading updates | Binds `ReferenceIndex` for safety checks even if repairs are off |
 | Physical relocation with `repair_links=True` | Binds `ReferenceIndex` for inbound links and rebasing |
 | `Insert` (including `copy`) | Compares pre/post document heading slugs in memory over operand documents first; skips workspace-wide backlink scans when no anchors shift, and binds `ReferenceIndex` when anchors shift |
@@ -1079,7 +1109,7 @@ class Insert:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Remove:
-    """Remove any VFS node (section, frontmatter, document, opaque file, or directory)."""
+    """Remove a section, frontmatter, closing definitions, document, opaque file or directory."""
 
     target: VfsPath
 
@@ -1094,21 +1124,12 @@ class UpdateScope(StrEnum):
     FILE_LINK = "file_link"
 
 
-@dataclass(frozen=True, slots=True)
-class HunkConstraints:
-    """Keep ordered line anchors and the direct body's EOF check for V4A revalidation."""
-
-    anchors: tuple[str, ...] = ()
-    eof: bool = False
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UpdateContext:
     """Constrain a single edit occurrence or insertion gap."""
 
     before: str = ""
     after: str = ""
-    hunk: HunkConstraints | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1122,7 +1143,26 @@ class Update:
     context: UpdateContext | None = None
 
 
-type Operation = Move | Insert | Remove | Update
+@dataclass(frozen=True, slots=True)
+class PatchHunk:
+    """One line-oriented V4A patch hunk with optional anchors and EOF pin."""
+
+    old: str
+    new: str
+    anchors: tuple[str, ...] = ()
+    eof: bool = False
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Patch:
+    """Atomic sequence of V4A patch hunks sharing one target and scope."""
+
+    target: VfsPath
+    scope: UpdateScope
+    hunks: tuple[PatchHunk, ...]
+
+
+type Operation = Move | Insert | Remove | Update | Patch
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1133,19 +1173,15 @@ class QuerySource:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Step:
-    """Keep one operation or a nonempty group of validated hunks for one target atomic."""
+    """Pair one operation with its step options."""
 
-    operation: Operation | tuple[Update, ...]
+    operation: Operation
     include_ignored_glob: str | None = None
     repair_links: bool = True
 
     @property
     def query_source(self) -> QuerySource | None: ...
     def with_generated_text(self, text: str) -> Step: ...
-    @property
-    def operations(self) -> tuple[Operation, ...]:
-        """Iterate one operation or all hunks in the same step."""
-        ...
 
 
 class MoveKind(StrEnum):
@@ -1190,6 +1226,7 @@ class ResolvedMove:
 | Document | Another document or its section | Merge (or merge-copy) the source into the receiver (`move` removes the donor in the same batch) |
 | Directory | Document or section | Merge the direct Markdown files in filename order, keeping the originals on copy |
 | Frontmatter | Matching-format leaf in an existing document | Adopt the block if absent or merge its keys. Move removes the source block. Copy keeps it. |
+| Closing references (`@references`) | Existing document or `@references` leaf | Append closing definitions without retargeting labels (skipping identical targets, rejecting conflicts). Move removes the source block; copy keeps it. |
 
 Rules:
 
@@ -1231,8 +1268,10 @@ flowchart TD
     S -->|Opaque file| D3{"Resolved destination"}
     S -->|Frontmatter| D4{"Resolved destination"}
     S -->|Closing references| DR{"Resolved destination"}
+    DR -->|Exact self-address| N
     DR -->|Document or references| MR["MOVE_REFERENCES"]
     DR -->|Other| X
+    D4 -->|Exact self-address| N
     D4 -->|Matching format| MF["MOVE_FRONTMATTER"]
     D4 -->|Mismatched or other| X
     D1 -->|Exact self-address| N["Skip step (noop)"]
@@ -1256,6 +1295,7 @@ flowchart TD
     T --> F
     R --> F
     MF --> F
+    MR --> F
     F --> B["Compile guarded candidate"]
 ```
 
@@ -1281,7 +1321,7 @@ Scoped and contextual updates must still match the whole reviewed set on apply o
 
 `UpdateContext` selects one exact occurrence or gap within eligible content. `None` replaces all eligible matches; empty `UpdateContext()` requires exactly one match.
 
-`HunkConstraints` is supplied only by `parse_v4a`. A bare `@@` starts a hunk without an anchor; named headers give ordered exact lines in the selected body. Keep `UpdateContext(hunk=HunkConstraints())` distinct from `UpdateContext()` because even an unnamed hunk advances the patch cursor.
+`Patch` and `PatchHunk` are produced by `parse_v4a`. A bare `@@` starts a hunk without an anchor; named headers give ordered exact lines in the selected body. Each hunk enforces nonempty complete LF-terminated lines and advances the patch cursor independently of `UpdateContext`.
 
 ```diff
 @@ Windows
@@ -1291,13 +1331,13 @@ Scoped and contextual updates must still match the whole reviewed set on apply o
 *** End of File
 ```
 
-`parse_v4a` parses the line-oriented V4A patch syntax (adapted from OpenAI Agents SDK `apply_diff.py`) into ordered `Update` operations:
+`parse_v4a` parses the line-oriented V4A patch syntax (adapted from OpenAI Agents SDK `apply_diff.py`) into an atomic `Patch` of ordered `PatchHunk` entries:
 
 - **Hunk grammar:** Optional `@@` (unanchored) or `@@ <anchor>` header lines (one or more consecutive anchor headers before a hunk; subsequent hunks require a header), followed by lines prefixed with `" "` (context; an empty line counts as blank context), `"-"` (remove), or `"+"` (add), and an optional trailing `*** End of File`.
 - **Normalization and syntax errors:** Normalizes `\r\n` to `\n` and never falls back to whitespace-insensitive matching. Raises `InputError(INVALID_OPERATION)` on empty patches, lone `\r`, git headers (`---`/`+++`), outer envelopes (`*** Begin Patch` / `*** Update File:`), empty hunks, hunks after `*** End of File`, and unsupported directives.
 - **Target scope.** A document patch covers its Markdown after frontmatter (`Fragment.DOCUMENT`). A section patch covers its direct body (`Fragment.BODY`). An explicit `@references` patch covers the closing definitions (`Fragment.REFERENCES`).
 - **Replay.** Revalidate every direct hunk against its reviewed anchor or line context. For a document patch, check ownership across the entire matched block, including context lines. For example, changing a code fence can turn a literal `# Other` into a heading halfway through a hunk. Reject the entire edit before writing if placement is ambiguous or has changed. Unrelated text outside the reviewed context may change.
-- **Anchor and cursor matching:** In the example above, `parse_v4a` records `HunkConstraints(anchors=("Windows", "PowerShell"), eof=True)`. Locate anchor lines in order from the previous hunk's cursor (never replacing anchors), require the exact old block after them and at the end of the target fragment when `eof=True`, or require a unique match in the remaining search region otherwise.
+- **Anchor and cursor matching:** In the example above, `parse_v4a` records `PatchHunk(..., anchors=("Windows", "PowerShell"), eof=True)`. Locate anchor lines in order from the previous hunk's cursor (never replacing anchors), require the exact old block after them and at the end of the target fragment when `eof=True`, or require a unique match in the remaining search region otherwise.
 - **Pure insertions and conflicts:** For an insertion without old lines, an anchor marks the gap immediately after it and EOF marks the final gap. Hunk-not-found or ambiguous placement raises `ConflictError`.
 
 | Old | New | `UpdateContext` | Result |
@@ -1308,12 +1348,12 @@ Scoped and contextual updates must still match the whole reviewed set on apply o
 | `pip` | `uv` | `UpdateContext()` | Reject two eligible occurrences |
 | `pip` | `uv` | `None` | Replace both occurrences |
 
-`FILE_LINK` parses `old` and `new` as escaped workspace-root virtual file addresses. It matches supported local destinations resolving to `old` and preserves relative spelling style where possible, leaving remote URLs and code examples untouched. Passing `UpdateContext` (`before_context`, `after_context`, `unique=True`) or `old=""` raises `InputError(INVALID_OPERATION)`.
+`FILE_LINK` parses `old` and `new` as escaped workspace-root virtual file addresses. It matches supported local destinations resolving to `old` and preserves relative spelling style where possible, leaving remote URLs and code examples untouched. Passing a non-`None` `Update.context` (`UpdateContext(before=..., after=...)` or `UpdateContext()`, supplied by CLI-only `CliUpdateOp` fields `before_context`, `after_context`, `unique=True`) or `old=""` raises `InputError(INVALID_OPERATION)`. Note that `Update.context` is CLI-only (MCP uses `Patch` for contextual line edits).
 
 For literal replacements with `context=None`, zero matches at any path raise `ConflictError(Reason.MISSING)` during preparation and reject the entire edit. Even when `old` equals `new`, check the target, match and requested uniqueness first. Skip a validated identity substitution or an exact whole-fragment replacement that leaves the fragment unchanged.
 
 ```py
-def parse_v4a(target: VfsPath, patch: str) -> tuple[Update, ...]: ...
+def parse_v4a(target: VfsPath, patch: str) -> Patch: ...
 ```
 
 ### Logical changesets and immutable transactions
@@ -1507,8 +1547,8 @@ class BatchPreview:
     """Virtual review input produced by FileBatch.to_preview()."""
 
     files: tuple[FilePreview, ...] = ()
-    relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
-    directory_relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
+    relocations: tuple[Relocation, ...] = ()
+    directory_relocations: tuple[Relocation, ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
 
@@ -1622,7 +1662,10 @@ class PendingTransaction:
     steps: tuple[ReviewedStep, ...]
 
     def compile(
-        self, draft: VfsDraft, fs: FileSystem, indexed_origins: set[VfsPath] | None = None
+        self,
+        draft: VfsDraft,
+        fs: FileSystem,
+        indexed_origins: set[VfsPath] | None = None,
     ) -> CommitCandidate: ...
     def replay(self, live: Snapshot | FileSystem) -> CommitCandidate: ...
     def revalidate(self, live: Snapshot | FileSystem) -> ValidatedCommit: ...
@@ -1663,7 +1706,7 @@ def plan(
 2. Stage in order on one `VfsDraft`. Resolve the source, destination and placement before detaching a subtree. Enforce containment, vacancy and match rules against the current draft. Check structure and complete required link checks and repairs before the next step sees the result. A later step may overwrite the same key or move a section just created. Revalidate each intermediate value even when only the last one appears in the file diff.
 3. After validation, skip an [identical update](#update-examples-and-v4a-translation), a [transfer onto the same file, metadata block or reference block or current-slot section move](#move-endpoints), or a `remove` whose valid target is already absent. Missing move, copy or update sources, unmatched updates, ambiguity, invalid input, unsafe paths and descendant cycles still fail the entire request. Append `<path> (noop)` for each skipped step in input order to the preparation response only. Exclude these steps and warnings from saved evidence, counts, replay and undo.
 4. If every step was skipped, return [`NoopResult`](./query-and-preview.md#skipped-steps) without allocating an ID or registering a review. Otherwise retain one `ReviewedStep` per effective step in execution order. Each change set owns its replacement count, resolved moves, anchor shifts and automatic repairs, even when the next step revisits the same path. Keep target paths fixed and review all effects, including records omitted from the display.
-5. Compare the first image or absence with the final state after repairs. Coalesce physical writes, retaining all predicates needed by surviving effects. A path can be an intermediate destination and then a source. Only the net result reaches storage. Reject the edit before registration if actual changes cancel to an empty net result. Report identical unresolved references once in first-seen order. Preserve other warnings from each step and append the skipped-path warnings.
+5. Compare the first image or absence with the final state after repairs. Coalesce physical writes, retaining all predicates needed by surviving effects. A path can be an intermediate destination and then a source. Only the net result reaches storage. Reject the edit before registration with `ConflictError(Reason.CONSTRAINT)` if actual changes cancel to an empty net result (for example, changing text and changing it back across two steps). Report identical unresolved references once in first-seen order. Preserve other warnings from each step and append the skipped-path warnings.
 
 Revalidate in the same order on live input. Check each fingerprint against its step's input, including a donor modified by a preceding step. A conflict at any step invalidates the entire candidate. Compile just one guarded batch after all steps pass.
 
@@ -1685,7 +1728,7 @@ Restore the other side's value or absence. Retain unrelated keys and comments, i
 
 **Reversal.** Visit steps in reverse order and replay recorded changes against the reconstructed tree. Retry and undo share occurrence matching, including protection, contextual constraints and link destinations. Retry verifies the applied state without requiring the first step's restoration gap. Undo checks that gap and preserves the order of adjacent deletions. A removal followed by a merge first restores the consumed document without metadata, then restores its removed block. Only the final inverse reaches storage.
 
-For a physical move, bind all repaired fragments at their final step addresses before any heading changes. Verify the destinations together, reverse their splices, then relocate the entry back. Check unchanged links for target changes in both directions, including relative links inside the moved tree. Keep the metadata-only path when repairs are disabled and no created directories need cleanup.
+For a physical move, bind all repaired fragments at their final step addresses before any heading changes. Verify the destinations together, reverse their splices, then relocate the entry back. Check unchanged links for target changes in both directions, including relative links inside the moved tree. Keep the metadata-only path when repairs are disabled, still marking any empty created directories for cleanup without scanning workspace links.
 
 The row status distinguishes pending and undone edits. Both use the same immutable forward record, so the engine needs no separate replay flag.
 
@@ -1699,14 +1742,16 @@ The row status distinguishes pending and undone edits. Both use the same immutab
 
 Type ownership across the storage boundary:
 
-- Physical-only types: `FsEntry`, `FileIdentity`, `FileRevision`, `FileTextFormat`, `FileGuard`, `CommittedFile`, `CreatedDirectories`, `DirectoryChange`, `FsMove`, `FileChange`, `WriteDependency`, `FileBatch`, and `PhysicalEvidence`. Upper layers hold `PhysicalEvidence` only as an opaque token.
+- Physical-only types: `FsEntry`, `FileIdentity`, `FileRevision`, `FileGuard`, `CommittedFile`, `CreatedDirectories`, `DirectoryChange`, `FsMove`, `FileChange`, `WriteDependency`, `FileBatch`, and `PhysicalEvidence`. Upper layers hold `PhysicalEvidence` only as an opaque token. `FileTextFormat` (including `FileTextFormat.decode`) lives in `domain/text.py`. Relative storage paths use case-exact `PurePosixPath` across `storage/` and `persistence/codec.py`, joining onto canonical `root: Path` only at OS syscalls.
 - The engine passes path-keyed writes, raw restores and optional deletion digests in `BatchSpec`. Keep the logical `Change` types out of storage. Preserve relocation order, format donors, absence guards and publication dependencies.
 - [`common.py`](../src/mdrefit/common.py) defines the shared [file size and undo limits](#file-size-and-undo-limits).
 
 ```py
 MAX_FILE_BYTES: int = 5 * 1024 * 1024
 MAX_UNDO_PAYLOAD_BYTES: int = 20 * 1024 * 1024
-type FilePermissions = int  # POSIX permission mode bits / Windows writability mask
+FilePermissions = NewType(
+    "FilePermissions", int
+)  # POSIX permission mode bits / Windows writability mask
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -1739,16 +1784,17 @@ class BatchSpec:
 class Snapshot:
     """Immutable test tree. Storage infers parent directories and preserves stored names."""
 
-    files: Mapping[Path, bytes]
-    directories: frozenset[Path] = frozenset()
-    identities: Mapping[Path, FileIdentity] = field(default_factory=frozendict)
+    files: Mapping[PurePosixPath, bytes]
+    directories: frozenset[PurePosixPath] = frozenset()
+    identities: Mapping[PurePosixPath, FileIdentity] = field(default_factory=frozendict)
+    case_insensitive: bool = False
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FsEntry:
     """Identity and kind observed at lookup for physical ownership checks."""
 
-    path: Path
+    path: PurePosixPath
     identity: FileIdentity
     is_directory: bool
 
@@ -1756,7 +1802,9 @@ class FsEntry:
         """Use the requested address for reads and the actual spelling for occupancy."""
         ...
 
-    def matches_observed(self, revised: FsEntry | FileRevision | FileGuard | None) -> bool: ...
+    def matches_observed(
+        self, revised: FsEntry | FileRevision | FileGuard | None
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1765,6 +1813,9 @@ class FileTextFormat:
 
     bom: bool = False
     newline: Literal["\n", "\r\n"] = "\n"
+
+    @staticmethod
+    def detect_newline(raw: bytes) -> Literal["lf", "crlf", "cr", "mixed"] | None: ...
 
     @classmethod
     def decode(cls, raw: bytes) -> tuple[str, FileTextFormat]: ...
@@ -1792,7 +1843,7 @@ class CommittedFileAction(StrEnum):
 class CommittedFile:
     """Compact per-file commit summary stored on CommittedTransaction (postimage digests live in PhysicalEvidence.revisions)."""
 
-    path: Path
+    path: PurePosixPath
     action: CommittedFileAction
     format: FileTextFormat  # Original format for a deletion, written format otherwise
 
@@ -1821,7 +1872,7 @@ class FileRevision:
 
 
 type CreatedDirectories = Mapping[
-    Path, FileIdentity
+    PurePosixPath, FileIdentity
 ]  # Empty parent dirs created by this publication, eligible for cleanup
 
 
@@ -1836,26 +1887,28 @@ class DirectoryAction(StrEnum):
 class DirectoryChange:
     """Typed directory transition without impossible boolean pairs."""
 
-    path: Path
+    path: PurePosixPath
     action: DirectoryAction
 
-    def matches_observed(self, rev: FsEntry | FileRevision | FileGuard | None) -> bool: ...
+    def matches_observed(
+        self, rev: FsEntry | FileRevision | FileGuard | None
+    ) -> bool: ...
 
 
-type LiveInventory = Mapping[Path, FsEntry | FileRevision | None]
-type StoredInventory = Mapping[Path, FsEntry | FileGuard | None]
+type LiveInventory = Mapping[PurePosixPath, FsEntry | FileRevision | None]
+type StoredInventory = Mapping[PurePosixPath, FsEntry | FileGuard | None]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FsMove:
     """Map a physical subtree with its observed member inventory."""
 
-    source: Path
-    destination: Path
+    source: PurePosixPath
+    destination: PurePosixPath
     members: tuple[FsEntry, ...]
 
-    def map_path(self, path: Path) -> Path: ...
-    def original_path(self, path: Path) -> Path: ...
+    def map_path(self, path: PurePosixPath) -> PurePosixPath: ...
+    def original_path(self, path: PurePosixPath) -> PurePosixPath: ...
     def inverse(self) -> FsMove: ...
     def is_inverse_of(self, move: FsMove) -> bool: ...
 
@@ -1864,42 +1917,52 @@ class FsMove:
 class FileChange:
     """Byte-exact physical write; None distinguishes absence from an empty file."""
 
-    path: Path
+    path: PurePosixPath
     before: bytes | None
     after: bytes | None
     format: FileTextFormat = FileTextFormat()
 
-    def matches_observed(self, rev: FsEntry | FileRevision | FileGuard | None) -> bool: ...
+    def matches_observed(
+        self, rev: FsEntry | FileRevision | FileGuard | None
+    ) -> bool: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class WriteDependency:
-    """Order unmoved receiver publication before donor removal."""
+    """Publish a receiver before changing its donor."""
 
-    donor: Path
-    receiver: Path
+    donor: PurePosixPath
+    receiver: PurePosixPath
+```
+
+**Publication order.** A batch groups the physical effects and their guards for one publication attempt.
+
+```py
+type PathKey = Callable[[PurePosixPath], PurePosixPath]
 
 
 @dataclass(frozen=True, slots=True)
 class FileBatch:
-    """Guarded physical effects compiled by FileSystem for publication."""
+    """Guarded physical effects and the order in which storage publishes them."""
 
     files: tuple[FileChange, ...] = ()
     relocations: tuple[FsMove, ...] = ()
     dependencies: tuple[WriteDependency, ...] = ()
     guards: LiveInventory = field(default_factory=frozendict)
-    unchanged: Mapping[Path, FileGuard] = field(
-        default_factory=frozendict
-    )  # Indexed survivors with no byte write, keyed by final path.
     directories: tuple[DirectoryChange, ...] = ()
     cleanup: CreatedDirectories = field(default_factory=frozendict)
     vacate: tuple[
-        Path, ...
+        PurePosixPath, ...
     ] = ()  # Verified replacements to remove before inverse renames
+    unchanged: Mapping[PurePosixPath, FileGuard] = field(
+        default_factory=frozendict
+    )  # Indexed survivors with no byte write, keyed by final path.
+    path_key: InitVar[PathKey] = PurePosixPath
+    order: tuple[FileChange | DirectoryChange | FsMove, ...] = field(init=False)
 
     def is_empty(self) -> bool: ...
-    def written_parts(self) -> set[tuple[str, ...]]:
-        """Preserve exact path spelling when checking writes inside moved trees."""
+    def written_paths(self) -> set[PurePosixPath]:
+        """Collect exact file and directory spellings that override relocated entries."""
         ...
 
     def to_preview(self) -> BatchPreview: ...
@@ -1926,22 +1989,21 @@ class PhysicalEvidence:
     relocations: tuple[FsMove, ...] = ()
     cleanup_warnings: tuple[str, ...] = ()
     files: tuple[CommittedFile, ...] = ()
-    absent_guards: tuple[Path, ...] = ()
+    absent_guards: tuple[PurePosixPath, ...] = ()
 
-    def replacements(self, move: FsMove) -> dict[Path, FsEntry | FileGuard]: ...
+    def replacements(
+        self, move: FsMove, *, path_key: PathKey
+    ) -> dict[PurePosixPath, FsEntry | FileGuard]: ...
+```
 
+**Filesystem access.** Open a fresh pass for each operation that must observe the current disk state.
 
+```py
 class FileSystem:
     """One pass over a disk root or snapshot, including verification and publication."""
 
     workspace: Workspace  # Implements EditWorkspace for the engine and live queries.
 
-    def compile(
-        self,
-        spec: BatchSpec,
-        *,
-        prior: PhysicalEvidence | None = None,
-    ) -> FileBatch: ...
     def publish(
         self, batch: FileBatch
     ) -> PhysicalEvidence: ...  # Verifies every write/relocation/dir and returns finalized compact PhysicalEvidence
@@ -1954,8 +2016,15 @@ class FileSystem:
         self, paths: Iterable[VfsPath]
     ) -> frozendict[VfsPath, FileDigest]: ...
     def verify_evidence_postimages(
-        self, evidence: PhysicalEvidence, paths: Iterable[VfsPath]
-    ) -> None: ...  # Raises ConflictError(MODIFIED) if a committed postimage digest (evidence.revisions FileGuard.digest) drifted
+        self,
+        evidence: PhysicalEvidence,
+        paths: Iterable[VfsPath],
+        *,
+        reason: Reason,
+        message: str,
+    ) -> None: ...  # Raises ConflictError(reason, message) if a committed postimage digest (evidence.revisions FileGuard.digest) drifted
+    def folds_case_at(self, directory: PurePosixPath) -> bool: ...
+    def path_key(self, path: PurePosixPath) -> PurePosixPath: ...
 
 
 class WorkspaceLock:
@@ -1999,11 +2068,11 @@ Global state directory, path safety, and OS kernel locks:
 
 Batch compilation and verification:
 
-- `FileSystem.compile(spec: BatchSpec, ...)` emits at most one `FileChange` per path (none for pure renames), copies `prior.created` into the inverse batch's `cleanup`, verifies inverse relocation symmetry when `prior.relocations` is non-empty, and treats a batch with `cleanup` as non-empty (`FileBatch.is_empty() == False`).
+- `compile_batch(fs: FileSystem, spec: BatchSpec, *, prior: PhysicalEvidence | None = None)` (`storage/compilation.py`) emits at most one `FileChange` per path (none for pure renames), copies `prior.created` into the inverse batch's `cleanup`, verifies inverse relocation symmetry when `prior.relocations` is non-empty, and treats a batch with `cleanup` as non-empty (`FileBatch.is_empty() == False`).
 - `compile_relocations` collapses consecutive renames, resolves the endpoints once and checks the whole group for occupied or overlapping paths. Use the checked paths to capture each surviving `FsMove`. Capture and verification both use `FileSystem.walk_entries` to include ignored files and empty directories. Publication still checks the live tree immediately before renaming.
 - Removing a moved file or directory cancels its rename and deletes the original tree. Another move can reuse the vacant name. Undo restores the deleted bytes separately from reversing the surviving move. Reject any remaining duplicate destination with `CONSTRAINT` before registration.
 - A later deletion cannot legitimize overlapping moves into or out of a relocated directory. Copies and inserts may change its contents. When deleting the tree, discard staged directory creations and retain only explicit or originally present directories for restoration. Implicit parents exist only while their children need them. Removing a directory and inserting a child under it retains the required parent directories. The removed children stay absent unless recreated.
-- Each forward physical rename needs a vacant destination in the original workspace, except for a spelling change of the same entry. A staged deletion cannot make an occupied destination safe for publication. Reject that overlap before registration. An inverse rename may target a path occupied by the verified replacement created in that same edit. Check the replacement and the archive against the committed evidence. Order writes only between paths still changed, preserving exact spelling.
+- Each forward physical rename needs a vacant destination, a spelling change of the same entry or a differently spelled occupant scheduled for removal first. Reject an exact occupied destination before registration. An inverse rename may target a verified replacement created in that same edit. Check the replacement and the archive against the committed evidence.
 - Resolve preimages by physical origin for rewritten and removed files. Reuse an exact revision or read one. Establish vacancy for creations. A name-only observation cannot establish an absent file. Keep pure moves free of content reads. Share physical observations across projections and isolate ignore decisions per view. Collect final guards after format reads. Undo uses the committed format for deleted files and for CRLF files that lost their last newline. Respect an explicit current line ending on surviving files.
 - `FileSystem.publish(batch)` verifies every write, relocation, and directory change and returns finalized compact `PhysicalEvidence` directly. Forward publication and rollback share one in-memory `PublicationSession` with verified file transitions, rename identities and completed actions. Rollback reverses only proven effects, including an interrupted rename whose completion can be verified. Record a completed forward file write in the same operation that performs the transition, including a deletion that vacates a replacement. Compensation must never append a new forward action.
 - For pending and undone edits, the engine checks each consumed donor and ambiguous selection against the input bytes for that step. This includes changes staged earlier in the edit. Only storage checks the exact bytes of committed replacements at vacated move sources.
@@ -2013,7 +2082,9 @@ Batch compilation and verification:
 Ordered publication, Windows mechanics, and compensation:
 
 - Preserve file permissions and Windows writability; publish via staged files using atomic replacement (with non-clobber create fallback for new files). If exclusive creation fails during a write, remove the partial file only when identity and contents still match what this write produced. Preserve uncertain results for inspection.
-- Publish only to disk. The [snapshot test helper](../tests/backend/support.py) simulates the same phases in memory. Write ordinary receivers before donors. Rename before writing moved files or recreating a vacated path. On undo, clear the verified replacement and its owned directories before the inverse rename. Leave foreign entries intact.
+- Compile one publication order for disk and the [snapshot test helper](../tests/backend/support.py). Write receivers before donors. Create parents before children, move or remove children before removing their parent, and rename before editing moved entries or reusing the source. When a directory changes spelling, order both sets of children through the directory operation. Reject cycles during planning.
+- On undo, clear verified replacements before inverse renames. An owned directory that blocks a restored spelling must be empty after scheduled deletions and moves out. Inspect all direct names, including ignored entries and links, without following them. A foreign child blocks undo before publication. Other owned directories still receive best-effort cleanup.
+- After rollback, a removed spelling may resolve to the original entry under a different spelling. Accept that lookup only when the observed entry matches the verified restoration or the original guarded identity. A foreign occupant still makes recovery uncertain.
 - Pre-replace TOCTOU checks verify expected identity and bytes before writing, and each published file is verified immediately after replacement. Only redundant post-batch re-reads of unrelated non-deleted files are omitted.
 - For case-only renames, record the destination and omit the separate source absence key. Verify the destination inventory and reject any new occupant at the old name unless the lookup returns the renamed entry itself.
 - Record a successful directory removal before checking the vacated name. If another writer reuses it, preserve their entry. If a directory was created but its identity cannot be established, leave it in place. Both cases require `EDIT_INCOMPLETE` with the affected path.
@@ -2033,11 +2104,13 @@ Ordered publication, Windows mechanics, and compensation:
 | - | - |
 | Physical files | Each `RemovedFile.raw` in `PhysicalChange.files` |
 | Merged documents and transferred sections | Each `ConsumedDocument.text` and each `PlacedSection.source` on either side of a change |
-| Text changes | Count each distinct input and resulting fragment once across the transaction |
+| Text changes | Count each distinct input and resulting fragment (plus `ChangeSet.exposed_definitions` prefixes) once across the transaction |
+| Generated queries | `QuerySource.select` UTF-8 bytes when a step uses generated content |
 | Previously dangling links | Each saved link signature for a relocation |
 | Merged keys | Each distinct saved `Frontmatter` source in `FrontmatterChange`, including delimiters |
 | Insertions | `Insert.content` when it contains literal text |
 | Updates | `Update.old` when present, `Update.new` and both `UpdateContext.before` and `UpdateContext.after` when supplied |
+| Patches | `PatchHunk.old`, `PatchHunk.new` and `PatchHunk.anchors` for each hunk in `Patch.hunks` |
 
 Exceeding either limit during preparation raises `StorageError(FILE_TOO_LARGE)` before registration. If live changes push the edit over budget during apply, the same error leaves the pending or undone edit intact. See [S30](./architecture-scenarios.md#s30-remove-vfs-entries-in-order) for a removal that fits only as separate edits.
 
@@ -2045,7 +2118,7 @@ Exceeding either limit during preparation raises `StorageError(FILE_TOO_LARGE)` 
 
 ```py
 DEFAULT_TRANSACTION_TTL: timedelta = timedelta(days=1)
-SCHEMA_VERSION: int = 15
+SCHEMA_VERSION: int = 16
 
 
 class PublicationGuard(Protocol):
@@ -2164,6 +2237,7 @@ class EditResult(QueryPage[object]):
     edit_id: EditId
     mode: PreviewMode
     warnings: tuple[str, ...]
+    patch_error: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2180,7 +2254,9 @@ class ApplyResult:
     edit_id: EditId
     status: ApplyStatus
     stats: FileChangeStats = field(default_factory=FileChangeStats)
-    replacements: int | None = None  # Count only replacements actually reversed on undo
+    replacements: int | None = (
+        None  # Populated on APPLIED, VERIFIED, and UNDONE (reversals); None on NOOP and pending UNDONE
+    )
     warnings: tuple[
         str, ...
     ] = ()  # Merges (*effects.warnings, *evidence.cleanup_warnings)
@@ -2210,7 +2286,8 @@ class EditBackend(Protocol):
         max_lines: int | None = None,
         limit: int | None = None,
         max_page_bytes: int | None = None,
-        max_noop_examples: int | None = None,
+        max_noop_examples: int
+        | None = None,  # Cap skipped-step warnings (MCP passes 5; CLI passes None)
     ) -> PreparedEdit | NoopResult: ...
     def query(
         self, ref: EditRef, *, path: VfsPath | None = None, query: VfsQuery
@@ -2236,16 +2313,15 @@ class WorkspaceInfo:
     """A checked directory and the selection rule reported by the workspace tool."""
 
     root: Path
-    source: Literal[
-        "argument", "override", "server", "env", "client", "client_cwd", "cwd"
-    ]
+    source: WorkspaceSource
 
 
 def explicit_workspace(
     path: str,
     *,
-    source: Literal["argument", "override", "server"],
+    source: ExplicitWorkspaceSource,
     require_absolute: bool = False,
+    label: str = "workspace",
 ) -> WorkspaceInfo: ...
 def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo: ...
 def resolve_cli_workspace(argument: str | None) -> WorkspaceInfo: ...
@@ -2307,11 +2383,11 @@ ID lookup scoping and read purity:
 
 Compact `JSONB` persistence:
 
-- Serializes compact validated `JSONB` payloads (for example via Pydantic v2 `TypeAdapter` with custom leaf serializers/validators or a compact tagged codec, without 1:1 mirror DTO boilerplate).
+- Use the [tagged codec](../src/mdrefit/persistence/codec.py) to serialize validated payloads as SQLite JSONB.
 - Replace `FileRevision.raw` with `FileDigest(size, sha256)`. Validate the payload against the row status. Decode a nonempty sequence of complete `ReviewedStep` records in order. Check step options and patch invariants during construction. Physical evidence covers the whole published batch.
 - Omit the forward `FileBatch`. Encode `TextChange.source` using the shared source table. Validate edit order, bounds and protection spans when decoding.
 - Stores binary `RemovedFile.raw` in `payload_blobs`. These bytes share the [undo budget](#file-size-and-undo-limits) with the text in `JSONB`.
-- Validates strict types, rejects unknown fields, and checks every deserialized `VfsPath`, `ReviewFingerprint` path, and `include_ignored_glob` against workspace containment on load (raising `StorageError(STORE_ERROR)` on corrupt rows).
+- Validate types, fields, path syntax and `include_ignored_glob` on load. A copy source or generated input can refer outside the workspace. Write targets and physical change paths must stay workspace-relative. Report corrupt rows as `StorageError(STORE_ERROR)`.
 
 #### History retention and garbage collection
 
@@ -2328,7 +2404,7 @@ Compact `JSONB` persistence:
 
 #### Store lifecycle edge-case matrix
 
-**Before dispatch.** Acquire the workspace lock for edit-root query, apply and undo. A timeout gives `WORKSPACE_BUSY`. Resolve a reference once under that lock. An ambiguous prefix gives `AMBIGUOUS` and a missing prefix or position gives `EDIT_EXPIRED`. Keep the lock through the action. If collection removes the match, continue only with that full ID.
+**Before dispatch.** Acquire the workspace lock for edit-root query, apply and undo. A timeout gives `WORKSPACE_BUSY`. Resolve a reference once under that lock. An ambiguous prefix raises `ConflictError(Reason.AMBIGUOUS)` directly (bypassing `FILE_CHANGED`/`UNDO_FILE_CHANGED` translation), and a missing prefix or position raises `TransactionError(TransactionCode.EDIT_EXPIRED)`. Keep the lock through the action. If collection removes the match, continue only with that full ID.
 
 **Public outcomes for a full ID.** A row in another workspace gives `EDIT_EXPIRED` for all three actions. A local flagged row gives `EDIT_INCOMPLETE` with its recorded paths. These checks take precedence over the stored state.
 
@@ -2355,7 +2431,7 @@ Compact `JSONB` persistence:
 
 The store compares `PRAGMA user_version` with `SCHEMA_VERSION` before using the database.
 
-- Schema 15 stores each effective step with its effects and original review fingerprint. Reset removes all history across workspaces, including incomplete edits, outstanding previews and undo data. There is no per-row `schema_version` column or migration code.
+- Schema 16 stores each effective step (including first-class `Patch` operations) with its effects and original review fingerprint. Reset removes all history across workspaces, including incomplete edits, outstanding previews and undo data. There is no per-row `schema_version` column or migration code.
 - On a `PRAGMA user_version` mismatch, identify every distinct workspace with `busy=1`. Reuse held locks and try the remaining locks without waiting before starting a write transaction. If a lock is unavailable, release newly acquired locks and refuse reset with `StorageError(STORE_ERROR)` naming `state.db`.
 - Inside `BEGIN IMMEDIATE`, recheck the version and flagged roots. If another process already reset the schema, use it. If any flagged root lacks a held lock, abort the reset. Otherwise hold the locks through commit, drop and recreate the tables, stamp `PRAGMA user_version = SCHEMA_VERSION` and log a warning to `stderr` / Python logging (never MCP `stdout`).
 
@@ -2367,7 +2443,7 @@ The store compares `PRAGMA user_version` with `SCHEMA_VERSION` before using the 
 - Immediately after `publish()` succeeds (still inside deferred signal handling covering `publish()` through completion), `Backend` calls `guard.mark_published()`.
 - After reversing workspace files, construct a `PendingTransaction` from the committed steps, applied effects and original fingerprints. Drop stale physical evidence. Undo can succeed even when a fresh forward plan would fail or pick up extra matches.
 - `guard.complete_commit(committed)` sets `committed` and `guard.complete_undo(pending)` sets `undone`. Each atomically replaces the payload and associated blobs in the same row, advances `updated_at`, clears `busy` and verifies `rowcount == 1`.
-- If undo fails and compensation recreates owned entries, keep the edit committed. Record only the new identities verified during restoration, using the same guard and original review. Report the compensated write failure. Retrying undo must still check the restored tree. Failure to save the refreshed evidence leaves the edit incomplete.
+- If undo fails and compensation recreates owned entries, keep the edit committed. Record only the new identities verified during restoration by calling `guard.mark_published()` and `guard.complete_commit(refreshed)` on the same guard with the original review. Report the compensated write failure. Retrying undo must still check the restored tree. Failure to save the refreshed evidence leaves the edit incomplete.
 - Exiting on verified non-destructive failure (`CommitError`, `StorageError`, `FILE_CHANGED`, `UNDO_FILE_CHANGED`) or cancellation sets `busy=0` **only while `not published`**.
 - Exiting on `EDIT_INCOMPLETE` persists `err.uncertain_paths` into `transactions.uncertain_paths` when SQLite is writable and leaves `busy=1` persisted. Any error or cancellation after `mark_published()` also leaves `busy=1` persisted and raises `EDIT_INCOMPLETE`.
 
@@ -2402,7 +2478,7 @@ Contract trade-offs and limits:
 
 An edit ID alone identifies a review. A suffix selects the corresponding node, even outside the affected set. Use `-1/.` for the projected root. Use `.changes` for deleted entries and old names.
 
-Use the same discovery, ignore, skip, depth and size checks for both trees. Query a source snapshot and its heading ranges without building mutable `Document` or `Section` objects. `QueryRoot.parse` follows the [first-component and `./` rules](./cli-mcp-design.md#read-and-inspection). Only the backend handles history.
+Use the same discovery, ignore, skip and size checks for both trees. Query a source snapshot and its heading ranges without building mutable `Document` or `Section` objects. `QueryRoot.parse` follows the [first-component and `./` rules](./query-and-preview.md#views-and-scope). Only the backend handles history.
 
 Give jq exactly one object per invocation. Directory children and change lists are arrays. Page the output values after jq. A selected array counts as one value.
 
@@ -2435,10 +2511,6 @@ class VfsQuery:
 
     patch: bool = False
     max_lines: int | None = None  # trimmed only
-    max_depth: int | None = None  # 0 = root only, 1 = direct children, None = unlimited
-    heading_depth: int | None = (
-        None  # 0 = no virtual heading descent (files/docs only for dir/doc roots, skipping heading parsing; root section only for SECTION roots), 1 = +1 level (frontmatter + root headings for dir/doc roots; direct child headings for SECTION roots), None = all
-    )
     select: str | None = None  # Optional jq filter expression (via purejq)
     vars: Mapping[str, object] | None = (
         None  # CLI --arg / --argjson jq variables (omitted on MCP query)
@@ -2448,13 +2520,13 @@ class VfsQuery:
     skip: int = 0
     limit: int | None = None
     max_page_bytes: int | None = None  # Compact UTF-8 JSON items array, after jq
+    selection: Selection | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Validate options and compile any selection once before reading the workspace."""
         ...
 
     def paginate(self, items: Iterator[object]) -> QueryPage[object]: ...
-    def project(self, record: dict[str, object]) -> QueryPage[object]: ...
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2465,11 +2537,10 @@ class VfsNode:
     kind: VfsEntryKind
     name: str
     parent: VfsPath | None
-    fs_depth: int  # Kept as emitted jq field name (bounded by query max_depth)
-    heading_depth: int
+    depth_fs: int
     stem: str | None = None
     suffix: str | None = None
-    size: int | None = None
+    n_bytes: int | None = None
     title: str | None = None
     document: VfsPath | None = None
     level: int | None = None
@@ -2500,13 +2571,6 @@ class QueryPage[T]:
     meta: QueryMeta | None = None
 
 
-def walk_vfs(
-    workspace: VirtualWorkspace,
-    query: VfsQuery = VfsQuery(),
-    *,
-    roots: tuple[VfsPath, ...] = (VfsPath(),),
-    kinds: frozenset[VfsEntryKind] | None = None,
-) -> Iterator[VfsNode]: ...
 def query_vfs(
     workspace: VirtualWorkspace,
     query: VfsQuery = VfsQuery(),
@@ -2515,7 +2579,7 @@ def query_vfs(
 ) -> QueryPage[object]: ...
 ```
 
-- Validate depth, exclusions, limits, patch restrictions and excerpt size before use. Compile the expression once with its variable bindings. Preserve ordering, duplicates and jq errors.
+- Validate exclusions, limits, patch restrictions and excerpt size before use. Compile the expression once with its variable bindings. Preserve ordering, duplicates and jq errors.
 - Reject jq `halt` and `halt_error`, including code zero, with `INVALID_QUERY`. Report the jq code without exposing its payload or terminating the host. A halted scan cannot certify a complete audit.
 - Reject non-finite numbers anywhere in an emitted JSON result with `INVALID_QUERY`. Filters can still transform non-finite inputs into valid JSON values.
 - When an explicit non-empty `root` does not resolve, raise `ConflictError(Reason.MISSING)`. For headings in an existing document, match the requested title independently of its ancestors and return up to five close, fully qualified paths with occurrence indices. Suggest only another frontmatter format for a missing frontmatter block.
@@ -2524,7 +2588,11 @@ def query_vfs(
 
 The [jq adapter](./purejq-lazy-fields.md) exposes the [node fields](./query-and-preview.md#node-fields) and [edit fields](./query-and-preview.md#file-change-fields). Each lookup uses the same value whether the key is literal or computed. Avoid guessing field usage by parsing jq syntax. Whole-object export may request every key. Return ordinary JSON without parser handles or loaders.
 
-- Listing file names and sizes requires no document parse. Opening a heading tree needs source ranges but no metadata decode or target resolution. Reuse parsed data across related lookups.
+- `.children` lists immediate children. Directories expose physical entries. Documents expose frontmatter, top-level sections and closing definitions in source order, omitting absent blocks. Sections expose direct subsections. Other nodes have no children.
+- Both walks yield the starting node first. `walk_fs` descends only through directories. `walk_nodes` follows every child, including document blocks and sections. The same jq helpers run on live, projected and draft nodes.
+- Listing names, depths and `n_bytes` with `walk_fs` requires no document reads. Directory summaries use the same byte count as file nodes. Compute `n_chars` and `n_lines` from cached normalized text without Markdown parsing. Opening a heading tree needs source ranges but no metadata decode or target resolution.
+- Inspect the selected file's bytes for `bom`, `newline` and `final_newline` only on demand. Share line-ending detection with `FileTextFormat.decode`. Expose mixed endings and bare CR for inspection while keeping normalized reads strict. A file without line breaks has no observed style, even though a rewrite defaults to LF.
+- Bind the receiving file for each generated step, including replay. A cached filter can write to several destinations. `md_link` and `toc` use the receiving file as their link origin. `md_link_from(path)` supplies an explicit origin. For external reads, translate only the physical root for link formatting. Keep the requested node addresses in the results.
 - Resolve each written occurrence at most once per query. Share an exact-target backlink index across nodes in the same workspace pass. Retain the source owner and line. Do not retain the index across draft changes.
 - Render diffs and counts for requested rows. Reuse line work within a review. Selecting a path alone requires no diff.
 
@@ -2534,9 +2602,9 @@ A backlink matches the exact canonical destination. Include self-links and repea
 
 Ordinary queries return `meta=None`. A required read of an unreadable (`IO_ERROR`), invalid-UTF-8 (`DECODE_ERROR`) or oversized (`> 5 MiB`, `FILE_TOO_LARGE`) file raises `StorageError`. All queries [follow readable links](#virtual-workspace-port-and-draft).
 
-The `.audit` field scans its full scope even with pagination, supplies `on_excluded` and classifies skipped referenced targets as `LinkStatus.SKIPPED`. Its `meta` report contains these fields.
+Each `.audit` scans the subtree of the node where it is evaluated. A skipped target has `LinkStatus.SKIPPED`. The page's `meta` combines the scopes actually audited. Overlapping scopes count each source occurrence once. Two links to the same target count separately, even on one line.
 
-- `scanned`: count of Markdown documents scanned inside `root`.
+- `scanned`: number of distinct readable Markdown documents scanned across those scopes.
 - `excluded`: top-most `.gitignore`- or `exclude`-excluded directory or file `VfsPath`s (`no_ignore=True` disables `.gitignore`, still honoring `exclude` and excluding `.git/`).
 - `skipped`: `"<vfs_path>: <reason>"` strings (deduplicated by `vfs_path`) covering oversized (`> 5 MiB`), unreadable or invalid-UTF-8 files, broken filesystem links and directory cycles, including referenced targets outside `root`.
 - `total`: count of broken occurrences before projection or pagination.
@@ -2548,7 +2616,7 @@ See the [field reference](./query-and-preview.md#query-record-reference). Omit i
 Apply these rules when traversing the workspace and serializing records.
 
 - Serialize `VfsPath` as a canonical string without a trailing slash and enums by value. Keep the actual parent address even when a query starts below it.
-- Track `fs_depth` and `heading_depth` independently. A virtual root and all its descendants have `fs_depth=0`. Each child increases heading depth by one even when the Markdown skips a level.
+- Count `depth_fs` from the workspace root or the selected external file or directory. Derive `depth_h` from the path below the owning document and `depth` from the sum. Selecting a section directly preserves its full ancestry. Only TOC indentation is relative to the selected root.
 - Use `Frontmatter.data()` for a plain mapping. Omit unopened, absent, malformed or non-mapping frontmatter.
 - Compute slug suffixes in document order. Count occurrences only among siblings with the same level and title. Keep resolution and slug caches local to the query pass.
 
@@ -2556,7 +2624,7 @@ Apply these rules when traversing the workspace and serializing records.
 
 MCP alone accepts `{"op":"patch","path":"guide.md","patch":"@@\n-old\n+new"}` as a single step. Target the document after frontmatter, a direct section body or `@references`. Use `update` for frontmatter. Pass the path and patch text to [`parse_v4a`](#update-examples-and-v4a-translation). CLI `-F patch` [exports a reviewed diff](#preview-rendering-rules).
 
-`common.py` owns `EditId`, `EditRef`, `EditRef.parse` and shared size limits. Parse [edit references](./cli-mcp-design.md#edit-references) and [query roots](./cli-mcp-design.md#read-and-inspection) before workspace access. Never inspect file existence to disambiguate.
+`common.py` owns `EditId`, `EditRef`, `EditRef.parse` and shared size limits. Parse [edit references](./cli-mcp-design.md#edit-references) and [query roots](./query-and-preview.md#views-and-scope) before workspace access. Never inspect file existence to disambiguate.
 
 CLI and MCP pass validated references to the backend. Under the workspace lock the backend uses full IDs directly and calls `EditRef.resolve` on retained IDs for prefixes and positions. Dispatch and response share the resolved ID. MCP takes a string. Only the CLI suggests commands.
 

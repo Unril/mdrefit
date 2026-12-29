@@ -1,12 +1,13 @@
 """Ordered review, replay and reversal on a shared draft."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
 from mdrefit.backend import Backend, PreparedEdit
 from mdrefit.domain.intents import (
     Insert,
+    Move,
     QuerySource,
     Remove,
     Step,
@@ -18,9 +19,10 @@ from mdrefit.engine import NoopResult, PendingTransaction, plan
 from mdrefit.errors import Reason, TransactionCode
 from mdrefit.persistence.store import SqliteTransactionStore
 from mdrefit.query import VfsQuery
-from mdrefit.storage.filesystem import Snapshot
-from tests.assertions import raises_conflict, raises_transaction
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
+from .pub_helpers import create_symlink_or_skip
 from .support import commit, move_file, prepare, publish, section_update
 
 
@@ -53,7 +55,9 @@ def test_heading_repair_uses_visibility_after_directory_move(
 
     review = backend.prepare(
         (
-            Step(operation=move_file(Path(source), Path(destination))),
+            Step(
+                operation=move_file(PurePosixPath(source), PurePosixPath(destination))
+            ),
             Step(operation=rename, include_ignored_glob=include),
         )
     )
@@ -88,10 +92,10 @@ def test_folder_merge_honors_nested_ignore_after_moving_up_a_level(
     manual = tmp_path / "manual.md"
     manual.write_bytes(b"# Manual\n")
     backend = Backend.for_workspace(tmp_path)
-    merge = move_file(Path("hidden"), Path("manual.md"))
+    merge = move_file(PurePosixPath("hidden"), PurePosixPath("manual.md"))
     review = prepare(
         backend,
-        move_file(Path("old/docs"), Path("hidden")),
+        move_file(PurePosixPath("old/docs"), PurePosixPath("hidden")),
         merge
         if consume
         else Insert(content=merge.source, destination=merge.destination),
@@ -111,15 +115,13 @@ def test_generated_listing_omits_transient_rename_parent(tmp_path: Path) -> None
     docs.mkdir()
     (docs / "a.md").write_bytes(b"Hello.\n")
     backend = Backend.for_workspace(tmp_path)
-    intermediate = Path("docs/temp/a.md")
+    intermediate = PurePosixPath("docs/temp/a.md")
     review = prepare(
         backend,
-        move_file(Path("docs/a.md"), intermediate),
-        move_file(intermediate, Path("docs/b.md")),
+        move_file(PurePosixPath("docs/a.md"), intermediate),
+        move_file(intermediate, PurePosixPath("docs/b.md")),
         Insert(
-            content=QuerySource(
-                root=VfsPath.parse("docs"), select="walk_nodes | .path"
-            ),
+            content=QuerySource(root=VfsPath.parse("docs"), select="walk_fs | .path"),
             destination=VfsDestination(VfsPath.parse("listing.md")),
         ),
     )
@@ -140,7 +142,7 @@ def test_delete_member_and_move_directory_publish_and_undo(
     (docs / "old" / "a.md").write_bytes(b"# Removed\n")
     (docs / "keep.md").write_bytes(b"# Kept\n")
     backend = Backend.for_workspace(tmp_path)
-    rename = move_file(Path("docs"), Path("archive"))
+    rename = move_file(PurePosixPath("docs"), PurePosixPath("archive"))
     remove = Remove(target=VfsPath.parse("docs/old" if remove_first else "archive/old"))
     ops = (remove, rename) if remove_first else (rename, remove)
     review = prepare(backend, *ops)
@@ -164,7 +166,7 @@ def test_new_parent_inside_moved_tree_belongs_to_the_published_inventory(
     backend = Backend.for_workspace(tmp_path)
     review = prepare(
         backend,
-        move_file(Path("docs"), Path("archive")),
+        move_file(PurePosixPath("docs"), PurePosixPath("archive")),
         Insert(
             content="# Created\n",
             destination=VfsDestination(VfsPath.parse("archive/new/a.md")),
@@ -190,7 +192,9 @@ def test_new_parent_inside_moved_tree_belongs_to_the_published_inventory(
 
 
 def test_collapsed_rename_reopens_with_only_effective_steps(tmp_path: Path) -> None:
-    original, interim, final = (Path(name) for name in ("a.md", "b.md", "c.md"))
+    original, interim, final = (
+        PurePosixPath(name) for name in ("a.md", "b.md", "c.md")
+    )
     (tmp_path / original).write_bytes(b"# Guide\n")
     first = move_file(original, interim)
     last = move_file(interim, final)
@@ -215,7 +219,7 @@ def test_collapsed_rename_reopens_with_only_effective_steps(tmp_path: Path) -> N
 
 
 def test_updated_text_is_visible_to_the_next_step_and_undo() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot({path: b"## Installation\n\nUse Python.\n"})
     first = Step(operation=section_update("Python", "Rust"))
     second = Step(operation=section_update("Rust", "Go"))
@@ -234,7 +238,7 @@ def test_updated_text_is_visible_to_the_next_step_and_undo() -> None:
 
 
 def test_prose_update_protects_code_after_reinserting_identical_section() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     target = VfsPath.parse("guide.md")
     base = Snapshot({path: b"# Topic\n\nBefore and `needle`\n"})
     steps = (
@@ -267,7 +271,11 @@ def test_prose_update_protects_code_after_reinserting_identical_section() -> Non
 def test_edited_text_copy_renamed_to_markdown_keeps_its_format(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     root.mkdir()
-    source, copy, target = Path("a.txt"), Path("b.txt"), Path("guide.md")
+    source, copy, target = (
+        PurePosixPath("a.txt"),
+        PurePosixPath("b.txt"),
+        PurePosixPath("guide.md"),
+    )
     original = b"\xef\xbb\xbf## Installation\r\n\r\nUse Python.\r\n"
     (root / source).write_bytes(original)
     backend = Backend.for_workspace(root)
@@ -289,7 +297,7 @@ def test_edited_text_copy_renamed_to_markdown_keeps_its_format(tmp_path: Path) -
 
 
 def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
-    donor, receiver = Path("guide.md"), Path("manual.md")
+    donor, receiver = PurePosixPath("guide.md"), PurePosixPath("manual.md")
     original = b"## Installation\n\nUse Python.\n"
     base = Snapshot({donor: original, receiver: b"# Manual\n"})
     steps = (
@@ -305,7 +313,7 @@ def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
 
 
 def test_identical_replacement_still_requires_a_match_and_cancellation_fails() -> None:
-    base = Snapshot({Path("guide.md"): b"## Installation\n\nUse Python.\n"})
+    base = Snapshot({PurePosixPath("guide.md"): b"## Installation\n\nUse Python.\n"})
     identical = Step(operation=section_update("Python", "Python"))
     assert plan(base, (identical,)) == NoopResult(
         warnings=("guide.md/## Installation (noop)",)
@@ -324,11 +332,11 @@ def test_identical_replacement_still_requires_a_match_and_cancellation_fails() -
 
 
 def test_anchor_rebinding_keeps_earlier_edits_and_indexes_the_staged_backlink() -> None:
-    guide, ref = Path("guide.md"), Path("ref.md")
+    guide, ref = PurePosixPath("guide.md"), PurePosixPath("ref.md")
     base = Snapshot(
         {
             guide: b"# [Shown][ref]\n\nOriginal.\n\n[ref]: other.md\n",
-            Path("other.md"): b"# Shown\n",
+            PurePosixPath("other.md"): b"# Shown\n",
         }
     )
     steps = (
@@ -365,3 +373,604 @@ def test_anchor_rebinding_keeps_earlier_edits_and_indexes_the_staged_backlink() 
     assert b"Changed." in applied.files[guide]
     assert applied.files[ref] == b"[Topic](guide.md#shownref)\n"
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+
+
+def test_copy_then_move_rejects_independent_edits_on_retry_and_undo(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\n\nhello\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("a.md"),
+            destination=VfsDestination(VfsPath.parse("b.md")),
+        ),
+        move_file(PurePosixPath("b.md"), PurePosixPath("c.md")),
+    )
+    backend.apply(review.edit_id)
+    edited = b"# A\n\nUSER IMPORTANT EDITS\n"
+    (tmp_path / "c.md").write_bytes(edited)
+
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(review.edit_id)
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+    assert (tmp_path / "c.md").read_bytes() == edited
+
+
+def test_copy_update_then_move_round_trips_untouched_and_rejects_drift(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\n\nhello\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("a.md"),
+            destination=VfsDestination(VfsPath.parse("b.md")),
+        ),
+        Update(
+            target=VfsPath.parse("b.md"),
+            scope=UpdateScope.PROSE,
+            old="hello",
+            new="world",
+        ),
+        move_file(PurePosixPath("b.md"), PurePosixPath("c.md")),
+    )
+    backend.apply(review.edit_id)
+    assert (tmp_path / "c.md").read_bytes() == b"# A\n\nworld\n"
+    assert backend.apply(review.edit_id).status.value == "verified"
+
+    (tmp_path / "c.md").write_bytes(b"# A\n\nworld\n\nEXTRA\n")
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+
+    (tmp_path / "c.md").write_bytes(b"# A\n\nworld\n")
+    backend.undo(review.edit_id)
+    assert not (tmp_path / "c.md").exists()
+    assert not (tmp_path / "b.md").exists()
+
+
+def test_section_extraction_with_independent_preamble_keeps_file_on_undo(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# Top\n\n## Intro\n\nHello.\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        move_file(PurePosixPath("a.md/# Top/## Intro"), PurePosixPath("new.md")),
+    )
+    backend.apply(review.edit_id)
+    (tmp_path / "new.md").write_bytes(b"Note.\n\n## Intro\n\nHello.\n")
+
+    backend.undo(review.edit_id)
+    assert (tmp_path / "new.md").read_bytes() == b"Note.\n\n"
+    assert (tmp_path / "a.md").read_bytes() == b"# Top\n\n## Intro\n\nHello.\n"
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("docs/a.md", "Docs/b.md"),
+        ("readme.md", "README.md"),
+    ],
+    ids=["parent-alias", "sibling-alias"],
+)
+def test_staged_case_aliased_creations_rejected_during_prepare(
+    folding_workspace: Path, first: str, second: str
+) -> None:
+    backend = Backend.for_workspace(folding_workspace)
+    with raises_conflict(Reason.OCCUPIED):
+        prepare(
+            backend,
+            Insert(content="a\n", destination=VfsDestination(VfsPath.parse(first))),
+            Insert(content="b\n", destination=VfsDestination(VfsPath.parse(second))),
+        )
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["remove", "move"])
+def test_vacate_then_insert_case_alias(folding_workspace: Path, *, move: bool) -> None:
+    (folding_workspace / "readme.md").write_bytes(b"old\n")
+    backend = Backend.for_workspace(folding_workspace)
+    vacate = (
+        move_file(PurePosixPath("readme.md"), PurePosixPath("other.md"))
+        if move
+        else Remove(target=VfsPath.parse("readme.md"))
+    )
+    review = prepare(
+        backend,
+        vacate,
+        Insert(content="new\n", destination=VfsDestination(VfsPath.parse("README.md"))),
+    )
+    backend.apply(review.edit_id)
+    expected = {"README.md": b"new\n"}
+    if move:
+        expected["other.md"] = b"old\n"
+    assert snapshot_tree(folding_workspace) == expected
+    backend.undo(review.edit_id)
+    assert snapshot_tree(folding_workspace) == {"readme.md": b"old\n"}
+
+
+def test_case_only_rename_allows_self_and_blocks_recreating_old_case(
+    folding_workspace: Path,
+) -> None:
+    (folding_workspace / "readme.md").write_bytes(b"old\n")
+    backend = Backend.for_workspace(folding_workspace)
+    with raises_conflict(Reason.OCCUPIED):
+        prepare(
+            backend,
+            move_file(PurePosixPath("readme.md"), PurePosixPath("README.md")),
+            Insert(
+                content="dup\n", destination=VfsDestination(VfsPath.parse("readme.md"))
+            ),
+        )
+    review = prepare(
+        backend, move_file(PurePosixPath("readme.md"), PurePosixPath("README.md"))
+    )
+    backend.apply(review.edit_id)
+    assert snapshot_tree(folding_workspace) == {"README.md": b"old\n"}
+    backend.undo(review.edit_id)
+    assert snapshot_tree(folding_workspace) == {"readme.md": b"old\n"}
+
+
+def test_query_discovers_documents_using_the_replaced_gitignore(tmp_path: Path) -> None:
+    (tmp_path / ".gitignore").write_bytes(b"ignored.md\n")
+    (tmp_path / "new_ignore.txt").write_bytes(b"keep.md\n")
+    (tmp_path / "keep.md").write_bytes(b"# Keep\n")
+    (tmp_path / "ignored.md").write_bytes(b"# Ignored\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Remove(target=VfsPath.parse(".gitignore")),
+        Insert(
+            content=VfsPath.parse("new_ignore.txt"),
+            destination=VfsDestination(VfsPath.parse(".gitignore")),
+        ),
+        Insert(
+            content=QuerySource(
+                root=VfsPath(),
+                select='[walk_fs | documents | .path] | join(",")',
+            ),
+            destination=VfsDestination(VfsPath.parse("out.md")),
+        ),
+    )
+    backend.apply(review.edit_id)
+    written = (tmp_path / "out.md").read_text(encoding="utf-8")
+    assert "ignored.md" in written
+    assert "keep.md" not in written
+
+
+@pytest.mark.parametrize(
+    ("copied_bytes", "extra_step"),
+    [
+        (b"# Copied\n", False),
+        (b"# Original\n", True),
+    ],
+    ids=["different-bytes", "identical-bytes-with-extra-step"],
+)
+def test_remove_and_copy_to_same_path_rejects_post_commit_drift_on_undo(
+    tmp_path: Path, copied_bytes: bytes, extra_step: bool
+) -> None:
+    """Remove + copy to the same path checks committed digest even when net action is MODIFIED/unchanged."""
+    (tmp_path / "a.md").write_bytes(b"# Original\n")
+    (tmp_path / "b.md").write_bytes(copied_bytes)
+    (tmp_path / "c.md").write_bytes(b"# Note\n\nOld.\n")
+    backend = Backend.for_workspace(tmp_path)
+    ops: list[Remove | Insert | Update] = [
+        Remove(target=VfsPath.parse("a.md")),
+        Insert(
+            content=VfsPath.parse("b.md"),
+            destination=VfsDestination(VfsPath.parse("a.md")),
+        ),
+    ]
+    if extra_step:
+        ops.append(
+            Update(
+                target=VfsPath.parse("c.md"),
+                scope=UpdateScope.PROSE,
+                old="Old.",
+                new="New.",
+            )
+        )
+    review = prepare(backend, *ops)
+    backend.apply(review.edit_id)
+    (tmp_path / "a.md").write_bytes(copied_bytes + b"\nIndependent user edit.\n")
+
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(review.edit_id)
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+    assert b"Independent user edit." in (tmp_path / "a.md").read_bytes()
+
+
+def test_extract_then_remove_and_copy_same_path_rejects_post_commit_drift_on_undo(
+    tmp_path: Path,
+) -> None:
+    """Later remove + physical copy supersedes an earlier created subtree receiver."""
+    (tmp_path / "a.md").write_bytes(b"# Top\n\n## Sec\n\nBody.\n")
+    (tmp_path / "x.md").write_bytes(b"# Replacement\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Move(
+            source=VfsPath.parse("a.md/# Top/## Sec"),
+            destination=VfsDestination(VfsPath.parse("b.md")),
+        ),
+        Remove(target=VfsPath.parse("b.md")),
+        Insert(
+            content=VfsPath.parse("x.md"),
+            destination=VfsDestination(VfsPath.parse("b.md")),
+        ),
+    )
+    backend.apply(review.edit_id)
+    (tmp_path / "b.md").write_bytes(b"# Replacement\n\nUser notes.\n")
+
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+    assert b"User notes." in (tmp_path / "b.md").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("destination", "foreign_name"),
+    [("docs/b.md", "foreign.md"), ("docs/sub/b.md", ".git")],
+)
+def test_undo_moves_child_out_before_restoring_parent_spelling(
+    tmp_path: Path, destination: str, foreign_name: str
+) -> None:
+    root = tmp_path / "workspace"
+    (root / "Docs").mkdir(parents=True)
+    folds_case = (root / "docs").exists()
+    (root / "Docs/a.md").write_bytes(b"# Original\r\n")
+    (root / "b.md").write_bytes(b"# Moved\n")
+    before = snapshot_tree(root)
+    backend = Backend.for_workspace(root)
+    review = prepare(
+        backend,
+        Remove(target=VfsPath.parse("Docs")),
+        move_file(PurePosixPath("b.md"), PurePosixPath(destination)),
+    )
+    backend.apply(review.edit_id)
+    assert (root / destination).read_bytes() == b"# Moved\n"
+    assert {child.name for child in root.iterdir()} == {"docs"}
+    if folds_case:
+        foreign = root / "docs" / foreign_name
+        if foreign_name == ".git":
+            outside = tmp_path / "outside"
+            outside.mkdir()
+            create_symlink_or_skip(foreign, outside, is_dir=True)
+        else:
+            foreign.write_bytes(b"Unrelated\n")
+        published = snapshot_tree(root)
+        with raises_transaction(
+            TransactionCode.UNDO_FILE_CHANGED, reason=Reason.OCCUPIED
+        ):
+            backend.undo(review.edit_id)
+        assert snapshot_tree(root) == published
+        if foreign.is_junction():
+            foreign.rmdir()
+        else:
+            foreign.unlink()
+
+    backend.undo(review.edit_id)
+    assert snapshot_tree(root) == before
+    assert {child.name for child in root.iterdir()} == {"Docs", "b.md"}
+
+
+@pytest.mark.parametrize(
+    ("first", "second"), [("Straße.md", "STRASSE.md"), ("ﬂow.md", "flow.md")]
+)
+def test_distinct_unicode_creations_share_one_edit(first: str, second: str) -> None:
+    base = Snapshot({}, case_insensitive=True)
+    result = plan(
+        base,
+        tuple(
+            Step(
+                operation=Insert(
+                    content=name, destination=VfsDestination(VfsPath.parse(name))
+                )
+            )
+            for name in (first, second)
+        ),
+    )
+    assert not isinstance(result, NoopResult)
+    transaction, _, _ = result
+    committed, live = commit(base, transaction)
+    assert live.files == {
+        PurePosixPath(name): name.encode() for name in (first, second)
+    }
+    assert not publish(live, committed.prepare_undo(live).inverse).files
+
+
+def test_directory_replacement_does_not_pair_every_deleted_and_created_file() -> None:
+    count = 30
+    base = Snapshot(
+        {
+            PurePosixPath(folder) / f"{index}.md": b"# Item\n"
+            for folder in ("Docs", "donor")
+            for index in range(count)
+        },
+        case_insensitive=True,
+    )
+    result = plan(
+        base,
+        (
+            Step(operation=Remove(target=VfsPath.parse("Docs"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("donor"),
+                    destination=VfsDestination(VfsPath.parse("docs")),
+                )
+            ),
+        ),
+    )
+    assert not isinstance(result, NoopResult)
+    transaction, candidate, _ = result
+    assert len(candidate.batch.files) == 2 * count
+    assert not candidate.batch.dependencies
+    committed, live = commit(base, transaction)
+    assert live.files.keys() == {
+        PurePosixPath(folder) / f"{i}.md"
+        for folder in ("docs", "donor")
+        for i in range(count)
+    }
+    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+
+
+@pytest.mark.parametrize(
+    ("source", "source_file", "destination", "copied"),
+    [
+        ("a.md", "a.md", "DIR/x.md", "DIR/x.md"),
+        ("src_dir", "src_dir/item.md", "DIR", "DIR/item.md"),
+    ],
+    ids=["copy-file", "copy-directory"],
+)
+def test_move_then_copy_into_case_aliased_directory(
+    folding_workspace: Path,
+    source: str,
+    source_file: str,
+    destination: str,
+    copied: str,
+) -> None:
+    workspace = folding_workspace
+    (workspace / "dir").mkdir()
+    (workspace / "dir/orig.md").write_bytes(b"# Orig\n")
+    donor = workspace / source_file
+    donor.parent.mkdir(exist_ok=True)
+    donor.write_bytes(b"# Item\n")
+    before = snapshot_tree(workspace)
+    backend = Backend.for_workspace(workspace)
+    review = prepare(
+        backend,
+        move_file(PurePosixPath("dir"), PurePosixPath("other")),
+        Insert(
+            content=VfsPath.parse(source),
+            destination=VfsDestination(VfsPath.parse(destination)),
+        ),
+    )
+    backend.apply(review.edit_id)
+    applied = {
+        source_file: b"# Item\n",
+        "other/orig.md": b"# Orig\n",
+        copied: b"# Item\n",
+    }
+    assert snapshot_tree(workspace) == applied
+
+    _check_foreign_file_blocks_undo(workspace, backend, review, applied)
+    backend.undo(review.edit_id)
+    assert snapshot_tree(workspace) == before
+
+
+@pytest.mark.parametrize("destination", ["DIR/b.md", "DIR/sub/b.md"])
+def test_remove_then_insert_into_case_aliased_directory(
+    folding_workspace: Path, destination: str
+) -> None:
+    workspace = folding_workspace
+    (workspace / "dir").mkdir()
+    (workspace / "dir/old.md").write_bytes(b"# Old\n")
+    before = snapshot_tree(workspace)
+    backend = Backend.for_workspace(workspace)
+    review = prepare(
+        backend,
+        Remove(target=VfsPath.parse("dir")),
+        Insert(content="# B\n", destination=VfsDestination(VfsPath.parse(destination))),
+    )
+    backend.apply(review.edit_id)
+    applied = {destination: b"# B\n"}
+    assert snapshot_tree(workspace) == applied
+
+    _check_foreign_file_blocks_undo(workspace, backend, review, applied)
+    backend.undo(review.edit_id)
+    assert snapshot_tree(workspace) == before
+
+
+def _check_foreign_file_blocks_undo(
+    root: Path, backend: Backend, review: PreparedEdit, applied: dict[str, bytes]
+) -> None:
+    foreign = root / "DIR/extra.md"
+    foreign.write_bytes(b"foreign\n")
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+    assert snapshot_tree(root) == applied | {"DIR/extra.md": b"foreign\n"}
+    foreign.unlink()
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["insert", "copy"])
+def test_recreate_case_aliased_child_inside_moved_directory(
+    folding_workspace: Path, *, copy: bool
+) -> None:
+    workspace = folding_workspace
+    (workspace / "dir/sub").mkdir(parents=True)
+    (workspace / "dir/sub/f.md").write_bytes(b"# F\n")
+    if copy:
+        (workspace / "src").mkdir()
+        (workspace / "src/g.md").write_bytes(b"# G\n")
+    before = snapshot_tree(workspace)
+    backend = Backend.for_workspace(workspace)
+    review = prepare(
+        backend,
+        move_file(PurePosixPath("dir"), PurePosixPath("other")),
+        Remove(target=VfsPath.parse("other/sub")),
+        Insert(
+            content=VfsPath.parse("src") if copy else "# G\n",
+            destination=VfsDestination(
+                VfsPath.parse("other/SUB" if copy else "other/SUB/g.md")
+            ),
+        ),
+    )
+    backend.apply(review.edit_id)
+    assert not (workspace / "dir").exists()
+    assert snapshot_tree(workspace / "other") == {"SUB/g.md": b"# G\n"}
+    if copy:
+        assert (workspace / "src/g.md").read_bytes() == b"# G\n"
+
+    backend.undo(review.edit_id)
+    assert snapshot_tree(workspace) == before
+    assert not (workspace / "other").exists()
+
+
+@pytest.mark.parametrize("case_insensitive", [True, False])
+def test_merge_and_case_alias_cycle_fails_at_plan_only_when_case_folding(
+    case_insensitive: bool,
+) -> None:
+    """Merge A.md -> b.md + extract b.md#Sec -> a.md fails at plan() when case-folding, passes otherwise."""
+    snap = Snapshot(
+        {
+            PurePosixPath("A.md"): b"# A\n\nFrom A.\n",
+            PurePosixPath("b.md"): b"# Top\n\n## Sec\n\nBody.\n",
+        },
+        case_insensitive=case_insensitive,
+    )
+    steps = (
+        Step(
+            operation=Move(
+                source=VfsPath.parse("A.md"),
+                destination=VfsDestination(VfsPath.parse("b.md")),
+            )
+        ),
+        Step(
+            operation=Move(
+                source=VfsPath.parse("b.md/# Top/## Sec"),
+                destination=VfsDestination(VfsPath.parse("a.md")),
+            )
+        ),
+    )
+    if case_insensitive:
+        with raises_conflict(Reason.CONSTRAINT, match="Circular"):
+            plan(snap, steps)
+    else:
+        planned = plan(snap, steps)
+        assert not isinstance(planned, NoopResult)
+        _, candidate, _ = planned
+        published = publish(snap, candidate)
+        assert PurePosixPath("a.md") in published.files
+        assert PurePosixPath("A.md") not in published.files
+
+
+def test_move_into_subdir_then_remove_subdir_cancels_move_for_undo_and_reuse() -> None:
+    """`move a.md sub/a.md + remove sub` cancels the move before dir retention."""
+    base = Snapshot({PurePosixPath("a.md"): b"# A\n", PurePosixPath("c.md"): b"# C\n"})
+    planned = plan(
+        base,
+        (
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("sub"))),
+        ),
+    )
+    assert not isinstance(planned, NoopResult)
+    tx, _, _ = planned
+    committed, applied = commit(base, tx)
+    assert PurePosixPath("a.md") not in applied.files
+    assert PurePosixPath("sub/a.md") not in applied.files
+    undo_candidate = committed.prepare_undo(applied)
+    assert not undo_candidate.inverse.batch.directories
+    assert publish(applied, undo_candidate.inverse) == base
+
+    # Subsequent move/insert into sub/a.md inside the same edit must succeed cleanly.
+    reused_plan = plan(
+        base,
+        (
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("sub"))),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("c.md"),
+                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
+                )
+            ),
+        ),
+    )
+    assert not isinstance(reused_plan, NoopResult)
+    reused, _, _ = reused_plan
+    _, reused_live = commit(base, reused)
+    assert reused_live.files[PurePosixPath("sub/a.md")] == b"# C\n"
+
+
+def test_no_repair_links_undo_cleans_empty_parent_without_scanning_bad_utf8() -> None:
+    """`--no-repair-links` undo cleans empty created dirs without scanning unrelated files."""
+    base = Snapshot(
+        {
+            PurePosixPath("a.md"): b"# A\n",
+            PurePosixPath("broken.md"): b"\xff\xfe",
+        }
+    )
+    planned = plan(
+        base,
+        (
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("nested/a.md")),
+                ),
+                repair_links=False,
+            ),
+        ),
+    )
+    assert not isinstance(planned, NoopResult)
+    tx, _, _ = planned
+    committed, applied = commit(base, tx)
+    assert FileSystem(applied).is_dir_no_follow(PurePosixPath("nested"))
+    assert applied.files[PurePosixPath("nested/a.md")] == b"# A\n"
+    assert PurePosixPath("a.md") not in applied.files
+    undone = publish(applied, committed.prepare_undo(applied).inverse)
+    assert undone == base
+
+
+def test_verify_evidence_detects_deleted_case_aliased_replacement() -> None:
+    """Case-folding verify_evidence detects a deleted case-aliased replacement at move.source."""
+    base = Snapshot({PurePosixPath("readme.md"): b"old\n"}, case_insensitive=True)
+    planned = plan(
+        base,
+        (
+            Step(
+                operation=move_file(
+                    PurePosixPath("readme.md"), PurePosixPath("other.md")
+                )
+            ),
+            Step(
+                operation=Insert(
+                    content="new\n",
+                    destination=VfsDestination(VfsPath.parse("README.md")),
+                )
+            ),
+        ),
+    )
+    assert not isinstance(planned, NoopResult)
+    tx, _, _ = planned
+    committed, applied = commit(base, tx)
+    removed_alias = Snapshot(
+        {k: v for k, v in applied.files.items() if k != PurePosixPath("README.md")},
+        case_insensitive=True,
+    )
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(removed_alias)

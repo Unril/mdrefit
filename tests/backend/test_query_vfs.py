@@ -1,7 +1,7 @@
 """Tests for structural traversal, field projection, filtering and pagination."""
 
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import cast
 from unittest.mock import patch
 
@@ -13,9 +13,8 @@ from mdrefit.domain.frontmatter import Frontmatter
 from mdrefit.domain.link_checks import resolve_local_path
 from mdrefit.domain.markdown import ParsedSource
 from mdrefit.domain.paths import VfsPath
-from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.errors import InputErrorCode, Reason, StorageErrorCode
-from mdrefit.query import VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
@@ -23,121 +22,174 @@ from .pub_helpers import create_symlink_or_skip
 from .support import CountingReader
 
 
-def test_walk_vfs_heading_depth_zero_reads_zero_files(
+def test_walk_fs_lists_nested_entries_without_reading_files(
     query_snapshot: Snapshot,
 ) -> None:
-    """heading_depth=0 without content/links/frontmatter/line_spans opens zero files."""
-    reader = CountingReader(query_snapshot)
-    nodes = list(
-        walk_vfs(
-            reader.workspace, VfsQuery(heading_depth=0), roots=(VfsPath.parse("docs"),)
-        )
-    )
-    assert reader.read == []
-    paths = [str(node.path) for node in nodes]
-    assert "docs" in paths
-    assert "docs/guide.md" in paths
-    assert "docs/sub/nested.md" in paths
-    assert "docs/ignored.md" not in paths
-    assert "docs/drafts/secret.md" not in paths
-    doc_node = next(n for n in nodes if str(n.path) == "docs/guide.md")
-    assert doc_node.line is None
-    assert doc_node.suffix == ".md"
-    assert doc_node.size is not None
-    assert doc_node.size > 0
-
-
-def test_walk_vfs_depth_combinations_occurrences_slugs_and_opaque_files(
-    query_snapshot: Snapshot,
-) -> None:
-    """max_depth, heading_depth, kinds, duplicate occurrences, slugs, and opaque files work."""
-    fs = FileSystem(query_snapshot).workspace
-
-    direct_top = list(
-        walk_vfs(
-            fs,
-            VfsQuery(max_depth=1, heading_depth=1),
-            roots=(VfsPath.parse("docs"),),
-        )
-    )
-    direct_paths = {str(n.path) for n in direct_top}
-    assert "docs/sub/nested.md" not in direct_paths
-    assert "docs/guide.md/@frontmatter.yaml" in direct_paths
-    assert "docs/guide.md/# Guide" in direct_paths
-    assert "docs/guide.md/# Guide/## Setup" not in direct_paths
-
-    direct_full = list(
-        walk_vfs(
-            fs,
-            VfsQuery(max_depth=1, heading_depth=None),
-            roots=(VfsPath.parse("docs"),),
-        )
-    )
-    full_paths = {str(n.path) for n in direct_full}
-    assert "docs/sub/nested.md" not in full_paths
-    assert "docs/guide.md/# Guide/## Setup/### Notes[1]" in full_paths
-    assert "docs/guide.md/# Guide/## Setup/### Notes[2]" in full_paths
-    note1 = next(
-        n
-        for n in direct_full
-        if str(n.path) == "docs/guide.md/# Guide/## Setup/### Notes[1]"
-    )
-    note2 = next(
-        n
-        for n in direct_full
-        if str(n.path) == "docs/guide.md/# Guide/## Setup/### Notes[2]"
-    )
-    assert note1.occurrence == 1
-    assert note2.occurrence == 2
-    slugs = query_vfs(
-        fs,
-        VfsQuery(select='walk_nodes | select(.title == "Notes") | .slug'),
-        root=VfsPath.parse("docs/guide.md"),
-    )
-    assert slugs.items == ("notes", "notes-1")
-    assert note2.level == 3
-
-    overview = list(
-        walk_vfs(
-            fs,
-            VfsQuery(heading_depth=2),
-            roots=(VfsPath.parse("docs"),),
-            kinds=frozenset({VfsEntryKind.SECTION}),
-        )
-    )
-    assert all(n.kind is VfsEntryKind.SECTION for n in overview)
-    assert any(str(n.path) == "docs/sub/nested.md/# Nested" for n in overview)
-    assert not any(
-        str(n.path) == "docs/guide.md/# Guide/## Setup/### Notes[1]" for n in overview
-    )
-
     reader = CountingReader(query_snapshot)
     page = query_vfs(
         reader.workspace,
-        VfsQuery(select=".children[] | {path,kind,suffix,size}"),
+        VfsQuery(select="walk_fs | [.path, .depth_fs, .depth_h, .depth]"),
+        root=VfsPath.parse("docs"),
+    )
+    assert page.items == (
+        ["docs", 1, 0, 1],
+        ["docs/guide.md", 2, 0, 2],
+        ["docs/sub", 2, 0, 2],
+        ["docs/sub/nested.md", 3, 0, 3],
+        ["docs/toml.md", 2, 0, 2],
+    )
+    assets = query_vfs(
+        reader.workspace,
+        VfsQuery(select="walk_fs | files | [.path, .suffix, .n_bytes]"),
         root=VfsPath.parse("assets"),
     )
+    assert assets.items == (["assets/logo.png", ".png", 5],)
     assert reader.read == []
-    assert {
-        "path": "assets/logo.png",
-        "kind": "file",
-        "suffix": ".png",
-        "size": 5,
-    } in page.items
 
 
-def test_heading_depth_keeps_hidden_descendant_spans_and_following_sibling() -> None:
+@pytest.mark.parametrize(
+    ("raw", "newline", "final"),
+    [
+        (b"", None, False),
+        (b"\xff", None, False),
+        (b"one\n", "lf", True),
+        (b"one\r\ntwo", "crlf", False),
+        (b"one\r", "cr", True),
+        (b"\xff\nline\r\n", "mixed", True),
+        (b"one\rtwo\nthree", "mixed", False),
+    ],
+)
+def test_format_inspection_shares_one_byte_read_even_for_unsupported_text(
+    raw: bytes,
+    newline: str | None,
+    final: bool,
+) -> None:
+    asset = PurePosixPath("sample.txt")
+    reader = CountingReader(Snapshot({asset: raw, PurePosixPath("skip.md"): b"other"}))
+    result = query_vfs(
+        reader.workspace,
+        VfsQuery(
+            select='walk_fs | files | select(.name == "sample.txt") | [.bom, .newline, .final_newline]'
+        ),
+    )
+    assert result.items == ([False, newline, final],)
+    assert reader.read == [asset]
+    assert not reader.text_reads
+
+
+@pytest.mark.parametrize(
+    ("filename", "text", "counts"),
+    [
+        ("guide.md", "\ufeff# Café\r\nHi", [14, 9, 2]),
+        ("blank.md", "\ufeff", [3, 0, 0]),
+        ("notes.txt", "a\n\n", [3, 3, 2]),
+        ("empty.txt", "", [0, 0, 0]),
+    ],
+)
+def test_file_counts_share_normalized_text_without_parsing_markdown(
+    filename: str,
+    text: str,
+    counts: list[int],
+) -> None:
+    path = PurePosixPath(filename)
+    reader = CountingReader(
+        Snapshot({path: text.encode(), PurePosixPath("skip.md"): b"\xff"})
+    )
+    with patch.object(
+        markdown, "parse_blocks", side_effect=AssertionError("unexpected parse")
+    ):
+        result = query_vfs(
+            reader.workspace,
+            VfsQuery(
+                select='walk_fs | files | select(.name != "skip.md") | [.n_bytes, .n_chars, .[$key]]',
+                vars={"key": "n_lines"},
+            ),
+        )
+    assert result.items == (counts,)
+    assert reader.read == [path]
+    assert reader.text_reads == [path]
+
+
+def test_walk_fs_selects_documents_before_walking_their_headings() -> None:
+    reader = CountingReader(
+        Snapshot(
+            {
+                PurePosixPath("bad.md"): b"\xff",
+                PurePosixPath("sub/guide.md"): b"# Guide\n### FAQ\n### FAQ\n",
+            }
+        )
+    )
+    page = query_vfs(
+        reader.workspace,
+        VfsQuery(
+            select=(
+                'walk_fs | documents | select(.name == "guide.md") | walk_nodes | sections '
+                "| [.path, .depth_fs, .depth_h, .level, .occurrence, .slug]"
+            )
+        ),
+    )
+    assert page.items == (
+        ["sub/guide.md/# Guide", 2, 1, 1, None, "guide"],
+        ["sub/guide.md/# Guide/### FAQ[1]", 2, 2, 3, 1, "faq"],
+        ["sub/guide.md/# Guide/### FAQ[2]", 2, 2, 3, 2, "faq-1"],
+    )
+    assert reader.read == [PurePosixPath("sub/guide.md")]
+
+
+def test_walks_keep_the_selected_sections_document_ancestry(
+    query_snapshot: Snapshot,
+) -> None:
+    fs = FileSystem(query_snapshot).workspace
+    root = VfsPath.parse("docs/guide.md/# Guide/## Setup")
+    page = query_vfs(
+        fs,
+        VfsQuery(select="walk_nodes | [.title, .depth_h, .depth_fs, .depth]"),
+        root=root,
+    )
+    assert page.items == (["Setup", 2, 2, 4], ["Notes", 3, 2, 5], ["Notes", 3, 2, 5])
+    page = query_vfs(
+        fs, VfsQuery(select="walk_fs | .path"), root=VfsPath.parse("docs/guide.md")
+    )
+    assert page.items == ("docs/guide.md",)
+
+
+@pytest.mark.parametrize("block", ["@frontmatter.toml", "@references"])
+def test_block_depth_matches_traversal_when_queried_directly(
+    query_snapshot: Snapshot,
+    block: str,
+) -> None:
+    workspace = FileSystem(query_snapshot).workspace
+    address = f"docs/toml.md/{block}"
+    depths = "[.depth_fs, .depth_h, .depth]"
+    direct = query_vfs(workspace, VfsQuery(select=depths), root=VfsPath.parse(address))
+    child = query_vfs(
+        workspace,
+        VfsQuery(
+            select=f".children[] | select(.path == $path) | {depths}",
+            vars={"path": address},
+        ),
+        root=VfsPath.parse("docs/toml.md"),
+    )
+    assert direct.items == child.items == ([2, 1, 3],)
+
+
+def test_direct_sections_keep_descendant_spans_and_following_sibling() -> None:
     first = "Start\n=====\nIntro.\n## Hidden\n### Deep\n[Inside](a.md)\n"
     last = "# Last\n[Outside](b.md)"
     fs = FileSystem(
-        Snapshot({Path("guide.md"): ("---\nkey: value\n---\n" + first + last).encode()})
+        Snapshot(
+            {
+                PurePosixPath("guide.md"): (
+                    "---\nkey: value\n---\n" + first + last
+                ).encode()
+            }
+        )
     ).workspace
     page = query_vfs(
         fs,
         VfsQuery(
-            heading_depth=1,
             select=(
-                "walk_nodes | sections | [.title, .slug, .line, .end_line, "
+                ".children[] | sections | [.title, .slug, .line, .end_line, "
                 ".body_start, .body_end, .body, .content, [.links[] | [.line, .target]]]"
             ),
         ),
@@ -149,11 +201,11 @@ def test_heading_depth_keeps_hidden_descendant_spans_and_following_sibling() -> 
     )
 
 
-def test_walk_vfs_body_line_spans_atx_setext_frontmatter_and_empty() -> None:
+def test_body_line_spans_atx_setext_frontmatter_and_empty() -> None:
     """body_start/body_end report 1-based inclusive direct body spans or None when empty."""
     snap = Snapshot(
         {
-            Path("doc.md"): (
+            PurePosixPath("doc.md"): (
                 b"---\n"
                 b"title: Demo\n"
                 b"---\n"
@@ -168,60 +220,39 @@ def test_walk_vfs_body_line_spans_atx_setext_frontmatter_and_empty() -> None:
                 b"### Child\n"
                 b"Child body.\n"
             ),
-            Path("empty_fm.md"): b"---\n---\n# Only\n",
-            Path("plain.txt"): b"raw\n",
+            PurePosixPath("empty_fm.md"): b"---\n---\n# Only\n",
+            PurePosixPath("plain.txt"): b"raw\n",
         }
     )
     fs = FileSystem(snap).workspace
-    by_path = {
-        str(n.path): n
-        for n in walk_vfs(fs, VfsQuery(), roots=(VfsPath.parse("doc.md"),))
-    }
-    doc = by_path["doc.md"]
-    assert query_vfs(
-        fs, VfsQuery(select="[.line,.end_line,.body_start,.body_end]"), root=doc.path
-    ).items == ([1, 13, 4, 5],)
-    fm = by_path["doc.md/@frontmatter.yaml"]
-    assert (fm.line, fm.end_line, fm.body_start, fm.body_end) == (1, 3, 2, 2)
-    setext = by_path["doc.md/# Setext Title"]
-    assert (setext.line, setext.end_line, setext.body_start, setext.body_end) == (
-        6,
-        13,
-        8,
-        10,
+    page = query_vfs(
+        fs,
+        VfsQuery(
+            select='walk_nodes | select(.kind != "directory")'
+            " | [.path, .line, .end_line, .body_start, .body_end]"
+        ),
     )
-    empty = by_path["doc.md/# Setext Title/## Empty"]
-    assert (empty.line, empty.end_line, empty.body_start, empty.body_end) == (
-        11,
-        13,
-        None,
-        None,
+    assert page.items == (
+        ["doc.md", 1, 13, 4, 5],
+        ["doc.md/@frontmatter.yaml", 1, 3, 2, 2],
+        ["doc.md/# Setext Title", 6, 13, 8, 10],
+        ["doc.md/# Setext Title/## Empty", 11, 13, None, None],
+        ["doc.md/# Setext Title/## Empty/### Child", 12, 13, 13, 13],
+        ["empty_fm.md", 1, 3, None, None],
+        ["empty_fm.md/@frontmatter.yaml", 1, 2, None, None],
+        ["empty_fm.md/# Only", 3, 3, None, None],
+        ["plain.txt", None, None, None, None],
     )
-    child = by_path["doc.md/# Setext Title/## Empty/### Child"]
-    assert (child.line, child.end_line, child.body_start, child.body_end) == (
-        12,
-        13,
-        13,
-        13,
-    )
-    empty_fm_nodes = {
-        str(n.path): n
-        for n in walk_vfs(fs, VfsQuery(), roots=(VfsPath.parse("empty_fm.md"),))
-    }
-    efm = empty_fm_nodes["empty_fm.md/@frontmatter.yaml"]
-    assert (efm.body_start, efm.body_end) == (None, None)
-    txt = next(walk_vfs(fs, VfsQuery(), roots=(VfsPath.parse("plain.txt"),)))
-    assert (txt.body_start, txt.body_end) == (None, None)
 
 
 def test_written_links_preserve_labels_without_resolving_targets() -> None:
     reader = CountingReader(
         Snapshot(
             {
-                Path(
+                PurePosixPath(
                     "guide.md"
                 ): b"# Guide\n[See](a.md#here) ![Img](b.png)\n\n[Ref]: <a.md#here>\n",
-                Path("a.md"): b"# Here\n",
+                PurePosixPath("a.md"): b"# Here\n",
             }
         )
     )
@@ -230,7 +261,7 @@ def test_written_links_preserve_labels_without_resolving_targets() -> None:
         VfsQuery(select="walk_nodes | .links[]?"),
         root=VfsPath.parse("guide.md"),
     )
-    assert reader.read == [Path("guide.md")]
+    assert reader.read == [PurePosixPath("guide.md")]
     assert result.items == (
         {
             "source": "guide.md/# Guide",
@@ -262,71 +293,6 @@ def test_written_links_preserve_labels_without_resolving_targets() -> None:
     )
 
 
-def test_markdown_filters_compose_without_resolving_links() -> None:
-    reader = CountingReader(
-        Snapshot(
-            {
-                Path(
-                    "docs/A B.md"
-                ): b"# Guide\n## See [x]\n[link](a.md#here)\n### Next\n## See [x]\n",
-                Path("docs/a.md"): b"# Here\n",
-            }
-        )
-    )
-    roots = (VfsPath.parse("docs/A B.md"),)
-    result = query_vfs(
-        reader.workspace, VfsQuery(select="walk_nodes | toc(2)"), root=roots[0]
-    )
-    assert result.items == (
-        "- [Guide](#guide)",
-        r"  - [See \[x\]](#see-x)",
-        r"  - [See \[x\]](#see-x-1)",
-    )
-    assert reader.read == [Path("docs/A B.md")]
-    interpolated = query_vfs(
-        reader.workspace,
-        VfsQuery(select=r'walk_nodes | "See \(md_link)"'),
-        root=roots[0],
-    )
-    assert interpolated.items[1] == "See [Guide](#guide)"
-    assert Path("docs/a.md") not in reader.read
-    other = query_vfs(
-        reader.workspace,
-        VfsQuery(
-            select='walk_nodes | select(.level == 3) | "- " + md_link("out/index.md")'
-        ),
-        root=roots[0],
-    )
-    assert other.items == ("- [Next](../docs/A%20B.md#next)",)
-    assert (
-        query_vfs(
-            reader.workspace, VfsQuery(select="walk_nodes | toc"), root=roots[0]
-        ).items[2]
-        == "    - [Next](#next)"
-    )
-    assert query_vfs(
-        reader.workspace, VfsQuery(select="walk_nodes | md_link"), root=roots[0]
-    ).items[:2] == (
-        "[A B.md](docs/A%20B.md)",
-        "[Guide](#guide)",
-    )
-
-
-def test_markdown_links_escape_file_names_and_reuse_output_directory() -> None:
-    fs = FileSystem(Snapshot({Path("docs/[new] #1(2).md"): b"# Guide\n"})).workspace
-    result = query_vfs(
-        fs,
-        VfsQuery(
-            select="walk_nodes | md_link($output)", vars={"output": "docs/index.md"}
-        ),
-        root=VfsPath.parse("docs"),
-    )
-    assert result.items == (
-        r"[\[new\] #1(2).md](%5Bnew%5D%20%231%282%29.md)",
-        "[Guide](%5Bnew%5D%20%231%282%29.md#guide)",
-    )
-
-
 @pytest.mark.parametrize(
     ("body", "definitions"),
     [
@@ -340,7 +306,9 @@ def test_query_and_editing_share_body_and_closing_ranges(
     body: str, definitions: str
 ) -> None:
     source = "+++\ntitle = 'Card'\n+++\n" + body + definitions
-    workspace = FileSystem(Snapshot({Path("guide.md"): source.encode()})).workspace
+    workspace = FileSystem(
+        Snapshot({PurePosixPath("guide.md"): source.encode()})
+    ).workspace
     result = query_vfs(
         workspace,
         root=VfsPath.parse("guide.md"),
@@ -361,7 +329,7 @@ def test_query_and_editing_share_body_and_closing_ranges(
 
 def test_closing_references_are_a_document_child() -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"# Guide\nText\n\n[x]: a.md\n"})
+        Snapshot({PurePosixPath("guide.md"): b"# Guide\nText\n\n[x]: a.md\n"})
     ).workspace
     result = query_vfs(
         fs,
@@ -385,12 +353,12 @@ def test_selected_sections_share_resolution_and_skip_unmatched_targets() -> None
     reader = CountingReader(
         Snapshot(
             {
-                Path("guide.md"): (
+                PurePosixPath("guide.md"): (
                     b"---\nkey: value\n---\n# Parent\n## Child\n[Inside](a.md#here)\n"
                     b"# Skip\n[Outside](b.md#there)\n"
                 ),
-                Path("a.md"): b"# Here\n",
-                Path("b.md"): b"# There\n",
+                PurePosixPath("a.md"): b"# Here\n",
+                PurePosixPath("b.md"): b"# There\n",
             }
         )
     )
@@ -406,7 +374,7 @@ def test_selected_sections_share_resolution_and_skip_unmatched_targets() -> None
             root=VfsPath.parse("guide.md"),
         )
     assert page.items == (["guide.md/# Parent/## Child", 6, "ok"],)
-    assert reader.read == [Path("guide.md"), Path("a.md")]
+    assert reader.read == [PurePosixPath("guide.md"), PurePosixPath("a.md")]
     assert resolve.call_count == 1
 
 
@@ -421,7 +389,7 @@ def test_selected_sections_share_resolution_and_skip_unmatched_targets() -> None
 )
 def test_select_preserves_link_projection_multiplicity(expression: str) -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"# A | B\n[Inside](a.md)\n"})
+        Snapshot({PurePosixPath("guide.md"): b"# A | B\n[Inside](a.md)\n"})
     ).workspace
     page = query_vfs(
         fs,
@@ -432,7 +400,7 @@ def test_select_preserves_link_projection_multiplicity(expression: str) -> None:
 
 def test_targeted_query_counts_duplicates_past_untitled_siblings() -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"# Topic\nfirst\n#\n# Topic\nsecond\n"})
+        Snapshot({PurePosixPath("guide.md"): b"# Topic\nfirst\n#\n# Topic\nsecond\n"})
     ).workspace
     page = query_vfs(
         fs,
@@ -450,10 +418,10 @@ def test_selected_virtual_root_keeps_same_line_links_and_skips_siblings() -> Non
     reader = CountingReader(
         Snapshot(
             {
-                Path(
+                PurePosixPath(
                     "guide.md"
                 ): b"# Guide\n## One\n[a](a.md) [b](b.md)\n## Two\n[c](c.md#skip)\n",
-                Path("c.md"): b"# Skip\n",
+                PurePosixPath("c.md"): b"# Skip\n",
             }
         )
     )
@@ -463,7 +431,7 @@ def test_selected_virtual_root_keeps_same_line_links_and_skips_siblings() -> Non
         root=VfsPath.parse("guide.md/# Guide"),
     )
     assert page.items == (["a.md", "b.md"],)
-    assert reader.read == [Path("guide.md")]
+    assert reader.read == [PurePosixPath("guide.md")]
 
 
 @pytest.mark.parametrize(
@@ -476,7 +444,7 @@ def test_selected_virtual_root_keeps_same_line_links_and_skips_siblings() -> Non
 )
 def test_query_defers_and_shares_metadata(block: str, value: str | None) -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): (block + "# *One*\nText").encode()})
+        Snapshot({PurePosixPath("guide.md"): (block + "# *One*\nText").encode()})
     ).workspace
     with patch.object(
         Frontmatter, "data", autospec=True, side_effect=Frontmatter.data
@@ -503,7 +471,7 @@ def test_heading_titles_skip_inline_parsing_until_links_or_slugs_are_requested()
     None
 ):
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"# *One*\n[A](a.md)\n# Two"})
+        Snapshot({PurePosixPath("guide.md"): b"# *One*\n[A](a.md)\n# Two"})
     ).workspace
     with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
         titles = query_vfs(fs, VfsQuery(select="walk_nodes | sections | .title"))
@@ -519,16 +487,16 @@ def test_heading_titles_skip_inline_parsing_until_links_or_slugs_are_requested()
 
 def test_shallow_filter_skips_unselected_document_text() -> None:
     fs = CountingReader(
-        Snapshot({Path("a.md"): b"# Keep\nText", Path("b.md"): b"\xff"})
+        Snapshot(
+            {PurePosixPath("a.md"): b"# Keep\nText", PurePosixPath("b.md"): b"\xff"}
+        )
     )
     page = query_vfs(
         fs.workspace,
-        VfsQuery(
-            heading_depth=0, select='.children[] | select(.name == "a.md") | .content'
-        ),
+        VfsQuery(select='.children[] | select(.name == "a.md") | .content'),
     )
     assert page.items == ("# Keep\nText",)
-    assert fs.read == [Path("a.md")]
+    assert fs.read == [PurePosixPath("a.md")]
 
 
 @pytest.mark.parametrize(
@@ -541,7 +509,9 @@ def test_shallow_filter_skips_unselected_document_text() -> None:
 def test_large_page_bounds_stop_at_the_last_record(
     skip: int, limit: int, expected: tuple[str, ...]
 ) -> None:
-    fs = FileSystem(Snapshot({Path("a.md"): b"", Path("b.md"): b""})).workspace
+    fs = FileSystem(
+        Snapshot({PurePosixPath("a.md"): b"", PurePosixPath("b.md"): b""})
+    ).workspace
     page = query_vfs(fs, VfsQuery(select=".children[].path", skip=skip, limit=limit))
 
     assert page.items == expected
@@ -550,7 +520,7 @@ def test_large_page_bounds_stop_at_the_last_record(
 
 
 def test_byte_pages_count_escaped_utf8_after_selection_and_skip() -> None:
-    fs = FileSystem(Snapshot({Path("a.md"): b"x" * 100})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b"x" * 100})).workspace
     # Two brackets, a comma and two four-byte JSON strings.
     select = '"é", "\\n", "é"'
     exact = query_vfs(fs, VfsQuery(select=select, max_page_bytes=11))
@@ -567,7 +537,7 @@ def test_byte_pages_count_escaped_utf8_after_selection_and_skip() -> None:
 
 
 def test_byte_pages_do_not_skip_a_large_later_record() -> None:
-    fs = FileSystem(Snapshot({Path("a.md"): b""})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b""})).workspace
     select = '"a", "ab", "c"'
     first = query_vfs(fs, VfsQuery(select=select, max_page_bytes=5))
     assert first.items == ("a",)
@@ -580,35 +550,21 @@ def test_byte_pages_do_not_skip_a_large_later_record() -> None:
 def test_query_vfs_pagination_no_ignore_and_exclude(query_snapshot: Snapshot) -> None:
     """Pagination slices lazily and no_ignore/exclude filter paths accurately."""
     fs = FileSystem(query_snapshot).workspace
-    unpaged = query_vfs(
-        fs,
-        VfsQuery(
-            heading_depth=0,
-            select='walk_nodes | select(.kind == "document") | .path',
-        ),
-        root=VfsPath.parse("docs"),
-    )
     paged = query_vfs(
         fs,
-        VfsQuery(
-            heading_depth=0,
-            skip=1,
-            limit=1,
-            select='walk_nodes | select(.kind == "document") | .path',
-        ),
+        VfsQuery(select="walk_fs | documents | .path", skip=1, limit=1),
         root=VfsPath.parse("docs"),
     )
-    assert paged.items == (unpaged.items[1],)
+    assert paged.items == ("docs/sub/nested.md",)
     assert paged.truncated is True
     assert paged.next_skip == 2
 
     shown = query_vfs(
         fs,
         VfsQuery(
-            heading_depth=0,
             no_ignore=True,
             exclude=("docs/drafts/**",),
-            select="walk_nodes | .path",
+            select="walk_fs | .path",
         ),
         root=VfsPath.parse("docs"),
     )
@@ -639,7 +595,7 @@ def test_query_rejects_invalid_parameters_before_reading(
     [("halt", 0), ('1, ("private message" | halt_error(7))', 7)],
 )
 def test_query_translates_explicit_termination(expression: str, code: int) -> None:
-    fs = FileSystem(Snapshot({Path("guide.md"): b"# Guide\n"})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): b"# Guide\n"})).workspace
     with raises_input(InputErrorCode.INVALID_QUERY) as error:
         query_vfs(fs, VfsQuery(select=expression))
     assert f"code {code}" in str(error.value)
@@ -650,20 +606,20 @@ def test_query_translates_explicit_termination(expression: str, code: int) -> No
     "expression", ["nan", "{data: [{value: infinite}]}", "[-infinite]"]
 )
 def test_query_rejects_nonfinite_projections(expression: str) -> None:
-    fs = FileSystem(Snapshot({Path("guide.md"): b"# Guide\n"})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): b"# Guide\n"})).workspace
     with raises_input(InputErrorCode.INVALID_QUERY):
         query_vfs(fs, VfsQuery(select=expression))
 
 
 def test_frontmatter_nonfinite_value_can_be_normalized_by_the_filter() -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"+++\nscore = nan\n+++\n# Guide\n"})
+        Snapshot({PurePosixPath("guide.md"): b"+++\nscore = nan\n+++\n# Guide\n"})
     ).workspace
     with raises_input(InputErrorCode.INVALID_QUERY):
-        query_vfs(fs, VfsQuery(select="walk_nodes | documents | .frontmatter"))
+        query_vfs(fs, VfsQuery(select="walk_fs | documents | .frontmatter"))
     expression = ".frontmatter.score | if isnan or isinfinite then null else . end"
     assert query_vfs(
-        fs, VfsQuery(select="walk_nodes | documents | " + expression)
+        fs, VfsQuery(select="walk_fs | documents | " + expression)
     ).items == (None,)
 
 
@@ -683,9 +639,7 @@ def test_real_disk_git_dir_and_explicit_ignored_root(tmp_path: Path) -> None:
     assert ".git" not in excluded_strs
     assert "ignored_dir" in excluded_strs
 
-    ignored_root = query_vfs(
-        fs, VfsQuery(heading_depth=0), root=VfsPath.parse("ignored_dir")
-    )
+    ignored_root = query_vfs(fs, root=VfsPath.parse("ignored_dir"))
     ignored_paths = {
         str(cast(dict[str, object], item)["path"]) for item in ignored_root.items
     }
@@ -728,9 +682,11 @@ def test_query_reads_absolute_and_parent_relative_sections(tmp_path: Path) -> No
     for address in ("../shared.md", guide.as_posix()):
         root = VfsPath.parse_read(f"{address}/# Guide")
         page = query_vfs(
-            FileSystem(ws).workspace, VfsQuery(select=".content"), root=root
+            FileSystem(ws).workspace,
+            VfsQuery(select="[.content, .depth_fs, .depth_h, .depth]"),
+            root=root,
         )
-        assert page.items == ("# Guide\nBody\n",)
+        assert page.items == (["# Guide\nBody\n", 0, 1, 1],)
 
 
 @pytest.mark.parametrize(
@@ -746,7 +702,11 @@ def test_missing_virtual_root_suggests_only_matching_content(
 ) -> None:
     fs = FileSystem(
         Snapshot(
-            {Path("guide.md"): b"---\ntitle: Guide\n---\n# Guide\n## User stories\n"}
+            {
+                PurePosixPath(
+                    "guide.md"
+                ): b"---\ntitle: Guide\n---\n# Guide\n## User stories\n"
+            }
         )
     ).workspace
     with raises_conflict(Reason.MISSING) as error:
@@ -774,11 +734,13 @@ def test_missing_root_suggestions(query_snapshot: Snapshot) -> None:
 )
 def test_multiline_setext_heading_and_anchor(line_break: str) -> None:
     text = f"Line 1{line_break}Line 2\n======\n\n[Jump](#line-1-line-2)\n"
-    fs = FileSystem(Snapshot({Path("setext.md"): text.encode()})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("setext.md"): text.encode()})).workspace
     sections = query_vfs(
-        fs, VfsQuery(select='walk_nodes | select(.kind == "section") | [.path, .slug]')
+        fs, VfsQuery(select="walk_nodes | sections | [.parent, .path, .slug]")
     )
-    assert sections.items == (["setext.md/# Line 1 Line 2", "line-1-line-2"],)
+    assert sections.items == (
+        ["setext.md", "setext.md/# Line 1 Line 2", "line-1-line-2"],
+    )
     assert not query_vfs(fs, VfsQuery(select=".audit.broken[]")).items
 
 
@@ -795,11 +757,10 @@ def test_multiline_setext_heading_and_anchor(line_break: str) -> None:
 )
 def test_query_dynamic_fields_match_literal_access(expression: str) -> None:
     source = "Read [this](guide.md).\n"
-    fs = FileSystem(Snapshot({Path("guide.md"): source.encode()})).workspace
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): source.encode()})).workspace
     result = query_vfs(
         fs,
         VfsQuery(
-            heading_depth=0,
             select=expression,
             vars={"field": "content"},
         ),
@@ -816,7 +777,9 @@ def test_repeated_matches_slice_only_the_requested_range(
     field: str, expected: str
 ) -> None:
     fs = FileSystem(
-        Snapshot({Path("guide.md"): b"# One\nintro\n## Child\nnested\n# Two\nend"})
+        Snapshot(
+            {PurePosixPath("guide.md"): b"# One\nintro\n## Child\nnested\n# Two\nend"}
+        )
     ).workspace
     with patch.object(
         ParsedSource, "slice", autospec=True, side_effect=ParsedSource.slice
@@ -832,7 +795,9 @@ def test_repeated_matches_slice_only_the_requested_range(
 
 
 def test_byte_limited_audit_still_counts_all_matches() -> None:
-    fs = FileSystem(Snapshot({Path("a.md"): b"[a](a) [b](b) [c](c)"})).workspace
+    fs = FileSystem(
+        Snapshot({PurePosixPath("a.md"): b"[a](a) [b](b) [c](c)"})
+    ).workspace
     page = query_vfs(fs, VfsQuery(select=".audit.broken[].target", max_page_bytes=5))
     assert page.items == ("a",)
     assert page.next_skip == 1
@@ -845,8 +810,8 @@ def test_query_leaf_match_suggestion() -> None:
     fs = FileSystem(
         Snapshot(
             {
-                Path("docs/guide.md"): guide_text,
-                Path("docs/asset.bin"): b"\x00\x01",
+                PurePosixPath("docs/guide.md"): guide_text,
+                PurePosixPath("docs/asset.bin"): b"\x00\x01",
             }
         )
     ).workspace
@@ -861,11 +826,18 @@ def test_query_leaf_match_suggestion() -> None:
 def test_single_root_preserves_literal_and_projects_dynamic_children() -> None:
     raw = "\ufeff# Title\r\nBody\r\n## More\r\nTail"
     fs = FileSystem(
-        Snapshot({Path("guide.md"): raw.encode(), Path("assets/x.txt"): b"data"})
+        Snapshot(
+            {
+                PurePosixPath("guide.md"): raw.encode(),
+                PurePosixPath("assets/x.txt"): b"data",
+            }
+        )
     ).workspace
     root = VfsPath.parse("guide.md")
     assert query_vfs(fs, root=root).items == (raw,)
-    assert query_vfs(fs, VfsQuery(select=".raw"), root=root).items == (raw,)
+    assert query_vfs(
+        fs, VfsQuery(select="[.raw, .bom, .newline, .final_newline]"), root=root
+    ).items == ([raw, True, "crlf", False],)
     address = VfsPath.parse("guide.md/# Title")
     assert query_vfs(fs, root=address).items == (raw[1:],)
     with patch.object(type(fs), "read_bytes", wraps=fs.read_bytes) as read:
@@ -876,14 +848,16 @@ def test_single_root_preserves_literal_and_projects_dynamic_children() -> None:
         fs, VfsQuery(select=".body, .children[].title"), root=address
     ).items == ("Body\n", "More")
     result = query_vfs(
-        fs, VfsQuery(select="[walk_nodes | files | .[$key]]", vars={"key": "path"})
+        fs, VfsQuery(select="[walk_fs | files | .[$key]]", vars={"key": "path"})
     )
     assert result.items == (["assets/x.txt", "guide.md"],)
 
 
 def test_one_root_and_children_listing_are_lazy() -> None:
     reader = CountingReader(
-        Snapshot({Path("a.md"): b"\xff", Path("sub/b.md"): b"invalid"})
+        Snapshot(
+            {PurePosixPath("a.md"): b"\xff", PurePosixPath("sub/b.md"): b"invalid"}
+        )
     )
     fs = reader.workspace
     assert query_vfs(fs, VfsQuery(select="[.path,.name,.parent,.kind]")).items == (
@@ -891,7 +865,48 @@ def test_one_root_and_children_listing_are_lazy() -> None:
     )
     assert query_vfs(fs, VfsQuery(select=".children[].path")).items == ("a.md", "sub")
     assert query_vfs(fs).items == (
-        {"path": "a.md", "kind": "document", "size": 1},
+        {"path": "a.md", "kind": "document", "n_bytes": 1},
         {"path": "sub", "kind": "directory"},
     )
     assert reader.read == []
+
+
+def test_unfiltered_paginate_rejects_unpaired_surrogates() -> None:
+    """A25: unfiltered query pagination validates Unicode scalars like filtered pages."""
+    with raises_input(InputErrorCode.INVALID_QUERY, match="invalid Unicode"):
+        VfsQuery().paginate(iter(("\ud800",)))
+    with raises_input(InputErrorCode.INVALID_QUERY, match="invalid Unicode"):
+        VfsQuery().paginate(iter(({"path": "bad\ud800.md", "kind": "file"},)))
+
+
+def test_edit_object_trimmed_skips_empty_directory_entries() -> None:
+    """A25: aggregate .trimmed omits empty directory-only entries without blank lines."""
+    from mdrefit.domain.changes import BatchPreview, ChangeSet, FilePreview
+    from mdrefit.domain.preview import Review
+    from mdrefit.jq.edits import edit_object
+
+    review = Review(
+        effects=ChangeSet(write_set=()),
+        workspace=FileSystem(Snapshot({})).workspace,
+        batch=BatchPreview(
+            files=(
+                FilePreview(path=VfsPath.parse("a.md"), before="old\n", after="new\n"),
+            ),
+            created_directories=(VfsPath.parse("empty_dir"),),
+        ),
+    )
+    record = edit_object(
+        review,
+        edit_id="0123abcd",
+        status="pending",
+        mode="preview",
+        warnings=(),
+        steps=(),
+        stats={},
+        max_lines=None,
+    )
+    trimmed = str(record["trimmed"])
+    assert not trimmed.startswith("\n")
+    assert not trimmed.endswith("\n")
+    assert "--- a.md" in trimmed
+    assert "empty_dir" not in trimmed

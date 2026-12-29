@@ -67,6 +67,7 @@ def test_missing_update_scope_names_choices() -> None:
     )
     assert "--scope" in cli.err.getvalue()
     assert "all, prose, body, heading, file_link" in cli.err.getvalue()
+    assert not cli.calls
 
 
 def test_move_help_lists_input_flags() -> None:
@@ -136,23 +137,25 @@ diff --git a/docs/guide.md b/docs/guide.md
     "options", [["--select", ".diff"], ["--max-lines", "10"], ["--limit", "1"]]
 )
 def test_patch_rejects_partial_results(options: list[str]) -> None:
+    cli = make_cli()
     assert (
-        make_cli().run(["query", "0123abcd", *options, "-F", "patch"])
+        cli.run(["query", "0123abcd", *options, "-F", "patch"])
         == ExitCode.INVALID_INPUT
     )
+    assert "patch" in cli.err.getvalue().lower()
 
 
-def test_patch_rejects_file_filters_before_preparing() -> None:
+def test_patch_rejects_path_filter_before_preparing() -> None:
     def unexpected_open(root: str | None) -> EditBackend:
-        pytest.fail(f"Opened backend for {root!r} before validating file filters")
+        pytest.fail(f"Opened backend for {root!r} before validating path filter")
 
     cli = make_cli()
     code = main(
-        ["query", "0123abcd", "--file", "a.md", "-F", "patch"],
+        ["query", "0123abcd/a.md", "-F", "patch"],
         deps=replace(cli.deps, open_backend=unexpected_open),
     )
     assert code is ExitCode.INVALID_INPUT
-    assert "--file" in cli.err.getvalue()
+    assert "patch" in cli.err.getvalue().lower()
     assert cli.out.getvalue() == ""
     assert cli.calls == []
 
@@ -173,10 +176,10 @@ def test_invalid_ndjson_reports_physical_line_before_preparing() -> None:
 
 
 def test_missing_from_json_file(tmp_path: Path) -> None:
-    assert (
-        make_cli().run(["prepare", "--from-json", str(tmp_path / "missing.json")])
-        == ExitCode.INVALID_INPUT
-    )
+    cli = make_cli()
+    missing = tmp_path / "missing.json"
+    assert cli.run(["prepare", "--from-json", str(missing)]) == ExitCode.INVALID_INPUT
+    assert "missing.json" in cli.err.getvalue()
 
 
 def test_interactive_update_requires_new() -> None:
@@ -461,7 +464,7 @@ def test_prepare_suggests_the_intended_operation(
 
 
 def test_workspace_named_prepare_does_not_trigger_prepare_typo_hint() -> None:
-    """F05: `-W prepare nonexistent_cmd` skips global option values when checking for `prepare`."""
+    """`-W prepare nonexistent_cmd` skips global option values when checking for `prepare`."""
     cli = make_cli()
     assert cli.run(["-W", "prepare", "nonexistent_cmd"]) is ExitCode.INVALID_INPUT
     err = cli.err.getvalue()

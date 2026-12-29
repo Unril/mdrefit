@@ -67,10 +67,15 @@ def inverse(
     edits: Edits, before_text: str, *, positions: Sequence[CharOffset] | None = None
 ) -> Edits:
     """Reverse composed edits, optionally at their verified positions in live text."""
+    ordered = _ordered(edits)
+    if positions is not None and len(positions) != len(ordered):
+        raise ValueError(
+            f"Expected {len(ordered)} inverse positions, got {len(positions)}"
+        )
     result: list[Edit] = []
     delta = 0
     previous = None
-    for i, edit in enumerate(_ordered(edits)):
+    for i, edit in enumerate(ordered):
         original = CharOffset(edit.start + delta)
         start = original if positions is None else positions[i]
         end = CharOffset(start + len(edit.text))

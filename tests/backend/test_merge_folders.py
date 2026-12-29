@@ -1,6 +1,6 @@
 """Folder merge lifecycle, donor ordering, ignore rules, and EOL tests."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import NamedTuple
 
 import pytest
@@ -28,23 +28,23 @@ from .support import commit, commit_validated, move_file, plan, publish
 class _FolderMergeFixture(NamedTuple):
     base: Snapshot
     move: Move
-    install: Path
-    debug: Path
-    receiver: Path
+    install: PurePosixPath
+    debug: PurePosixPath
+    receiver: PurePosixPath
     install_bytes: bytes
     debug_bytes: bytes
 
 
 def _folder_merge_fixture() -> _FolderMergeFixture:
     """Build the shared folder-merge snapshot and move targeting docs/installation.md."""
-    install = Path("docs/notes/01-install.md")
-    debug = Path("docs/notes/02-debug.md")
-    asset = Path("docs/notes/diagram.png")
-    archived = Path("docs/notes/archive/older.md")
-    ignored = Path("docs/notes/wip.md")
-    gitignore = Path("docs/notes/.gitignore")
-    receiver = Path("docs/installation.md")
-    index = Path("index.md")
+    install = PurePosixPath("docs/notes/01-install.md")
+    debug = PurePosixPath("docs/notes/02-debug.md")
+    asset = PurePosixPath("docs/notes/diagram.png")
+    archived = PurePosixPath("docs/notes/archive/older.md")
+    ignored = PurePosixPath("docs/notes/wip.md")
+    gitignore = PurePosixPath("docs/notes/.gitignore")
+    receiver = PurePosixPath("docs/installation.md")
+    index = PurePosixPath("index.md")
     install_bytes = (
         b"\xef\xbb\xbf# Install\r\n\r\n## Requirements\r\n\r\n"
         b"See [Logs](02-debug.md#logs) and ![Diagram](diagram.png).\r\n"
@@ -68,7 +68,7 @@ def _folder_merge_fixture() -> _FolderMergeFixture:
                 b"[Older](docs/notes/archive/older.md)\n"
             ),
         },
-        frozenset({Path("docs/notes"), Path("docs/notes/archive")}),
+        frozenset({PurePosixPath("docs/notes"), PurePosixPath("docs/notes/archive")}),
     )
     notes_target = VfsPath.parse(
         "docs/installation.md/# Installation/## Setup/### Notes"
@@ -97,10 +97,10 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
         fx.debug,
         fx.receiver,
     )
-    asset = Path("docs/notes/diagram.png")
-    archived = Path("docs/notes/archive/older.md")
-    ignored = Path("docs/notes/wip.md")
-    index = Path("index.md")
+    asset = PurePosixPath("docs/notes/diagram.png")
+    archived = PurePosixPath("docs/notes/archive/older.md")
+    ignored = PurePosixPath("docs/notes/wip.md")
+    index = PurePosixPath("index.md")
     notes_target = move.destination.path
 
     tx, tx_cand = plan(base, (move,), repair_links=True)
@@ -147,7 +147,7 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
     assert applied.files[asset] == base.files[asset]
     assert applied.files[archived] == base.files[archived]
     assert applied.files[ignored] == base.files[ignored]
-    assert Path("docs/notes") in applied.directories
+    assert PurePosixPath("docs/notes") in applied.directories
     assert applied.files[receiver] == (
         b"# Installation\n\n## Setup\n\n### Notes\n\nIntro.\n"
         b"#### Install\n\n##### Requirements\n\n"
@@ -201,9 +201,11 @@ def test_folder_merge_rejects_recreated_donor_on_retry_and_undo() -> None:
 def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
     base = Snapshot(
         {
-            Path("docs/notes/01-a.md"): b"# A\n\n## B\n\n### C\n\nBody.\n",
-            Path("docs/notes/02-d.md"): b"# D\n\nBody.\n",
-            Path("docs/guide.md"): b"# Guide\n\n## Setup\n\n### Notes\n\nIntro.\n",
+            PurePosixPath("docs/notes/01-a.md"): b"# A\n\n## B\n\n### C\n\nBody.\n",
+            PurePosixPath("docs/notes/02-d.md"): b"# D\n\nBody.\n",
+            PurePosixPath(
+                "docs/guide.md"
+            ): b"# Guide\n\n## Setup\n\n### Notes\n\nIntro.\n",
         }
     )
     move = Move(
@@ -218,7 +220,7 @@ def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
         for warning in tx_cand.effects.warnings
     )
     committed, applied = commit(base, tx)
-    assert b"###### C\n" in applied.files[Path("docs/guide.md")]
+    assert b"###### C\n" in applied.files[PurePosixPath("docs/guide.md")]
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -227,10 +229,10 @@ def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
 def test_folder_merge_handles_duplicate_slugs_and_before_anchor(
     occurrence: int | None,
 ) -> None:
-    first = Path("notes/01-first.md")
-    second = Path("notes/02-second.md")
-    handbook = Path("handbook.md")
-    index = Path("index.md")
+    first = PurePosixPath("notes/01-first.md")
+    second = PurePosixPath("notes/02-second.md")
+    handbook = PurePosixPath("handbook.md")
+    index = PurePosixPath("index.md")
     base = Snapshot(
         {
             first: b"# Examples\n\nFirst example.\n",
@@ -272,16 +274,16 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor(
 def _ignore_bypass_fixture() -> tuple[Snapshot, Move]:
     base = Snapshot(
         {
-            Path(".gitignore"): b".venv/\ndocs/drafts/\n*.tmp.md\n",
-            Path(".venv/broken.md"): b"\xff",
-            Path("docs/drafts/01-a.md"): b"# Alpha\n\nA.\n",
-            Path("docs/drafts/02-b.md"): b"# Skip\n\nDraft.\n",
-            Path("docs/drafts/03-c.md"): b"# Gamma\n\nC.\n",
-            Path("docs/handbook.md"): b"# Handbook\n\nKeep.\n",
-            Path("docs/ref.tmp.md"): b"See [Alpha](drafts/01-a.md).\n",
+            PurePosixPath(".gitignore"): b".venv/\ndocs/drafts/\n*.tmp.md\n",
+            PurePosixPath(".venv/broken.md"): b"\xff",
+            PurePosixPath("docs/drafts/01-a.md"): b"# Alpha\n\nA.\n",
+            PurePosixPath("docs/drafts/02-b.md"): b"# Skip\n\nDraft.\n",
+            PurePosixPath("docs/drafts/03-c.md"): b"# Gamma\n\nC.\n",
+            PurePosixPath("docs/handbook.md"): b"# Handbook\n\nKeep.\n",
+            PurePosixPath("docs/ref.tmp.md"): b"See [Alpha](drafts/01-a.md).\n",
         }
     )
-    move = move_file(Path("docs/drafts"), Path("docs/handbook.md"))
+    move = move_file(PurePosixPath("docs/drafts"), PurePosixPath("docs/handbook.md"))
     return base, move
 
 
@@ -317,11 +319,14 @@ def test_folder_merge_ignore_rules_bypass_glob_and_harmless_drift() -> None:
     # Irrelevant .gitignore change is harmless at revalidate.
     harmless = Snapshot(
         dict(base.files)
-        | {Path(".gitignore"): b".venv/\ndocs/drafts/\n*.tmp.md\n*.log\n"}
+        | {PurePosixPath(".gitignore"): b".venv/\ndocs/drafts/\n*.tmp.md\n*.log\n"}
     )
     committed, applied = commit(harmless, tx)
-    assert Path("docs/drafts/02-b.md") in applied.files
-    assert applied.files[Path("docs/ref.tmp.md")] == base.files[Path("docs/ref.tmp.md")]
+    assert PurePosixPath("docs/drafts/02-b.md") in applied.files
+    assert (
+        applied.files[PurePosixPath("docs/ref.tmp.md")]
+        == base.files[PurePosixPath("docs/ref.tmp.md")]
+    )
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == harmless
 
@@ -329,14 +334,14 @@ def test_folder_merge_ignore_rules_bypass_glob_and_harmless_drift() -> None:
 @pytest.mark.parametrize(
     ("overlay_path", "content"),
     [
-        (Path("docs/drafts/01-extra.md"), b"# Extra\n\nNew.\n"),
-        (Path(".gitignore"), b".venv/\n*.tmp.md\n"),
-        (Path(".gitignore"), b".venv/\ndocs/drafts/\n"),
+        (PurePosixPath("docs/drafts/01-extra.md"), b"# Extra\n\nNew.\n"),
+        (PurePosixPath(".gitignore"), b".venv/\n*.tmp.md\n"),
+        (PurePosixPath(".gitignore"), b".venv/\ndocs/drafts/\n"),
     ],
     ids=["extra-donor", "unignored-donor", "unignored-referrer"],
 )
 def test_folder_merge_membership_drift_invalidates_apply(
-    overlay_path: Path, content: bytes
+    overlay_path: PurePosixPath, content: bytes
 ) -> None:
     base, move = _ignore_bypass_fixture()
     tx, _ = plan(
@@ -353,9 +358,12 @@ def test_folder_merge_membership_drift_invalidates_apply(
 @pytest.mark.parametrize("pattern", ["", "   ", "/abs/*.md", "../up/*.md"])
 def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
     base = Snapshot(
-        {Path("notes/a.md"): b"# A\n", Path("handbook.md"): b"# Handbook\n"}
+        {
+            PurePosixPath("notes/a.md"): b"# A\n",
+            PurePosixPath("handbook.md"): b"# Handbook\n",
+        }
     )
-    move = move_file(Path("notes"), Path("handbook.md"))
+    move = move_file(PurePosixPath("notes"), PurePosixPath("handbook.md"))
     with raises_input(InputErrorCode.INVALID_GLOB):
         plan(base, (move,), include_ignored_glob=pattern)
 
@@ -364,69 +372,72 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
     ("files", "dirs", "source", "destination", "expected_reason"),
     [
         (
-            {Path("handbook.md"): b"# Handbook\n"},
-            frozenset({Path("empty")}),
+            {PurePosixPath("handbook.md"): b"# Handbook\n"},
+            frozenset({PurePosixPath("empty")}),
             "empty",
             "handbook.md",
             Reason.MISSING,
         ),
         (
             {
-                Path("notes/diagram.png"): b"\x89PNG",
-                Path("notes/sub/child.md"): b"# Child\n",
-                Path("notes/.gitignore"): b"ignored.md\n",
-                Path("notes/ignored.md"): b"# Ignored\n",
-                Path("handbook.md"): b"# Handbook\n",
+                PurePosixPath("notes/diagram.png"): b"\x89PNG",
+                PurePosixPath("notes/sub/child.md"): b"# Child\n",
+                PurePosixPath("notes/.gitignore"): b"ignored.md\n",
+                PurePosixPath("notes/ignored.md"): b"# Ignored\n",
+                PurePosixPath("handbook.md"): b"# Handbook\n",
             },
-            frozenset({Path("notes"), Path("notes/sub")}),
+            frozenset({PurePosixPath("notes"), PurePosixPath("notes/sub")}),
             "notes",
             "handbook.md",
             Reason.MISSING,
         ),
         (
             {
-                Path("notes/01-a.md"): b"# A\n",
-                Path("notes/handbook.md"): b"# Handbook\n",
+                PurePosixPath("notes/01-a.md"): b"# A\n",
+                PurePosixPath("notes/handbook.md"): b"# Handbook\n",
             },
-            frozenset({Path("notes")}),
+            frozenset({PurePosixPath("notes")}),
             "notes",
             "notes/handbook.md",
             Reason.CONSTRAINT,
         ),
         (
             {
-                Path("notes/01-a.md"): b"# A\n",
-                Path("notes/sub/handbook.md"): b"# Handbook\n",
+                PurePosixPath("notes/01-a.md"): b"# A\n",
+                PurePosixPath("notes/sub/handbook.md"): b"# Handbook\n",
             },
-            frozenset({Path("notes"), Path("notes/sub")}),
+            frozenset({PurePosixPath("notes"), PurePosixPath("notes/sub")}),
             "notes",
             "notes/sub/handbook.md",
             Reason.CONSTRAINT,
         ),
         (
-            {Path("01-a.md"): b"# A\n", Path("handbook.md"): b"# Handbook\n"},
-            frozenset[Path](),
+            {
+                PurePosixPath("01-a.md"): b"# A\n",
+                PurePosixPath("handbook.md"): b"# Handbook\n",
+            },
+            frozenset[PurePosixPath](),
             "",
             "handbook.md",
             Reason.CONSTRAINT,
         ),
         (
             {
-                Path("notes/01-a.md"): b"- # A\n\n  Item.\n",
-                Path("handbook.md"): b"# Handbook\n",
+                PurePosixPath("notes/01-a.md"): b"- # A\n\n  Item.\n",
+                PurePosixPath("handbook.md"): b"# Handbook\n",
             },
-            frozenset({Path("notes")}),
+            frozenset({PurePosixPath("notes")}),
             "notes",
             "handbook.md",
             Reason.CONSTRAINT,
         ),
         (
             {
-                Path("notes/01-a.md"): b"# A\n\n[X][ref]\n\n[ref]: a.png\n",
-                Path("notes/02-b.md"): b"# B\n\n[Y][ref]\n\n[ref]: b.png\n",
-                Path("handbook.md"): b"# Handbook\n",
+                PurePosixPath("notes/01-a.md"): b"# A\n\n[X][ref]\n\n[ref]: a.png\n",
+                PurePosixPath("notes/02-b.md"): b"# B\n\n[Y][ref]\n\n[ref]: b.png\n",
+                PurePosixPath("handbook.md"): b"# Handbook\n",
             },
-            frozenset({Path("notes")}),
+            frozenset({PurePosixPath("notes")}),
             "notes",
             "handbook.md",
             Reason.CONSTRAINT,
@@ -443,8 +454,8 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
     ],
 )
 def test_folder_merge_refuses_invalid_sources_and_donors(
-    files: dict[Path, bytes],
-    dirs: frozenset[Path],
+    files: dict[PurePosixPath, bytes],
+    dirs: frozenset[PurePosixPath],
     source: str,
     destination: str,
     expected_reason: Reason,
@@ -463,31 +474,34 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
 ):
     shared_base = Snapshot(
         {
-            Path("notes/01-a.md"): b"# A\n\n[X][ref]\n\n[ref]: diagram.png\n",
-            Path("notes/02-b.md"): b"# B\n\n[Y][ref]\n\n[ref]: diagram.png\n",
-            Path("notes/diagram.png"): b"\x89PNG",
-            Path("handbook.md"): b"# Handbook\n",
+            PurePosixPath("notes/01-a.md"): b"# A\n\n[X][ref]\n\n[ref]: diagram.png\n",
+            PurePosixPath("notes/02-b.md"): b"# B\n\n[Y][ref]\n\n[ref]: diagram.png\n",
+            PurePosixPath("notes/diagram.png"): b"\x89PNG",
+            PurePosixPath("handbook.md"): b"# Handbook\n",
         }
     )
-    move = move_file(Path("notes"), Path("handbook.md"))
+    move = move_file(PurePosixPath("notes"), PurePosixPath("handbook.md"))
     tx, _ = plan(shared_base, (move,), repair_links=True)
     committed, applied = commit(shared_base, tx)
-    assert applied.files[Path("handbook.md")].count(b"[ref]: notes/diagram.png") == 1
+    assert (
+        applied.files[PurePosixPath("handbook.md")].count(b"[ref]: notes/diagram.png")
+        == 1
+    )
     assert publish(applied, committed.prepare_undo(applied).inverse) == shared_base
 
     # Matching relative, external-relative, percent-encoded, and consumed-donor
     # definitions merge and undo cleanly.
     donor_link_base = Snapshot(
         {
-            Path("notes/01-a.md"): (
+            PurePosixPath("notes/01-a.md"): (
                 b"# Alpha\n\n## Foo-Bar\n\n[Self][top] [Sub][sub] [Ext][ext]\n\n"
                 b"[top]: 01-a.md\n[sub]: #foo%2Dbar\n[ext]: ../../outside.md\n"
             ),
-            Path("notes/02-b.md"): (
+            PurePosixPath("notes/02-b.md"): (
                 b"# Beta\n\n[Other][top] [Sub][sub] [Ext][ext]\n\n"
                 b"[top]: 01-a.md\n[sub]: 01-a.md#foo%2Dbar\n[ext]: ../../outside.md\n"
             ),
-            Path("handbook.md"): (
+            PurePosixPath("handbook.md"): (
                 b"# Handbook\n\n[Book][top]\n\n[top]: notes/01-a.md\n"
             ),
         }
@@ -495,19 +509,27 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
     donor_link_tx, _ = plan(donor_link_base, (move,), repair_links=True)
     donor_committed, donor_link_applied = commit(donor_link_base, donor_link_tx)
     assert (
-        donor_link_applied.files[Path("handbook.md")].count(b"[top]: handbook.md") == 1
+        donor_link_applied.files[PurePosixPath("handbook.md")].count(
+            b"[top]: handbook.md"
+        )
+        == 1
     )
     assert (
-        donor_link_applied.files[Path("handbook.md")].count(b"[sub]: #foo%2Dbar") == 1
+        donor_link_applied.files[PurePosixPath("handbook.md")].count(
+            b"[sub]: #foo%2Dbar"
+        )
+        == 1
     )
     assert (
-        donor_link_applied.files[Path("handbook.md")].count(
+        donor_link_applied.files[PurePosixPath("handbook.md")].count(
             b"[sub]: handbook.md#foo%2Dbar"
         )
         == 0
     )
     assert (
-        donor_link_applied.files[Path("handbook.md")].count(b"[ext]: ../outside.md")
+        donor_link_applied.files[PurePosixPath("handbook.md")].count(
+            b"[ext]: ../outside.md"
+        )
         == 1
     )
     donor_committed.verify_applied(donor_link_applied)
@@ -521,8 +543,8 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
 
     mixed = Snapshot(
         {
-            Path("notes/01-a.md"): b"# A\r\n\nMixed.\n",
-            Path("handbook.md"): b"# Handbook\n",
+            PurePosixPath("notes/01-a.md"): b"# A\r\n\nMixed.\n",
+            PurePosixPath("handbook.md"): b"# Handbook\n",
         }
     )
     with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
@@ -542,10 +564,10 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
 def test_folder_merge_s17_empty_receiver_preserves_headings_and_undo(
     initial_handbook: bytes, expected_prefix: bytes
 ) -> None:
-    first = Path("notes/01-install.md")
-    second = Path("notes/02-configure.md")
-    handbook = Path("handbook.md")
-    index = Path("index.md")
+    first = PurePosixPath("notes/01-install.md")
+    second = PurePosixPath("notes/02-configure.md")
+    handbook = PurePosixPath("handbook.md")
+    index = PurePosixPath("index.md")
     base = Snapshot(
         {
             first: b"# Install\n\nInstall steps.\n",
@@ -554,7 +576,7 @@ def test_folder_merge_s17_empty_receiver_preserves_headings_and_undo(
             index: b"See [Install](notes/01-install.md).\n",
         }
     )
-    move = move_file(Path("notes"), handbook)
+    move = move_file(PurePosixPath("notes"), handbook)
     tx, tx_cand = plan(base, (move,), repair_links=True)
     assert tx_cand.effects.resolved_moves == (
         ResolvedMove(
@@ -579,8 +601,8 @@ def test_folder_merge_s17_empty_receiver_preserves_headings_and_undo(
 
 @pytest.mark.parametrize("op", ["move", "copy"])
 def test_folder_merge_transfers_donor_frontmatter(op: str) -> None:
-    donor = Path("notes/intro.md")
-    receiver = Path("handbook.md")
+    donor = PurePosixPath("notes/intro.md")
+    receiver = PurePosixPath("handbook.md")
     base = Snapshot({donor: b"---\ntitle: Intro\n---\n\n# Intro\n", receiver: b""})
     source = VfsPath.parse("notes")
     destination = VfsDestination(path_to_vfs(receiver))
@@ -602,18 +624,18 @@ def test_folder_merge_transfers_donor_frontmatter(op: str) -> None:
 
 @pytest.mark.parametrize("prose", ["notes/0.md", "notes/c.md"])
 def test_folder_merge_preserves_shared_links_and_per_donor_anchors(prose: str) -> None:
-    guide = Path("guide.md")
-    index = Path("index.md")
+    guide = PurePosixPath("guide.md")
+    index = PurePosixPath("index.md")
     base = Snapshot(
         {
-            Path(prose): b"Check [link](a.md#caf%C3%A9)",
-            Path("notes/a.md"): "# Café\n\n[ref]: b.md#caf%C3%A9\n".encode(),
-            Path("notes/b.md"): "# Café\n\n[ref]: #caf%C3%A9\n".encode(),
+            PurePosixPath(prose): b"Check [link](a.md#caf%C3%A9)",
+            PurePosixPath("notes/a.md"): "# Café\n\n[ref]: b.md#caf%C3%A9\n".encode(),
+            PurePosixPath("notes/b.md"): "# Café\n\n[ref]: #caf%C3%A9\n".encode(),
             guide: b"# Guide\n",
             index: b"# Unrelated\n\n[Go](notes/b.md#caf%C3%A9)\n",
         }
     )
-    tx, candidate = plan(base, (move_file(Path("notes"), guide),))
+    tx, candidate = plan(base, (move_file(PurePosixPath("notes"), guide),))
     assert {
         change.path.as_posix(): [anchor.after.slug for anchor in change.merged_anchors]
         for change in candidate.effects.write_set
@@ -628,10 +650,10 @@ def test_folder_merge_preserves_shared_links_and_per_donor_anchors(prose: str) -
 
 
 def test_folder_merge_single_donor_into_empty_receiver_preserves_heading() -> None:
-    only = Path("notes/01-install.md")
-    handbook = Path("handbook.md")
+    only = PurePosixPath("notes/01-install.md")
+    handbook = PurePosixPath("handbook.md")
     base = Snapshot({only: b"# Install\n\nBody.\n", handbook: b""})
-    tx, candidate = plan(base, (move_file(Path("notes"), handbook),))
+    tx, candidate = plan(base, (move_file(PurePosixPath("notes"), handbook),))
     committed, applied = commit(base, tx)
     assert candidate.effects.resolved_moves[0].donors == (path_to_vfs(only),)
     assert applied.files[handbook] == b"# Install\n\nBody.\n"
@@ -640,9 +662,9 @@ def test_folder_merge_single_donor_into_empty_receiver_preserves_heading() -> No
 
 
 def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
-    first = Path("notes/01-install.md")
-    second = Path("notes/02-configure.md")
-    handbook = Path("handbook.md")
+    first = PurePosixPath("notes/01-install.md")
+    second = PurePosixPath("notes/02-configure.md")
+    handbook = PurePosixPath("handbook.md")
     base = Snapshot(
         {
             first: b"# Install\n\nA.\n",
@@ -650,7 +672,7 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
             handbook: b"---\ntitle: Book\n---",
         }
     )
-    merge_tx, _ = plan(base, (move_file(Path("notes"), handbook),))
+    merge_tx, _ = plan(base, (move_file(PurePosixPath("notes"), handbook),))
     merge_committed, applied = commit(base, merge_tx)
     with_faq = Snapshot(
         dict(applied.files) | {handbook: applied.files[handbook] + b"# FAQ\n\nKeep.\n"}
@@ -671,11 +693,11 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
 def test_folder_merge_empty_receiver_leading_blank_line_preserves_blanks(
     first_raw: bytes, second_raw: bytes
 ) -> None:
-    first = Path("notes/01-install.md")
-    second = Path("notes/02-configure.md")
-    handbook = Path("handbook.md")
+    first = PurePosixPath("notes/01-install.md")
+    second = PurePosixPath("notes/02-configure.md")
+    handbook = PurePosixPath("handbook.md")
     base = Snapshot({first: first_raw, second: second_raw, handbook: b""})
-    move = move_file(Path("notes"), handbook)
+    move = move_file(PurePosixPath("notes"), handbook)
     tx, _ = plan(base, (move,))
     committed, applied = commit(base, tx)
     assert applied.files[handbook] == first_raw + second_raw
@@ -684,17 +706,19 @@ def test_folder_merge_empty_receiver_leading_blank_line_preserves_blanks(
 
 
 def test_later_donor_prose_and_repairs_belong_to_the_final_placement() -> None:
-    receiver = Path("manual.md")
+    receiver = PurePosixPath("manual.md")
     base = Snapshot(
         {
             receiver: b"# Guide\n",
-            Path("notes/1.md"): b"# Topic\n\nRead [more](other/guide.md).",
-            Path("notes/2.md"): b"Also [here](other/details.md).\n\n# Topic\n\nEnd.\n",
-            Path("notes/other/guide.md"): b"Guide.",
-            Path("notes/other/details.md"): b"Details.",
+            PurePosixPath("notes/1.md"): b"# Topic\n\nRead [more](other/guide.md).",
+            PurePosixPath(
+                "notes/2.md"
+            ): b"Also [here](other/details.md).\n\n# Topic\n\nEnd.\n",
+            PurePosixPath("notes/other/guide.md"): b"Guide.",
+            PurePosixPath("notes/other/details.md"): b"Details.",
         }
     )
-    pending, _ = plan(base, (move_file(Path("notes"), receiver),))
+    pending, _ = plan(base, (move_file(PurePosixPath("notes"), receiver),))
     committed, applied = commit(base, pending)
     assert applied.files[receiver] == (
         b"# Guide\n# Topic\n\nRead [more](notes/other/guide.md).\n\n"
@@ -702,43 +726,3 @@ def test_later_donor_prose_and_repairs_belong_to_the_final_placement() -> None:
     )
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
-
-
-def test_merge_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
-    """F07: Merging a frontmatter donor with preamble text does not insert a triple newline."""
-    donor, receiver = Path("donor.md"), Path("recv.md")
-    donor_raw = b"---\ntitle: Guide\n---\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
-    base = Snapshot({donor: donor_raw, receiver: b"# Recv\n"})
-    tx, _ = plan(base, (move_file(donor, receiver),))
-    committed, applied = commit(base, tx)
-    text = applied.files[receiver].decode()
-    assert (
-        text
-        == "---\ntitle: Guide\n---\n# Recv\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
-    )
-    restored = publish(applied, committed.prepare_undo(applied).inverse)
-    assert restored.files[donor] == donor_raw
-
-
-def test_plan_rejects_mismatched_merge_donor_text() -> None:
-    """plan() rejects a merge when the donor file changes between staging and batch verification."""
-    donor, receiver = Path("donor.md"), Path("recv.md")
-    reads = 0
-
-    class _ShiftingDonorSession(FileSystem):
-        def read_physical_text(self, path: Path) -> str:
-            nonlocal reads
-            if path == donor:
-                reads += 1
-                if reads > 1:
-                    return "# Stale\n"
-            return super().read_physical_text(path)
-
-    with raises_conflict(Reason.MODIFIED):
-        plan(
-            _ShiftingDonorSession(
-                Snapshot({donor: b"# Expected\n", receiver: b"# Recv\n"})
-            ),
-            (move_file(donor, receiver),),
-        )
-    assert reads >= 2

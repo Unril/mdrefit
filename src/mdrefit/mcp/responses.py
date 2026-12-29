@@ -13,6 +13,19 @@ from pydantic import ValidationError
 
 from ..errors import InputError, InputErrorCode, MdrefitError
 
+__all__ = [
+    "MAX_EXAMPLES",
+    "ApplyResponse",
+    "ArgumentErrors",
+    "FileChangeStatsDict",
+    "PreviewResponse",
+    "QueryMetaResult",
+    "QueryResponse",
+    "WorkspaceResponse",
+    "sample_audit",
+    "tool_errors",
+]
+
 MAX_EXAMPLES = 5
 
 
@@ -37,7 +50,7 @@ class QueryMetaResult(TypedDict):
     total: int
 
 
-class QueryPage(TypedDict):
+class _QueryPage(TypedDict):
     """Selected items and the continuation offset, if more results exist."""
 
     items: list[object]
@@ -61,7 +74,7 @@ class _Review(TypedDict, total=False):
     warnings: list[str]
 
 
-class QueryResponse(QueryPage, _Review):
+class QueryResponse(_QueryPage, _Review):
     """Live page or saved edit page with direction and warnings."""
 
 

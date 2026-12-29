@@ -77,7 +77,7 @@ async def test_directory_lists_only_immediate_children(
                 {
                     "path": "docs/guide.md",
                     "kind": "document",
-                    "size": (atlas_workspace / "docs/guide.md").stat().st_size,
+                    "n_bytes": (atlas_workspace / "docs/guide.md").stat().st_size,
                 },
             ],
             "truncated": True,
@@ -93,8 +93,7 @@ async def test_document_paths_resume_at_the_returned_cursor(
 ) -> None:
     query: dict[str, object] = {
         "root": "docs",
-        "heading_depth": 0,
-        "select": "walk_nodes | documents | .path",
+        "select": "walk_fs | documents | .path",
         "limit": 3,
     }
     first_page = await call_ok(mcp_client, "query", query)
@@ -158,11 +157,10 @@ async def test_setup_headings_resume_at_the_next_projected_record(
 async def test_full_document_record_includes_computed_fields(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """select='.' materializes every document field at heading_depth=0."""
     full = await call_ok(
         mcp_client,
         "query",
-        {"root": "docs/setup.md", "heading_depth": 0, "select": "."},
+        {"root": "docs/setup.md", "select": "."},
     )
     (record,) = full["items"]
     assert set(record) == {
@@ -170,11 +168,17 @@ async def test_full_document_record_includes_computed_fields(
         "kind",
         "name",
         "parent",
-        "fs_depth",
-        "heading_depth",
+        "depth_fs",
+        "depth_h",
+        "depth",
         "stem",
         "suffix",
-        "size",
+        "n_bytes",
+        "n_chars",
+        "n_lines",
+        "bom",
+        "newline",
+        "final_newline",
         "document",
         "line",
         "end_line",
@@ -191,6 +195,7 @@ async def test_full_document_record_includes_computed_fields(
         "audit",
     }
     assert record["content"].startswith("# Setup\n")
+    assert record["children"][0]["title"] == "Setup"
     assert record["end_line"] == 34
     assert record["path"] == "docs/setup.md"
     assert record["document"] == "docs/setup.md"
@@ -306,7 +311,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
             id="frontmatter",
         ),
         pytest.param(
-            {"root": "hidden.md", "heading_depth": 0, "select": ".path"},
+            {"root": "hidden.md", "select": ".path"},
             snapshot(["hidden.md"]),
             id="explicit-ignored-root",
         ),

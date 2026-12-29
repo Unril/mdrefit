@@ -1,6 +1,6 @@
 """Keep document-level reference boundaries aligned across structural edits."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -40,7 +40,7 @@ from .support import commit, plan, publish
 def test_restoring_workspace_text_also_restores_reference_ownership(
     last_step: Update, expected: bytes
 ) -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     document = VfsPath.parse("notes.md")
     base = Snapshot({path: b"# A\n\n[x]: old.md\n\n"})
     tx, _ = plan(
@@ -70,7 +70,7 @@ def test_restoring_workspace_text_also_restores_reference_ownership(
 def test_undo_restores_chapter_at_original_boundary_after_unrelated_edit(
     original: bytes,
 ) -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     base = Snapshot({path: original + b"[y]: old.md\n"})
     tx, _ = plan(base, (Remove(target=VfsPath.parse("notes.md/# B")),))
     committed, applied = commit(base, tx)
@@ -83,7 +83,7 @@ def test_undo_restores_chapter_at_original_boundary_after_unrelated_edit(
 
 @pytest.mark.parametrize("closing", [b"", b"[y]: other.md\n"])
 def test_remove_last_chapter_exposes_definitions_for_next_step(closing: bytes) -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     prefix = b"# A\n\nRead [x].\n\n"
     base = Snapshot({path: prefix + b"[x]: old.md\n\n# B\n\nText\n\n" + closing})
     tx, _ = plan(
@@ -105,7 +105,7 @@ def test_remove_last_chapter_exposes_definitions_for_next_step(closing: bytes) -
 
 
 def test_undo_refuses_edited_exposed_definition() -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     base = Snapshot({path: b"# A\n\n[x]: old.md\n\n# B\n"})
     tx, _ = plan(base, (Remove(target=VfsPath.parse("notes.md/# B")),))
     committed, applied = commit(base, tx)
@@ -116,7 +116,7 @@ def test_undo_refuses_edited_exposed_definition() -> None:
 
 def test_copy_with_embedded_definitions_to_new_document() -> None:
     chapter = b"# A\n\nRead [x].\n\n[x]: old.md\n\n"
-    base = Snapshot({Path("notes.md"): chapter + b"# B\n"})
+    base = Snapshot({PurePosixPath("notes.md"): chapter + b"# B\n"})
     tx, _ = plan(
         base,
         (
@@ -127,6 +127,6 @@ def test_copy_with_embedded_definitions_to_new_document() -> None:
         ),
     )
     committed, applied = commit(base, tx)
-    assert applied.files[Path("new.md")] == chapter
+    assert applied.files[PurePosixPath("new.md")] == chapter
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base

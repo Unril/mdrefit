@@ -1,7 +1,9 @@
 """Plan validated document and directory merges while preserving shared reference definitions."""
 
+from dataclasses import replace
 from operator import attrgetter
 
+from ..common import REFERENCES_NAME
 from ..errors import ConflictError, Reason
 from .changes import ConsumedDocument, FrontmatterChange, PhysicalAction, ReplayMode
 from .documents import (
@@ -18,12 +20,13 @@ from .frontmatter import Frontmatter
 from .intents import MoveKind, ResolvedMove
 from .link_checks import (
     DefinitionTarget,
+    MergedDocument,
     collect_anchors,
     shared_merge_definitions,
     verify_merge_definitions,
 )
 from .paths import VfsDestination, VfsPath
-from .references import ReferenceIndex
+from .references import AppendedFragment, ReferenceIndex
 from .text import missing_blank_separator
 from .transfer_finalizer import TransferFinalizer, section_placement
 from .workspace import ListingOptions, VfsEntry, VfsEntryKind, explicit_root
@@ -31,7 +34,6 @@ from .workspace import ListingOptions, VfsEntry, VfsEntryKind, explicit_root
 __all__ = [
     "DocumentMerger",
     "directory_donors",
-    "ensure_not_self_contained",
 ]
 
 
@@ -63,29 +65,12 @@ def _validate_merge_donor(
     return donor
 
 
-def ensure_not_self_contained(
-    draft: VfsDraft,
-    source_dir: VfsPath,
-    target_path: VfsPath,
-    *,
-    action: str = "merge",
-) -> None:
-    """Reject placing a directory into a path inside itself or its physical alias."""
-    if target_path.has_prefix(source_dir) or any(
-        draft.namespace.is_same_entry(source_dir, VfsPath(target_path.parts[:depth]))
-        for depth in range(len(target_path.parts) - 1, -1, -1)
-    ):
-        raise ConflictError(
-            Reason.CONSTRAINT, f"Cannot {action} a directory into itself"
-        )
-
-
 def directory_donors(
     draft: VfsDraft, source: VfsPath, target: VfsPath
 ) -> tuple[VfsEntry, ...]:
     """Bind the same direct Markdown children for link resolution and placement."""
     source.physical_parts()
-    ensure_not_self_contained(draft, source, draft.physical_file(target))
+    draft.namespace.ensure_not_self_contained(source, draft.physical_file(target))
     pattern = draft.view.include_ignored_glob
     entries = draft.view.list_physical(
         source,
@@ -129,30 +114,37 @@ def _merge_warning(
 class DocumentMerger:
     """Validate and execute document and directory merges, metadata and definition checks."""
 
-    def __init__(self, draft: VfsDraft, finalizer: TransferFinalizer) -> None:
+    def __init__(
+        self,
+        draft: VfsDraft,
+        finalizer: TransferFinalizer,
+        clone_sources: dict[Owner, Owner] | None = None,
+    ) -> None:
         """Initialize merge tracking registries bound to one draft and transfer finalizer."""
         self._draft = draft
         self._finalizer = finalizer
+        self._clone_sources = clone_sources if clone_sources is not None else {}
         self._shared_definitions: dict[VfsPath, dict[str, DefinitionTarget]] = {}
-        self.merged: dict[VfsPath, tuple[VfsPath, Owner]] = {}
-        self.appends: dict[
-            tuple[VfsPath, Fragment], tuple[Owner, Fragment, CharOffset, Edits]
-        ] = {}
+        self.merged: dict[VfsPath, MergedDocument] = {}
+        self.appends: dict[tuple[VfsPath, Fragment], AppendedFragment] = {}
 
     def merge_frontmatter(self, target: VfsPath, incoming: Frontmatter) -> None:
         """Share shallow metadata ownership between documents and direct transfers."""
         receiver = self._draft.bind_owner(target).document
         base = receiver.frontmatter
         merged = incoming.merge_into(base)
+        block = merged.block
+        if not block.closing.endswith("\n") and receiver.markdown():
+            block = replace(block, closing=block.closing + "\n")
         if merged.overwritten:
             self._draft.step.warn(
                 f"Overwrite frontmatter keys in {target}: {', '.join(merged.overwritten)}."
             )
-        if merged.block != base:
-            receiver.frontmatter = merged.block
+        if block != base:
+            receiver.frontmatter = block
             self._draft.step.record_change(
                 FrontmatterChange(
-                    document=target, keys=merged.keys, before=base, after=merged.block
+                    document=target, keys=merged.keys, before=base, after=block
                 )
             )
 
@@ -177,7 +169,9 @@ class DocumentMerger:
         )
         path = addresses[previous]
         end = CharOffset(len(fragment.read(previous)))
-        self.appends[source, Fragment.PREAMBLE] = (previous, fragment, end, ())
+        self.appends[source, Fragment.PREAMBLE] = AppendedFragment(
+            owner=previous, fragment=fragment, offset=end
+        )
         if doc.references and doc.last_body() is previous:
             prose += missing_blank_separator(prose)
         draft.splice(
@@ -204,11 +198,11 @@ class DocumentMerger:
         separator = "\n" if current and not current.endswith("\n") else ""
         end = CharOffset(len(current))
         if source is not None:
-            self.appends[source, Fragment.REFERENCES] = (
-                receiver,
-                Fragment.REFERENCES,
-                CharOffset(end + len(separator)),
-                omissions,
+            self.appends[source, Fragment.REFERENCES] = AppendedFragment(
+                owner=receiver,
+                fragment=Fragment.REFERENCES,
+                offset=CharOffset(end + len(separator)),
+                omissions=omissions,
             )
         self._draft.splice(
             target,
@@ -239,14 +233,15 @@ class DocumentMerger:
         )
 
     def transfer_references(
-        self, source: VfsPath, target: VfsPath, *, remove: bool
+        self, source: VfsPath, target: VfsPath, *, remove_source: bool
     ) -> None:
         """Move or copy one standalone closing run, even if the receiver has all its labels."""
         _check_merge_target_alias(self._draft, source, target)
-        incoming = self._draft.read_text(source.child("@references"))
+        refs_path = source.child(REFERENCES_NAME)
+        incoming = self._draft.read_text(refs_path)
         self.append_references(target, incoming, source=source)
-        if remove:
-            self._draft.write_references(source, "")
+        if remove_source:
+            self._draft.write_references(refs_path, "")
 
     def _merge_one_donor(
         self,
@@ -257,12 +252,14 @@ class DocumentMerger:
         sibling: Section | None,
         *,
         omissions: Edits,
-        clones: dict[Owner, Owner] | None,
+        keep_source: bool,
     ) -> None:
         """Transfer all top-level values and Markdown, retaining a consumed donor verbatim."""
         # Placement can change heading levels and separators on a consumed donor.
-        text = donor.render() if clones is None else None
-        incoming = donor if clones is None else clone_for_transfer(donor, clones)
+        text = None if keep_source else donor.render()
+        incoming = (
+            clone_for_transfer(donor, self._clone_sources) if keep_source else donor
+        )
         if incoming.frontmatter is not None:
             self.merge_frontmatter(target_file, incoming.frontmatter)
         index = parent.children.index(sibling) if sibling else len(parent.children)
@@ -276,7 +273,7 @@ class DocumentMerger:
             )
         if text is not None:
             self._draft.remove_physical_file(source)
-            self.merged[source] = (target_file, parent)
+            self.merged[source] = MergedDocument(file=target_file, parent=parent)
             self._draft.step.record_change(
                 ConsumedDocument(
                     action=PhysicalAction.REMOVE,
@@ -293,7 +290,7 @@ class DocumentMerger:
         destination: VfsDestination,
         *,
         donors: tuple[VfsPath, ...],
-        clones: dict[Owner, Owner] | None = None,
+        keep_source: bool,
     ) -> None:
         """Validate all donors before moving them or placing copies in the receiver."""
         receiver = self._draft.bind_owner(destination.path)
@@ -323,12 +320,12 @@ class DocumentMerger:
                 parent,
                 sibling,
                 omissions=omissions[path],
-                clones=clones,
+                keep_source=keep_source,
             )
         self._draft.step.warn(
-            _merge_warning(source, destination, donors, keep=clones is not None)
+            _merge_warning(source, destination, donors, keep=keep_source)
         )
-        if clones is None:
+        if not keep_source:
             self._draft.step.record_move(
                 ResolvedMove(
                     kind=kind, source=source, destination=destination, donors=donors
@@ -340,7 +337,8 @@ class DocumentMerger:
         if not self.merged and not self._shared_definitions:
             return
         receivers = {
-            file: self._draft.documents[file] for file, _ in self.merged.values()
+            entry.file: self._draft.documents[entry.file]
+            for entry in self.merged.values()
         }
         anchors = collect_anchors(receivers)
         for path, shared in self._shared_definitions.items():

@@ -10,6 +10,11 @@ from ..domain.paths import VfsPath
 from ..domain.v4a import parse_v4a
 from ..operations import CopyOp, EditOperation, InsertOp, MoveOp, RemoveOp, UpdateOp
 
+__all__ = [
+    "McpEditOperation",
+    "PatchOp",
+]
+
 
 class PatchOp(EditOperation):
     """Patch a document after frontmatter, a direct section body or @references."""

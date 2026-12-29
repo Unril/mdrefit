@@ -8,7 +8,8 @@ from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import snapshot
 
-from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
+from mdrefit.mcp import McpDependencies, create_server
+from mdrefit.storage.roots import WORKSPACE_ROOT_ENV
 from tests.mcp.helpers import call_error_payload, call_ok
 
 
@@ -45,6 +46,48 @@ async def test_codex_paths_and_file_uris_select_only_the_current_request(
     assert fallback["items"] == ["only_a.md"]
 
 
+async def test_server_pin_beats_client_metadata_until_overridden(
+    mcp_client: Client[FastMCPTransport],
+    cwd_and_project: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    pinned, project = cwd_and_project
+    override = tmp_path / "override"
+    override.mkdir()
+    meta: dict[str, object] = {
+        "x-codex-turn-metadata": {"workspaces": {str(project): {}}}
+    }
+    fallback = await call_ok(mcp_client, "workspace", meta=meta)
+    assert fallback["source"] == "client"
+    assert fallback["workspace"] == str(project.resolve())
+
+    server = create_server(McpDependencies(default_workspace=str(pinned)))
+    async with Client(server) as client:
+        info = await call_ok(client, "workspace", meta=meta)
+        assert info == snapshot(
+            {
+                "workspace": str(pinned.resolve()),
+                "source": "server",
+                "override_active": False,
+                "scope": "default",
+                "error": None,
+            }
+        )
+        selected = await call_ok(
+            client, "workspace", {"path": str(override)}, meta=meta
+        )
+        assert selected == snapshot(
+            {
+                "workspace": str(override.resolve()),
+                "source": "override",
+                "override_active": True,
+                "scope": "default",
+                "error": None,
+            }
+        )
+        assert await call_ok(client, "workspace", meta=meta) == selected
+
+
 async def test_environment_resolves_ambiguous_codex_workspaces(
     mcp_client: Client[FastMCPTransport],
     cwd_and_project: tuple[Path, Path],
@@ -58,9 +101,7 @@ async def test_environment_resolves_ambiguous_codex_workspaces(
     roots: dict[str, object] = {str(first): {}, str(second): {}}
     meta = {"x-codex-turn-metadata": {"workspaces": roots}}
 
-    storage_err = await call_error_payload(
-        mcp_client, "query", {"heading_depth": 0}, meta=meta
-    )
+    storage_err = await call_error_payload(mcp_client, "query", {}, meta=meta)
     assert storage_err["error"] == "StorageError"
     assert storage_err["code"] == "INVALID_WORKSPACE"
 
@@ -82,7 +123,7 @@ async def test_read_only_queries_leave_workspace_and_global_state_absent(
     state_dir = workspace / ".mdrefit"
     global_db = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
 
-    await call_ok(mcp_client, "query", {"heading_depth": 0})
+    await call_ok(mcp_client, "query", {})
     await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
     await call_ok(mcp_client, "query", {"select": "walk_nodes | .links[]?"})
     assert not state_dir.exists()

@@ -4,10 +4,12 @@ import threading
 from pathlib import Path
 from typing import override
 
+import purejq
+import pytest
 from fastmcp import Client
 from inline_snapshot import snapshot
 
-from mdrefit.backend import EditBackend, WorkspaceInfo
+from mdrefit.backend import EditBackend, WorkspaceInfo, WorkspaceSource
 from mdrefit.common import EditRef
 from mdrefit.domain.intents import Step, Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
@@ -18,7 +20,7 @@ from mdrefit.mcp import (
 )
 from mdrefit.mcp.workspace import McpWorkspace
 from mdrefit.query import QueryRoot, VfsQuery
-from tests.fakes import FakeBackend, snapshot_workspace
+from tests.fakes import FakeBackend, PrepareCall, snapshot_workspace
 from tests.mcp.helpers import call_error_payload, call_ok
 from tests.mcp.integration.dependencies import make_deps
 
@@ -157,7 +159,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
         vfs_page = await call_ok(
             client,
             "query",
-            {"heading_depth": 0, "select": ".children[].path", "workspace": "/ws/b"},
+            {"select": ".children[].path", "workspace": "/ws/b"},
             meta=meta_a,
         )
         assert vfs_page["items"] == ["b.md"]
@@ -221,7 +223,19 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
     assert calls == [
         ("open_workspace", "/ws/b", None),
         ("open_workspace", "/ws/b", None),
-        ("prepare", "/ws/b", ((step,), None, False, None, 100)),
+        (
+            "prepare",
+            "/ws/b",
+            PrepareCall(
+                steps=(step,),
+                select=None,
+                patch=False,
+                max_lines=None,
+                limit=100,
+                max_page_bytes=32_768,
+                max_noop_examples=5,
+            ),
+        ),
         (
             "query",
             "/ws/b",
@@ -235,42 +249,10 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
     ]
 
 
-async def test_server_pin_beats_client_metadata_until_overridden() -> None:
-    """A session override wins even when the server has pinned the workspace."""
-    workspaces = {"/ws/pin": {"p.md": "# P\n"}, "/ws/codex": {"c.md": "# C\n"}}
-    deps, _ = make_deps(workspaces, default_workspace="/ws/pin")
-    server = create_server(deps)
-
-    async with Client(server) as client:
-        info = await call_ok(
-            client,
-            "workspace",
-            meta={"x-codex-turn-metadata": {"workspaces": {"/ws/codex": {}}}},
-        )
-        assert info == snapshot(
-            {
-                "workspace": str(Path("/ws/pin")),
-                "source": "server",
-                "override_active": False,
-                "scope": "default",
-                "error": None,
-            }
-        )
-
-        overridden = await call_ok(client, "workspace", {"path": "/ws/codex"})
-        assert overridden == snapshot(
-            {
-                "workspace": str(Path("/ws/codex")),
-                "source": "override",
-                "override_active": True,
-                "scope": "default",
-                "error": None,
-            }
-        )
-
-
-async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
-    """Read and edit tools execute synchronous backend/workspace work off the event loop."""
+async def test_mcp_tools_offload_blocking_work_to_worker_thread(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Workspace access, jq compilation and backend calls run off the event loop."""
     loop_thread = threading.get_ident()
     events: list[str] = []
 
@@ -278,10 +260,18 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
         assert threading.get_ident() != loop_thread, action
         events.append(action)
 
+    compile_jq = purejq.compile
+
+    def observe_compile(source: str) -> purejq.Program:
+        observe("compile")
+        return compile_jq(source)
+
+    monkeypatch.setattr(purejq, "compile", observe_compile)
+
     def resolve(roots: McpWorkspace) -> WorkspaceInfo:
         del roots
         observe("resolve")
-        return WorkspaceInfo(root=Path("/ws/a"), source="server")
+        return WorkspaceInfo(root=Path("/ws/a"), source=WorkspaceSource.SERVER)
 
     def open_ws(roots: WorkspaceInfo) -> VirtualWorkspace:
         del roots
@@ -315,7 +305,7 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
     async with Client(server) as client:
         await call_ok(client, "workspace")
         await call_ok(client, "workspace", {"path": "/ws/a"})
-        await call_ok(client, "query", {"heading_depth": 0})
+        await call_ok(client, "query", {"select": ".children[].path"})
         await call_ok(
             client,
             "prepare_edit",
@@ -338,6 +328,7 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread() -> None:
     assert events == [
         "resolve",
         "resolve",
+        "compile",
         "resolve",
         "open_workspace",
         "resolve",

@@ -3,18 +3,18 @@
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
-from typing import TypeGuard
 
 from ..errors import ConflictError, Reason
 from .paths import VfsDestination, VfsPath, validate_glob
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
 __all__ = [
-    "HunkConstraints",
     "Insert",
     "Move",
     "MoveKind",
     "Operation",
+    "Patch",
+    "PatchHunk",
     "QuerySource",
     "Remove",
     "ResolvedMove",
@@ -22,7 +22,6 @@ __all__ = [
     "Update",
     "UpdateContext",
     "UpdateScope",
-    "is_hunk_group",
     "needs_backlinks",
     "operation_targets",
 ]
@@ -175,21 +174,12 @@ class UpdateScope(StrEnum):
         return cls.BODY if tail else cls.ALL
 
 
-@dataclass(frozen=True, slots=True)
-class HunkConstraints:
-    """Ordered anchor strings and end-of-file pin constraining a contextual patch hunk."""
-
-    anchors: tuple[str, ...] = ()
-    eof: bool = False
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UpdateContext:
-    """Surrounding text and optional hunk pins identifying one contextual update site."""
+    """Surrounding text identifying one contextual update site."""
 
     before: str = ""
     after: str = ""
-    hunk: HunkConstraints | None = None
 
     def matches(self, text: str, start: int, end: int) -> bool:
         """Check whether before/after surround the half-open span [start, end]."""
@@ -211,19 +201,6 @@ class Update:
     new: str | QuerySource = ""
     context: UpdateContext | None = None
 
-    def validate_hunk(self, scope: UpdateScope) -> None:
-        """A V4A hunk replaces whole lines with literal text, including insertions and deletions."""
-        if self.scope != scope or self.old is None or not isinstance(self.new, str):
-            raise ConflictError(
-                Reason.CONSTRAINT, "Expected a literal V4A hunk for this target"
-            )
-        if not self.old and not self.new:
-            raise ConflictError(Reason.CONSTRAINT, "Empty V4A hunk")
-        if any(value and not value.endswith("\n") for value in (self.old, self.new)):
-            raise ConflictError(
-                Reason.CONSTRAINT, "V4A hunk must contain complete lines"
-            )
-
     @property
     def replacement(self) -> str:
         """Staging and replay receive the reviewed Markdown for a generated update."""
@@ -232,33 +209,74 @@ class Update:
 
     @property
     def is_trackable(self) -> bool:
-        """Report whether target_counts tracks external match-set drift (excludes metadata, hunks, headings, and file-link rewrites)."""
+        """Report whether target_counts tracks external match-set drift (excludes metadata, headings, and file-link rewrites)."""
         return (
             self.old is not None
             and not self.target.is_metadata
             and not self.target.is_references
             and self.scope not in (UpdateScope.HEADING, UpdateScope.FILE_LINK)
-            and (self.context is None or self.context.hunk is None)
         )
 
 
-type Operation = Move | Insert | Remove | Update
+@dataclass(frozen=True, slots=True)
+class PatchHunk:
+    """One line-oriented V4A patch hunk with optional anchors and EOF pin."""
+
+    old: str
+    new: str
+    anchors: tuple[str, ...] = ()
+    eof: bool = False
+
+    def __post_init__(self) -> None:
+        """Validate that the hunk is nonempty and contains complete LF-terminated lines."""
+        if not self.old and not self.new:
+            raise ConflictError(Reason.CONSTRAINT, "Empty V4A hunk")
+        if any(value and not value.endswith("\n") for value in (self.old, self.new)):
+            raise ConflictError(
+                Reason.CONSTRAINT, "V4A hunk must contain complete lines"
+            )
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Patch:
+    """Atomic sequence of V4A patch hunks sharing one target and scope."""
+
+    target: VfsPath
+    scope: UpdateScope
+    hunks: tuple[PatchHunk, ...]
+
+    def __post_init__(self) -> None:
+        """Require a nonempty hunk sequence matching the target's patch scope and EOF ordering."""
+        if not self.hunks:
+            raise ConflictError(
+                Reason.CONSTRAINT, "A patch requires a nonempty sequence of hunks"
+            )
+        expected_scope = UpdateScope.for_patch(self.target)
+        if self.scope != expected_scope:
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Expected patch scope {expected_scope.value!r} for {self.target}",
+            )
+        for index, hunk in enumerate(self.hunks):
+            if hunk.eof and index != len(self.hunks) - 1:
+                raise ConflictError(Reason.CONSTRAINT, "V4A hunk follows EOF")
+
+
+type Operation = Move | Insert | Remove | Update | Patch
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Step:
-    """Pair a single operation or a parsed V4A hunk sequence with its options."""
+    """Pair one operation with its step options."""
 
-    operation: Operation | tuple[Update, ...]
+    operation: Operation
     include_ignored_glob: str | None = None
     repair_links: bool = True
 
     def __post_init__(self) -> None:
         """Validate requests and restored history before either can reach staging."""
         validate_glob(self.include_ignored_glob)
-        if isinstance(self.operation, tuple):
-            _validate_patch(self.operation)
-        for target in operation_targets(self.operations, writes_only=True):
+        for target in operation_targets(self.operation, writes_only=True):
             if target.is_external:
                 raise ConflictError(
                     Reason.CONSTRAINT, f"Write outside workspace: {target}"
@@ -277,7 +295,11 @@ class Step:
                 return None
 
     def with_generated_text(self, text: str) -> Step:
-        """Bind generated Markdown to the operation reviewed for this step."""
+        """Bind generated Markdown to the operation reviewed for this step.
+
+        After generation resolves `QuerySource` to `str`, staged and persisted steps
+        always carry literal strings.
+        """
         op = self.operation
         if isinstance(op, Insert):
             return replace(self, operation=replace(op, content=text))
@@ -287,62 +309,48 @@ class Step:
             Reason.CONSTRAINT, "Only insert and update accept generated text"
         )
 
-    @property
-    def operations(self) -> tuple[Operation, ...]:
-        """Expose the operations in execution order without splitting a patch step."""
-        return (
-            self.operation if isinstance(self.operation, tuple) else (self.operation,)
-        )
+    def payload_bytes(self) -> int:
+        """Count UTF-8 bytes of literal or generated Markdown payloads carried by this step."""
+        match self.operation:
+            case Insert(content=str() as content):
+                return _utf8_bytes(content)
+            case Update() as update:
+                context = update.context
+                return _utf8_bytes(
+                    update.old,
+                    update.new if isinstance(update.new, str) else None,
+                    context.before if context is not None else None,
+                    context.after if context is not None else None,
+                )
+            case Patch(hunks=hunks):
+                return sum(_utf8_bytes(h.old, h.new, *h.anchors) for h in hunks)
+            case _:
+                return 0
 
 
-def is_hunk_group(operations: tuple[Operation, ...]) -> TypeGuard[tuple[Update, ...]]:
-    """Report whether operations is a non-empty sequence of V4A patch hunks."""
-    return bool(operations) and all(
-        isinstance(op, Update)
-        and op.context is not None
-        and op.context.hunk is not None
-        for op in operations
-    )
+def _utf8_bytes(*texts: str | None) -> int:
+    """Sum UTF-8 encoded lengths of non-empty text inputs."""
+    return sum(len(text.encode("utf-8")) for text in texts if text)
 
 
-def _validate_patch(updates: tuple[Update, ...]) -> None:
-    if not is_hunk_group(updates):
-        raise ConflictError(
-            Reason.CONSTRAINT, "A patch requires a nonempty sequence of hunks"
-        )
-    target = updates[0].target
-    scope = UpdateScope.for_patch(target)
-    for index, update in enumerate(updates):
-        if update.target != target:
-            raise ConflictError(Reason.CONSTRAINT, "Patch hunks must share one target")
-        update.validate_hunk(scope)
-        assert update.context is not None
-        assert update.context.hunk is not None
-        if update.context.hunk.eof and index != len(updates) - 1:
-            raise ConflictError(Reason.CONSTRAINT, "V4A hunk follows EOF")
-
-
-def needs_backlinks(operations: tuple[Operation, ...]) -> bool:
+def needs_backlinks(operation: Operation) -> bool:
     """Require backlink discovery for moves, removals, and HEADING updates."""
-    return any(
-        isinstance(op, (Move, Remove))
-        or (isinstance(op, Update) and op.scope == UpdateScope.HEADING)
-        for op in operations
+    return isinstance(operation, (Move, Remove)) or (
+        isinstance(operation, Update) and operation.scope == UpdateScope.HEADING
     )
 
 
 def operation_targets(
-    operations: tuple[Operation, ...], *, writes_only: bool = False
+    operation: Operation, *, writes_only: bool = False
 ) -> Iterator[VfsPath]:
     """Yield operation addresses in order, optionally omitting read-only donors."""
-    for op in operations:
-        match op:
-            case Update(target=target) | Remove(target=target):
-                yield target
-            case Insert(content=content, destination=slot):
-                if not writes_only and isinstance(content, VfsPath):
-                    yield content
-                yield slot.path
-            case Move(source=source, destination=destination):
-                yield source
-                yield destination.path
+    match operation:
+        case Update(target=target) | Remove(target=target) | Patch(target=target):
+            yield target
+        case Insert(content=content, destination=slot):
+            if not writes_only and isinstance(content, VfsPath):
+                yield content
+            yield slot.path
+        case Move(source=source, destination=destination):
+            yield source
+            yield destination.path

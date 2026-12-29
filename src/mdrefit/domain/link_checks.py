@@ -4,6 +4,7 @@ import posixpath
 from collections import defaultdict
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from urllib.parse import quote, unquote
 
 from ..errors import ConflictError, Reason
@@ -12,15 +13,17 @@ from .documents import Document, Fragment, Owner, Section, collect_addresses, pa
 from .edits import CharOffset, Edit, Edits
 from .links import (
     Link,
-    is_relative_spelling,
+    is_safe_relative_posix,
     posix_parent,
     rebase_spelling,
     target_path,
 )
-from .paths import VfsPath
+from .paths import VfsPath, has_drive_prefix
 
 __all__ = [
     "DefinitionTarget",
+    "DefinitionTargetKind",
+    "MergedDocument",
     "Occurrence",
     "ReferenceDocuments",
     "anchor_fragment",
@@ -44,12 +47,39 @@ __all__ = [
 type ReferenceDocuments = Mapping[VfsPath, Document]
 
 
-type DefinitionTarget = tuple[str, str, bool]
+class DefinitionTargetKind(StrEnum):
+    """Classify how a reference definition URL was normalized."""
+
+    LOCAL = "local"
+    EXTERNAL = "external"
+    UNRESOLVED = "unresolved"
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class MergedDocument:
+    """Receiver file and owning heading/document receiving a consumed donor."""
+
+    file: VfsPath
+    parent: Owner
+
+
+@dataclass(frozen=True, slots=True)
+class DefinitionTarget:
+    """Normalized reference definition target for merge-equivalence checks."""
+
+    kind: DefinitionTargetKind
+    target: str
+    suffix: str = ""
+    trailing_slash: bool = False
 
 
 def _posix_to_vfs(raw: str) -> VfsPath | None:
     """Convert a normalized relative POSIX path string to VfsPath, or None if escaping/invalid."""
-    if not is_relative_spelling(raw) or ".." in raw.split("/"):
+    if (
+        not is_safe_relative_posix(raw)
+        or has_drive_prefix(raw)
+        or ".." in raw.split("/")
+    ):
         return None
     return VfsPath.from_posix(raw)
 
@@ -113,7 +143,8 @@ class Occurrence:
         """Rebase a link destination with URL encoding, preserving valid same-directory prefixes."""
         link = self.link
         if not link.spelling and target == origin:
-            return link.query + fragment
+            inner = link.query + fragment
+            return f"<{inner}>" if link.angle else inner
         old_origin_parent = posix_parent(self.document.as_posix())
         origin_parent = posix_parent(origin.as_posix())
         target_file = (
@@ -125,9 +156,9 @@ class Occurrence:
             self.resolved_posix or ".", old_origin_parent or "."
         ) == posixpath.relpath(target_file or ".", origin_parent or ".")
         relative, use_angle = rebase_spelling(
-            link.spelling,
-            target_file,
-            origin_parent,
+            target=link.spelling,
+            final=target_file,
+            parent=origin_parent,
             inline=link.is_inline,
             angle=link.angle,
             encode=True,
@@ -272,11 +303,16 @@ def definition_target(href: str, path: VfsPath) -> DefinitionTarget:
         target_path(spelling.replace("&", "%26"), parent) if spelling else doc_file
     )
     if destination is not None:
-        return destination, href[len(spelling) :], spelling.endswith("/")
+        return DefinitionTarget(
+            DefinitionTargetKind.LOCAL,
+            destination,
+            href[len(spelling) :],
+            spelling.endswith("/"),
+        )
     if spelling.startswith(("/", "\\")) or ":" in spelling.split("/", 1)[0]:
-        return href, "", False
+        return DefinitionTarget(DefinitionTargetKind.EXTERNAL, href)
     # For unsupported relative spellings, compare only within the same context.
-    return parent, href, False
+    return DefinitionTarget(DefinitionTargetKind.UNRESOLVED, parent, href)
 
 
 def effective_definitions(
@@ -344,26 +380,33 @@ def shared_merge_definitions(
 
 def project_definition_target(
     target: DefinitionTarget,
-    merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
+    merged: Mapping[VfsPath, MergedDocument],
     pre_by_anchor: Mapping[tuple[VfsPath, str], Section],
     post_anchors: Mapping[Section, tuple[VfsPath, str]],
 ) -> DefinitionTarget:
     """Map one pre-merge definition target onto its post-merge receiver anchor when consumed."""
-    destination, suffix, trailing_slash = target
-    if trailing_slash or (donor := _posix_to_vfs(destination)) is None:
+    if (
+        target.kind is not DefinitionTargetKind.LOCAL
+        or target.trailing_slash
+        or (donor := _posix_to_vfs(target.target)) is None
+    ):
         return target
     if (root := merged.get(donor)) is None:
         return target
-    file, parent = root
-    query, sep, frag = suffix.partition("#")
+    file, parent = root.file, root.parent
+    query, sep, frag = target.suffix.partition("#")
     if not sep and isinstance(parent, Document):
-        return file.as_posix(), query, False
+        return DefinitionTarget(DefinitionTargetKind.LOCAL, file.as_posix(), query)
     fragment = sep + frag
     section = pre_by_anchor.get((donor, anchor_slug(fragment))) if fragment else parent
     if not isinstance(section, Section) or section not in post_anchors:
         return target
     final_path, final_slug = post_anchors[section]
-    return final_path.as_posix(), query + anchor_fragment(fragment, final_slug), False
+    return DefinitionTarget(
+        DefinitionTargetKind.LOCAL,
+        final_path.as_posix(),
+        query + anchor_fragment(fragment, final_slug),
+    )
 
 
 def verify_merge_definitions(

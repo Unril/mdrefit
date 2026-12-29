@@ -7,6 +7,15 @@ from pydantic import Field
 from ..domain.intents import UpdateContext
 from ..operations import CopyOp, EditOperation, InsertOp, MoveOp, RemoveOp, UpdateOp
 
+__all__ = [
+    "CliCopyOp",
+    "CliEditOperation",
+    "CliInsertOp",
+    "CliMoveOp",
+    "CliRemoveOp",
+    "CliUpdateOp",
+]
+
 
 class _CliIgnoreOp(EditOperation):
     include_ignored_glob: str | None = None

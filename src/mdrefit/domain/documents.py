@@ -40,7 +40,6 @@ __all__ = [
     "collect_addresses",
     "heading_separator",
     "paths",
-    "trailing_hash_closer",
     "walk",
 ]
 
@@ -99,7 +98,7 @@ class Heading:
         if not title.strip():
             raise ConflictError(Reason.CONSTRAINT, "Heading title must be nonempty")
         cls._validate_level(title.strip(), level)
-        source = f"{'#' * level} {title}{trailing_hash_closer(title)}\n"
+        source = f"{'#' * level} {title}{_trailing_hash_closer(title)}\n"
         parsed = ParsedSource(source)
         if (
             len(parsed.headings) != 1
@@ -174,8 +173,8 @@ class Heading:
                 + re.sub(r"[=-]+", lambda m: marker * len(m[0]), underline, count=1)
             )
         elif "\n" in text:
-            title = " ".join(title.splitlines())
-            text = f"{'#' * level} {title}{trailing_hash_closer(title)}"
+            title = heading_key(title, level)[0]
+            text = f"{'#' * level} {title}{_trailing_hash_closer(title)}"
         else:
             text = re.sub(r"^( {0,3})#+", lambda m: m[1] + "#" * level, text, count=1)
         normalized = replace(self, level=level).with_source(text + ending)
@@ -602,7 +601,7 @@ class Document:
         self._analysis = self._scan_for(self.markdown())
         return self._analysis
 
-    def heading_at(self, section: Section, parsed: ParsedSource) -> ParsedHeading:
+    def _heading_at(self, section: Section, parsed: ParsedSource) -> ParsedHeading:
         """Locate a section's parsed heading record by preorder index, raising if absent."""
         index = next(
             (i for i, node in enumerate(self.children.walk()) if node is section),
@@ -624,15 +623,19 @@ class Document:
         if index < len(parent.children):
             return self.section_offset(parent.children[index])
         if isinstance(parent, Section):
-            return CharOffset(self.section_offset(parent) + len(parent.render()))
-        return CharOffset(len(self.markdown()) - len(self.references))
+            span = sum(len(s.heading.source) + len(s.body) for s in parent.walk())
+            return CharOffset(self.section_offset(parent) + span)
+        return CharOffset(
+            len(self.body)
+            + sum(len(s.heading.source) + len(s.body) for s in self.children.walk())
+        )
 
     def check_body_edits(self, section: Section, edits: Edits, result: str) -> None:
         """Reject body edits on list-owned sections that alter list ownership or cross item bounds."""
         if not section.in_list:
             return
         parsed = self.analysis().source
-        heading = self.heading_at(section, parsed)
+        heading = self._heading_at(section, parsed)
         if not parsed.preserves_list_context(heading, edits, section.body, result):
             fm_lines = (
                 self.frontmatter.line_count if self.frontmatter is not None else 0
@@ -706,6 +709,9 @@ type ProseExclusions = dict[tuple[Owner, Fragment], tuple[Span, ...]]
 
 def walk(owner: Owner) -> Iterator[Owner]:
     """Yield an owner node followed by all descendant sections in preorder."""
+    if isinstance(owner, Section):
+        yield from owner.walk()
+        return
     yield owner
     yield from owner.children.walk()
 
@@ -746,6 +752,6 @@ def collect_addresses(documents: Mapping[VfsPath, Document]) -> dict[Owner, VfsP
     )
 
 
-def trailing_hash_closer(title: str) -> str:
+def _trailing_hash_closer(title: str) -> str:
     """Return an explicit closing hash marker when title ends with literal hashes."""
     return " #" if re.search(r"(?:^|[ \t])#+[ \t]*$", title) else ""

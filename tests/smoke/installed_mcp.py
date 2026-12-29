@@ -9,6 +9,8 @@ from typing import cast
 from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 
+from tests.mcp.helpers import call_ok
+
 EXPECTED_TOOLS = {
     "workspace",
     "query",
@@ -25,17 +27,6 @@ def _markdown_files(root: Path) -> dict[str, bytes]:
     }
 
 
-async def _call_ok(
-    client: Client[StdioTransport],
-    name: str,
-    arguments: dict[str, object] | None = None,
-) -> dict[str, object]:
-    result = await client.call_tool(name, arguments or {})
-    assert not result.is_error, (name, result)
-    assert result.structured_content is not None, (name, result)
-    return cast(dict[str, object], result.structured_content)
-
-
 async def _check_discovery_and_reads(
     client: Client[StdioTransport], root: Path
 ) -> None:
@@ -49,12 +40,12 @@ async def _check_discovery_and_reads(
     assert query_ann is not None
     assert query_ann.read_only_hint is True
 
-    ws = await _call_ok(client, "workspace")
+    ws = await call_ok(client, "workspace")
     ws_path = ws["workspace"]
     assert isinstance(ws_path, str)
     assert Path(ws_path).resolve() == root.resolve()
 
-    page = await _call_ok(
+    page = await call_ok(
         client,
         "query",
         {"root": "readme.md", "select": "walk_nodes | sections | {kind,title}"},
@@ -62,12 +53,13 @@ async def _check_discovery_and_reads(
     items = cast(list[dict[str, object]], page["items"])
     assert any(item["kind"] == "section" and item["title"] == "Child" for item in items)
 
-    report = await _call_ok(client, "query", {"select": ".audit.broken[]"})
+    report = await call_ok(client, "query", {"select": ".audit.broken[]"})
     meta = cast(dict[str, object], report["meta"])
     assert meta["total"] == 0
+    assert cast(int, meta["scanned"]) > 0
     assert meta["skipped"] == []
 
-    links_page = await _call_ok(
+    links_page = await call_ok(
         client, "query", {"root": "ref.md", "select": "walk_nodes | .resolved_links[]?"}
     )
     links = cast(list[dict[str, object]], links_page["items"])
@@ -82,7 +74,7 @@ async def _round_trip(
     expected: dict[str, bytes],
     diff_fragment: str,
 ) -> None:
-    preview = await _call_ok(
+    preview = await call_ok(
         client, "prepare_edit", {"operations": [operation], "select": ".diff"}
     )
     edit_id = preview["edit_id"]
@@ -92,7 +84,7 @@ async def _round_trip(
     assert diff_fragment in diff
     assert _markdown_files(root) == original
 
-    applied = await _call_ok(client, "apply_edit", {"edit_id": edit_id})
+    applied = await call_ok(client, "apply_edit", {"edit_id": edit_id})
     assert applied["edit_id"] == edit_id
     assert applied["status"] == "applied"
     assert _markdown_files(root) == expected, operation
@@ -102,7 +94,7 @@ async def _round_trip(
         if "copied.md" in expected:
             assert stat.S_IMODE((root / "copied.md").stat().st_mode) == 0o600
 
-    undone = await _call_ok(client, "undo_edit", {"edit_id": edit_id})
+    undone = await call_ok(client, "undo_edit", {"edit_id": edit_id})
     assert undone["edit_id"] == edit_id
     assert undone["status"] == "undone"
     assert _markdown_files(root) == original, operation

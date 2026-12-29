@@ -12,8 +12,7 @@ from mdrefit.domain.link_checks import resolve_local_path
 from mdrefit.domain.links import scan_links
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
-from mdrefit.domain.workspace import VfsEntryKind
-from mdrefit.query import VfsQuery, query_vfs, walk_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem
 from tests.backend.support import prepare
 
@@ -55,19 +54,16 @@ def test_ignore_scan(
         for name in ("private.md", "omit.draft.md", "keep.draft.md"):
             (base / name).touch()
 
-    query = VfsQuery(heading_depth=0)
+    query = VfsQuery(select="walk_fs | documents | .path")
 
     def scan() -> None:
         fs = FileSystem(tmp_path).workspace
-        paths = {
-            node.path
-            for node in walk_vfs(fs, query, kinds=frozenset({VfsEntryKind.DOCUMENT}))
-        }
+        paths = query_vfs(fs, query).items
         assert len(paths) == folders * 101
-        assert VfsPath.parse("docs-0/keep.draft.md") in paths
-        assert VfsPath.parse("docs-0/omit.draft.md") not in paths
-        assert VfsPath.parse("docs-0/private.md") not in paths
-        assert VfsPath.parse("build/topic-0.md") not in paths
+        assert "docs-0/keep.draft.md" in paths
+        assert "docs-0/omit.draft.md" not in paths
+        assert "docs-0/private.md" not in paths
+        assert "build/topic-0.md" not in paths
 
     _measure(benchmark, scan)
 
@@ -188,14 +184,20 @@ def test_copy_and_move_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -
         copied = prepare(backend, copy_op, select=".changes[].diff")
         backend.apply(copied.edit_id)
         assert source.read_bytes() == src_original
-        assert b"## Source 150\n" in destination.read_bytes()
+        copied_bytes = destination.read_bytes()
+        assert copied_bytes.index(b"## Source 150\n") < copied_bytes.index(
+            b"## Destination 150\n"
+        )
         backend.undo(copied.edit_id)
         assert destination.read_bytes() == dst_original
 
         moved = prepare(backend, move_op, select=".changes[].diff")
         backend.apply(moved.edit_id)
         assert b"## Source 150\n" not in source.read_bytes()
-        assert b"## Source 150\n" in destination.read_bytes()
+        moved_bytes = destination.read_bytes()
+        assert moved_bytes.index(b"## Source 150\n") < moved_bytes.index(
+            b"## Destination 150\n"
+        )
         backend.undo(moved.edit_id)
         assert source.read_bytes() == src_original
         assert destination.read_bytes() == dst_original
@@ -280,14 +282,14 @@ def test_v4a_patch_round_trip(benchmark: BenchmarkFixture, tmp_path: Path) -> No
     original = _document("Section", 100) + b"\n## Release\n\n- Publish\n"
     expected = original.replace(b"- Publish", b"- [x] Publish\n- Announce")
     path.write_bytes(original)
-    updates = parse_v4a(
+    patch = parse_v4a(
         VfsPath.parse("tasks.md/# Guide/## Release"),
         "@@\n-- Publish\n+- [x] Publish\n+- Announce\n",
     )
     backend = Backend.for_workspace(root)
 
     def workflow() -> None:
-        preview = prepare(backend, *updates, select=".changes[].diff")
+        preview = prepare(backend, patch, select=".changes[].diff")
         backend.apply(preview.edit_id)
         assert path.read_bytes() == expected
         backend.undo(preview.edit_id)

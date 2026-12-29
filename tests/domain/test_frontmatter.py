@@ -245,6 +245,35 @@ def test_frontmatter_empty_invalid_toml_and_delimiter_guards() -> None:
 
 
 @pytest.mark.parametrize(
+    ("incoming", "expected"),
+    [
+        ("<<: {a: 2, b: 3}\n", {"a": 2, "b": 3, "c": 9}),
+        ("<<: &m {a: 2}\n", {"a": 2, "c": 9}),
+        ("<<: [{a: 1}, {b: 2}]\n", {"a": 1, "b": 2, "c": 9}),
+    ],
+)
+def test_yaml_inline_merge_keys_override_and_extend_the_receiver(
+    incoming: str,
+    expected: dict[str, int],
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, "a: 1\nc: 9\n")
+    donor = Frontmatter.create(FrontmatterFormat.YAML, incoming)
+    merged = donor.merge_into(base)
+    assert merged.block.data() == expected
+
+
+def test_yaml_flow_implicit_null_stays_valid_on_update() -> None:
+    """Updating a neighbor key in `{a: , b: 1}` preserves valid YAML null for `a`."""
+    base = Frontmatter.create(FrontmatterFormat.YAML, "{a: , b: 1}\n")
+    donor = Frontmatter.create(FrontmatterFormat.YAML, "b: 2\n")
+    merged = donor.merge_into(base)
+    data = merged.block.data()
+    assert data is not None
+    assert data["a"] is None
+    assert data["b"] == 2
+
+
+@pytest.mark.parametrize(
     ("before", "incoming", "expected"),
     [
         ("title: old # keep\n", "title: longer\n", "title: longer # keep\n"),
@@ -313,7 +342,9 @@ def test_undo_rejects_losing_a_comment_inside_an_adopted_yaml_mapping(
 ) -> None:
     reviewed = Frontmatter.create(FrontmatterFormat.YAML, "status: ready\n")
     with raises_conflict(Reason.MODIFIED, match="comment"):
-        reviewed.with_interior(edited).restore_keys(reviewed, None, ("status",))
+        reviewed.with_interior(edited).restore_keys(
+            reviewed=reviewed, original=None, keys=("status",)
+        )
 
 
 @pytest.mark.parametrize(
@@ -331,7 +362,10 @@ def test_undo_keeps_a_new_comment_after_a_quoted_hash(
     reviewed = original.with_interior(new)
     live = reviewed.with_interior(new + " # keep")
     assert (
-        live.restore_keys(reviewed, original, ("color",)).interior == old + " # keep\n"
+        live.restore_keys(
+            reviewed=reviewed, original=original, keys=("color",)
+        ).interior
+        == old + " # keep\n"
     )
 
 
@@ -348,7 +382,7 @@ def test_undo_protects_comments_inside_toml_arrays(before: str, after: str) -> N
     reviewed = Frontmatter.create(FrontmatterFormat.TOML, before)
     live = reviewed.with_interior(after)
     with raises_conflict(Reason.MODIFIED, match="comment"):
-        live.restore_keys(reviewed, None, ("colors",))
+        live.restore_keys(reviewed=reviewed, original=None, keys=("colors",))
 
 
 @pytest.mark.parametrize(
@@ -367,7 +401,7 @@ def test_undo_protects_comments_moved_or_copied_to_an_added_key(
     first = original.interior if retain_first else owner + "\n"
     live = reviewed.with_interior(first + status + " # keep")
     with raises_conflict(Reason.MODIFIED, match="comment"):
-        live.restore_keys(reviewed, original, ("status",))
+        live.restore_keys(reviewed=reviewed, original=original, keys=("status",))
 
 
 @pytest.mark.parametrize(
@@ -381,7 +415,9 @@ def test_removing_an_adopted_key_keeps_standalone_yaml_comments(
     before: str, after: str
 ) -> None:
     reviewed = Frontmatter.create(FrontmatterFormat.YAML, before)
-    restored = reviewed.with_interior(after).restore_keys(reviewed, None, ("status",))
+    restored = reviewed.with_interior(after).restore_keys(
+        reviewed=reviewed, original=None, keys=("status",)
+    )
     assert restored.interior.strip() == "# independent"
 
 
@@ -396,9 +432,9 @@ def test_undo_protects_reformatted_toml_arrays_only_in_affected_keys(
     keys = ("build" if header else "tags",)
     edited = reviewed.with_interior(reviewed.interior.replace("[3, 4]", "[3,   4]"))
     with raises_conflict(Reason.MODIFIED, match=keys[0]):
-        edited.restore_keys(reviewed, original, keys)
+        edited.restore_keys(reviewed=reviewed, original=original, keys=keys)
     unrelated = reviewed.with_interior(reviewed.interior.replace("[1, 2]", "[1,   2]"))
-    restored = unrelated.restore_keys(reviewed, original, keys)
+    restored = unrelated.restore_keys(reviewed=reviewed, original=original, keys=keys)
     assert restored.interior == original.interior.replace("[1, 2]", "[1,   2]")
 
 
@@ -413,7 +449,7 @@ def test_undo_protects_a_nested_comment_after_an_existing_inline_comment(
         f"options:\n  x: 1 # inline\n{indent}# independent\n  y: 2"
     )
     with raises_conflict(Reason.MODIFIED, match="options"):
-        live.restore_keys(reviewed, None, ("options",))
+        live.restore_keys(reviewed=reviewed, original=None, keys=("options",))
 
 
 @pytest.mark.parametrize(
@@ -444,3 +480,48 @@ def test_merge_reports_overwrites_in_donor_order_and_preserves_a_toml_nan() -> N
     merged = donor.merge_into(base)
     assert merged.overwritten == ("a", "b")
     assert merged.block.interior == "limit = nan\nb = 5\na = 3\nc = 4\n"
+
+
+def test_yaml_merge_ignores_colon_in_comment_before_explicit_value_colon() -> None:
+    base = Frontmatter.create(
+        FrontmatterFormat.YAML, "? foo # note: bar\n: old\nother: 1\n"
+    )
+    donor = Frontmatter.create(FrontmatterFormat.YAML, "foo: new\n")
+    merged = donor.merge_into(base)
+    assert merged.block.interior == "? foo # note: bar\n: new\nother: 1\n"
+    assert merged.block.data() == freeze({"foo": "new", "other": 1})
+
+
+@pytest.mark.parametrize(
+    ("base_text", "donor_text", "expected_data"),
+    [
+        pytest.param(
+            "# keep\nanchor_key: &a\n  nested: 1\nother:\n  ref: *a\nkeep: 2 # inline\n",
+            "anchor_key: replaced\n",
+            {"anchor_key": "replaced", "other": {"ref": {"nested": 1}}, "keep": 2},
+            id="nested-alias-to-overwritten-anchor",
+        ),
+        pytest.param(
+            "a: &k foo\n*k : 2\n",
+            "a: updated\n",
+            {"a": "updated", "foo": 2},
+            id="aliased-top-level-key",
+        ),
+        pytest.param(
+            "a: &x\n  v: 1\nb:\n  left: *x\n  right: *x\n",
+            "a: 2\n",
+            {"a": 2, "b": {"left": {"v": 1}, "right": {"v": 1}}},
+            id="shared-diamond-alias",
+        ),
+    ],
+)
+def test_yaml_merge_preserves_nested_and_shared_aliases_when_anchor_changes(
+    base_text: str, donor_text: str, expected_data: dict[str, object]
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, base_text)
+    donor = Frontmatter.create(FrontmatterFormat.YAML, donor_text)
+    merged = donor.merge_into(base)
+    assert merged.block.data() == freeze(expected_data)
+    if "# keep" in base_text:
+        assert "# keep" in merged.block.interior
+        assert "# inline" in merged.block.interior

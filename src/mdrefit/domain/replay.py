@@ -1,6 +1,7 @@
 """Inverse staging and restoration for committed changes."""
 
 from collections.abc import Iterable, Iterator
+from itertools import groupby
 
 from ..errors import ConflictError, Reason
 from .changes import (
@@ -12,6 +13,7 @@ from .changes import (
     PhysicalAction,
     PhysicalChange,
     PlacedSection,
+    ReferencePhase,
     Relocation,
     SubtreeChange,
     TextChange,
@@ -46,7 +48,6 @@ from .virtual_overlay import ALL_ENTRIES
 from .workspace import VfsEntryKind
 
 __all__ = [
-    "reverse_frontmatter",
     "stage_inverse",
 ]
 
@@ -102,7 +103,7 @@ def _check_receiver_cleanup(
     repair_links: bool,
 ) -> None:
     """Mark emptied absent directories removed, warn on dangling links, and reject unreviewed repairs."""
-    draft.cleanup_empty_removed_dirs(absent_paths)
+    draft.view.cleanup_empty_removed_dirs(absent_paths)
     plan = RepairPlan(
         documents=draft.reference_documents(),
         splices=draft.step.splices,
@@ -126,7 +127,7 @@ def _remove_created_directories(
             raise ConflictError(
                 Reason.MODIFIED, f"Created directory changed: {directory}"
             )
-        draft.remove_physical_directory(directory)
+        draft.namespace.remove_directory(directory)
 
 
 def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
@@ -141,7 +142,7 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
     for path in change.paths():
         draft.namespace.verify_vacant_file(path)
     for directory in change.directories:
-        draft.restore_physical_directory(directory)
+        draft.namespace.create_directory(directory)
     for removed in change.files:
         draft.restore_physical_file(removed.path, removed.raw)
     draft.step.record_change(change.inverse())
@@ -161,7 +162,7 @@ def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
     draft.step.record_change(change.inverse())
 
 
-def reverse_frontmatter(draft: VfsDraft, change: FrontmatterChange) -> None:
+def _reverse_frontmatter(draft: VfsDraft, change: FrontmatterChange) -> None:
     """Revert reviewed keys while preserving independent changes in the receiver."""
     doc = draft.resolve_owner(change.document)
     assert isinstance(doc, Document)
@@ -170,19 +171,22 @@ def reverse_frontmatter(draft: VfsDraft, change: FrontmatterChange) -> None:
     draft.step.record_change(inverse)
 
 
-def _inverse_order(changes: tuple[Change, ...]) -> Iterator[Change | list[TextChange]]:
-    """Keep contiguous prose changes together across fragment boundaries."""
-    prose: list[TextChange] = []
-    for change in reversed(changes):
-        if isinstance(change, TextChange) and change.scope == UpdateScope.PROSE:
-            prose.append(change)
-            continue
-        if prose:
-            yield prose
-            prose = []
-        yield change
-    if prose:
-        yield prose
+def _inverse_order(
+    draft: VfsDraft, changes: tuple[Change, ...]
+) -> Iterator[Change | list[TextChange]]:
+    """Keep contiguous prose changes for the same physical file together."""
+    for key, group in groupby(
+        reversed(changes),
+        key=lambda c: (
+            (True, draft.physical_file(c.final_owner))
+            if isinstance(c, TextChange) and c.scope == UpdateScope.PROSE
+            else (False, None)
+        ),
+    ):
+        if key[0]:
+            yield [c for c in group if isinstance(c, TextChange)]
+        else:
+            yield from group
 
 
 def _reverse_changes(
@@ -198,7 +202,7 @@ def _reverse_changes(
         if isinstance(change, SubtreeChange) and isinstance(change.after, PlacedSection)
     }
     retired: set[Section] = set()
-    for change in _inverse_order(changes):
+    for change in _inverse_order(draft, changes):
         if isinstance(change, list):
             _reverse_prose(draft, change)
         elif isinstance(change, TextChange):
@@ -208,7 +212,7 @@ def _reverse_changes(
         elif isinstance(change, ConsumedDocument):
             _reverse_consumed(draft, change)
         elif isinstance(change, FrontmatterChange):
-            reverse_frontmatter(draft, change)
+            _reverse_frontmatter(draft, change)
         elif isinstance(change, SubtreeChange):
             reverse_subtree(
                 draft,
@@ -230,11 +234,14 @@ def _reverse_relocation(
     repair_links: bool,
 ) -> None:
     """Bind the whole postimage before reversing any linked heading or moving its file."""
-    if not repair_links and not cleanup_dirs:
+    if not repair_links:
         draft.relocate(move.destination, move.source)
+        draft.view.mark_empty_created_dirs_removed(cleanup_dirs)
         return
     # Repairs inside a newly ignored directory still belong to this move.
-    repaired = draft.resolve_operand_files(effects.referenced_paths(inverse=True))
+    repaired = draft.resolve_operand_files(
+        effects.referenced_paths(ReferencePhase.UNDO)
+    )
     documents = draft.load_documents((move.destination, *repaired), discover_links=True)
     index = ReferenceIndex(draft.resolve_physical, documents)
     splices: list[TextSplice] = []
@@ -255,34 +262,34 @@ def _reverse_relocation(
         inverse=True,
     )
     draft.relocate(move.destination, move.source)
-    draft.mark_empty_created_dirs_removed(cleanup_dirs)
-    warnings = (
+    draft.view.mark_empty_created_dirs_removed(cleanup_dirs)
+    draft.step.warnings.extend(
         index.check_relocation_undo(draft.resolve_physical, plan, effects.prior_links)
-        if repair_links
-        else index.evaluate(draft.resolve_physical, plan, repair_links=False).warnings
     )
-    draft.step.warnings.extend(warnings)
 
 
-def stage_inverse(
-    draft: VfsDraft,
-    effects: ChangeSet,
-    *,
-    created_receivers: frozenset[VfsPath],
-    scope: UndoScope,
-    repair_links: bool = True,
-    include_ignored_glob: str | None = None,
-) -> VfsDraft:
-    """Build and verify a draft reversing effects against a shared draft, rejecting drift or unreviewed repairs."""
-    draft.begin_step(include_ignored_glob=include_ignored_glob)
-    for change in effects.write_set:
-        if isinstance(change, Relocation):
-            _reverse_relocation(
-                draft, change, effects, scope.cleanup_dirs, repair_links=repair_links
-            )
-            return draft
-    operands = draft.resolve_operand_files(effects.referenced_paths(inverse=True))
-    discover = bool(effects.anchor_changes) or any(
+def _single_relocation(effects: ChangeSet) -> Relocation | None:
+    """Return the sole Relocation when this step is a pure relocation, else None."""
+    relocations = [c for c in effects.write_set if isinstance(c, Relocation)]
+    if not relocations:
+        return None
+    if len(relocations) != 1 or any(
+        isinstance(
+            c,
+            (SubtreeChange, ConsumedDocument, FrontmatterChange, PhysicalChange),
+        )
+        for c in effects.write_set
+    ):
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Expected a single relocation without other structural changes",
+        )
+    return relocations[0]
+
+
+def _needs_inverse_discovery(effects: ChangeSet) -> bool:
+    """Report whether reversing effects requires scanning workspace backlinks."""
+    return bool(effects.anchor_changes) or any(
         isinstance(change, (SubtreeChange, ConsumedDocument))
         or (
             isinstance(change, PhysicalChange)
@@ -294,6 +301,32 @@ def stage_inverse(
         )
         for change in effects.write_set
     )
+
+
+def stage_inverse(
+    draft: VfsDraft,
+    effects: ChangeSet,
+    *,
+    created_receivers: frozenset[VfsPath],
+    scope: UndoScope,
+    repair_links: bool = True,
+    include_ignored_glob: str | None = None,
+) -> None:
+    """Reverse effects onto draft, rejecting drift or unreviewed link repairs."""
+    draft.begin_step(include_ignored_glob=include_ignored_glob)
+    if (relocation := _single_relocation(effects)) is not None:
+        _reverse_relocation(
+            draft,
+            relocation,
+            effects,
+            scope.cleanup_dirs,
+            repair_links=repair_links,
+        )
+        return
+    operands = draft.resolve_operand_files(
+        effects.referenced_paths(ReferencePhase.UNDO)
+    )
+    discover = _needs_inverse_discovery(effects)
     index = ReferenceIndex(
         draft.resolve_physical, draft.load_documents(operands, discover_links=discover)
     )
@@ -330,4 +363,3 @@ def stage_inverse(
         retired_sections=retired_sections,
         repair_links=repair_links,
     )
-    return draft

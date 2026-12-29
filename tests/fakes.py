@@ -2,7 +2,8 @@
 
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import PurePosixPath
+from typing import NamedTuple
 
 from mdrefit.backend import (
     ApplyResult,
@@ -31,7 +32,7 @@ DEFAULT_UNDO_DIFF = _DIFF_HEADER + "-new\n+old\n"
 def snapshot_workspace(docs: Mapping[str, str | bytes]) -> Workspace:
     """Read fixture files through the same workspace implementation as disk queries."""
     files = {
-        Path(name): content.encode() if isinstance(content, str) else content
+        PurePosixPath(name): content.encode() if isinstance(content, str) else content
         for name, content in docs.items()
     }
     return FileSystem(Snapshot(files)).workspace
@@ -50,6 +51,18 @@ def _preview_item(select: str | None, patch: bool, diff: str) -> object:
     if patch:
         item["diff"] = diff
     return item
+
+
+class PrepareCall(NamedTuple):
+    """Recorded arguments for one `FakeBackend.prepare` invocation."""
+
+    steps: tuple[Step, ...]
+    select: str | None = None
+    patch: bool = False
+    max_lines: int | None = None
+    limit: int | None = None
+    max_page_bytes: int | None = None
+    max_noop_examples: int | None = None
 
 
 class FakeBackend:
@@ -120,7 +133,18 @@ class FakeBackend:
         max_page_bytes: int | None = None,
         max_noop_examples: int | None = None,
     ) -> PreparedEdit:
-        self._record("prepare", (steps, select, patch, max_lines, limit))
+        self._record(
+            "prepare",
+            PrepareCall(
+                steps=steps,
+                select=select,
+                patch=patch,
+                max_lines=max_lines,
+                limit=limit,
+                max_page_bytes=max_page_bytes,
+                max_noop_examples=max_noop_examples,
+            ),
+        )
         return PreparedEdit(
             edit_id=self._edit_id,
             mode=PreviewMode.PREVIEW,
@@ -150,8 +174,8 @@ class FakeBackend:
             warnings=self._undo_warnings,
         )
 
-    def apply(self, edit_id: EditRef) -> ApplyResult:
-        self._record("apply", edit_id)
+    def apply(self, ref: EditRef) -> ApplyResult:
+        self._record("apply", ref)
         return ApplyResult(
             edit_id=self._edit_id,
             status=ApplyStatus.APPLIED,
@@ -160,8 +184,8 @@ class FakeBackend:
             warnings=(),
         )
 
-    def undo(self, edit_id: EditRef) -> ApplyResult:
-        self._record("undo", edit_id)
+    def undo(self, ref: EditRef) -> ApplyResult:
+        self._record("undo", ref)
         return ApplyResult(
             edit_id=self._edit_id,
             status=ApplyStatus.UNDONE,

@@ -1,4 +1,4 @@
-"""Cooperative cross-process workspace lock and AnyIO cancellation helpers."""
+"""Cooperative cross-process workspace lock, SIGINT deferral, and cancellation helpers."""
 
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = [
@@ -7,12 +7,13 @@ __lazy_modules__ = [
     "filelock",
 ]
 
+import signal
 import stat
 from asyncio import CancelledError
 from collections.abc import Generator
 from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
-from threading import get_ident
+from threading import current_thread, get_ident, main_thread
 from types import TracebackType
 from typing import Self
 
@@ -25,16 +26,17 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
+from .roots import LOCKS_DIR_NAME, lock_file_path
 from .workspace import (
-    LOCKS_DIR_NAME,
     ensure_real_directory,
     is_symlink_or_junction,
-    lock_file_path,
+    require_unchanged_root,
 )
 
 __all__ = [
     "WorkspaceLock",
     "check_cancellation",
+    "defer_sigint",
     "is_cancellation",
     "is_compensable",
     "try_workspace_lock",
@@ -68,6 +70,30 @@ def is_cancellation(error: BaseException) -> bool:
 def is_compensable(error: BaseException) -> bool:
     """Report whether publication should compensate this failure before re-raising."""
     return isinstance(error, (Exception, KeyboardInterrupt)) or is_cancellation(error)
+
+
+@contextmanager
+def defer_sigint() -> Generator[None]:
+    """Defer SIGINT during publication on the main thread with the default handler."""
+    if (
+        current_thread() is not main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield
+        return
+    interrupted = False
+
+    def _capture(_signum: int, _frame: object) -> None:
+        nonlocal interrupted
+        interrupted = True
+
+    signal.signal(signal.SIGINT, _capture)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+    if interrupted:
+        raise KeyboardInterrupt
 
 
 def _validate_lock_entry(path: Path) -> None:
@@ -110,10 +136,7 @@ class WorkspaceLock:
 
     def __enter__(self) -> Self:
         """Verify global locks dir and acquire the cross-process OS kernel lock."""
-        if self._root.resolve() != self._root:
-            raise StorageError(
-                StorageErrorCode.INVALID_WORKSPACE, "Workspace root changed."
-            )
+        require_unchanged_root(self._root)
         lock_path = self.path
         ensure_real_directory(lock_path.parent, parents=True, label=LOCKS_DIR_NAME)
         _validate_lock_entry(lock_path)
@@ -156,7 +179,11 @@ def try_workspace_lock(root: Path) -> Generator[bool]:
     with ExitStack() as stack:
         try:
             stack.enter_context(WorkspaceLock(root, timeout=0))
-        except TransactionError, StorageError, OSError:
+        except TransactionError as error:
+            if error.code is not TransactionCode.WORKSPACE_BUSY:
+                raise
+            yield False
+        except OSError:
             yield False
         else:
             yield True

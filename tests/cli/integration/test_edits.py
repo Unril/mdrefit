@@ -174,6 +174,7 @@ def test_cli_rejects_patch_input(args: list[str]) -> None:
         stdin=json.dumps([{"op": "patch", "path": "guide.md", "patch": "@@\n-X\n+Y\n"}])
     )
     assert cli.run(args) == ExitCode.INVALID_INPUT
+    assert "patch" in cli.err.getvalue().lower()
     assert cli.calls == []
 
 
@@ -403,7 +404,7 @@ def test_colored_apply_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_prepare_update_contextual_flags_and_include_ignored() -> None:
-    """--include-ignored, --before-context, --after-context, --unique, and --result reach Backend."""
+    """--include-ignored, --before-context, --after-context, and --result reach Backend."""
     cli = make_cli()
     code = cli.run(
         [
@@ -420,7 +421,6 @@ def test_prepare_update_contextual_flags_and_include_ignored() -> None:
             "pre",
             "--after-context",
             "post",
-            "--unique",
             "--include-ignored",
             "build/*.md",
             "--result",
@@ -428,10 +428,10 @@ def test_prepare_update_contextual_flags_and_include_ignored() -> None:
         ]
     )
     assert code is ExitCode.SUCCESS, cli.err.getvalue()
-    steps, select, patch, _, _ = cli.prepared_call()
-    assert select == ".diff"
-    assert patch is False
-    assert steps == (
+    call = cli.prepared_call()
+    assert call.select == ".diff"
+    assert call.patch is False
+    assert call.steps == (
         Step(
             operation=Update(
                 target=VfsPath.parse("docs/guide.md"),
@@ -477,15 +477,25 @@ def test_unique_alone_creates_empty_context() -> None:
     )
 
 
-def test_prepare_update_missing_new_takes_priority_over_stdin_conflict() -> None:
-    """R07: piped --from-json - without --new reports missing --new, not dual-stdin."""
-    missing_new_with_json = make_cli(stdin='"docs/guide.md"\n')
+@pytest.mark.parametrize(
+    ("flag", "stdin_text"),
+    [
+        ("--from-json", '"docs/guide.md"\n'),
+        ("--from-lines", "docs/guide.md\n"),
+    ],
+    ids=["from-json", "from-lines"],
+)
+def test_prepare_update_missing_new_takes_priority_over_stdin_conflict(
+    flag: str, stdin_text: str
+) -> None:
+    """piped --from-json/-lines - without --new reports missing --new, not dual-stdin."""
+    missing_new = make_cli(stdin=stdin_text)
     assert (
-        missing_new_with_json.run(
+        missing_new.run(
             [
                 "prepare",
                 "update",
-                "--from-json",
+                flag,
                 "-",
                 "--scope",
                 "prose",
@@ -495,18 +505,34 @@ def test_prepare_update_missing_new_takes_priority_over_stdin_conflict() -> None
         )
         is ExitCode.INVALID_INPUT
     )
-    err = missing_new_with_json.err.getvalue().lower()
+    err = missing_new.err.getvalue().lower()
     assert "--new" in err
     assert "only one input may read from stdin" not in err
 
 
-def test_prepare_update_requires_scope() -> None:
-    cli = make_cli()
-    assert (
-        cli.run(["prepare", "update", "docs/guide.md", "--old", "a", "--new", "b"])
-        is ExitCode.INVALID_INPUT
+def test_chained_updates_reject_competing_implicit_piped_stdin() -> None:
+    """Two chained update steps cannot both claim implicit piped stdin for --new."""
+    cli = make_cli(stdin="replacement")
+    code = cli.run(
+        [
+            "prepare",
+            "update",
+            "docs/a.md",
+            "--scope",
+            "prose",
+            "--old",
+            "x",
+            "+",
+            "update",
+            "docs/b.md",
+            "--scope",
+            "prose",
+            "--old",
+            "y",
+        ]
     )
-    assert "--scope" in cli.err.getvalue()
+    assert code is ExitCode.INVALID_INPUT
+    assert "stdin" in cli.err.getvalue().lower()
     assert not cli.calls
 
 

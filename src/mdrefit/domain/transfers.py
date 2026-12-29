@@ -5,13 +5,8 @@ from dataclasses import dataclass
 from ntpath import isreserved
 
 from .._compat import freeze
-from ..common import MAX_UNDO_PAYLOAD_BYTES
-from ..errors import (
-    ConflictError,
-    Reason,
-    StorageError,
-    StorageErrorCode,
-)
+from ..common import check_undo_budget
+from ..errors import ConflictError, Reason
 from .changes import (
     GapEvidence,
     PhysicalAction,
@@ -36,8 +31,7 @@ from .intents import (
     MoveKind,
     ResolvedMove,
 )
-from .link_checks import collect_anchors
-from .merges import DocumentMerger, directory_donors, ensure_not_self_contained
+from .merges import DocumentMerger, directory_donors
 from .paths import VfsDestination, VfsPath, VfsPathPart, valid_disk_part
 from .references import ReferenceIndex, RepairPlan
 from .transfer_finalizer import TransferFinalizer, section_placement
@@ -152,7 +146,7 @@ def _move_physical(
     target.physical_parts()
     if destination.kind == VfsEntryKind.DIRECTORY and source != target:
         target = target.child(source.name)
-        if target == source and destination.kind == VfsEntryKind.DIRECTORY:
+        if target == source:
             return
     draft.relocate(source, target)
     draft.step.record_move(
@@ -257,11 +251,7 @@ class _PhysicalTransfers:
     def _capture(self, path: VfsPath, raw: bytes) -> None:
         """Charge each captured file once across removals, copies and full-document inserts."""
         self._payload_bytes += len(raw)
-        if self._payload_bytes > MAX_UNDO_PAYLOAD_BYTES:
-            raise StorageError(
-                StorageErrorCode.FILE_TOO_LARGE,
-                "Physical payload exceeds 20 MiB undo limit",
-            )
+        check_undo_budget(self._payload_bytes, "Physical payload")
 
         self._files.append(RemovedFile(path=path, raw=raw))
 
@@ -324,7 +314,9 @@ class _PhysicalTransfers:
         source.physical_parts()
         if not source.parts:
             raise ConflictError(Reason.CONSTRAINT, "Cannot remove workspace root")
-        entries = self._draft.physical_entries(source, include_ignored=True)
+        entries = self._draft.physical_entries(
+            source, include_ignored=True, links="reject"
+        )
         self._check_directory_discovered(source, entries)
         for item in entries:
             if item.kind == VfsEntryKind.DIRECTORY:
@@ -341,7 +333,7 @@ class _PhysicalTransfers:
 
     def create_directory(self, path: VfsPath) -> None:
         """Include every new directory, even an empty one, in the undo inventory."""
-        self._draft.restore_physical_directory(path)
+        self._draft.namespace.create_directory(path)
         self._directories.append(path)
 
     def finalize(self) -> None:
@@ -360,8 +352,8 @@ class TransferTracker:
         self._draft = draft
         self._creation: _PhysicalTransfers | None = None
         self._finalizer = TransferFinalizer(draft)
-        self._merger = DocumentMerger(draft, self._finalizer)
         self._clones: dict[Owner, Owner] = {}
+        self._merger = DocumentMerger(draft, self._finalizer, self._clones)
         self._copy_mappings: dict[Owner, Mapping[VfsPath, VfsPath]] = {}
 
     def _begin_creation(self, root: VfsPath) -> _PhysicalTransfers:
@@ -370,7 +362,7 @@ class TransferTracker:
         return self._creation
 
     def _transfer_references(
-        self, source: VfsPath, slot: VfsDestination, *, remove: bool
+        self, source: VfsPath, slot: VfsDestination, *, remove_source: bool
     ) -> None:
         """Transfer one closing block to a document or its definitions child."""
         if slot.before is not None:
@@ -380,8 +372,10 @@ class TransferTracker:
         target = slot.path.parent if slot.path.is_references else slot.path
         if target == source.parent:
             return
-        self._merger.transfer_references(source.parent, target, remove=remove)
-        if remove:
+        self._merger.transfer_references(
+            source.parent, target, remove_source=remove_source
+        )
+        if remove_source:
             self._draft.step.record_move(
                 ResolvedMove(
                     kind=MoveKind.MOVE_REFERENCES, source=source, destination=slot
@@ -485,8 +479,12 @@ class TransferTracker:
         if not source.parts:
             raise ConflictError(Reason.CONSTRAINT, "Cannot copy workspace root")
         dest_root = self._resolve_physical_copy_dest(source, target, before)
-        ensure_not_self_contained(self._draft, source, dest_root, action="copy")
-        entries = self._draft.physical_entries(source, include_ignored=False)
+        self._draft.namespace.ensure_not_self_contained(
+            source, dest_root, action="copy"
+        )
+        entries = self._draft.physical_entries(
+            source, include_ignored=False, links="read"
+        )
         if not entries:
             raise ConflictError(
                 Reason.CONSTRAINT,
@@ -532,26 +530,25 @@ class TransferTracker:
         before: VfsPathPart | None,
         index: ReferenceIndex | None,
         *,
-        move: bool,
+        remove_source: bool,
     ) -> None:
         """Resolve the original anchor before placing a moved section or a clone."""
         bound = self._draft.bind_owner(source)
         owner = bound.owner
         assert isinstance(owner, Section)
         if kind == MoveKind.EXTRACT_SECTION:
-            if index is not None:
-                slug = index.original_slug(owner)
-            else:
-                slug = collect_anchors({bound.physical: bound.document})[owner][1]
+            assert index is not None
+            slug = index.original_slug(owner)
             target = self._resolve_extraction_target(target, before, slug)
             before = None
-        if not move:
+        if not remove_source:
             owner.check_subtree()
-        level = 1 if move and kind == MoveKind.EXTRACT_SECTION else owner.heading.level
-        receiver, parent, slot_index = _destination(self._draft, target, before, level)
+        receiver, parent, slot_index = _destination(
+            self._draft, target, before, owner.heading.level
+        )
         if kind == MoveKind.EXTRACT_SECTION:
             self._draft.record_format_source(target.path, bound.physical)
-        if move:
+        if remove_source:
             _move_section(
                 self._draft, self._finalizer, bound, receiver, parent, slot_index, kind
             )
@@ -559,25 +556,22 @@ class TransferTracker:
             node = clone_for_transfer(owner, self._clones)
             self._finalizer.place_transfer(receiver, parent, slot_index, node)
 
-    @classmethod
     def transfer(
-        cls,
-        draft: VfsDraft,
+        self,
         operation: Insert | Move,
         bound: Transfer,
         index: ReferenceIndex | None,
-    ) -> TransferTracker | None:
-        """Only structural transfers and copies have deferred evidence to finish."""
-        move = isinstance(operation, Move)
+    ) -> bool:
+        """Execute a transfer; return True when deferred finalization is needed."""
+        remove_source = isinstance(operation, Move)
         slot = operation.destination
         if _same_file(bound.entry, bound.target, slot.before):
-            return None
-        if move and bound.kind == MoveKind.RELOCATE:
-            _move_physical(draft, bound.entry.path, bound.target, slot.before)
-            return None
-        tracker = cls(draft)
-        tracker._apply_transfer(bound, slot, index, move=move)
-        return tracker
+            return False
+        if remove_source and bound.kind == MoveKind.RELOCATE:
+            _move_physical(self._draft, bound.entry.path, bound.target, slot.before)
+            return False
+        self._apply_transfer(bound, slot, index, remove_source=remove_source)
+        return True
 
     def _apply_transfer(
         self,
@@ -585,24 +579,28 @@ class TransferTracker:
         slot: VfsDestination,
         index: ReferenceIndex | None,
         *,
-        move: bool,
+        remove_source: bool,
     ) -> None:
         source = bound.entry.path
         target = bound.target
         kind = bound.kind
         if kind in (MoveKind.MOVE_SECTION, MoveKind.EXTRACT_SECTION):
-            self._transfer_section(source, kind, target, slot.before, index, move=move)
+            self._transfer_section(
+                source, kind, target, slot.before, index, remove_source=remove_source
+            )
         elif kind == MoveKind.MOVE_FRONTMATTER:
-            self._transfer_frontmatter(source, target, slot.before, remove_source=move)
+            self._transfer_frontmatter(
+                source, target, slot.before, remove_source=remove_source
+            )
         elif kind == MoveKind.MOVE_REFERENCES:
-            self._transfer_references(source, slot, remove=move)
+            self._transfer_references(source, slot, remove_source=remove_source)
         elif kind in (MoveKind.MERGE_DOCUMENT, MoveKind.MERGE_DIRECTORY):
             self._merger.merge(
                 kind,
                 source,
                 slot,
                 donors=tuple(entry.path for entry in bound.donors),
-                clones=None if move else self._clones,
+                keep_source=not remove_source,
             )
         elif bound.entry.kind == VfsEntryKind.DIRECTORY:
             self._copy_directory_physical(source, target, slot.before)
@@ -665,7 +663,7 @@ class TransferTracker:
             documents=self._draft.reference_documents(),
             copy_mappings=self._copy_mappings,
             splices=self._draft.step.splices,
-            clones=self._clones,
+            clone_sources=self._clones,
             merged=self._merger.merged,
             appends=self._merger.appends,
         )
@@ -682,7 +680,7 @@ class TransferTracker:
 def remove_entry(draft: VfsDraft, entry: VfsEntry) -> None:
     """Remove a bound entry, retaining its undo evidence immediately."""
     if entry.kind == VfsEntryKind.REFERENCES:
-        draft.write_references(entry.path.parent, "")
+        draft.write_references(entry.path, "")
     elif entry.kind == VfsEntryKind.FRONTMATTER:
         draft.write_metadata(entry.path, "")
     elif entry.kind == VfsEntryKind.SECTION:

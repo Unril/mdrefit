@@ -100,22 +100,30 @@ _CLI_EXIT_CODES_MD = """## Exit codes
 | `1` | File, storage, store, symlink, or `EDIT_INCOMPLETE` failure |
 | `2` | Invalid input, CLI flag, glob, or `VfsPath` |
 | `3` | Conflict (including ambiguous edit ID prefixes, `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED` and `WORKSPACE_BUSY`) or zero matches with `-e` |
-| `4` | Broken local links found (takes precedence over exit `5`) |
-| `5` | Incomplete link scan (skipped files), with zero broken links found |
+| `4` | `--fail-if-any` found a match (takes precedence over exit `5`) |
+| `5` | The audit skipped paths. This takes precedence over `-e` unless `--fail-if-any` returned `4`. |
 | `130` | Interrupted (`SIGINT`) |
 """
 
 _MCP_RETURN_SHAPES_MD = """## Results and errors
 
-Tools return JSON objects. Invalid inputs, conflicts and storage errors raise structured `MdrefitError` diagnostics. If inspection or reset cannot resolve a workspace, the tool returns `workspace: null`, `source: "unresolved"` and an `error` message.
+Tools return JSON objects. Invalid input, conflicts and storage failures produce structured errors.
 
-| Tool | Key response fields |
+| Tool | Successful result |
 | - | - |
-| `workspace` | `workspace` (absolute path), `source` (`"override"`, `"server"`, `"env"`, `"client"`, `"client_cwd"`, or `"cwd"`), `scope`, `override_active`, `error` (`null` on success) |
-| `query` | `items` (natural results or selected values), `truncated`, `next_skip` and `meta` (scan diagnostics for `.audit`, otherwise `null`). Edit roots also return `edit_id`, `mode` and `warnings`. |
-| `prepare_edit` | `edit_id`, `mode`, `items`, `truncated`, `next_skip`, `warnings` and whole-edit `stats`, `diff_stats` and `replacements`. If every step is already satisfied, only `status="noop"` and `warnings`. |
-| `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements`, `warnings` |
-| `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements`, `warnings` |
+| `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
+| `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
+| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If every step skips, only `status: "noop"` and `warnings` are returned. |
+| `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
+| `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements` and `warnings` |
+
+**Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
+
+**Direction.** A bare committed ID previews undo (`"undo_preview"`). A path under that ID reads the applied workspace (`"preview"`). Pending and undone IDs preview the forward edit.
+
+**Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
+
+**Workspace.** `scope` identifies the default or the client conversation. `source` is one of `override`, `server`, `env`, `client`, `client_cwd`, `cwd` or `unresolved`. If inspection or reset cannot find a workspace, the tool returns a null `workspace`, `source: "unresolved"` and an `error` message.
 """
 
 
@@ -180,7 +188,30 @@ def render_cli_markdown(markdown: str) -> str:
         links = f"[Guide to `{command}`]({url})"
         if command.startswith("prepare "):
             links += " · [Preview options](#mdrefit-prepare)"
-        body = body.replace(heading, f"{heading}{links}\n\n", 1)
+        extra = ""
+        if command == "prepare":
+            extra = (
+                "\n\n`--from-json` accepts a nonempty array of operation objects as in "
+                "[MCP `prepare_edit`](/mdrefit/reference/mcp-tools/#prepare_edit) "
+                "(excluding `patch`), plus optional CLI fields `include_ignored_glob` "
+                "(all operations) and `before_context`, `after_context`, `unique` (`update`)."
+            )
+        elif command == "prepare copy":
+            extra = (
+                "\n\nWith `--select`, each source path is queried in order in the current "
+                "draft and its string results are written to the destination."
+            )
+        elif command == "prepare insert":
+            extra = (
+                "\n\nOmit the content options to read piped text when stdin is free. "
+                "`--from` and `--select` replace `--content` and `--content-file`."
+            )
+        elif command == "prepare update":
+            extra = (
+                "\n\nOmit the replacement options to read piped text when stdin is free. "
+                "`--from` and `--select` replace `--new` and `--new-file` (and can still pair with `--old` or `--old-file`)."
+            )
+        body = body.replace(heading, f"{heading}{links}{extra}\n\n", 1)
     return (
         "---\n"
         "title: CLI Reference\n"
@@ -317,6 +348,19 @@ def _render_def_section(name: str, defn: dict[str, object]) -> list[str]:
             [
                 "[Patch a section with MCP](/mdrefit/guides/mcp-setup/#patch-a-section)",
                 "",
+                "Start a hunk with `@@` or `@@ anchor text`. The first hunk may omit the header. "
+                "Prefix context lines with a space, removals with `-` and additions with `+`. "
+                "Only the last hunk may end with `*** End of File`.",
+                "",
+            ]
+        )
+    elif name == "UpdateOp":
+        lines.extend(
+            [
+                f"[CLI example for `prepare update`]({_CLI_EXAMPLES['prepare update']})",
+                "",
+                '`repair_links` is accepted only when `scope` is `"heading"`. Setting `scope` to `"all"` on a section requires `old`.',
+                "",
             ]
         )
     elif name.endswith("Op"):
@@ -358,7 +402,7 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
         if tool["name"] == "query":
             lines.extend(
                 [
-                    "`max_depth` limits directory traversal. `heading_depth` limits heading traversal. "
+                    "Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. "
                     "Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). "
                     "See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.",
                     "",

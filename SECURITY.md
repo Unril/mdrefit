@@ -14,7 +14,7 @@ Include a minimal reproduction, affected version or commit, OS, and Python versi
 
 `mdrefit` is designed primarily for a single user operating on trusted local Markdown workspaces:
 
-- All file operations are constrained to the configured workspace root, and symlinks/junctions are refused during file edits (read-only `query` reports them as skipped).
+- Write targets and move sources are constrained to the configured workspace root, and symlinks/junctions are refused during edits (including link repairs and undo). Read-only `query`, link audits, generated content, and `copy` sources can read any path readable by the user and follow readable symlinks/junctions; `.audit` scans skip only unreadable links and directory cycles.
 - Runtime transaction state and OS kernel locks live under `~/.mdrefit/` (overridable via `MDREFIT_STATE_DIR`), not inside user workspaces.
 - `purejq` and `ruamel.yaml` run in-process without sandboxing under the trusted local workspace assumption.
 

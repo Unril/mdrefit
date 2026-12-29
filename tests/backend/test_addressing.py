@@ -1,7 +1,7 @@
 """Backend lifecycle tests for metadata leaves, destination pinning, and grouped moves."""
 
 from dataclasses import replace
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -16,10 +16,10 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.domain.workspace import VacantDestination, VfsEntryKind
+from mdrefit.domain.workspace import VacantDestination
 from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
-from mdrefit.query import walk_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import plan
@@ -29,7 +29,7 @@ from .support import commit, commit_validated, move_file, publish
 _REPEATED = b"# Start\n\n## Next\n\nbody\n\n## Next\n\nbody\n"
 
 
-def _edit_second(path: Path) -> Update:
+def _edit_second(path: PurePosixPath) -> Update:
     return Update(
         target=path_to_vfs(path)
         .child("# Start")
@@ -41,7 +41,7 @@ def _edit_second(path: Path) -> Update:
 
 
 def _assert_indexed_postimage(
-    committed: CommittedTransaction, applied: Snapshot, path: Path
+    committed: CommittedTransaction, applied: Snapshot, path: PurePosixPath
 ) -> None:
     committed.verify_applied(applied)
     edited = b"## Next\n\nedited"
@@ -57,7 +57,7 @@ def _assert_indexed_postimage(
 def test_indexed_review_uses_the_file_inside_a_selector_named_directory(
     folder: str,
 ) -> None:
-    path = Path(folder, "guide.md")
+    path = PurePosixPath(folder, "guide.md")
     base = Snapshot({path: _REPEATED})
     tx, _ = plan(base, (_edit_second(path),))
     committed, applied = commit(base, tx)
@@ -70,11 +70,14 @@ def test_indexed_review_uses_the_file_inside_a_selector_named_directory(
 
 @pytest.mark.parametrize(
     ("source", "middle", "final"),
-    [(Path("a.md"), Path("b.md"), Path("c.md")), (Path("a"), Path("b"), Path("c"))],
+    [
+        (PurePosixPath("a.md"), PurePosixPath("b.md"), PurePosixPath("c.md")),
+        (PurePosixPath("a"), PurePosixPath("b"), PurePosixPath("c")),
+    ],
     ids=["file", "directory"],
 )
 def test_indexed_postimage_follows_chained_renames(
-    source: Path, middle: Path, final: Path
+    source: PurePosixPath, middle: PurePosixPath, final: PurePosixPath
 ) -> None:
     child = "" if source.suffix else "guide.md"
     original, target = source / child, final / child
@@ -90,7 +93,7 @@ def test_indexed_postimage_follows_chained_renames(
 
 @pytest.mark.parametrize("renamed", [True, False], ids=["renamed", "stationary"])
 def test_cancelling_indexed_writes_preserve_the_sibling_guard(renamed: bool) -> None:
-    source, target = Path("a.md"), Path("b.md")
+    source, target = PurePosixPath("a.md"), PurePosixPath("b.md")
     base = Snapshot({source: _REPEATED})
     edit = _edit_second(source)
     revert = replace(edit, old="edited", new="body")
@@ -117,7 +120,7 @@ def test_cancelling_indexed_writes_preserve_the_sibling_guard(renamed: bool) -> 
 
 
 def test_reusing_the_vacated_path_keeps_the_index_guard_on_the_renamed_file() -> None:
-    source, target = Path("a.md"), Path("b.md")
+    source, target = PurePosixPath("a.md"), PurePosixPath("b.md")
     base = Snapshot({source: _REPEATED})
     replacement = Insert(
         destination=VfsDestination(path_to_vfs(source)),
@@ -130,7 +133,7 @@ def test_reusing_the_vacated_path_keeps_the_index_guard_on_the_renamed_file() ->
 
 
 def test_unindexed_edit_survives_independent_body_changes_after_rename() -> None:
-    source, target = Path("# Notes/a.md"), Path("b.md")
+    source, target = PurePosixPath("# Notes/a.md"), PurePosixPath("b.md")
     base = Snapshot({source: b"# Start\n\nbody\n\n# Other\n\nOriginal.\n"})
     update = Update(
         target=path_to_vfs(source).child("# Start"),
@@ -151,7 +154,7 @@ def test_unindexed_edit_survives_independent_body_changes_after_rename() -> None
 def _assert_undo_preserves_body_edit(
     base: Snapshot, committed: CommittedTransaction, live: Snapshot
 ) -> None:
-    physical = Path("guide.md")
+    physical = PurePosixPath("guide.md")
     independent = Snapshot(
         {physical: live.files[physical].replace(b"Original", b"Changed")}
     )
@@ -172,7 +175,7 @@ frontmatter_formats = pytest.mark.parametrize(
 def test_metadata_leaf_insert_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
-    physical = Path("guide.md")
+    physical = PurePosixPath("guide.md")
     document = VfsPath.parse("guide.md")
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{format_name}")
     base = Snapshot({physical: b"# Guide\n\nOriginal body.\n"})
@@ -189,9 +192,10 @@ def test_metadata_leaf_insert_owns_only_its_block(
     committed.verify_applied(live)
 
     after_draft = VfsDraft(FileSystem(live).workspace)
-    _, *children = walk_vfs(after_draft.view, roots=(document,))
-    assert children[0].kind is VfsEntryKind.FRONTMATTER
-    assert children[0].path == metadata
+    children = query_vfs(
+        after_draft.view, VfsQuery(select=".children[].path"), root=document
+    )
+    assert children.items == (str(metadata), "guide.md/# Guide")
     assert after_draft.read_text(metadata) == "key = 'Before'\n"
     with raises_conflict(Reason.OCCUPIED):
         plan(live, (insert,))
@@ -203,7 +207,7 @@ def test_metadata_leaf_insert_owns_only_its_block(
 def test_metadata_leaf_update_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
-    physical = Path("guide.md")
+    physical = PurePosixPath("guide.md")
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{format_name}")
     before_block = delimiter + b"\nkey = 'Before'\n" + delimiter + b"\n"
     after_block = delimiter + b"\nkey = 'After'\n" + delimiter + b"\n"
@@ -223,7 +227,7 @@ def test_metadata_leaf_update_owns_only_its_block(
 def test_metadata_leaf_remove_owns_only_its_block(
     format_name: str, delimiter: bytes
 ) -> None:
-    physical = Path("guide.md")
+    physical = PurePosixPath("guide.md")
     document = VfsPath.parse("guide.md")
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{format_name}")
     block = delimiter + b"\nkey = 'After'\n" + delimiter + b"\n"
@@ -233,15 +237,17 @@ def test_metadata_leaf_remove_owns_only_its_block(
     committed, live = commit(base, tx)
     assert live.files[physical] == b"# Guide\n\nOriginal body.\n"
     committed.verify_applied(live)
-    children = walk_vfs(FileSystem(live).workspace, roots=(document,))
-    assert not any(entry.kind is VfsEntryKind.FRONTMATTER for entry in children)
+    children = query_vfs(
+        FileSystem(live).workspace, VfsQuery(select=".children[].path"), root=document
+    )
+    assert children.items == ("guide.md/# Guide",)
 
     _assert_undo_preserves_body_edit(base, committed, live)
 
 
 @pytest.mark.parametrize("container", ["absent", "directory", "opaque"])
 def test_metadata_destination_needs_an_existing_document(container: str) -> None:
-    path = Path("guide.bin" if container == "opaque" else "guide.md")
+    path = PurePosixPath("guide.bin" if container == "opaque" else "guide.md")
     base = Snapshot(
         {path: b"\xff"} if container == "opaque" else {},
         frozenset({path}) if container == "directory" else frozenset(),
@@ -271,7 +277,11 @@ def test_metadata_destination_does_not_offer_a_second_format(
 ) -> None:
     delimiter = "---" if existing == "yaml" else "+++"
     base = Snapshot(
-        {Path("guide.md"): f"{delimiter}\nkey = 1\n{delimiter}\n# Guide\n".encode()}
+        {
+            PurePosixPath(
+                "guide.md"
+            ): f"{delimiter}\nkey = 1\n{delimiter}\n# Guide\n".encode()
+        }
     )
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{attempted}")
     draft = VfsDraft(FileSystem(base).workspace)
@@ -283,7 +293,7 @@ def test_metadata_destination_does_not_offer_a_second_format(
 
 
 def test_metadata_insert_cannot_select_a_sibling() -> None:
-    base = Snapshot({Path("guide.md"): b"# Guide\n"})
+    base = Snapshot({PurePosixPath("guide.md"): b"# Guide\n"})
     metadata = VfsPath.parse("guide.md/@frontmatter.yaml")
     with raises_conflict(Reason.CONSTRAINT):
         plan(
@@ -301,7 +311,7 @@ def test_metadata_insert_cannot_select_a_sibling() -> None:
 
 @pytest.mark.parametrize("moving", [True, False], ids=["move", "insert"])
 def test_destination_uses_the_reviewed_third_same_name_sibling(moving: bool) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     intro, first, second, third = (
         b"# Guide\n\n",
         b"## Notes\n\nFirst.\n\n",
@@ -335,7 +345,7 @@ def test_destination_uses_the_reviewed_third_same_name_sibling(moving: bool) -> 
 def test_insert_refuses_unproven_sibling(
     occurrence: int | None, reason: Reason
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot(
         {
             path: b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n\n## Notes\n\nThird.\n"
@@ -350,7 +360,7 @@ def test_insert_refuses_unproven_sibling(
 
 
 def test_second_move_uses_the_current_numbered_sibling() -> None:
-    path, receiver = Path("guide.md"), Path("first.md")
+    path, receiver = PurePosixPath("guide.md"), PurePosixPath("first.md")
     heading = b"# Guide\n\n"
     first = b"## Notes\n\nFirst.\n\n"
     second = b"## Notes\n\nSecond.\n\n"
@@ -382,7 +392,7 @@ def test_second_move_uses_the_current_numbered_sibling() -> None:
 
 
 def test_later_step_uses_renumbered_parent_and_checks_its_identity_on_replay() -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     original = b"# Guide\n\nFirst.\n\n# Guide\n\nSecond.\n\n# Guide\n\nThird.\n"
     base = Snapshot({guide: original})
     first = Move(
@@ -404,7 +414,7 @@ def test_later_step_uses_renumbered_parent_and_checks_its_identity_on_replay() -
 def test_later_move_rejects_an_ambiguous_sibling() -> None:
     base = Snapshot(
         {
-            Path(
+            PurePosixPath(
                 "guide.md"
             ): b"# Guide\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n\n## Notes\n\nThird.\n\n## Setup\n"
         }
@@ -424,7 +434,7 @@ def test_later_move_rejects_an_ambiguous_sibling() -> None:
 
 
 def test_group_move_can_anchor_before_an_earlier_insertion() -> None:
-    donor, receiver = Path("donor.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("guide.md")
     base = Snapshot(
         {
             donor: b"## Notes\n\nNotes body.\n\n## Setup\n\nConfigure.\n",
@@ -454,7 +464,7 @@ def test_group_move_can_anchor_before_an_earlier_insertion() -> None:
 def test_metadata_update_reports_each_occurrence_but_owns_the_block(
     format_name: str, delimiter: bytes
 ) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     operator = b": " if format_name == "yaml" else b" = "
     body = b"# Guide\n\nOriginal.\n"
     block = (
@@ -495,7 +505,7 @@ def test_metadata_update_reports_each_occurrence_but_owns_the_block(
 
 
 def test_virtual_move_pins_the_basename_inside_an_existing_directory() -> None:
-    source, folder = Path("guide.md"), Path("archive.md")
+    source, folder = PurePosixPath("guide.md"), PurePosixPath("archive.md")
     raw = b"# Guide\n"
     base = Snapshot({source: raw}, frozenset({folder}))
     operation = Move(

@@ -1,7 +1,7 @@
 """Scoped literal/prose/body updates, contextual matching, collisions, drift, and undo."""
 
 from itertools import product
-from pathlib import Path
+from pathlib import PurePosixPath
 from unittest.mock import patch
 
 import pytest
@@ -43,7 +43,7 @@ def test_independent_previews_in_one_body(
     for i in apply_order:
         committed, live = commit(live, transactions[i])
         committed_list.append(committed)
-    assert b"Use PostgreSQL with Rust." in live.files[Path("guide.md")]
+    assert b"Use PostgreSQL with Rust." in live.files[PurePosixPath("guide.md")]
     second = committed_list[1].as_pending()
     assert second.steps[0].effects != transactions[apply_order[1]].steps[0].effects
     assert second.steps == committed_list[1].steps
@@ -110,7 +110,7 @@ def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
     )
     op = update("Python", "Rust", context=UpdateContext(before="Current:\n"))
     review, preview = plan(base, (op,))
-    assert b"Rust on Linux" in publish(base, preview).files[Path("guide.md")]
+    assert b"Rust on Linux" in publish(base, preview).files[PurePosixPath("guide.md")]
 
     # Both original lines still exist, but the label now selects the other one.
     live = snapshot(
@@ -346,7 +346,7 @@ def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
 
 
 def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = snapshot("## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nTail.\n")
     op = Update(
         target=path_to_vfs(path),
@@ -853,7 +853,7 @@ def test_later_source_must_resolve_after_rename() -> None:
         plan(
             base,
             (
-                move_file(Path("guide.md"), Path("new.md")),
+                move_file(PurePosixPath("guide.md"), PurePosixPath("new.md")),
                 update("Old.", "New."),
             ),
         )

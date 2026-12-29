@@ -29,11 +29,8 @@ from ..errors import (
     TransactionError,
 )
 from ..storage.locks import WorkspaceLock, is_cancellation, try_workspace_lock
-from ..storage.workspace import (
-    canonical_workspace_key,
-    ensure_real_directory,
-    state_db_path,
-)
+from ..storage.roots import canonical_workspace_key, state_db_path
+from ..storage.workspace import ensure_real_directory
 from . import DEFAULT_TRANSACTION_TTL, normalize_utc
 from .codec import decode_record, encode_record
 
@@ -49,7 +46,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 15
+SCHEMA_VERSION: int = 16
 _HISTORY_TARGET_BYTES = 1 << 30
 _PRUNE_BATCH_SIZE = 128
 _MAX_ID_ATTEMPTS: int = 16
@@ -95,7 +92,7 @@ SELECT
     json_pretty(uncertain_paths) AS uncertain_paths,
     json_pretty(payload) AS payload
 FROM transactions
-ORDER BY created_at DESC, rowid DESC
+ORDER BY transactions.created_at DESC, rowid DESC
 """
 
 
@@ -119,7 +116,11 @@ class TransactionStatus(StrEnum):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TransactionSummary:
-    """Public metadata projection for CLI status without exposing internal batches or guards."""
+    """Public metadata projection for CLI status without exposing internal batches or guards.
+
+    `incomplete` defaults to `False` from the store; `Backend.list_records` sets it to
+    `True` after confirming via `try_workspace_lock` that a `busy=True` edit is abandoned.
+    """
 
     edit_id: EditId
     workspace_root: str
@@ -130,6 +131,32 @@ class TransactionSummary:
     updated_at: datetime
     uncertain_paths: tuple[str, ...] = ()
     diff_stats: str = ""
+
+    def to_dict(self, *, ref: str | None = None) -> dict[str, object]:
+        """Return the structured JSON wire dictionary for status listings."""
+        return {
+            "ref": ref,
+            "edit_id": self.edit_id,
+            "workspace_root": self.workspace_root,
+            "status": self.status.value,
+            "busy": self.busy,
+            "incomplete": self.incomplete,
+            "diff_stats": self.diff_stats,
+            "created_at": self.created_at.isoformat(),
+            "updated_at": self.updated_at.isoformat(),
+            "uncertain_paths": list(self.uncertain_paths),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class _HistoryRow:
+    """Projection of one transaction row for history-size eviction."""
+
+    edit_id: str
+    workspace_root: str
+    busy: int
+    is_recent: int
+    size: int
 
 
 class PublicationGuard(Protocol):
@@ -204,6 +231,13 @@ def _generate_edit_id() -> EditId:
 
 
 def _is_verified_non_destructive_failure(error: BaseException) -> bool:
+    """Report errors guaranteed to occur before publication or after verified rollback.
+
+    Callers of `store.publication()` must route every post-write failure through
+    `BatchCompensator` (which converts uncertain writes into `EDIT_INCOMPLETE`) so
+    any `StorageError` or cancellation escaping before `mark_published()` is safe to
+    clear `busy = 0`.
+    """
     if isinstance(error, (CommitError, StorageError)) or is_cancellation(error):
         return True
     return isinstance(error, TransactionError) and error.code in (
@@ -241,7 +275,7 @@ def _edit_incomplete_error(
     edit_id: EditId, uncertain: tuple[str, ...]
 ) -> TransactionError:
     return TransactionError.incomplete(
-        f"transaction '{edit_id}' requires manual recovery.",
+        f"Transaction '{edit_id}' requires manual recovery.",
         uncertain_paths=uncertain,
     )
 
@@ -372,16 +406,34 @@ class SqliteTransactionStore:
         """Borrow the caller's active lock and probe the others before taking a writer."""
         held: set[str] = set()
         borrowed = self._held_lock.held_root if self._held_lock else None
+        borrowed_key = (
+            canonical_workspace_key(borrowed) if borrowed is not None else None
+        )
         with ExitStack() as stack:
             for root in roots:
-                if Path(root) == borrowed or stack.enter_context(
+                if canonical_workspace_key(
+                    Path(root)
+                ) == borrowed_key or stack.enter_context(
                     try_workspace_lock(Path(root))
                 ):
                     held.add(root)
             yield held
 
     def _busy_roots(self, conn: sqlite3.Connection) -> set[str]:
-        if not conn.execute("PRAGMA table_info(transactions)").fetchall():
+        columns = {
+            row[1] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+        if not columns:
+            return set()
+        if not {"workspace_root", "busy"} <= columns:
+            if (
+                conn.execute("SELECT 1 FROM transactions LIMIT 1").fetchone()
+                is not None
+            ):
+                raise StorageError(
+                    StorageErrorCode.STORE_ERROR,
+                    f"Cannot safely reset '{self._db_path}': unrecognized non-empty transactions table.",
+                )
             return set()
         return {
             row[0]
@@ -679,6 +731,7 @@ class SqliteTransactionStore:
     def _collect_age(
         self, conn: sqlite3.Connection, workspace: str | None, cutoff: str | None
     ) -> int:
+        """Delete aged rows; non-busy (`busy = 0`) rows may be collected without WorkspaceLock."""
         if cutoff is None:
             return 0
         scope = {"workspace": workspace, "cutoff": cutoff}
@@ -705,9 +758,9 @@ class SqliteTransactionStore:
         """Estimate pressure before taking the writer. Roll back evictions if insertion fails."""
         version = conn.execute("PRAGMA data_version").fetchone()[0]
         rows = self._history_sizes(conn, cutoff)
-        excess = sum(row[4] for row in rows) - _HISTORY_TARGET_BYTES
+        excess = sum(row.size for row in rows) - _HISTORY_TARGET_BYTES
         roots: set[str] = (
-            {ws for _, ws, busy, _, _ in rows if busy} if excess > 0 else set()
+            {row.workspace_root for row in rows if row.busy} if excess > 0 else set()
         )
         with self._lock_roots(roots) as held, _immediate(conn):
             # Another writer invalidates both ordering and size. Defer to the next registration.
@@ -733,37 +786,38 @@ class SqliteTransactionStore:
 
     @staticmethod
     def _evictions(
-        rows: list[tuple[str, str, int, int, int]], held: set[str], excess: int
+        rows: list[_HistoryRow], held: set[str], excess: int
     ) -> tuple[list[str], int]:
         """Collect old records first, then just enough recent records to meet the target."""
         recent = 0
         victims: list[str] = []
-        for edit_id, ws, busy, is_recent, size in rows:
-            if busy and ws not in held:
+        for row in rows:
+            if row.busy and row.workspace_root not in held:
                 continue
-            if is_recent and excess <= 0:
+            if row.is_recent and excess <= 0:
                 break
-            victims.append(edit_id)
-            recent += is_recent
-            excess -= size
+            victims.append(row.edit_id)
+            recent += row.is_recent
+            excess -= row.size
         return victims, recent
 
     @staticmethod
     def _history_sizes(
         conn: sqlite3.Connection, cutoff: str | None
-    ) -> list[tuple[str, str, int, int, int]]:
+    ) -> list[_HistoryRow]:
         """Allocated pages rule out pressure cheaply. Only live payload bytes justify pruning."""
         pages = conn.execute("PRAGMA page_count").fetchone()[0]
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         if pages * page_size <= _HISTORY_TARGET_BYTES:
             return []
-        return conn.execute(
+        raw_rows = conn.execute(
             "SELECT edit_id, workspace_root, busy, (:cutoff IS NULL OR updated_at >= :cutoff), "
             "length(payload) + coalesce("
             "(SELECT sum(length(data)) FROM payload_blobs b WHERE b.edit_id = t.edit_id), 0) "
             "FROM transactions t ORDER BY updated_at, rowid",
             {"cutoff": cutoff},
         ).fetchall()
+        return [_HistoryRow(*row) for row in raw_rows]
 
     def _opportunistic_sweep(self, cutoff: str | None) -> None:
         """Defer age-based cleanup on SQLite contention."""

@@ -9,7 +9,7 @@
       .wordmark { font-size: 108px; font-weight: 700; letter-spacing: -5px; }
       .headline { font-size: 56px; font-weight: 700; letter-spacing: -2px; }
       .actions { font-size: 47px; }
-      .mono { font-family: Consolas, "Liberation Mono", monospace; font-size: 34px; }
+      .mono { font-family: Consolas, "Liberation Mono", monospace; font-size: 25px; }
       .caption { fill: #c9b9b9; font-size: 32px; }
       .feature { font-size: 32px; font-weight: 600; }
       .amber { fill: #f8e2b6; }
@@ -58,15 +58,15 @@
   </g>
 
   <rect x="65" y="406" width="1150" height="92" rx="18" fill="#1f1c1c" stroke="#413c3c" stroke-width="2"/>
-  <text x="640" y="463" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> query <tspan class="amber">docs/setup.md</tspan> -s <tspan class="mint">'select(.level == 2)'</tspan></text>
+  <text x="640" y="460" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> query <tspan class="amber">docs/setup.md</tspan> -s <tspan class="mint">'walk_nodes | select(.level == 2) | .title'</tspan></text>
 
   <g fill="none" stroke="#6bd6a9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
     <path d="M67 565Q90 531 113 565Q90 599 67 565Z"/>
     <circle cx="90" cy="565" r="7"/>
-    <path d="M391 555L412 545L433 555L412 565ZM391 565L412 575L433 565M391 575L412 585L433 575"/>
-    <path d="M883 554H901A14 14 0 0 1 901 582H888M894 543L883 554L894 565"/>
+    <path d="M419 555L440 545L461 555L440 565ZM419 565L440 575L461 565M419 575L440 585L461 575"/>
+    <path d="M897 554H915A14 14 0 0 1 915 582H902M908 543L897 554L908 565"/>
   </g>
   <text x="131" y="576" class="feature">Diff previews</text>
-  <text x="452" y="576" class="feature">Multi-file transactions</text>
-  <text x="935" y="576" class="feature">Rollback on failure</text>
+  <text x="479" y="576" class="feature">Multi-file transactions</text>
+  <text x="947" y="576" class="feature">Rollback on failure</text>
 </svg>

@@ -3,7 +3,7 @@
 from collections.abc import Iterator
 from dataclasses import replace
 
-from ..errors import ConflictError, Reason
+from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .changes import ChangeSet, ReplayMode
 from .documents import (
     Document,
@@ -17,13 +17,38 @@ from .documents import (
 from .draft import BoundOwner, VfsDraft
 from .edits import CharOffset, Edit, apply_edits
 from .intents import Update, UpdateScope
+from .markdown import OpenFence
 from .matching import is_heading_level_edit, replacement_starts, substitution_edits
+from .paths import VfsPath
 from .text import missing_blank_separator
 
 __all__ = [
     "apply_update",
+    "file_link_endpoints",
     "review_update",
 ]
+
+
+def file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
+    """Parse and validate non-root workspace-relative endpoints for a FILE_LINK update."""
+    if update.context is not None:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "FILE_LINK does not support contextual matching flags",
+        )
+    if not update.old:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "FILE_LINK requires non-empty old path text",
+        )
+    old, new = VfsPath.parse(update.old), VfsPath.parse(update.replacement)
+    if not old.parts or not new.parts:
+        raise ConflictError(
+            Reason.CONSTRAINT, "FILE_LINK needs workspace-relative file paths"
+        )
+    old.physical_parts()
+    new.physical_parts()
+    return old, new
 
 
 type _Match = tuple[Owner, Fragment, list[int]]
@@ -94,9 +119,7 @@ def review_update(draft: VfsDraft, operation: Update, effects: ChangeSet) -> Cha
         exclusions = _match_scope(bound, operation)
         count = _match_count(_match_update(bound.owner, operation, exclusions))
         effects = replace(effects, target_counts={operation.target: count})
-    if effects.replacements is None and (
-        operation.context is None or operation.context.hunk is None
-    ):
+    if effects.replacements is None:
         return effects.with_direct_replacements()
     return effects
 
@@ -159,14 +182,14 @@ def _whole_fragment_update(
     elif fragment in (Fragment.BODY, Fragment.PREAMBLE) and replacement:
         doc = bound.document
         if owner is not doc.last_body():
-            replacement += heading_separator(replacement, None)
+            replacement += heading_separator(replacement, OpenFence.at_end(replacement))
         elif doc.references:
             replacement += missing_blank_separator(replacement)
     draft.splice(
         operation.target,
         fragment,
         (Edit(start=CharOffset(0), end=CharOffset(len(current)), text=replacement),),
-        owner=bound,
+        owner=owner,
         replay_mode=ReplayMode.EXACT,
         scope=operation.scope,
         allow_level_change=fragment == Fragment.HEADING,
@@ -206,13 +229,14 @@ def _splice_selected_matches(
             owner_path,
             fragment,
             edits,
-            owner=replace(bound, owner=owner),
-            addresses=addresses,
+            owner=owner,
             replay_mode=ReplayMode.EXACT if context is not None else ReplayMode.SCOPED,
             scope=operation.scope,
             context=context,
             allow_level_change=allow_level,
         )
+        if fragment == Fragment.HEADING:
+            addresses.update(bound.addresses())
 
 
 def _validate_match_count(owner: Owner, operation: Update, count: int) -> None:
@@ -254,10 +278,9 @@ def _apply_matched_update(
             for node, fragment, starts in reversed(matches)
         )
         draft.splice_prose(bound.document, splices, exclusions, context=context)
-    if context is None or context.hunk is None:
-        draft.step.record_replacements(
-            count if operation.old != operation.replacement else 0
-        )
+    draft.step.record_replacements(
+        count if operation.old != operation.replacement else 0
+    )
     if collisions:
         draft.step.warn(
             f"{operation.target}: {collisions} existing destination occurrence(s) of {operation.replacement!r}; "

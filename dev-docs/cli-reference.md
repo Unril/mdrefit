@@ -69,7 +69,7 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 
 **Parameters**:
 
-- `--from-json STR`: Read a nonempty JSON array of operations from file or '-'.
+- `--from-json STR`: Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'.
 - `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
 - `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch, raw]_
@@ -196,7 +196,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 - `--before-context STR`: Required preceding context.
 - `--after-context STR`: Required following context.
 - `--unique`: Require exactly one match. _[default: False]_
-- `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
+- `--no-repair-links`: Opt out of automatic link repair (valid only with --scope heading). _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
 - `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
@@ -215,18 +215,16 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 **Parameters**:
 
 - `ROOT, --root`: Live path, ID[/path] or -1[/path]. Prefix ./ to force a live path. _[default: ""]_
-- `--max-depth, -d INT`: Limit filesystem traversal (0 stays at the root). Heading depth is separate.
-- `--heading-depth INT`: Limit heading traversal (0 omits child headings). Selected fields can still require parsing.
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
-- `--max-lines INT`: Excerpt size for .trimmed on edits (default 40).
-- `--select, -s STR`: jq expression over the addressed object. Use walk_nodes for descendants.
+- `--max-lines INT`: Excerpt size for .trimmed on edits, 1-500 lines (default 40).
+- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk_nodes to include headings.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
 - `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
 - `--limit INT`: Max records returned.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
-- `--fail-if-any`: Exit 4 on any result, or 5 on an incomplete audit without results. _[default: False]_
+- `--fail-if-any`: Exit 4 on any result (incomplete audits still exit 5 without results). _[default: False]_
 
 ## mdrefit apply
 
@@ -279,7 +277,7 @@ Remove old history and compact the database. Skip busy edits and leave workspace
 **Parameters**:
 
 - `--all`: Sweep records across all workspaces. _[default: False]_
-- `--older-than STR`: Time since last state change (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
+- `--older-than STR`: Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
 - `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit mcp

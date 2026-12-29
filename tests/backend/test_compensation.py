@@ -1,9 +1,10 @@
 """Tests for WriteDependency ordering, reverse-order compensation, and EDIT_INCOMPLETE."""
 
+import errno
 import os
 from asyncio import CancelledError
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -18,17 +19,19 @@ from mdrefit.storage.filesystem import (
     FileBatch,
     FileChange,
     FileSystem,
+    FsEntry,
     FsMove,
     WriteDependency,
 )
 from mdrefit.storage.workspace import (
+    FileIdentity,
     FileRevision,
 )
 from tests.assertions import raises_transaction
 from tests.backend.support import move_file, plan, prepare
 
 from .pub_helpers import dir_entry as _dir_entry
-from .pub_helpers import fail_replace_once, replacement_batch
+from .pub_helpers import fail_replace_once, replacement_batch, tamper_after_replace_once
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import moved_referrer_batch as _moved_referrer_batch
 from .pub_helpers import raise_cancelled as _raise_cancelled
@@ -40,8 +43,8 @@ def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    donor_rel = Path("a_donor.md")
-    receiver_rel = Path("tutorials/z_receiver.md")
+    donor_rel = PurePosixPath("a_donor.md")
+    receiver_rel = PurePosixPath("tutorials/z_receiver.md")
     (root / donor_rel).write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
     donor_before = _rev(root, donor_rel)
 
@@ -55,8 +58,8 @@ def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(
         guards={
             donor_rel: donor_before,
             receiver_rel: None,
-            Path("tutorials"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("tutorials"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -82,8 +85,8 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    donor_rel = Path("donor.md")
-    receiver_rel = Path("receiver.md")
+    donor_rel = PurePosixPath("donor.md")
+    receiver_rel = PurePosixPath("receiver.md")
     (root / donor_rel).write_bytes(b"section\n")
     (root / receiver_rel).write_bytes(b"existing\n")
     guards = {
@@ -102,16 +105,11 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
         dependencies=(WriteDependency(donor=donor_rel, receiver=receiver_rel),),
         guards=guards,
     )
-    real_replace = os.replace
-
-    def tamper_receiver_after_write(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        real_replace(source, dest)
-        if Path(dest) == root / receiver_rel:
-            (root / receiver_rel).write_bytes(b"foreign-edit\n")
-
-    monkeypatch.setattr(os, "replace", tamper_receiver_after_write)
+    tamper_after_replace_once(
+        monkeypatch,
+        root / receiver_rel,
+        lambda: (root / receiver_rel).write_bytes(b"foreign-edit\n"),
+    )
     with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -122,8 +120,12 @@ def test_forward_guard_blocks_donor_mutation_when_receiver_drifts(
 
 def _two_donor_batch(
     root: Path, *, first_after: bytes | None
-) -> tuple[FileBatch, Path, Path, Path]:
-    a_rel, b_rel, merged_rel = Path("a.md"), Path("b.md"), Path("merged.md")
+) -> tuple[FileBatch, PurePosixPath, PurePosixPath, PurePosixPath]:
+    a_rel, b_rel, merged_rel = (
+        PurePosixPath("a.md"),
+        PurePosixPath("b.md"),
+        PurePosixPath("merged.md"),
+    )
     (root / a_rel).write_bytes(b"one\n")
     (root / b_rel).write_bytes(b"two\n")
     (root / merged_rel).write_bytes(b"intro\n")
@@ -199,13 +201,13 @@ def test_pre_write_cancellation_propagates_without_touching_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    dest_rel = Path("new/doc.md")
+    dest_rel = PurePosixPath("new/doc.md")
     batch = FileBatch(
         files=(FileChange(path=dest_rel, before=None, after=b"new\n"),),
         guards={
             dest_rel: None,
-            Path("new"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("new"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -252,7 +254,7 @@ def test_moved_and_rewritten_orders_referrer_then_rename_then_moved_write(
     assert not (root / src_rel).exists()
     assert (root / dst_rel).read_bytes() == b"[img](../asset.png)\n"
     assert (root / ref_rel).read_bytes() == b"[doc](nested/new.md)\n"
-    assert set(result.created) == {Path("nested")}
+    assert set(result.created) == {PurePosixPath("nested")}
 
 
 def test_moved_file_rewrite_failure_reverses_rename_and_referrer(
@@ -283,16 +285,11 @@ def test_moved_file_foreign_bytes_block_reverse_rename_with_edit_incomplete(
     root = tmp_path.resolve()
     batch, src_rel, dst_rel, _ref_rel = _moved_referrer_batch(root)
 
-    real_replace = os.replace
-
-    def corrupt_after_moved_replace(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        real_replace(source, dest)
-        if Path(dest) == root / dst_rel:
-            (root / dst_rel).write_bytes(b"foreign\n")
-
-    monkeypatch.setattr(os, "replace", corrupt_after_moved_replace)
+    tamper_after_replace_once(
+        monkeypatch,
+        root / dst_rel,
+        lambda: (root / dst_rel).write_bytes(b"foreign\n"),
+    )
     with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -301,7 +298,7 @@ def test_moved_file_foreign_bytes_block_reverse_rename_with_edit_incomplete(
     assert (root / dst_rel).read_bytes() == b"foreign\n"
 
 
-def test_end_to_end_s15_extract_and_f03_cleanup_on_real_disk(
+def test_end_to_end_s15_extract_and_dir_cleanup_on_real_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
@@ -343,7 +340,7 @@ def test_end_to_end_s15_extract_and_f03_cleanup_on_real_disk(
     validated = tx.revalidate(FileSystem(root))
     result = FileSystem(root).publish(validated.candidate.batch)
     committed = validated.commit(result)
-    assert set(result.created) == {Path("tutorials")}
+    assert set(result.created) == {PurePosixPath("tutorials")}
     assert b"![Logo](../logo.png)" in (root / "tutorials/setup.md").read_bytes()
     assert b"tutorials/setup.md#linux" in index.read_bytes()
 
@@ -394,16 +391,16 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
     (src_dir / "a.md").write_bytes(b"[img](x.png)\n")
     (src_dir / "b.md").write_bytes(b"[img](y.png)\n")
     (src_dir / "asset.png").write_bytes(b"PNG")
-    ref_rel = Path("ref.md")
+    ref_rel = PurePosixPath("ref.md")
     (root / ref_rel).write_bytes(b"[a](docs/a.md)\n")
     move = FsMove(
-        source=Path("docs"),
-        destination=Path("learning"),
+        source=PurePosixPath("docs"),
+        destination=PurePosixPath("learning"),
         members=(
-            _dir_entry(root, Path("docs")),
-            _file_entry(root, Path("docs/a.md")),
-            _file_entry(root, Path("docs/b.md")),
-            _file_entry(root, Path("docs/asset.png")),
+            _dir_entry(root, PurePosixPath("docs")),
+            _file_entry(root, PurePosixPath("docs/a.md")),
+            _file_entry(root, PurePosixPath("docs/b.md")),
+            _file_entry(root, PurePosixPath("docs/asset.png")),
         ),
     )
     return FileBatch(
@@ -414,12 +411,12 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
                 after=b"[a](learning/a.md)\n",
             ),
             FileChange(
-                path=Path("learning/a.md"),
+                path=PurePosixPath("learning/a.md"),
                 before=b"[img](x.png)\n",
                 after=b"[img](../x.png)\n",
             ),
             FileChange(
-                path=Path("learning/b.md"),
+                path=PurePosixPath("learning/b.md"),
                 before=b"[img](y.png)\n",
                 after=b"[img](../y.png)\n",
             ),
@@ -427,12 +424,14 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
         relocations=(move,),
         guards={
             ref_rel: _rev(root, ref_rel),
-            Path("docs/a.md"): _rev(root, Path("docs/a.md")),
-            Path("docs/b.md"): _rev(root, Path("docs/b.md")),
-            Path("docs/asset.png"): _file_entry(root, Path("docs/asset.png")),
-            Path("docs"): _dir_entry(root, Path("docs")),
-            Path("learning"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("docs/a.md"): _rev(root, PurePosixPath("docs/a.md")),
+            PurePosixPath("docs/b.md"): _rev(root, PurePosixPath("docs/b.md")),
+            PurePosixPath("docs/asset.png"): _file_entry(
+                root, PurePosixPath("docs/asset.png")
+            ),
+            PurePosixPath("docs"): _dir_entry(root, PurePosixPath("docs")),
+            PurePosixPath("learning"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -463,7 +462,7 @@ def test_rollback_restores_moved_tree_after_member_changes(
     original.parent.mkdir(parents=True)
     original.write_bytes(b"old\n")
     backend = build_backend(tmp_path, build_store(tmp_path))
-    edit = prepare(backend, move_file(Path("d"), Path("e")), change)
+    edit = prepare(backend, move_file(PurePosixPath("d"), PurePosixPath("e")), change)
 
     def fail_assembly(_publisher: publication.BatchPublisher) -> None:
         raise OSError("revision assembly failed")
@@ -569,25 +568,25 @@ def test_grouped_relocations_compensate_when_second_rename_fails(
     (root / "a.md").write_bytes(b"A\n")
     (root / "b.md").write_bytes(b"B\n")
     move_a = FsMove(
-        source=Path("a.md"),
-        destination=Path("learning/a.md"),
-        members=(_file_entry(root, Path("a.md")),),
+        source=PurePosixPath("a.md"),
+        destination=PurePosixPath("learning/a.md"),
+        members=(_file_entry(root, PurePosixPath("a.md")),),
     )
     move_b = FsMove(
-        source=Path("b.md"),
-        destination=Path("learning/b.md"),
-        members=(_file_entry(root, Path("b.md")),),
+        source=PurePosixPath("b.md"),
+        destination=PurePosixPath("learning/b.md"),
+        members=(_file_entry(root, PurePosixPath("b.md")),),
     )
     batch = FileBatch(
         files=(),
         relocations=(move_a, move_b),
         guards={
-            Path("a.md"): _file_entry(root, Path("a.md")),
-            Path("b.md"): _file_entry(root, Path("b.md")),
-            Path("learning"): None,
-            Path("learning/a.md"): None,
-            Path("learning/b.md"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("a.md"): _file_entry(root, PurePosixPath("a.md")),
+            PurePosixPath("b.md"): _file_entry(root, PurePosixPath("b.md")),
+            PurePosixPath("learning"): None,
+            PurePosixPath("learning/a.md"): None,
+            PurePosixPath("learning/b.md"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
     real_rename = os.rename
@@ -702,10 +701,10 @@ def test_foreign_replacement_before_compensation_raises_edit_incomplete(
 
 def _s01_transfer_fixture(
     root: Path,
-) -> tuple[Path, Path, Path, bytes, bytes, FileBatch]:
-    guide_rel = Path("guide.md")
-    index_rel = Path("index.md")
-    receiver_rel = Path("tutorials/setup.md")
+) -> tuple[PurePosixPath, PurePosixPath, PurePosixPath, bytes, bytes, FileBatch]:
+    guide_rel = PurePosixPath("guide.md")
+    index_rel = PurePosixPath("index.md")
+    receiver_rel = PurePosixPath("tutorials/setup.md")
     guide_raw = b"# Guide\n\n## Install\n\nBody.\n"
     index_raw = b"[Install](guide.md#install)\n"
     (root / guide_rel).write_bytes(guide_raw)
@@ -725,8 +724,8 @@ def _s01_transfer_fixture(
             guide_rel: _rev(root, guide_rel),
             index_rel: _rev(root, index_rel),
             receiver_rel: None,
-            Path("tutorials"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("tutorials"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
     return guide_rel, index_rel, receiver_rel, guide_raw, index_raw, batch
@@ -737,21 +736,11 @@ def test_s01_transfer_succeeds_when_receiver_edited_after_write(
 ) -> None:
     root = tmp_path.resolve()
     guide_rel, index_rel, receiver_rel, _, _, batch = _s01_transfer_fixture(root)
-    real_replace = os.replace
-    armed = True
-
-    def tamper_receiver(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        nonlocal armed
-        if Path(dest) == root / index_rel and armed:
-            armed = False
-            real_replace(source, dest)
-            (root / receiver_rel).write_bytes(b"foreign-receiver\n")
-            return
-        real_replace(source, dest)
-
-    monkeypatch.setattr(os, "replace", tamper_receiver)
+    tamper_after_replace_once(
+        monkeypatch,
+        root / index_rel,
+        lambda: (root / receiver_rel).write_bytes(b"foreign-receiver\n"),
+    )
     FileSystem(root).publish(batch)
     assert (root / receiver_rel).read_bytes() == b"foreign-receiver\n"
     assert (root / guide_rel).read_bytes() == b"# Guide\n"
@@ -765,21 +754,12 @@ def test_s01_transfer_donor_edit_incomplete_rolls_back_referrer_and_receiver(
     guide_rel, index_rel, receiver_rel, _, index_raw, batch = _s01_transfer_fixture(
         root
     )
-    real_replace = os.replace
-    armed = True
-
-    def tamper_donor(
-        source: str | os.PathLike[str], dest: str | os.PathLike[str]
-    ) -> None:
-        nonlocal armed
-        if Path(dest) == root / guide_rel and armed:
-            armed = False
-            real_replace(source, dest)
-            (root / guide_rel).write_bytes(b"foreign-donor\n")
-            raise OSError("donor replace failed")
-        real_replace(source, dest)
-
-    monkeypatch.setattr(os, "replace", tamper_donor)
+    tamper_after_replace_once(
+        monkeypatch,
+        root / guide_rel,
+        lambda: (root / guide_rel).write_bytes(b"foreign-donor\n"),
+        error=OSError("donor replace failed"),
+    )
     with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
 
@@ -797,7 +777,7 @@ def test_post_rollback_verification_failure_records_uncertain_path(
 ) -> None:
     root = tmp_path.resolve()
     batch = replacement_batch(root, ("first.md", "second.md"), "old-", "new-")
-    first_rel, second_rel = Path("first.md"), Path("second.md")
+    first_rel, second_rel = PurePosixPath("first.md"), PurePosixPath("second.md")
     real_replace = os.replace
     real_read_opt = compensation.read_optional_current
     rolled_back_first = False
@@ -836,7 +816,7 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
 ) -> None:
     """Attempted move resolution errors still roll back completed earlier writes."""
     root = tmp_path.resolve()
-    a_rel, b_rel = Path("a.md"), Path("b.md")
+    a_rel, b_rel = PurePosixPath("a.md"), PurePosixPath("b.md")
     (root / a_rel).write_bytes(b"before-a\n")
     (root / b_rel).write_bytes(b"before-b\n")
     batch = FileBatch(
@@ -844,15 +824,15 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
         relocations=(
             FsMove(
                 source=b_rel,
-                destination=Path("moved.md"),
+                destination=PurePosixPath("moved.md"),
                 members=(_file_entry(root, b_rel),),
             ),
         ),
         guards={
             a_rel: _rev(root, a_rel),
             b_rel: _file_entry(root, b_rel),
-            Path("moved.md"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("moved.md"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
     real_rename = os.rename
@@ -883,10 +863,10 @@ def test_publication_compensates_created_dirs_on_write_failure(
 ) -> None:
     """Explicit directory creation rolls back cleanly after a subsequent file write fails."""
     root = tmp_path.resolve()
-    new_dir = Path("created_dir")
+    new_dir = PurePosixPath("created_dir")
     blocker = root / "blocker"
     blocker.write_bytes(b"not-a-dir")
-    bad_rel = Path("blocker/file.md")
+    bad_rel = PurePosixPath("blocker/file.md")
     rollback_batch = FileBatch(
         files=(FileChange(path=bad_rel, before=None, after=b"x\n"),),
         directories=(DirectoryChange(path=new_dir, action=DirectoryAction.CREATE),),
@@ -913,3 +893,119 @@ def test_publication_compensates_created_dirs_on_write_failure(
     assert exc.value.path == "blocker/file.md"
     assert created_seen
     assert not (root / new_dir).exists()
+
+
+def test_staged_file_create_records_unbuffered_bytes_and_post_chmod_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """StagedFile.create uses unbuffered writes and refreshes mode after chmod on failure."""
+    from mdrefit.storage import fs_staging
+    from mdrefit.storage.workspace import FilePermissions, read_revision
+
+    root = tmp_path.resolve()
+    staged_path = root / "staged.bin"
+    raw = b"hello world\n"
+    staged_path.write_bytes(raw)
+    staged = fs_staging.StagedFile(staged_path, read_revision(staged_path))
+    target = root / "dest.bin"
+
+    def force_fallback(
+        _src: str | os.PathLike[str], _dst: str | os.PathLike[str]
+    ) -> None:
+        if os.name == "nt":
+            raise OSError(errno.EPERM, "unsupported", None, 1)
+        raise OSError(errno.EXDEV, "cross-device link")
+
+    monkeypatch.setattr(os, "link", force_fallback)
+    if os.name == "posix":
+        real_fchmod = os.fchmod
+
+        def fail_after_fchmod(fd: int, mode: int) -> None:
+            real_fchmod(fd, mode)
+            raise OSError("boom after chmod")
+
+        monkeypatch.setattr(os, "fchmod", fail_after_fchmod)
+    else:
+        real_chmod = os.chmod
+
+        def fail_after_chmod(
+            path: int | str | bytes | os.PathLike[str] | os.PathLike[bytes],
+            mode: int,
+        ) -> None:
+            real_chmod(path, mode)
+            raise OSError("boom after chmod")
+
+        monkeypatch.setattr(os, "chmod", fail_after_chmod)
+    with pytest.raises(OSError, match="boom after chmod"):
+        staged.create(root, target, FilePermissions(0o644))
+    assert staged.created_revision is not None
+    assert staged.created_revision.raw == raw
+    assert target.read_bytes() == raw
+    if os.name == "posix":
+        assert staged.created_revision.mode == FilePermissions(0o644)
+
+
+def test_rollback_verification_rejects_restored_directory_replaced_by_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rollback verification detects kind mismatch when a restored directory becomes a file."""
+    root = tmp_path.resolve()
+    old_dir = root / "old_dir"
+    old_dir.mkdir()
+    blocker = old_dir / "new.md"
+    rel_dir = PurePosixPath("old_dir")
+    rel_blocker = PurePosixPath("old_dir/new.md")
+    batch = FileBatch(
+        files=(FileChange(path=rel_blocker, before=None, after=b"new\n"),),
+        directories=(DirectoryChange(path=rel_dir, action=DirectoryAction.REMOVE),),
+        guards={
+            rel_dir: FsEntry(
+                rel_dir,
+                FileIdentity.from_stat(old_dir.lstat()),
+                True,
+            ),
+            rel_blocker: None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+        },
+    )
+    real_link = os.link
+    real_open = os.open
+    real_mkdir = Path.mkdir
+
+    def fail_blocker_link(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst) == blocker:
+            raise OSError("simulated create failure")
+        real_link(src, dst)
+
+    def fail_blocker_open(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        flags: int,
+        mode: int = 0o777,
+    ) -> int:
+        if (
+            isinstance(path, (str, os.PathLike))
+            and isinstance(resolved := os.fspath(path), str)
+            and Path(resolved) == blocker
+        ):
+            raise OSError("simulated create failure")
+        return real_open(path, flags, mode)
+
+    def swap_dir_for_file(
+        self: Path,
+        mode: int = 0o777,
+        parents: bool = False,
+        exist_ok: bool = False,
+    ) -> None:
+        real_mkdir(self, mode=mode, parents=parents, exist_ok=exist_ok)
+        if self == old_dir:
+            self.rmdir()
+            self.write_bytes(b"not a dir\n")
+
+    monkeypatch.setattr(os, "link", fail_blocker_link)
+    monkeypatch.setattr(os, "open", fail_blocker_open)
+    monkeypatch.setattr(Path, "mkdir", swap_dir_for_file)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
+        FileSystem(root).publish(batch)
+    assert rel_dir.as_posix() in exc_info.value.uncertain_paths

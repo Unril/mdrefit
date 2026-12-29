@@ -6,8 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from functools import cache
-from ntpath import isreserved
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import (
     Any,
     Literal,
@@ -20,7 +19,7 @@ from typing import (
 )
 
 from .._compat import freeze
-from ..domain.changes import FileDigest, FragmentSource, RemovedFile
+from ..domain.changes import FragmentSource, RemovedFile
 from ..domain.paths import (
     VfsPath,
     VfsPathPart,
@@ -29,6 +28,7 @@ from ..domain.paths import (
 )
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from ..errors import ConflictError, InputError, StorageError, StorageErrorCode
+from ..storage.workspace import reject_reserved_component
 
 __all__ = [
     "decode_record",
@@ -42,6 +42,7 @@ _RECORD_TYPES: dict[str, type[PendingTransaction] | type[CommittedTransaction]] 
     "pending": PendingTransaction,
     "committed": CommittedTransaction,
 }
+_MISSING = sentinel("_MISSING")
 
 
 def _corrupt(message: str) -> StorageError:
@@ -89,10 +90,10 @@ def _expect_str(raw: object, label: str) -> str:
     return raw
 
 
-def _expect_rel_path(raw: object, label: str) -> Path:
+def _expect_rel_path(raw: object, label: str) -> PurePosixPath:
     text = _expect_str(raw, label)
     if text == "":
-        return Path()
+        return PurePosixPath()
     if (
         "\x00" in text
         or text.startswith(("/", "\\"))
@@ -100,12 +101,16 @@ def _expect_rel_path(raw: object, label: str) -> Path:
         or has_drive_prefix(text)
     ):
         raise _corrupt(f"unsafe workspace path in {label}: {text!r}")
-    path = Path(text)
-    if path.is_absolute() or path.anchor or path.drive:
+    path = PurePosixPath(text)
+    if path.is_absolute() or path.anchor:
         raise _corrupt(f"unsafe workspace path in {label}: {text!r}")
     for part in path.parts:
-        if part in (".", "..") or isreserved(part) or part.endswith((".", " ")):
+        if part in (".", ".."):
             raise _corrupt(f"unsafe workspace path in {label}: {text!r}")
+    try:
+        reject_reserved_component(path.parts, text)
+    except StorageError as exc:
+        raise _corrupt(f"unsafe workspace path in {label}: {text!r}") from exc
     return path
 
 
@@ -228,7 +233,7 @@ class _Encoder:
     def _encode_container(self, value: Any, tp: Any, origin: Any) -> object:
         if origin is tuple:
             return self._encode_tuple(value, get_args(tp))
-        if origin is Mapping:
+        if origin in (Mapping, frozendict):
             k_tp, v_tp = get_args(tp)
             return [
                 [self.encode_value(k, k_tp), self.encode_value(v, v_tp)]
@@ -242,7 +247,7 @@ class _Encoder:
         raise _corrupt(f"unsupported encode type: {tp!r}")
 
     def _encode_leaf(self, value: Any, tp: Any) -> object:
-        if tp is Path:
+        if tp is PurePosixPath:
             return value.as_posix()
         if tp is VfsPathPart:
             return [value.name, value.occurrence]
@@ -266,6 +271,7 @@ class _Encoder:
         for branch in non_none:
             unwrapped = _branch_type(branch)
             if isinstance(value, unwrapped):
+                # Union wire tags use Python class names; bump SCHEMA_VERSION in store.py on renames.
                 return {"t": unwrapped.__name__, "v": self.encode_value(value, branch)}
         raise _corrupt(f"value {type(value).__name__} not in union {non_none!r}")
 
@@ -284,9 +290,6 @@ class _Encoder:
             "sources": self._sources,
         }
         return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
-
-
-_MISSING = object()
 
 
 class _Decoder:
@@ -332,14 +335,14 @@ class _Decoder:
     def _decode_container(self, raw: object, tp: Any, origin: Any, label: str) -> Any:
         if origin is tuple:
             return self._decode_tuple(raw, get_args(tp), label)
-        if origin is Mapping:
+        if origin in (Mapping, frozendict):
             return self._decode_mapping(raw, get_args(tp), label)
         if _is_dc_type(tp):
             return self._decode_dataclass(raw, cast(type[Any], tp), label)
         raise _corrupt(f"unsupported decode type in {label}: {tp!r}")
 
     def _decode_leaf(self, raw: object, tp: Any, label: str) -> Any:
-        if tp is Path:
+        if tp is PurePosixPath:
             return _expect_rel_path(raw, label)
         if tp is VfsPathPart:
             return _validate_vfs_part(raw)
@@ -425,8 +428,6 @@ class _Decoder:
             instance = cls(**kwargs)
         except (InputError, ValueError, TypeError, ConflictError) as exc:
             raise _corrupt(f"invalid {cls.__name__}: {exc}") from exc
-        if isinstance(instance, FileDigest) and instance.size < 0:
-            raise _corrupt("FileDigest.size must be >= 0")
         return instance
 
 

@@ -1,10 +1,10 @@
 """Document merge lifecycle, ownership reversal, H6 bounds, and endpoint guards."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
-from mdrefit import engine
+from mdrefit import common
 from mdrefit.domain.changes import (
     ConsumedDocument,
     PhysicalAction,
@@ -16,6 +16,7 @@ from mdrefit.errors import (
     StorageErrorCode,
 )
 from mdrefit.storage.filesystem import (
+    FileSystem,
     Snapshot,
     WriteDependency,
     path_to_vfs,
@@ -25,26 +26,82 @@ from tests.assertions import raises_conflict, raises_storage
 from .support import commit, commit_validated, move_file, plan, publish
 
 
+def test_eof_terminated_frontmatter_merge_onto_nonempty_body_and_undo() -> None:
+    """Merging EOF-terminated frontmatter onto a nonempty body appends LF and round-trips."""
+    base = Snapshot(
+        {
+            PurePosixPath("donor.md"): b"---\na: 1\n---",
+            PurePosixPath("recv.md"): b"# Body\n",
+        }
+    )
+    tx, _ = plan(
+        base, (move_file(PurePosixPath("donor.md"), PurePosixPath("recv.md")),)
+    )
+    committed, applied = commit(base, tx)
+    assert applied.files[PurePosixPath("recv.md")] == b"---\na: 1\n---\n# Body\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_merge_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
+    """F07: Merging a frontmatter donor with preamble text does not insert a triple newline."""
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("recv.md")
+    donor_raw = b"---\ntitle: Guide\n---\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
+    base = Snapshot({donor: donor_raw, receiver: b"# Recv\n"})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    text = applied.files[receiver].decode()
+    assert (
+        text
+        == "---\ntitle: Guide\n---\n# Recv\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
+    )
+    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    assert restored.files[donor] == donor_raw
+
+
+def test_plan_rejects_mismatched_merge_donor_text() -> None:
+    """plan() rejects a merge when the donor file changes between staging and batch verification."""
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("recv.md")
+    reads = 0
+
+    class _ShiftingDonorSession(FileSystem):
+        def read_physical_text(self, path: PurePosixPath) -> str:
+            nonlocal reads
+            if path == donor:
+                reads += 1
+                if reads > 1:
+                    return "# Stale\n"
+            return super().read_physical_text(path)
+
+    with raises_conflict(Reason.MODIFIED):
+        plan(
+            _ShiftingDonorSession(
+                Snapshot({donor: b"# Expected\n", receiver: b"# Recv\n"})
+            ),
+            (move_file(donor, receiver),),
+        )
+    assert reads >= 2
+
+
 def test_equal_donors_count_separately_but_share_identical_splices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     donor = "café".encode()
     base = Snapshot(
         {
-            Path("a.md"): donor,
-            Path("b.md"): donor,
-            Path("x.md"): b"",
-            Path("y.md"): b"",
+            PurePosixPath("a.md"): donor,
+            PurePosixPath("b.md"): donor,
+            PurePosixPath("x.md"): b"",
+            PurePosixPath("y.md"): b"",
         }
     )
     moves = (
-        move_file(Path("a.md"), Path("x.md")),
-        move_file(Path("b.md"), Path("y.md")),
+        move_file(PurePosixPath("a.md"), PurePosixPath("x.md")),
+        move_file(PurePosixPath("b.md"), PurePosixPath("y.md")),
     )
     # Two verbatim donors plus one distinct nonempty receiver fragment.
-    monkeypatch.setattr(engine, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor))
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor))
     plan(base, moves, repair_links=False)
-    monkeypatch.setattr(engine, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor) - 1)
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor) - 1)
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(base, moves, repair_links=False)
 
@@ -69,7 +126,7 @@ def test_equal_donors_count_separately_but_share_identical_splices(
 def test_document_merge_preserves_format_and_reverses_ownership(
     destination: str, receiver_text: bytes, owned: bytes
 ) -> None:
-    donor, receiver = Path("notes.md"), Path("handbook.md")
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("handbook.md")
     original = b"\xef\xbb\xbfNotes\r\n=====\r\n\r\n#### Detail\r\n\r\nKeep  \r\nLast"
     metadata = b"---\ntitle: Keep\n---\n\n" if receiver_text else b""
     base = Snapshot({donor: original, receiver: metadata + receiver_text})
@@ -133,7 +190,11 @@ def test_document_merge_preserves_format_and_reverses_ownership(
 def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed_root() -> (
     None
 ):
-    donor, receiver, index = Path("notes.md"), Path("handbook.md"), Path("index.md")
+    donor, receiver, index = (
+        PurePosixPath("notes.md"),
+        PurePosixPath("handbook.md"),
+        PurePosixPath("index.md"),
+    )
     original = b"\xef\xbb\xbf# Handbook\r\n\r\n## Existing\r\n\r\nKeep.\r\n\r\n"
     base = Snapshot(
         {
@@ -173,7 +234,11 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
 
 
 def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
-    donor, receiver, index = Path("levels.md"), Path("handbook.md"), Path("index.md")
+    donor, receiver, index = (
+        PurePosixPath("levels.md"),
+        PurePosixPath("handbook.md"),
+        PurePosixPath("index.md"),
+    )
     headings = "".join(f"{'#' * level} Level {level}\n\n" for level in range(1, 7))
     base = Snapshot(
         {
@@ -204,7 +269,9 @@ def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
 def test_document_merge_refuses_unsafe_endpoints(
     source: bytes, destination: str, receiver_text: bytes
 ) -> None:
-    base = Snapshot({Path("notes.md"): source, Path("handbook.md"): receiver_text})
+    base = Snapshot(
+        {PurePosixPath("notes.md"): source, PurePosixPath("handbook.md"): receiver_text}
+    )
     move = Move(
         source=VfsPath.parse("notes.md"),
         destination=VfsDestination(VfsPath.parse(destination)),
@@ -216,18 +283,20 @@ def test_document_merge_refuses_unsafe_endpoints(
 def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:
     base = Snapshot(
         {
-            Path("donor.md"): b"# Donor\n\nBody.\n",
-            Path("recv.md"): b"# Guide\n\nIntro.\n",
-            Path("other.md"): b"See [Donor](donor.md).\n",
+            PurePosixPath("donor.md"): b"# Donor\n\nBody.\n",
+            PurePosixPath("recv.md"): b"# Guide\n\nIntro.\n",
+            PurePosixPath("other.md"): b"See [Donor](donor.md).\n",
         }
     )
     tx, _ = plan(
         base,
-        (move_file(Path("donor.md"), Path("recv.md")),),
+        (move_file(PurePosixPath("donor.md"), PurePosixPath("recv.md")),),
         repair_links=False,
     )
     committed, live = commit(base, tx)
-    assert live.files[Path("other.md")] == base.files[Path("other.md")]
+    assert (
+        live.files[PurePosixPath("other.md")] == base.files[PurePosixPath("other.md")]
+    )
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
@@ -255,7 +324,7 @@ def test_merge_changes_only_owned_keys_on_undo(
     new: str,
     expected: str,
 ) -> None:
-    donor, receiver = Path("donor.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("donor.md"), PurePosixPath("guide.md")
 
     def encoded(text: str, body: str) -> bytes:
         return f"{metadata}\n{text}{metadata}\n{body}".encode()
@@ -280,15 +349,15 @@ def test_merge_changes_only_owned_keys_on_undo(
 
 
 def test_folder_append_reverses_nested_roots_and_prose_in_order() -> None:
-    receiver = Path("guide.md")
+    receiver = PurePosixPath("guide.md")
     base = Snapshot(
         {
-            Path("sources/a.md"): b"## One\n",
-            Path("sources/b.md"): b"Text.\n\n#### Deep\n",
+            PurePosixPath("sources/a.md"): b"## One\n",
+            PurePosixPath("sources/b.md"): b"Text.\n\n#### Deep\n",
             receiver: b"Intro.\n",
         }
     )
-    tx, _ = plan(base, (move_file(Path("sources"), receiver),))
+    tx, _ = plan(base, (move_file(PurePosixPath("sources"), receiver),))
     committed, applied = commit(base, tx)
     assert applied.files[receiver] == b"Intro.\n## One\n\nText.\n\n#### Deep\n"
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
@@ -300,7 +369,7 @@ def test_folder_append_reverses_nested_roots_and_prose_in_order() -> None:
     ids=["non-mapping", "different-format"],
 )
 def test_merge_refuses_metadata_that_cannot_be_combined(metadata: bytes) -> None:
-    donor, receiver = Path("notes.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("guide.md")
     base = Snapshot(
         {
             donor: metadata + b"# Notes\n",
@@ -312,15 +381,15 @@ def test_merge_refuses_metadata_that_cannot_be_combined(metadata: bytes) -> None
 
 
 def test_repeated_frontmatter_donor_keys_reverse_to_initial_receiver_values() -> None:
-    receiver = Path("handbook.md")
+    receiver = PurePosixPath("handbook.md")
     base = Snapshot(
         {
-            Path("notes/01.md"): b"---\nstatus: one\n---\n# First\n",
-            Path("notes/02.md"): b"---\nstatus: two\n---\n# Last\n",
+            PurePosixPath("notes/01.md"): b"---\nstatus: one\n---\n# First\n",
+            PurePosixPath("notes/02.md"): b"---\nstatus: two\n---\n# Last\n",
             receiver: b"---\nstatus: original\n---\n# Receiver\n",
         }
     )
-    tx, _ = plan(base, (move_file(Path("notes"), receiver),))
+    tx, _ = plan(base, (move_file(PurePosixPath("notes"), receiver),))
     committed, applied = commit(base, tx)
     assert (
         applied.files[receiver]
@@ -350,7 +419,7 @@ def test_repeated_frontmatter_donor_keys_reverse_to_initial_receiver_values() ->
 def test_merge_undo_restores_replaced_keys_and_keeps_later_metadata(
     before: bytes, incoming: bytes, merged: bytes
 ) -> None:
-    donor, receiver = Path("notes.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("guide.md")
     base = Snapshot({donor: incoming + b"# Notes\n", receiver: before + b"# Guide\n"})
     tx, _ = plan(base, (move_file(donor, receiver),))
     committed, applied = commit(base, tx)
@@ -412,7 +481,7 @@ def test_owned_frontmatter_key_drift_blocks_retry_and_undo(
     drift: str,
     key: str,
 ) -> None:
-    donor, receiver = Path("notes.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("guide.md")
     base = Snapshot(
         {
             donor: f"{fence}\n{incoming}{fence}\n# Notes\n".encode(),
@@ -440,7 +509,7 @@ def test_owned_frontmatter_key_drift_blocks_retry_and_undo(
 def test_frontmatter_adoption_preserves_later_receiver_keys_on_undo(
     fence: bytes, adopted: bytes, added: bytes
 ) -> None:
-    receiver, donor = Path("handbook.md"), Path("notes.md")
+    receiver, donor = PurePosixPath("handbook.md"), PurePosixPath("notes.md")
     base = Snapshot({receiver: b"Old.\n", donor: fence + adopted + fence + b"New.\n"})
     tx, _ = plan(base, (move_file(donor, receiver),))
     committed, applied = commit(base, tx)
@@ -456,7 +525,11 @@ def test_frontmatter_adoption_preserves_later_receiver_keys_on_undo(
 
 
 def test_chained_merges_verify_each_version_of_the_same_key() -> None:
-    first, second, receiver = Path("one.md"), Path("two.md"), Path("guide.md")
+    first, second, receiver = (
+        PurePosixPath("one.md"),
+        PurePosixPath("two.md"),
+        PurePosixPath("guide.md"),
+    )
     base = Snapshot(
         {
             first: b"---\nstatus: draft\n---\n# First\n",
@@ -481,12 +554,12 @@ def test_chained_merges_verify_each_version_of_the_same_key() -> None:
 
 
 def test_copy_document_rebases_only_the_appended_preamble() -> None:
-    source, receiver = Path("notes/intro.md"), Path("guide.md")
+    source, receiver = PurePosixPath("notes/intro.md"), PurePosixPath("guide.md")
     base = Snapshot(
         {
             source: b"See [chart](chart.png).\n",
             receiver: b"Old.\n",
-            Path("notes/chart.png"): b"image",
+            PurePosixPath("notes/chart.png"): b"image",
         }
     )
     copy = Insert(

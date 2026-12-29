@@ -5,8 +5,6 @@ from dataclasses import dataclass, replace
 from operator import attrgetter
 from typing import NamedTuple
 
-from more_itertools import unique_everseen
-
 from .._compat import freeze
 from ..errors import ConflictError, Reason, StorageError
 from .changes import (
@@ -44,9 +42,10 @@ from .intents import (
 )
 from .links import may_contain_links
 from .paths import VfsPath, VfsPathPart, VirtualTail, missing_heading_error
-from .virtual_overlay import ALL_ENTRIES, DraftFile, DraftWorkspace, VirtualOverlay
+from .virtual_overlay import DraftFile, DraftWorkspace, VirtualOverlay
 from .workspace import (
     EditWorkspace,
+    LinkPolicy,
     ResolvedDestination,
     VacantDestination,
     VfsEntry,
@@ -194,7 +193,7 @@ class StepChanges:
             )
         return ChangeSet(
             write_set=tuple(slot.finalized(addresses) for slot in self._slots),
-            warnings=tuple(unique_everseen(self.warnings)),
+            warnings=tuple(dict.fromkeys(self.warnings)),
             resolved_moves=tuple(self._moves),
             replacements=self.replacements,
         )
@@ -268,13 +267,13 @@ class VfsDraft:
         return self.namespace.split_path(path)[0]
 
     def resolve_operand_files(self, targets: Iterable[VfsPath]) -> tuple[VfsPath, ...]:
-        """Resolve virtual target paths to physical file paths, falling back to root on ConflictError."""
+        """Resolve valid virtual targets to physical files, skipping invalid addresses."""
         resolved: list[VfsPath] = []
         for target in targets:
             try:
                 resolved.append(self.physical_file(target))
             except ConflictError:
-                resolved.append(VfsPath())
+                continue
         return tuple(resolved)
 
     def _load_operand(self, operand: VfsPath | ResolvedDestination) -> None:
@@ -290,7 +289,9 @@ class VfsDraft:
             self._load_document(path)
             return
         if entry.kind == VfsEntryKind.DIRECTORY:
-            for child in self.physical_entries(path, include_ignored=False):
+            for child in self.physical_entries(
+                path, include_ignored=False, links="read"
+            ):
                 if child.kind == VfsEntryKind.DOCUMENT:
                     self._load_document(child.path)
 
@@ -301,40 +302,11 @@ class VfsDraft:
         discover_links: bool,
     ) -> dict[VfsPath, Document]:
         """Load operands and, when needed, other documents that may link to them."""
-        for operand in unique_everseen(paths_to_load):
+        for operand in dict.fromkeys(paths_to_load):
             self._load_operand(operand)
         if discover_links:
             self._discover_link_sources()
         return self.reference_documents(include_inputs=True)
-
-    def cleanup_empty_removed_dirs(self, absent_paths: Iterable[VfsPath]) -> None:
-        """Mark ancestor directories removed once removals leave them empty in the overlay."""
-        for path in sorted(set(absent_paths), key=lambda item: -len(item.parts)):
-            if any(
-                removed.is_descendant_of(path) for removed in self.namespace.removed
-            ) and not self.view.list_physical(path, ALL_ENTRIES):
-                self.namespace.mark_cleaned(path)
-
-    def mark_empty_created_dirs_removed(
-        self, cleanup_dirs: tuple[VfsPath, ...]
-    ) -> None:
-        """Mark still-owned empty created directories removed bottom-up."""
-        for path in sorted(cleanup_dirs, key=lambda item: -len(item.parts)):
-            entry = self.namespace.resolve_physical(path)
-            if entry is None or entry.kind != VfsEntryKind.DIRECTORY:
-                continue
-            if not self.view.list_physical(path, ALL_ENTRIES):
-                self.namespace.mark_cleaned(path)
-
-    def empty_cleanup_dirs(
-        self, cleanup_dirs: tuple[VfsPath, ...]
-    ) -> tuple[VfsPath, ...]:
-        """Return the subset of owned created directories that are empty in this draft overlay."""
-        return tuple(
-            path
-            for path in cleanup_dirs
-            if not self.view.list_physical(path, ALL_ENTRIES)
-        )
 
     def read_physical_bytes(self, physical: VfsPath) -> bytes:
         """Capture a live document during an edit, before its new image is finalized."""
@@ -347,14 +319,18 @@ class VfsDraft:
         return self.view.read_bytes(physical)
 
     def physical_entries(
-        self, root: VfsPath, *, include_ignored: bool = True
+        self,
+        root: VfsPath,
+        *,
+        include_ignored: bool = True,
+        links: LinkPolicy = "reject",
     ) -> tuple[VfsEntry, ...]:
         """Collect all overlay entries under root in sorted depth-first order."""
         return tuple(
             self.view.walk_physical(
                 root,
                 include_ignored=include_ignored,
-                links="reject" if include_ignored else "read",
+                links=links,
             )
         )
 
@@ -377,12 +353,14 @@ class VfsDraft:
         """Delete a captured tree bottom-up and retain its step-local addresses for undo."""
         for item in change.files:
             self.remove_physical_file(item.path)
+        for item in change.files:
+            self.namespace.cancel_removed_move(item.path)
         retained: list[VfsPath] = []
         for directory in reversed(change.directories):
             # Implicit parents disappear with their last staged child.
             if self.resolve_physical(directory) is not None:
                 retained.append(directory)
-                self.remove_physical_directory(directory)
+                self.namespace.remove_directory(directory)
         self.namespace.cancel_removed_move(change.path)
         self.step.record_change(replace(change, directories=tuple(reversed(retained))))
 
@@ -392,25 +370,25 @@ class VfsDraft:
         self._files.pop(physical, None)
         self.namespace.remove_file(physical)
 
-    def remove_physical_directory(self, physical: VfsPath) -> None:
-        """Mark a physical directory removed in the overlay and schedule explicit deletion."""
-        self.namespace.remove_directory(physical)
-
     def restore_physical_file(self, physical: VfsPath, raw: bytes) -> None:
         """Mark a physical file created in the overlay and queue its exact raw bytes."""
         self._create_physical_file(physical)
         self._files[physical] = DraftFile(raw)
-
-    def restore_physical_directory(self, physical: VfsPath) -> None:
-        """Mark a physical directory created in the overlay and schedule explicit creation."""
-        self.namespace.create_directory(physical)
 
     def relocation_inventory(self, source: VfsPath) -> tuple[VfsPath, ...]:
         """Share one pre-move observation between input verification and staging in this step."""
         inventories = self.step.relocation_inventories
         if source not in inventories:
             inventories[source] = tuple(
-                sorted((entry.path for entry in self.physical_entries(source)), key=str)
+                sorted(
+                    (
+                        entry.path
+                        for entry in self.physical_entries(
+                            source, include_ignored=True, links="reject"
+                        )
+                    ),
+                    key=str,
+                )
             )
         return inventories[source]
 
@@ -760,17 +738,22 @@ class VfsDraft:
         """Apply bound destinations, refreshing addresses when a heading changes."""
         addresses = self.addresses()
         for owner, fragment, edits in splices:
+            owner_path = addresses[owner]
             self.splice(
-                addresses[owner],
+                owner_path,
                 fragment,
                 edits,
                 owner=owner,
-                addresses=addresses,
                 replay_mode=ReplayMode.EXACT,
                 scope=UpdateScope.FILE_LINK,
                 context=context,
                 derived_kind=derived_kind,
             )
+            if fragment == Fragment.HEADING:
+                physical = self.physical_file(owner_path)
+                addresses.update(
+                    collect_addresses({physical: self.documents[physical]})
+                )
 
     def splice_prose(
         self,
@@ -813,8 +796,7 @@ class VfsDraft:
         fragment: Fragment,
         edits: Edits,
         *,
-        owner: Owner | BoundOwner | None = None,
-        addresses: dict[Owner, VfsPath] | None = None,
+        owner: Owner,
         replay_mode: ReplayMode = ReplayMode.SCOPED,
         scope: UpdateScope | None = None,
         context: UpdateContext | None = None,
@@ -822,23 +804,15 @@ class VfsDraft:
         allow_level_change: bool = False,
     ) -> TextChange | None:
         """Return the recorded edit unless its evidence belongs to a larger change."""
-        if owner is None:
-            owner = self.bind_owner(path)
-        if isinstance(owner, BoundOwner):
-            physical, doc, owner = owner.physical, owner.document, owner.owner
-        else:
-            physical = self.physical_file(path)
-            doc = self.documents[physical]
+        physical = self.physical_file(path)
+        doc = self.documents[physical]
         source = self._apply_splice(
             doc, owner, fragment, edits, allow_level_change=allow_level_change
         )
         final_owner = path
         if source is not None and fragment == Fragment.HEADING:
             # Sibling ordinals and descendant addresses may change together.
-            current = collect_addresses({physical: doc})
-            final_owner = current[owner]
-            if addresses is not None:
-                addresses.update(current)
+            final_owner = collect_addresses({physical: doc})[owner]
         # A placement captures its final text, including later donor prose and repairs.
         if source is None or self.step.owns_section(owner):
             return None
@@ -886,26 +860,32 @@ class VfsDraft:
             bound.physical,
             fragment,
             (Edit(start=CharOffset(0), end=CharOffset(len(original)), text=text),),
-            owner=bound,
+            owner=bound.owner,
             replay_mode=ReplayMode.EXACT,
         )
 
-    def write_references(self, path: VfsPath, text: str) -> None:
-        """Replace an owned closing block, retaining exact undo evidence."""
-        self.replace_block(self.bind_owner(path), Fragment.REFERENCES, text)
-
-    def write_metadata(self, path: VfsPath, text: str) -> None:
-        """Replace a document's entire frontmatter span as an exact splice."""
+    def _write_block(self, path: VfsPath, fragment: Fragment, text: str) -> None:
+        """Replace a document's metadata or closing-definitions block by its virtual address."""
         physical, entry, inner = self.namespace.split_path(path)
-        if (
-            entry is None
-            or entry.kind != VfsEntryKind.DOCUMENT
-            or not inner.is_metadata
-        ):
-            raise ConflictError(Reason.MISSING, f"Metadata missing: {path}")
+        valid = (
+            inner.is_metadata
+            if fragment is Fragment.FRONTMATTER
+            else inner.is_references
+        )
+        if entry is None or entry.kind != VfsEntryKind.DOCUMENT or not valid:
+            label = "Metadata" if fragment is Fragment.FRONTMATTER else "References"
+            raise ConflictError(Reason.MISSING, f"{label} missing: {path}")
         doc = self._load_document(physical)
         self.replace_block(
             BoundOwner(physical=physical, document=doc, owner=doc),
-            Fragment.FRONTMATTER,
+            fragment,
             text,
         )
+
+    def write_references(self, path: VfsPath, text: str) -> None:
+        """Replace an owned closing block addressed by its @references path."""
+        self._write_block(path, Fragment.REFERENCES, text)
+
+    def write_metadata(self, path: VfsPath, text: str) -> None:
+        """Replace a document's entire frontmatter span addressed by its @frontmatter.* path."""
+        self._write_block(path, Fragment.FRONTMATTER, text)

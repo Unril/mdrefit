@@ -1,6 +1,6 @@
 """Setext, H6, metadata-only, nested selection, list-embedded headings, and open-fence rules."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -39,7 +39,7 @@ def test_insert_setext_heading_after_empty_body_heading(
     source: bytes, expected: bytes
 ) -> None:
     """Setext blank-line separation routes to BODY instead of crossing HEADING bounds."""
-    doc = Path("a.md")
+    doc = PurePosixPath("a.md")
     base = Snapshot({doc: source})
     tx, _ = plan(
         base,
@@ -61,7 +61,9 @@ def test_h6_section_survives_preview_apply_retry_and_undo(copy: bool) -> None:
     deep_heading_source = "".join(
         f"{'#' * level} Level {level}\n" for level in range(1, 7)
     ).encode()
-    source, receiver, index = map(Path, ("deep.md", "docs/deep.md", "index.md"))
+    source, receiver, index = map(
+        PurePosixPath, ("deep.md", "docs/deep.md", "index.md")
+    )
     link = b"[Deep](deep.md#level-6)\n"
     base = Snapshot({source: deep_heading_source, index: link})
     donor = path_to_vfs(source).child(VfsPathPart.heading("Level 1", 1))
@@ -83,7 +85,7 @@ def test_h6_section_survives_preview_apply_retry_and_undo(copy: bool) -> None:
 
 @pytest.mark.parametrize("delimiter", [b"---", b"+++"], ids=["yaml", "toml"])
 def test_append_to_metadata_only_document_reverses_separator(delimiter: bytes) -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     raw = delimiter + b"\nlabel: Guide\n" + delimiter
     base = Snapshot({path: raw})
     tx, _ = plan(
@@ -97,7 +99,7 @@ def test_append_to_metadata_only_document_reverses_separator(delimiter: bytes) -
 
 
 def test_nested_selection_remove_and_insert() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     raw = (
         b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n### Notes\n\nSecond.\n"
     )
@@ -134,7 +136,7 @@ def test_nested_selection_remove_and_insert() -> None:
 def test_list_text_edits_tolerate_enclosing_opener_drift(
     scope_name: str, opener: bytes
 ) -> None:
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     original = b"- First\n\n  ## Task\n\n  Details.\n\n# Tail\n"
     old, new = ("Details", "Edited") if scope_name == "body" else ("Task", "Renamed")
     operation = Update(
@@ -171,7 +173,7 @@ def test_list_text_edits_tolerate_enclosing_opener_drift(
 def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
     replacement: str, indent: bytes
 ) -> None:
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     original = b"- ## Task\n\n  Details.\n" + indent + b"- Neighbor\n"
     base = Snapshot({path: original})
     section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
@@ -190,7 +192,7 @@ def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
 
 
 def test_list_body_update_can_intentionally_replace_nested_item() -> None:
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     original = b"- ## Task\n\n  Details.\n  - Nested\n- Neighbor\n"
     base = Snapshot({path: original})
     section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
@@ -207,7 +209,7 @@ def test_list_body_update_can_intentionally_replace_nested_item() -> None:
 
 
 def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     base = Snapshot({path: b"---\n# Comment\n...\n- ## Task\n\n  Details.\n\n# Tail\n"})
     section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
     update = Update(
@@ -221,7 +223,7 @@ def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
 def test_list_embedded_section_refuses_sibling_spanning_operations(
     op_kind: str,
 ) -> None:
-    path, target = Path("list.md"), Path("target.md")
+    path, target = PurePosixPath("list.md"), PurePosixPath("target.md")
     section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
     slot = VfsDestination(path_to_vfs(target))
     base = Snapshot({path: b"- ## Task\n- Sibling\n"})
@@ -240,7 +242,7 @@ def test_list_embedded_section_refuses_sibling_spanning_operations(
 def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section() -> (
     None
 ):
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     section = path_to_vfs(path).child(VfsPathPart.heading("Task", 2))
     base = Snapshot({path: b"- ## Task\n- Sibling\n"})
     title = Update(target=section, scope=UpdateScope.HEADING, old="Task", new="Renamed")
@@ -251,7 +253,7 @@ def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section()
 
 
 def test_delete_list_embedded_heading_is_rejected() -> None:
-    path = Path("list.md")
+    path = PurePosixPath("list.md")
     prefix = b"# Root\n\n- first\n\n  filler\n\n"
     task = b"  ## Task\n\n  Details.\n\n  - Nested item\n\n"
     tail = b"# Tail\n"
@@ -270,7 +272,7 @@ def test_delete_list_embedded_heading_is_rejected() -> None:
 
 
 def test_carried_open_fence_refuses_before_heading() -> None:
-    source, dest = Path("source.md"), Path("dest.md")
+    source, dest = PurePosixPath("source.md"), PurePosixPath("dest.md")
     base = Snapshot(
         {source: b"## Move\n\n```py\nx\n\n", dest: b"# Target\n\n## Tail\n"}
     )
@@ -286,7 +288,7 @@ def test_carried_open_fence_refuses_before_heading() -> None:
 
 
 def test_carried_open_fence_allows_eof() -> None:
-    source, dest = Path("source.md"), Path("dest.md")
+    source, dest = PurePosixPath("source.md"), PurePosixPath("dest.md")
     original = b"## Move\n\n```py\nx\n\n"
     root = b"# Target\n\n"
     base = Snapshot({source: original, dest: root})
@@ -304,7 +306,7 @@ def test_carried_open_fence_allows_eof() -> None:
 
 
 def test_nested_open_fence_is_rejected_without_writing() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot({path: b"# Guide\n\n> ```py\n> code\n"})
     insert = Insert(
         destination=VfsDestination(path_to_vfs(path)),
@@ -315,7 +317,7 @@ def test_nested_open_fence_is_rejected_without_writing() -> None:
 
 
 def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> None:
-    source, dest = Path("guide.md"), Path("out.md")
+    source, dest = PurePosixPath("guide.md"), PurePosixPath("out.md")
     original = b"- ## Keep\n\n  ```text\n  code\n\n## Move\n\nBody.\n"
     base = Snapshot({source: original})
     move = Move(

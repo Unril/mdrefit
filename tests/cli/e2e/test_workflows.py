@@ -12,7 +12,7 @@ from inline_snapshot import snapshot
 
 from mdrefit.cli import ExitCode
 from mdrefit.mcp import create_server
-from mdrefit.storage.workspace import WORKSPACE_ROOT_ENV
+from mdrefit.storage.roots import WORKSPACE_ROOT_ENV
 from tests.assertions import snapshot_tree
 from tests.cli.helpers import DiskCli
 from tests.mcp.helpers import call_ok
@@ -38,8 +38,9 @@ def test_unknown_prepare_subcommand_does_not_create_state_db(
     workspace.mkdir()
     (workspace / "guide.md").write_text("# Guide\n", encoding="utf-8")
 
-    code, _, _ = DiskCli(workspace).run("prepare", "mov")
+    code, _, err = DiskCli(workspace).run("prepare", "mov")
     assert code is ExitCode.INVALID_INPUT
+    assert "did you mean 'move'" in err
     assert not (state_dir / "state.db").exists()
 
 
@@ -55,7 +56,7 @@ def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> No
     state_dir = atlas_cli.root / ".mdrefit"
     global_db = Path(os.environ["MDREFIT_STATE_DIR"]) / "state.db"
 
-    assert "docs/setup.md" in atlas_cli.text("query", "docs", "--heading-depth", "0")
+    assert "docs/setup.md" in atlas_cli.text("query", "docs")
 
     code, out, err = atlas_cli.run(
         "query", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
@@ -63,6 +64,7 @@ def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> No
     assert code is ExitCode.SUCCESS, err
     assert json.loads(out) == snapshot([])
     assert "meta: scanned=" in err
+    assert "meta: scanned=0" not in err
     assert atlas_cli.run(
         "query", ".", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
     ) == (code, out, err)
@@ -238,13 +240,6 @@ def test_bare_review_totals_follow_direction_and_label_partial_pages(
     assert cli.text("query", "-1").endswith("Total · 2 files · +3 -0\n")
 
 
-def test_piped_directory_defaults_to_ndjson(guide_cli: DiskCli) -> None:
-    output = guide_cli.text("query", "docs", "--heading-depth", "0")
-    assert [json.loads(line)["path"] for line in output.splitlines()] == snapshot(
-        ["docs/guide.md"]
-    )
-
-
 def test_pipe_query_results_into_prepare_move_then_apply_and_undo(
     guide_cli: DiskCli,
 ) -> None:
@@ -255,8 +250,6 @@ def test_pipe_query_results_into_prepare_move_then_apply_and_undo(
     operations = guide_cli.text(
         "query",
         "docs",
-        "--heading-depth",
-        "0",
         "-F",
         "json",
         "-s",

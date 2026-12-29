@@ -1,6 +1,6 @@
 """Document-level ownership and transfer of closing reference definitions."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -16,7 +16,7 @@ from .support import commit, move_file, plan, publish
 def _assert_notes_round_trip(
     original: bytes, *operations: Update | Remove | Insert, expected: bytes
 ) -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     base = Snapshot({path: original})
     tx, _ = plan(base, operations)
     committed, applied = commit(base, tx)
@@ -63,7 +63,7 @@ def test_insert_definitions_into_document_without_closing_block() -> None:
 
 
 def test_insert_section_cannot_discard_definitions() -> None:
-    path = Path("notes.md")
+    path = PurePosixPath("notes.md")
     base = Snapshot({path: b"# Main\n"})
     slot = VfsDestination(VfsPath.parse("notes.md"))
     with raises_conflict(Reason.CONSTRAINT, match="@references"):
@@ -74,7 +74,7 @@ def test_insert_section_cannot_discard_definitions() -> None:
 def test_transfer_closing_definitions_rebases_links_and_roundtrips(
     *, move: bool
 ) -> None:
-    donor, target = Path("docs/a.md"), Path("b.md")
+    donor, target = PurePosixPath("docs/a.md"), PurePosixPath("b.md")
     base = Snapshot(
         {
             donor: b"# A\n\n[a]: image.png\n[c]: more.md\n",
@@ -123,12 +123,12 @@ def test_transfer_closing_definitions_rebases_links_and_roundtrips(
 def test_departing_definitions_warn_only_for_resolved_donor_uses(
     operation: Move | Remove, use: bytes, *, warn: bool
 ) -> None:
-    donor = Path("a.md")
+    donor = PurePosixPath("a.md")
     base = Snapshot(
         {
             donor: use + b"\n[a]: img.png\n",
-            Path("z/b.md"): b"# Receiver\n",
-            Path("img.png"): b"png",
+            PurePosixPath("z/b.md"): b"# Receiver\n",
+            PurePosixPath("img.png"): b"png",
         }
     )
     tx, candidate = plan(base, (operation,), repair_links=True)
@@ -152,13 +152,13 @@ def test_departing_definitions_warn_only_for_resolved_donor_uses(
             content=VfsPath.parse("a.md/@references"),
             destination=VfsDestination(VfsPath.parse("z/b.md")),
         ),
-        move_file(Path("a.md"), Path("z/b.md")),
+        move_file(PurePosixPath("a.md"), PurePosixPath("z/b.md")),
     ],
 )
 def test_transfer_multiline_definition_preserves_layout_and_rebases_destination(
     operation: Move | Insert,
 ) -> None:
-    donor, target = Path("a.md"), Path("z/b.md")
+    donor, target = PurePosixPath("a.md"), PurePosixPath("z/b.md")
     base = Snapshot(
         {
             donor: (
@@ -166,7 +166,7 @@ def test_transfer_multiline_definition_preserves_layout_and_rebases_destination(
                 b'[c]: image.png "my\n  title"\n[d\ne]: image.png\n[f\\]g]: image.png\n'
             ),
             target: b"# B\n\n",
-            Path("image.png"): b"image",
+            PurePosixPath("image.png"): b"image",
         }
     )
     tx, _ = plan(base, (operation,), repair_links=True)
@@ -182,9 +182,9 @@ def test_transfer_multiline_definition_preserves_layout_and_rebases_destination(
 def test_copy_definitions_preserves_donor_uses_without_a_split_warning() -> None:
     base = Snapshot(
         {
-            Path("a.md"): b"[see][a]\n\n[a]: image.png\n",
-            Path("b.md"): b"# B\n",
-            Path("image.png"): b"image",
+            PurePosixPath("a.md"): b"[see][a]\n\n[a]: image.png\n",
+            PurePosixPath("b.md"): b"# B\n",
+            PurePosixPath("image.png"): b"image",
         }
     )
     operation = Insert(
@@ -211,7 +211,7 @@ def test_copy_definitions_preserves_donor_uses_without_a_split_warning() -> None
 def test_definition_updates_warn_for_lost_normalized_labels(
     old: str | None, new: str, *, warn: bool
 ) -> None:
-    path = Path("a.md")
+    path = PurePosixPath("a.md")
     base = Snapshot(
         {
             path: b"[use][FIRST]\n\n# Topic\n\n![pic][second]\n\n[first]: one.md\n[second]: two.md\n[unused]: extra.md\n"
@@ -238,9 +238,9 @@ def test_section_transfer_keeps_its_parsed_definition_without_a_split_warning(
 ) -> None:
     base = Snapshot(
         {
-            Path("a.md"): b"# Guide\n\n[one]\n\n[one]: one.md\n\n# More\n",
-            Path("one.md"): b"# One\n",
-            Path("b.md"): b"# Receiver\n",
+            PurePosixPath("a.md"): b"# Guide\n\n[one]\n\n[one]: one.md\n\n# More\n",
+            PurePosixPath("one.md"): b"# One\n",
+            PurePosixPath("b.md"): b"# Receiver\n",
         }
     )
     source = VfsPath.parse("a.md/# Guide")
@@ -250,10 +250,20 @@ def test_section_transfer_keeps_its_parsed_definition_without_a_split_warning(
         if copied
         else Move(source=source, destination=destination)
     )
-    _, candidate = plan(base, (operation,))
+    tx, candidate = plan(base, (operation,))
     assert not any(
         "reference definition" in warning for warning in candidate.effects.warnings
     )
+    committed, applied = commit(base, tx)
+    receiver = applied.files[PurePosixPath("b.md")].splitlines()
+    assert b"[one]" in receiver
+    assert b"[one]: one.md" in receiver
+    if copied:
+        assert applied.files[PurePosixPath("a.md")] == base.files[PurePosixPath("a.md")]
+    else:
+        assert b"# Guide" not in applied.files[PurePosixPath("a.md")]
+        assert b"[one]: one.md" not in applied.files[PurePosixPath("a.md")]
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -272,8 +282,8 @@ def test_body_replacement_checks_only_surviving_reference_uses(
 ) -> None:
     base = Snapshot(
         {
-            Path("a.md"): b"# Guide\n\n[see][a]\n\n[a]: one.md\n\n# More\n",
-            Path("one.md"): b"# One\n",
+            PurePosixPath("a.md"): b"# Guide\n\n[see][a]\n\n[a]: one.md\n\n# More\n",
+            PurePosixPath("one.md"): b"# One\n",
         }
     )
     operation = Update(
@@ -289,13 +299,13 @@ def test_body_replacement_checks_only_surviving_reference_uses(
 def test_duplicate_omission_does_not_transfer_an_orphan_separator_to_the_receivers_body() -> (
     None
 ):
-    source, target = Path("a.md"), Path("b.md")
+    source, target = PurePosixPath("a.md"), PurePosixPath("b.md")
     base = Snapshot(
         {
             source: b"[first]: image.png\n\n[one]: icon.png\n",
             target: b"[First]: image.png\n\n# Footer\n",
-            Path("image.png"): b"image",
-            Path("icon.png"): b"icon",
+            PurePosixPath("image.png"): b"image",
+            PurePosixPath("icon.png"): b"icon",
         }
     )
     operation = Insert(
@@ -311,7 +321,7 @@ def test_duplicate_omission_does_not_transfer_an_orphan_separator_to_the_receive
 
 
 def test_literal_insert_rejects_conflicting_normalized_labels() -> None:
-    base = Snapshot({Path("b.md"): b"[my label]: base.md\n"})
+    base = Snapshot({PurePosixPath("b.md"): b"[my label]: base.md\n"})
     operation = Insert(
         content="[ My  Label ]: changed.md\n",
         destination=VfsDestination(VfsPath.parse("b.md/@references")),
@@ -335,19 +345,19 @@ def test_literal_insert_rejects_conflicting_normalized_labels() -> None:
             source=VfsPath.parse("docs/a.md/@references"),
             destination=VfsDestination(VfsPath.parse("b.md")),
         ),
-        move_file(Path("docs/a.md"), Path("b.md")),
+        move_file(PurePosixPath("docs/a.md"), PurePosixPath("b.md")),
     ],
 )
 def test_equivalent_label_is_skipped_before_rebasing_a_retained_definition(
     operation: Move | Insert,
 ) -> None:
-    source, target = Path("docs/a.md"), Path("b.md")
+    source, target = PurePosixPath("docs/a.md"), PurePosixPath("b.md")
     base = Snapshot(
         {
             source: b"[ FIRST ]: ../image.png\n[keep]: new.png\n",
             target: b'[first]: image.png "Receiver title"\n',
-            Path("image.png"): b"image",
-            Path("docs/new.png"): b"new",
+            PurePosixPath("image.png"): b"image",
+            PurePosixPath("docs/new.png"): b"new",
         }
     )
     tx, _ = plan(base, (operation,), repair_links=True)
@@ -362,7 +372,10 @@ def test_equivalent_label_is_skipped_before_rebasing_a_retained_definition(
 
 def test_copy_definitions_rejects_normalized_conflicts() -> None:
     base = Snapshot(
-        {Path("a.md"): b"[A]: first.md\n", Path("b.md"): b"[a]: second.md\n"}
+        {
+            PurePosixPath("a.md"): b"[A]: first.md\n",
+            PurePosixPath("b.md"): b"[a]: second.md\n",
+        }
     )
     with raises_conflict(Reason.CONSTRAINT, match="Conflicting"):
         plan(
@@ -377,7 +390,7 @@ def test_copy_definitions_rejects_normalized_conflicts() -> None:
 
 
 def test_merge_keeps_combined_definitions_after_new_sections() -> None:
-    donor, target = Path("a.md"), Path("b.md")
+    donor, target = PurePosixPath("a.md"), PurePosixPath("b.md")
     base = Snapshot({donor: b"# A\n\n[a]: x\n", target: b"# B\n\n[b]: y\n"})
     tx, _ = plan(base, (move_file(donor, target),))
     committed, applied = commit(base, tx)
@@ -405,7 +418,7 @@ def test_undo_restores_embedded_definitions_as_part_of_a_removed_section() -> No
 def test_nested_and_embedded_definitions_do_not_create_a_closing_block(
     text: bytes,
 ) -> None:
-    base = Snapshot({Path("notes.md"): text})
+    base = Snapshot({PurePosixPath("notes.md"): text})
     operation = Update(
         target=VfsPath.parse("notes.md/@references"),
         scope=UpdateScope.ALL,

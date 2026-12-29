@@ -20,6 +20,10 @@ just setup
 
 Site recipes install locked npm dependencies when `docs/node_modules` is missing. See [AGENTS.md](AGENTS.md) for repository conventions and [architecture.md](dev-docs/architecture.md) for the layered design.
 
+## Updating documentation dependencies
+
+Run `npm --prefix docs outdated` to compare installed, wanted and latest versions. Use `just docs-update` to update within the ranges in `docs/package.json`. Review `docs/package-lock.json`, then run `just docs-check` and `just docs-build`. The broader `just update` also upgrades Python dependencies and dprint plugins and starts the interactive Astro upgrade.
+
 ## Checks before opening a PR
 
 ```sh
@@ -29,11 +33,13 @@ just check-all
 
 `just check-all` runs `just check` (workflows, static checks, tests and site validation), Markdown lint and link checks for the root guides and `dev-docs/`. Use the exit-code summary to rerun failed components directly during repairs. Finish with `just check-all`.
 
-- Run `just types` for Python or `just docs-check` for Astro.
+- Run `just types` for Python or `just docs-check` to sync Astro content and check TypeScript and JavaScript marked with `// @ts-check`. If you add `.astro` components, add a component checker too. Plain `tsc` skips them.
 - Run `just test -n 0 tests/backend/` for a focused serial test run.
 - Run `just md-check README.md AGENTS.md` for Markdown lint or `just mdrefit query -s '.audit.broken[]' --fail-if-any README.md` for links.
 
-`just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone or `just docs-build` for the full site and its links. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
+`just docs-build` builds the site and validates links. The npm `postbuild` hook then tests the rendered diagrams and Markdown and LLM exports. To rerun those tests against the existing `docs/dist/` output, use `node --test docs/tests/exports.test.mjs`.
+
+`just test` checks the generated CLI and MCP references without Node.js. Use `just docs --check` for that check alone. If you edit CLI help text or MCP tool schemas, regenerate the reference docs and commit the updates:
 
 ```sh
 just docs

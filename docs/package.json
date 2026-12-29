@@ -8,7 +8,7 @@
     "generate:og": "node scripts/generate-og.mjs",
     "build": "astro build",
     "postbuild": "node --test tests/exports.test.mjs",
-    "check": "astro check",
+    "check": "astro sync && tsc --noEmit",
     "preview": "astro preview",
     "astro": "astro"
   },
@@ -20,10 +20,10 @@
     }
   },
   "dependencies": {
+    "@astrojs/markdown-satteri": "^0.5.1",
     "@astrojs/starlight": "^0.43.4",
-    "astro": "^7.5.3",
-    "astro-mermaid": "^2.2.2",
-    "mermaid": "^12.4.1",
+    "astro": "^7.5.4",
+    "mermaid": "^13.0.0",
     "sharp": "^0.35.6",
     "starlight-codeblocks": "^1.7.0",
     "starlight-github-alerts": "^0.5.0",
@@ -33,7 +33,6 @@
     "starlight-theme-rapide": "^0.7.0"
   },
   "devDependencies": {
-    "@astrojs/check": "^0.9.12",
-    "typescript": "^6.0.3"
+    "typescript": "^7.1.2"
   }
 }

@@ -28,15 +28,19 @@ from more_itertools import rlocate
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edits
+from .frontmatter import Frontmatter
 from .markdown import LineNumber, ParsedSource
-from .text import Span, contains_offset, merge_overlapping_spans
+from .paths import has_drive_prefix
+from .text import Span, contains_offset, is_escaped, merge_overlapping_spans
 
 __all__ = [
     "Link",
     "LinkKind",
     "LinkScan",
     "inline_link_tokens",
+    "is_backslash_relative_spelling",
     "is_relative_spelling",
+    "is_safe_relative_posix",
     "may_contain_links",
     "posix_parent",
     "rebase_spelling",
@@ -72,14 +76,6 @@ class _LinkMatch:
     label: str
 
 
-def _escaped(text: str, offset: int) -> bool:
-    """Return True when an odd run of backslashes precedes offset."""
-    start = offset
-    while start > 0 and text[start - 1] == "\\":
-        start -= 1
-    return (offset - start) % 2 == 1
-
-
 def _skip_link_space(text: str, start: int, end: int) -> int:
     """Skip a gap inside one inline block, including a continuation's quote markers."""
     if start >= end or text[start] not in " \t\r\n":
@@ -106,7 +102,7 @@ def _code_span(
     text: str, run: re.Match[str], end: int, last_end: dict[int, int]
 ) -> tuple[int, int] | None:
     """Match a backtick run to its closing run of equal length, or return None if unclosed."""
-    opening = run.start() + int(_escaped(text, run.start()))
+    opening = run.start() + int(is_escaped(text, run.start()))
     length = run.end() - opening
     if last_end.get(length, 0) <= run.end():
         return None
@@ -138,7 +134,7 @@ def _inline_markers(
     for match in merge(
         *(p.finditer(text, start, end) for p in patterns), key=methodcaller("start")
     ):
-        if match.re is delimiter or not _escaped(text, match.start()):
+        if match.re is delimiter or not is_escaped(text, match.start()):
             yield match
 
 
@@ -270,7 +266,7 @@ def _push_inline_opener(
     """Record an unescaped `[` or `![` opener, preserving `[` when `!` is escaped."""
     start = match.start()
     image = match.group() == "!["
-    if _escaped(text, start):
+    if is_escaped(text, start):
         if image:
             stack.append((start + 1, False))
         return
@@ -281,7 +277,7 @@ def _resolve_inline_close(
     text: str, match: re.Match[str], stack: list[tuple[int, bool]]
 ) -> tuple[_LinkMatch | None, int]:
     """Attempt to match `](` against the top bracket opener and return the parsed link and cursor."""
-    if _escaped(text, match.start()) or not stack:
+    if is_escaped(text, match.start()) or not stack:
         return None, match.start() + 1
     open_start, is_image = stack.pop()
     parsed, close_end = _parse_inline_destination(
@@ -311,7 +307,7 @@ def _step_inline_token(
         _push_inline_opener(text, match, stack)
         return None, match.end()
     if marker == "]":
-        if not _escaped(text, match.start()) and stack:
+        if not is_escaped(text, match.start()) and stack:
             stack.pop()
         return None, match.end()
     return _resolve_inline_close(text, match, stack)
@@ -508,15 +504,19 @@ class LinkScan:
         """Return syntactic destinations in source order without resolving targets."""
         return tuple(Link.from_match(match, self.source) for match in self._candidates)
 
-    def outside_labels(self) -> Iterator[str]:
-        """Keep all syntax except the visible text of inline links and images."""
+    def outside_labels(self) -> tuple[str, ...] | None:
+        """Keep all syntax except inline link/image labels; return None on nested links."""
+        parts: list[str] = []
         cursor = 0
         for match in self._candidates:
             if match.kind is not LinkKind.DEFINITION:
                 start = match.start + 1 + int(match.kind is LinkKind.IMAGE)
-                yield self.source.text[cursor:start]
+                if start < cursor:
+                    return None
+                parts.append(self.source.text[cursor:start])
                 cursor = start + len(match.label)
-        yield self.source.text[cursor:]
+        parts.append(self.source.text[cursor:])
+        return tuple(parts)
 
     @cached_property
     def prose_exclusions(self) -> tuple[Span, ...]:
@@ -536,9 +536,14 @@ def relabeled_destinations(before: str, after: str) -> dict[CharOffset, CharOffs
         return {}
     original = LinkScan(ParsedSource.from_body(before))
     current = LinkScan(ParsedSource.from_body(after))
-    if len(original.links) != len(current.links) or tuple(
-        original.outside_labels()
-    ) != tuple(current.outside_labels()):
+    original_outside = original.outside_labels()
+    current_outside = current.outside_labels()
+    if (
+        len(original.links) != len(current.links)
+        or original_outside is None
+        or current_outside is None
+        or original_outside != current_outside
+    ):
         return {}
     counts = Counter(link.raw_token for link in original.links)
     return {
@@ -556,13 +561,35 @@ def posix_parent(path: str) -> str:
     return "" if parent == "." else parent
 
 
-def is_relative_spelling(path: str) -> bool:
-    """Allow decoded relative paths, including parent segments before workspace resolution."""
+def is_safe_relative_posix(path: str) -> bool:
+    """Reject rooted, backslash-bearing, or control-newline paths (allows colons after normalization)."""
     return (
-        not path.startswith(("/", "\\"))
-        and ":" not in path.partition("/")[0]
+        not path.startswith("/")
+        and "\\" not in path
         and not any(ch in path for ch in ("\x00", "\r", "\n"))
     )
+
+
+def is_relative_spelling(path: str) -> bool:
+    """Allow decoded relative paths, including parent segments before workspace resolution."""
+    return is_safe_relative_posix(path) and ":" not in path.partition("/")[0]
+
+
+def is_backslash_relative_spelling(target: str) -> bool:
+    """Report whether a relative-looking link target contains literal or Markdown-unescaped backslashes (excluding percent-encoded %5c)."""
+    decoded = unescapeAll(target)
+    if (
+        not decoded
+        or decoded.startswith(("/", "\\"))
+        or ":" in decoded.partition("/")[0]
+        or re.search(r"%(?:00|2f|5c)", decoded, re.IGNORECASE)
+    ):
+        return False
+    try:
+        decoded = unquote(decoded, errors="strict")
+    except UnicodeDecodeError:
+        return False
+    return "\\" in decoded and not any(ch in decoded for ch in ("\x00", "\r", "\n"))
 
 
 def target_path(target: str, parent: str) -> str | None:
@@ -570,24 +597,30 @@ def target_path(target: str, parent: str) -> str | None:
     target = unescapeAll(target)
     if re.search(r"%(?:00|2f|5c)", target, re.IGNORECASE):
         return None
+    if ":" in target.partition("/")[0]:
+        return None
     try:
         target = unquote(target, errors="strict")
     except UnicodeDecodeError:
         return None
-    if not is_relative_spelling(target):
+    if not is_safe_relative_posix(target) or has_drive_prefix(target):
         return None
     joined = f"{parent}/{target}" if parent else target
     normalized = posixpath.normpath(joined)
     if normalized == ".":
         return ""
-    return normalized if is_relative_spelling(normalized) else None
+    return (
+        normalized
+        if is_safe_relative_posix(normalized) and not has_drive_prefix(normalized)
+        else None
+    )
 
 
 def _destination_pattern(*, inline: bool, use_angle: bool) -> str:
     """Return the regex validating a rebased Markdown link destination spelling."""
     if use_angle:
         return r"[^\r\n<>\\]+"
-    return r"[^()\s#<>\\]+" if inline else r"[^\s#<>\\]+"
+    return r"[^()\x00-\x20\x7f#<>\\]+" if inline else r"[^\x00-\x20\x7f#<>\\]+"
 
 
 def _needs_percent_encoding(target: str, relative: str, *, encode: bool) -> bool:
@@ -596,15 +629,19 @@ def _needs_percent_encoding(target: str, relative: str, *, encode: bool) -> bool
         "%" in target
         or "%" in relative
         or "?" in relative
-        or (encode and any(c in relative for c in "#<>"))
+        or any(ord(c) < 0x20 or ord(c) == 0x7F for c in relative)
+        or (
+            encode
+            and (any(c in relative for c in "#<>") or unescapeAll(relative) != relative)
+        )
     )
 
 
 def rebase_spelling(
+    *,
     target: str,
     final: str,
     parent: str,
-    *,
     inline: bool,
     angle: bool = False,
     encode: bool = False,
@@ -615,6 +652,8 @@ def rebase_spelling(
         return target, angle
     relative = posixpath.relpath(final or ".", parent or ".")
     use_angle = angle or any(c in relative for c in " ()")
+    if ":" in relative.partition("/")[0]:
+        relative = f"./{relative}"
     if _needs_percent_encoding(target, relative, encode=encode):
         relative = quote(relative, safe="/ ()" if use_angle else "/")
     if target.endswith("/"):
@@ -629,5 +668,14 @@ def rebase_spelling(
 
 
 def scan_links(text: str) -> tuple[Link, ...]:
-    """Scan a standalone Markdown source, including its frontmatter boundary."""
-    return LinkScan(ParsedSource(text)).links
+    """Scan a standalone Markdown source, including YAML/TOML frontmatter boundaries."""
+    frontmatter, body = Frontmatter.extract(text)
+    links = LinkScan(ParsedSource.from_body(body)).links
+    if frontmatter is None:
+        return links
+    char_shift = len(frontmatter.render())
+    line_shift = frontmatter.line_count
+    return tuple(
+        replace(link.shifted(char_shift), line=LineNumber(link.line + line_shift))
+        for link in links
+    )

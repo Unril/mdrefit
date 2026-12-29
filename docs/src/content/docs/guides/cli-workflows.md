@@ -74,7 +74,7 @@ Move a folder into an **existing** Markdown document. mdrefit appends eligible M
 mdrefit prepare move docs/tutorials docs/guide.md
 ```
 
-Ignored files stay in place unless they match `--include-ignored`. If you explicitly name an ignored folder as the source, mdrefit includes its direct Markdown files by default. Ignore rules inside that folder still apply. Check which files the preview removes before applying.
+Ignored files stay in place unless they match `--include-ignored`. See [Virtual Paths](/mdrefit/concepts/virtual-paths/) for how naming an ignored folder opts into that directory while nested `.gitignore` rules still apply. Check which files the preview removes before applying.
 
 Frontmatter merges in the same order. For each top-level key, the last file that defines it wins, replacing the entire value. Other destination keys survive. All frontmatter must use the same format. Check the merge warnings and review `mdrefit query EDIT_ID -s '.diff' -F raw` before applying.
 
@@ -124,7 +124,7 @@ mdrefit query COMBINED_ID -s '.diff' -F raw
 
 If the whole diff looks right, apply both steps with `mdrefit apply COMBINED_ID` using your ID. Query it again to review the reversal before using `mdrefit undo COMBINED_ID`.
 
-You can update or remove a file inside a renamed folder in the same edit. To independently relocate one of its members, use a separate edit.
+You can update or remove a file inside a renamed folder in the same edit. If you also need to move a file into or out of that folder, apply the folder rename first. Then prepare the file move using the new paths.
 
 A failed step leaves no partial review. Removing an absent item or replacing a matched value with itself gives a warning. If every step is already satisfied, preparation returns `noop` without an ID.
 
@@ -162,13 +162,15 @@ Supply `--old` to replace every eligible occurrence. Choose `--scope` to control
 | - | - |
 | `all` | Document after frontmatter or a section subtree, including code and links. Heading structure must stay intact. |
 | `prose` | Prose and visible link labels. Excludes headings, code and link destinations. Requires `--old`. |
-| `body` | Document preamble or the section's own text before the first child heading |
-| `heading` | Heading text and/or H1-H6 level (repairs `#fragment` links by default) |
+| `body` | Document preamble or the section's own text before the first child heading. |
+| `heading` | Heading title or level (H1–H6). By default mdrefit repairs links to the changed heading. |
 | `file_link` | Pass workspace-relative paths for `--old` and `--new`. The existing query string and fragment stay intact. |
+
+To change a heading level, include the markers, as in `--scope heading --old "## Install" --new "### Install"`. To replace the entire heading, omit `--old` and give the complete new heading.
 
 For frontmatter, target the metadata node explicitly and use `body` or `all`. For closing link definitions, target `@references` and use `body`, `all` or `file_link`.
 
-**Omitting `--old` replaces the whole selected fragment.** Use `body` to keep a section's heading and children. Use `heading` for a complete heading. With `all`, omitting `--old` works on a document, frontmatter or `@references`. A section requires `--old` with `all`.
+**Omitting `--old` replaces the whole selected fragment.** Use `body` to keep a section's heading and children. With `all`, omitting `--old` works on a document, frontmatter or `@references`. A section requires `--old` with `all`.
 
 Replace the direct body of `Install` with text from stdin.
 
@@ -217,8 +219,8 @@ Pass virtual paths from `query` to `--from-json -` to preserve escaping and whit
 Archive reviewed documents while preserving their directory structure. For drafts, change `reviewed` to `draft`. Atlas has one reviewed document (`docs/operations.md`) and no drafts.
 
 ```sh
-ops=$(mdrefit query docs --heading-depth 0 -e -F json \
-  -s 'walk_nodes | documents | select(.frontmatter.status == "reviewed") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
+ops=$(mdrefit query docs -e -F json \
+  -s 'walk_fs | documents | select(.frontmatter.status == "reviewed") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
   printf '%s\n' "$ops" | mdrefit prepare --from-json -
 ```
 
@@ -250,7 +252,7 @@ files=$(rg -l --path-separator / -g '*.md' 'workspace' docs) &&
 Select non-Markdown assets within the 5 MiB file limit. The group must also fit the [20 MiB undo limit](/mdrefit/concepts/safety-and-transactions/#size-limits). **Leave this preview unapplied.** Both sample images are still in use, so expect unresolved link warnings.
 
 ```sh
-assets=$(mdrefit query assets --heading-depth 0 -e -F ndjson -s 'walk_nodes | select(.kind == "file" and .size <= 5242880) | .path') &&
+assets=$(mdrefit query assets -e -F ndjson -s 'walk_fs | select(.kind == "file" and .n_bytes <= 5242880) | .path') &&
   printf '%s\n' "$assets" | mdrefit prepare remove --from-json -
 ```
 
@@ -262,9 +264,9 @@ In a fresh copy of Project Atlas, prepare a folder move and leave it pending.
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-Enter the full ID from the preview in `MOVE_ID` below. To find a saved edit, run `mdrefit status`. The table shows the five newest edits plus any busy or incomplete edits. Use `mdrefit status -n 0` for the full list. JSON defaults to all entries.
+Replace `MOVE_ID` below with the full preview ID. Use `mdrefit status -n 0` to [find a saved edit](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). The full ID keeps pointing to the same edit even if [stack positions change](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit).
 
-`prepare` summarizes changes and automatic repairs. Query a bare edit ID for the affected paths and file and line totals. If `--limit` hides rows, the text footer counts only the rows shown. Use `-s '.stats'` for the whole edit. After apply, changes show what undo would do. JSON calls these directions `preview` and `undo_preview`.
+`prepare` summarizes changes and automatic repairs. Query a bare edit ID for affected paths and totals (if `--limit` hides rows, select `.stats` for the whole edit). After apply, changes describe undo (`preview` vs `undo_preview` in JSON). See [output formats](/mdrefit/reference/query-fields/#output-formats) for `.trimmed` and format defaults.
 
 **Review the whole edit before applying or undoing.** List the affected files first.
 
@@ -272,10 +274,11 @@ Enter the full ID from the preview in `MOVE_ID` below. To find a saved edit, run
 mdrefit query MOVE_ID
 ```
 
-Inspect an affected file. For a move, either path includes the rename and its link changes. A suffix reads the resulting file. Filter `.changes[]` to inspect its diff. The action still covers the whole edit.
+To inspect a rename, filter `.changes[]` by the old name (`.old_path`) or the new one (`.path`). To read the resulting file, append **the new path** to the ID. Both commands inspect one file. Apply and undo still cover the whole edit.
 
 ```sh placeholder="MOVE_ID"
-mdrefit query MOVE_ID -s '.changes[] | select(.path == "docs/index.md" or .old_path == "docs/index.md") | .trimmed' --max-lines 80 -F raw
+mdrefit query MOVE_ID -s '.changes[] | select(.old_path == "docs/tutorials/index.md") | .trimmed' --max-lines 80 -F raw
+mdrefit query MOVE_ID/guides/tutorials/index.md
 ```
 
 `.trimmed` clips long lines and keeps the edges of long runs of changes. It defaults to 40 lines per file. Use `-s '.diff' -F raw` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
@@ -290,16 +293,7 @@ If writing files fails, see [Incomplete edits](/mdrefit/concepts/safety-and-tran
 
 ### Read a preview in a script
 
-Choose `-F json` when a script needs the review ID and warnings together. The shape depends on what you ask for.
-
-| Command | JSON on stdout |
-| - | - |
-| `query PATH` | Array of records or selected values |
-| `query EDIT_ID` | Object with `edit_id`, `mode`, `items`, paging fields, `meta` and `warnings` |
-| `prepare` with changes | Same review fields plus whole-edit `stats`, `diff_stats` and `replacements` |
-| `prepare` with every step skipped | `status: "noop"` and `warnings`, without an ID |
-
-This POSIX shell example uses the standalone `jq` command to read the response. It prints warnings and reviews the diff only when preparation returned an ID. It never applies the edit.
+Choose [`-F json`](/mdrefit/reference/query-fields/#output-formats) when a script needs the review ID and warnings together. This POSIX shell example uses the standalone `jq` command to print warnings and review the diff only when preparation returned an ID. It never applies the edit.
 
 ```sh
 review=$(mdrefit prepare move docs/setup.md docs/install.md -F json) &&
@@ -316,13 +310,13 @@ To filter [file changes](/mdrefit/reference/query-fields/#file-change-fields) in
 
 Run `mdrefit query -s '.audit.broken[]' --fail-if-any` from the workspace root to include links written in files such as `README.md`. Use `mdrefit query docs -s '.audit.broken[]' --fail-if-any` to check only links written inside `docs`. That narrower scan can miss a broken link from `README.md` to a moved guide.
 
-Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. Use `docs/tests/fixtures/**` to skip that directory. The shorter `fixtures/**` misses it. Add `--error-format json` for JSON errors on stderr.
+Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. For example, in your own repository use `docs/tests/fixtures/**` (the shorter `fixtures/**` misses it). Add `--error-format json` for JSON errors on stderr.
 
 ```sh
 mdrefit --error-format json query docs -s '.audit.broken[]' --fail-if-any -E 'docs/tests/fixtures/**' -F json
 ```
 
-In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr. In Atlas, expect `[]` and `scanned=15 excluded=0 skipped=0`. Check the scan counts even when the array is empty.
+In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr. Project Atlas has no `docs/tests/fixtures/` directory (try `-E 'docs/archive/**'` to see exclusions), so the command prints `[]` and `scanned=15 excluded=0 skipped=0`. Check the scan counts even when the array is empty.
 
 To check local links on pull requests and pushes to `main`, save the following GitHub Actions workflow.
 
@@ -351,8 +345,6 @@ jobs:
         run: uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit query docs -s '.audit.broken[]' --fail-if-any -E 'docs/tests/fixtures/**'
 ```
 
-Files excluded by your rules count as `excluded` and do not fail the check. Files the scan could not check count as `skipped`. See the [CLI exit codes](/mdrefit/reference/cli/#exit-codes).
+Files omitted by your rules count as `excluded` and do not fail the check. Files the audit could not read count as `skipped`.
 
-- `0` -- The scan finished with no broken links and no skipped files.
-- `4` -- The scan found broken links, even if it also skipped files.
-- `5` -- The scan skipped files and found no broken links.
+With `.audit.broken[]` and `--fail-if-any`, expect [exit code](/mdrefit/reference/cli/#exit-codes) `0` on a clean scan, `4` for broken links (even if files were skipped) or `5` for skipped files with no known broken links.

@@ -11,6 +11,7 @@ from ..backend import (
     Backend,
     EditBackend,
     WorkspaceInfo,
+    WorkspaceSource,
     discover_workspace,
     explicit_workspace,
     open_live_workspace,
@@ -18,6 +19,14 @@ from ..backend import (
 from ..domain.workspace import VirtualWorkspace
 from ..errors import MdrefitError
 from .responses import WorkspaceResponse
+
+__all__ = [
+    "McpDependencies",
+    "McpWorkspace",
+    "WorkspaceState",
+    "discover_client_roots",
+    "workspace_scope",
+]
 
 _CONVERSATION_META_KEY = "antigravity.google/conversation_id"
 
@@ -40,14 +49,22 @@ class McpWorkspace:
         """Validate only the winning candidate. An invalid choice never falls through."""
         if self.argument is not None:
             return explicit_workspace(
-                self.argument, source="argument", require_absolute=True
+                self.argument,
+                source=WorkspaceSource.ARGUMENT,
+                require_absolute=True,
+                label="workspace",
             )
         if self.override is not None:
             return explicit_workspace(
-                self.override, source="override", require_absolute=True
+                self.override,
+                source=WorkspaceSource.OVERRIDE,
+                require_absolute=True,
+                label="workspace",
             )
         if self.server is not None:
-            return explicit_workspace(self.server, source="server")
+            return explicit_workspace(
+                self.server, source=WorkspaceSource.SERVER, label="workspace"
+            )
         return discover_workspace(self.client_roots)
 
 
@@ -110,7 +127,7 @@ class WorkspaceState:
             }
         return {
             "workspace": str(info.root),
-            "source": info.source,
+            "source": info.source.value,
             "override_active": override_active,
             "scope": scope,
             "error": None,
@@ -127,7 +144,7 @@ class WorkspaceState:
         self.overrides[scope] = str(info.root)
         return {
             "workspace": str(info.root),
-            "source": info.source,
+            "source": info.source.value,
             "override_active": True,
             "scope": scope,
             "error": None,

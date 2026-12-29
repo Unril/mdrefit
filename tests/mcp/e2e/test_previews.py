@@ -227,8 +227,7 @@ async def test_bulk_preview_includes_the_last_query_page(
         (workspace / path).write_text("Legacy text.\n", encoding="utf-8")
 
     query: dict[str, object] = {
-        "heading_depth": 0,
-        "select": "walk_nodes | documents | .path",
+        "select": "walk_fs | documents | .path",
     }
     first = await call_ok(mcp_client, "query", query)
     assert first["truncated"] is True

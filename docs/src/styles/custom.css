@@ -3,11 +3,18 @@
   filter: drop-shadow(0 12px 28px rgb(18 17 17 / 0.16));
 }
 
-@media (max-width: 40rem) {
-  .sl-markdown-content pre.mermaid {
-    padding-inline: 0;
-  }
+.diagram svg {
+  display: block;
+  margin: 0 auto;
+  height: auto;
+}
 
+:root[data-theme="dark"] .diagram svg:first-child,
+:root:not([data-theme="dark"]) .diagram svg:last-child {
+  display: none;
+}
+
+@media (max-width: 40rem) {
   .sl-markdown-content :is(td, th) {
     overflow-wrap: anywhere;
     padding-inline: 0.4rem;

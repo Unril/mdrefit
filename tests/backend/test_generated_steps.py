@@ -1,15 +1,18 @@
 """Generate Markdown from ordered draft inputs and replay the reviewed text."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
 import pytest
 
+from mdrefit.backend import Backend
 from mdrefit.domain.intents import (
     Insert,
     QuerySource,
     Remove,
     Step,
+    Update,
+    UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
@@ -19,12 +22,14 @@ from mdrefit.storage.filesystem import FileSystem, FsEntry, Snapshot, Workspace
 from mdrefit.storage.projection import ProjectedWorkspace
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
-from .support import commit, move_file, publish
+from .support import commit, move_file, prepare, publish
 
 
 def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
-    base = Snapshot({Path("a.md"): b"# A", Path("b.md"): b"[A](a.md)"})
-    selection = "walk_nodes | documents | .path"
+    base = Snapshot(
+        {PurePosixPath("a.md"): b"# A", PurePosixPath("b.md"): b"[A](a.md)"}
+    )
+    selection = "walk_fs | documents | .path"
     insert = Insert(
         content=QuerySource(root=VfsPath(), select=selection),
         destination=VfsDestination(VfsPath.parse("index.md")),
@@ -32,8 +37,8 @@ def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
     fs = FileSystem(base)
     read = FileSystem.read_entry
 
-    def denied(self: FileSystem, path: Path) -> FsEntry | None:
-        if path == Path("b.md"):
+    def denied(self: FileSystem, path: PurePosixPath) -> FsEntry | None:
+        if path == PurePosixPath("b.md"):
             raise StorageError(StorageErrorCode.IO_ERROR, "unreadable child")
         return read(self, path)
 
@@ -63,7 +68,7 @@ def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
 def test_generated_strings_must_be_complete_and_writable(
     expression: str, message: str
 ) -> None:
-    base = Snapshot({Path("bad.md"): b"\xff"})
+    base = Snapshot({PurePosixPath("bad.md"): b"\xff"})
     insert = Insert(
         content=QuerySource(root=VfsPath(), select=expression),
         destination=VfsDestination(VfsPath.parse("index.md")),
@@ -72,16 +77,88 @@ def test_generated_strings_must_be_complete_and_writable(
         plan(base, (Step(operation=insert),))
 
 
+def test_generated_index_needs_only_paths_even_on_replay() -> None:
+    base = Snapshot({PurePosixPath("docs/legacy.md"): b"\xff"})
+    index = Insert(
+        content=QuerySource(
+            root=VfsPath.parse("docs"),
+            select="walk_fs | documents | md_link",
+        ),
+        destination=VfsDestination(VfsPath.parse("index.md")),
+    )
+    planned = plan(base, (Step(operation=index, repair_links=False),))
+    assert isinstance(planned, tuple)
+    _, applied = commit(base, planned[0])
+    assert applied.files[PurePosixPath("index.md")] == b"[legacy.md](docs/legacy.md)"
+
+
+def test_reused_filter_binds_the_receiving_document_for_each_step_and_replay() -> None:
+    guide = PurePosixPath("docs/guide.md")
+    base = Snapshot({guide: b"# Guide\n## Index\nOld\n## Start\n"})
+    source = QuerySource(
+        root=VfsPath.parse("docs/guide.md"),
+        select='walk_nodes | sections | select(.title == "Start") | md_link, md_link_from("/")',
+    )
+    steps = (
+        Step(
+            operation=Insert(
+                content=source,
+                destination=VfsDestination(VfsPath.parse("out/index.md")),
+            )
+        ),
+        Step(
+            operation=Update(
+                target=VfsPath.parse("docs/guide.md/# Guide/## Index"),
+                scope=UpdateScope.BODY,
+                old=None,
+                new=source,
+            )
+        ),
+    )
+    planned = plan(base, steps)
+    assert isinstance(planned, tuple)
+    committed, applied = commit(base, planned[0])
+    assert applied.files[PurePosixPath("out/index.md")] == (
+        b"[Start](../docs/guide.md#start)\n[Start](/docs/guide.md#start)"
+    )
+    assert applied.files[guide] == (
+        b"# Guide\n## Index\n[Start](#start)\n[Start](/docs/guide.md#start)\n## Start\n"
+    )
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
+    tmp_path: Path,
+) -> None:
+    guide = tmp_path / "docs" / "guide.md"
+    guide.parent.mkdir()
+    guide.write_bytes(b"# Start\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=QuerySource(
+                root=VfsPath.parse_read(guide.as_posix()), select="walk_nodes | toc"
+            ),
+            destination=VfsDestination(VfsPath.parse("lists/index.md")),
+        ),
+    )
+    backend.apply(review.edit_id)
+    assert (
+        tmp_path / "lists/index.md"
+    ).read_bytes() == b"- [Start](../docs/guide.md#start)"
+
+
 def test_repaired_link_needs_encoding_for_size_but_not_discovery() -> None:
     base = Snapshot(
         {
-            Path("a.md"): b"# Guide\n",
-            Path("ref.md"): b"[Guide](a.md)\r\n",
+            PurePosixPath("a.md"): b"# Guide\n",
+            PurePosixPath("ref.md"): b"[Guide](a.md)\r\n",
         }
     )
     moves = (
-        Step(operation=move_file(Path("a.md"), Path("temp.md"))),
-        Step(operation=move_file(Path("temp.md"), Path("guide.md"))),
+        Step(operation=move_file(PurePosixPath("a.md"), PurePosixPath("temp.md"))),
+        Step(operation=move_file(PurePosixPath("temp.md"), PurePosixPath("guide.md"))),
     )
     with patch.object(
         Workspace, "encode_text", side_effect=AssertionError("unexpected encoding")
@@ -89,56 +166,64 @@ def test_repaired_link_needs_encoding_for_size_but_not_discovery() -> None:
         assert isinstance(plan(base, moves), tuple)
 
     report = Insert(
-        content=QuerySource(root=VfsPath.parse("ref.md"), select=".size | tostring"),
+        content=QuerySource(
+            root=VfsPath.parse("ref.md"),
+            select=r'"\(.n_bytes) \(.newline) \(.final_newline)"',
+        ),
         destination=VfsDestination(VfsPath.parse("size.md")),
     )
     planned = plan(base, (*moves, Step(operation=report)))
     assert isinstance(planned, tuple)
     _, applied = commit(base, planned[0])
     expected = b"[Guide](guide.md)\r\n"
-    assert applied.files[Path("ref.md")] == expected
-    assert applied.files[Path("size.md")] == str(len(expected)).encode()
+    assert applied.files[PurePosixPath("ref.md")] == expected
+    assert (
+        applied.files[PurePosixPath("size.md")] == f"{len(expected)} crlf true".encode()
+    )
 
 
 @pytest.mark.parametrize(
     ("rules", "expected"),
     [
         pytest.param(
-            {Path(".gitignore"): b"old/a.md\nnew/private.md\nnew/secret/\n"},
+            {PurePosixPath(".gitignore"): b"old/a.md\nnew/private.md\nnew/secret/\n"},
             {"new/a.md", "new/Z.md"},
             id="destination",
         ),
         pytest.param(
-            {Path("old/.gitignore"): b"a.md\n"},
+            {PurePosixPath("old/.gitignore"): b"a.md\n"},
             {"new/Z.md", "new/private.md", "new/secret/x.md"},
             id="moved-rules",
         ),
         pytest.param(
-            {Path(".gitignore"): b"new/\n", Path("old/.gitignore"): b"secret/\n"},
+            {
+                PurePosixPath(".gitignore"): b"new/\n",
+                PurePosixPath("old/.gitignore"): b"secret/\n",
+            },
             {"new/a.md", "new/Z.md", "new/private.md"},
             id="explicit-ignored-root",
         ),
     ],
 )
 def test_generated_index_observes_destination_ignores_and_live_order(
-    rules: dict[Path, bytes], expected: set[str]
+    rules: dict[PurePosixPath, bytes], expected: set[str]
 ) -> None:
     base = Snapshot(
         {
             **rules,
-            Path("old/a.md"): b"A",
-            Path("old/Z.md"): b"Z",
-            Path("old/private.md"): b"private",
-            Path("old/secret/x.md"): b"secret",
+            PurePosixPath("old/a.md"): b"A",
+            PurePosixPath("old/Z.md"): b"Z",
+            PurePosixPath("old/private.md"): b"private",
+            PurePosixPath("old/secret/x.md"): b"secret",
         }
     )
     source = QuerySource(
-        root=VfsPath.parse("new"), select="walk_nodes | documents | .path"
+        root=VfsPath.parse("new"), select="walk_fs | documents | .path"
     )
     planned = plan(
         base,
         (
-            Step(operation=move_file(Path("old"), Path("new"))),
+            Step(operation=move_file(PurePosixPath("old"), PurePosixPath("new"))),
             Step(
                 operation=Insert(
                     content=source,
@@ -153,7 +238,9 @@ def test_generated_index_observes_destination_ignores_and_live_order(
     query = VfsQuery(select=source.select)
     live = query_vfs(FileSystem(applied).workspace, query, root=source.root).items
     assert set(live) == expected
-    assert applied.files[Path("index.md")] == "\n".join(map(str, live)).encode()
+    assert (
+        applied.files[PurePosixPath("index.md")] == "\n".join(map(str, live)).encode()
+    )
     projected = ProjectedWorkspace(FileSystem(base).workspace, candidate.batch)
     assert query_vfs(projected, query, root=source.root).items == live
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
@@ -163,18 +250,22 @@ def test_generated_index_observes_destination_ignores_and_live_order(
 def test_moving_rules_alone_changes_visibility_of_existing_files(filename: str) -> None:
     base = Snapshot(
         {
-            Path("old/.gitignore"): b"a.md\n",
-            Path("new/a.md"): b"A",
-            Path("new/b.md"): b"B",
+            PurePosixPath("old/.gitignore"): b"a.md\n",
+            PurePosixPath("new/a.md"): b"A",
+            PurePosixPath("new/b.md"): b"B",
         }
     )
     source = QuerySource(
-        root=VfsPath.parse("new"), select="walk_nodes | documents | .path"
+        root=VfsPath.parse("new"), select="walk_fs | documents | .path"
     )
     planned = plan(
         base,
         (
-            Step(operation=move_file(Path("old/.gitignore"), Path("new") / filename)),
+            Step(
+                operation=move_file(
+                    PurePosixPath("old/.gitignore"), PurePosixPath("new") / filename
+                )
+            ),
             Step(
                 operation=Insert(
                     content=source,
@@ -187,7 +278,7 @@ def test_moving_rules_alone_changes_visibility_of_existing_files(filename: str) 
     review, candidate, _ = planned
     _, applied = commit(base, review)
     expected = ("new/b.md",) if filename == ".gitignore" else ("new/a.md", "new/b.md")
-    assert applied.files[Path("index.md")] == "\n".join(expected).encode()
+    assert applied.files[PurePosixPath("index.md")] == "\n".join(expected).encode()
     projected = ProjectedWorkspace(FileSystem(base).workspace, candidate.batch)
     assert (
         query_vfs(projected, VfsQuery(select=source.select), root=source.root).items
@@ -202,11 +293,11 @@ def test_moving_rules_alone_changes_visibility_of_existing_files(filename: str) 
 def test_generated_query_uses_the_renamed_file_kind(
     before: str, after: str, kind: str
 ) -> None:
-    base = Snapshot({Path(before): b"Guide\n"})
+    base = Snapshot({PurePosixPath(before): b"Guide\n"})
     source = QuerySource(root=VfsPath.parse(after), select=".kind")
     index = VfsDestination(VfsPath.parse("index.md"))
     steps = (
-        Step(operation=move_file(Path(before), Path(after))),
+        Step(operation=move_file(PurePosixPath(before), PurePosixPath(after))),
         Step(operation=Insert(content=source, destination=index)),
     )
 
@@ -218,20 +309,22 @@ def test_generated_query_uses_the_renamed_file_kind(
         kind,
     )
     committed, applied = commit(base, review)
-    assert applied.files[Path("index.md")] == kind.encode()
+    assert applied.files[PurePosixPath("index.md")] == kind.encode()
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
 
 def test_repeated_selection_reads_current_entries_and_replays_each_step() -> None:
-    base = Snapshot({Path("old/a.md"): b"# A\n", Path("old/b.md"): b"# B\n"})
+    base = Snapshot(
+        {PurePosixPath("old/a.md"): b"# A\n", PurePosixPath("old/b.md"): b"# B\n"}
+    )
     source = QuerySource(
         root=VfsPath.parse("new"),
-        select='walk_nodes | documents | .path + " " + (.size | tostring)',
+        select='walk_fs | documents | .path + " " + (.n_bytes | tostring)',
     )
     first = VfsDestination(VfsPath.parse("first.md"))
     second = VfsDestination(VfsPath.parse("second.md"))
     steps = (
-        Step(operation=move_file(Path("old"), Path("new"))),
+        Step(operation=move_file(PurePosixPath("old"), PurePosixPath("new"))),
         Step(operation=Insert(content=source, destination=first)),
         Step(operation=Remove(target=VfsPath.parse("new/b.md"))),
         Step(
@@ -246,10 +339,10 @@ def test_repeated_selection_reads_current_entries_and_replays_each_step() -> Non
     planned = plan(base, steps)
     assert isinstance(planned, tuple)
     review, _, _ = planned
-    drift = Snapshot({**base.files, Path("old/b.md"): b"# Longer\n"})
+    drift = Snapshot({**base.files, PurePosixPath("old/b.md"): b"# Longer\n"})
     with raises_conflict(Reason.MODIFIED):
         review.revalidate(drift)
     committed, applied = commit(base, review)
-    assert applied.files[Path("first.md")] == b"new/a.md 4\nnew/b.md 4"
-    assert applied.files[Path("second.md")] == b"new/a.md 4\nnew/sub/c.md 7"
+    assert applied.files[PurePosixPath("first.md")] == b"new/a.md 4\nnew/b.md 4"
+    assert applied.files[PurePosixPath("second.md")] == b"new/a.md 4\nnew/sub/c.md 7"
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files

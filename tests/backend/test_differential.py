@@ -3,7 +3,7 @@
 import posixpath
 import re
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import PurePosixPath
 
 from hypothesis import event
 from hypothesis import strategies as st
@@ -94,9 +94,10 @@ class _SimpleWorkspace:
             ),
         }
 
-    def render_files(self) -> dict[Path, bytes]:
+    def render_files(self) -> dict[PurePosixPath, bytes]:
         return {
-            Path(path): doc.render().encode("utf-8") for path, doc in self.docs.items()
+            PurePosixPath(path): doc.render().encode("utf-8")
+            for path, doc in self.docs.items()
         }
 
     def notes_key(self) -> str:

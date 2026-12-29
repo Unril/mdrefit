@@ -4,7 +4,8 @@ import os
 import sys
 from asyncio import CancelledError
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from typing import Literal
 
 import pytest
 
@@ -12,24 +13,26 @@ from mdrefit.storage.filesystem import FileBatch, FileChange, FsEntry, FsMove
 from mdrefit.storage.workspace import FileIdentity, FileRevision, read_revision
 
 
-def dir_entry(root: Path, rel: Path) -> FsEntry:
+def dir_entry(root: Path, rel: PurePosixPath) -> FsEntry:
     """Capture a live directory FsEntry for workspace-relative path."""
     target = root / rel if rel.parts else root
     return FsEntry(rel, FileIdentity.from_stat(target.lstat()), True)
 
 
-def file_entry(root: Path, rel: Path) -> FsEntry:
+def file_entry(root: Path, rel: PurePosixPath) -> FsEntry:
     """Capture a live regular-file FsEntry for workspace-relative path."""
     return FsEntry(rel, FileIdentity.from_stat((root / rel).lstat()), False)
 
 
-def rev(root: Path, rel: Path) -> FileRevision:
+def rev(root: Path, rel: PurePosixPath) -> FileRevision:
     """Capture a live FileRevision for workspace-relative path."""
     return read_revision(root / rel)
 
 
-def create_symlink_or_skip(link: Path, target: Path, *, is_dir: bool = False) -> None:
-    """Create a symlink for testing or skip when platform privileges disallow it."""
+def create_symlink_or_skip(
+    link: Path, target: Path, *, is_dir: bool = False
+) -> Literal["symlink", "junction"]:
+    """Create a symlink (falling back to a Windows junction for dirs) or skip when unavailable."""
     try:
         link.symlink_to(target, target_is_directory=is_dir)
     except OSError as error:
@@ -37,8 +40,9 @@ def create_symlink_or_skip(link: Path, target: Path, *, is_dir: bool = False) ->
             import _winapi
 
             _winapi.CreateJunction(str(target), str(link))
-            return
+            return "junction"
         pytest.skip(f"Symlink creation unavailable: {error}")
+    return "symlink"
 
 
 def raise_cancelled() -> None:
@@ -69,6 +73,28 @@ def fail_replace_once(
     monkeypatch.setattr(os, "replace", replace)
 
 
+def tamper_after_replace_once(
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: Path,
+    effect: Callable[[], object],
+    *,
+    error: BaseException | None = None,
+) -> None:
+    """Run real `os.replace` for `trigger`, execute `effect` once, and optionally raise `error`."""
+    real_replace = os.replace
+
+    def replace(source: str | os.PathLike[str], dest: str | os.PathLike[str]) -> None:
+        real_replace(source, dest)
+        if Path(dest) != trigger:
+            return
+        monkeypatch.setattr(os, "replace", real_replace)
+        effect()
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
 def replacement_batch(
     root: Path,
     names: tuple[str, ...],
@@ -81,21 +107,23 @@ def replacement_batch(
     return FileBatch(
         files=tuple(
             FileChange(
-                path=Path(name),
+                path=PurePosixPath(name),
                 before=f"{before_prefix}{name}\n".encode(),
                 after=f"{after_prefix}{name}\n".encode(),
             )
             for name in names
         ),
-        guards={Path(name): rev(root, Path(name)) for name in names},
+        guards={PurePosixPath(name): rev(root, PurePosixPath(name)) for name in names},
     )
 
 
-def moved_referrer_batch(root: Path) -> tuple[FileBatch, Path, Path, Path]:
+def moved_referrer_batch(
+    root: Path,
+) -> tuple[FileBatch, PurePosixPath, PurePosixPath, PurePosixPath]:
     """Create old.md and ref.md and build a relocation + rewrite batch."""
-    src_rel = Path("old.md")
-    dst_rel = Path("nested/new.md")
-    ref_rel = Path("ref.md")
+    src_rel = PurePosixPath("old.md")
+    dst_rel = PurePosixPath("nested/new.md")
+    ref_rel = PurePosixPath("ref.md")
     (root / src_rel).write_bytes(b"[img](asset.png)\n")
     (root / ref_rel).write_bytes(b"[doc](old.md)\n")
     move = FsMove(
@@ -117,8 +145,8 @@ def moved_referrer_batch(root: Path) -> tuple[FileBatch, Path, Path, Path]:
             src_rel: rev(root, src_rel),
             ref_rel: rev(root, ref_rel),
             dst_rel: None,
-            Path("nested"): None,
-            Path(): dir_entry(root, Path()),
+            PurePosixPath("nested"): None,
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     return batch, src_rel, dst_rel, ref_rel

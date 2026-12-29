@@ -1,6 +1,6 @@
 """Link repair, merge definition resolution, revalidation, and CommonMark rebasing tests."""
 
-from pathlib import Path
+from pathlib import PurePosixPath
 
 import pytest
 
@@ -25,7 +25,7 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
     None
 ):
     donor, receiver, index, asset = map(
-        Path, ("docs/guide.md", "handbook.md", "index.md", "docs/icon.png")
+        PurePosixPath, ("docs/guide.md", "handbook.md", "index.md", "docs/icon.png")
     )
     base = Snapshot(
         {
@@ -36,7 +36,9 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
         }
     )
     tx, _ = plan(base, (move_file(donor, receiver),), repair_links=True)
-    late = Snapshot(dict(base.files) | {Path("late.md"): b"[Late](docs/guide.md)\n"})
+    late = Snapshot(
+        dict(base.files) | {PurePosixPath("late.md"): b"[Late](docs/guide.md)\n"}
+    )
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(late)
     committed, applied = commit(base, tx)
@@ -51,7 +53,8 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
     late = Snapshot(
-        dict(applied.files) | {Path("late.md"): b"[Late](handbook.md#example-2)\n"}
+        dict(applied.files)
+        | {PurePosixPath("late.md"): b"[Late](handbook.md#example-2)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(late)
@@ -63,7 +66,7 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
 def test_document_merge_refuses_conflicting_effective_definitions(
     donor_first: bool,
 ) -> None:
-    donor, receiver = Path("notes/donor.md"), Path("handbook.md")
+    donor, receiver = PurePosixPath("notes/donor.md"), PurePosixPath("handbook.md")
     source = (
         b"# Donor\n\n[Donor asset][asset label].\n\n[  ASSET   LABEL  ]: icon.png\n"
     )
@@ -72,8 +75,8 @@ def test_document_merge_refuses_conflicting_effective_definitions(
         {
             donor: source,
             receiver: receiver_body,
-            Path("icon.png"): b"receiver",
-            Path("notes/icon.png"): b"donor",
+            PurePosixPath("icon.png"): b"receiver",
+            PurePosixPath("notes/icon.png"): b"donor",
         }
     )
     before = VfsPathPart.heading("Existing", 2) if donor_first else None
@@ -108,12 +111,12 @@ def test_document_merge_refuses_conflicting_effective_definitions(
 def test_merge_before_section_keeps_receiver_definition_for_same_asset(
     definition: bytes,
 ) -> None:
-    donor, receiver = Path("notes/donor.md"), Path("handbook.md")
+    donor, receiver = PurePosixPath("notes/donor.md"), PurePosixPath("handbook.md")
     base = Snapshot(
         {
             donor: b"# Donor\n\n[Donor][asset].\n\n" + definition,
             receiver: b"# Handbook\n\n## Existing\n\n[Existing][asset].\n\n[asset]: icon.png\n",
-            Path("icon.png"): b"shared",
+            PurePosixPath("icon.png"): b"shared",
         }
     )
     move = Move(
@@ -133,7 +136,11 @@ def test_merge_before_section_keeps_receiver_definition_for_same_asset(
 
 
 def test_document_merge_preserves_the_heading_after_blank_lines() -> None:
-    donor, receiver, index = Path("notes.md"), Path("handbook.md"), Path("index.md")
+    donor, receiver, index = (
+        PurePosixPath("notes.md"),
+        PurePosixPath("handbook.md"),
+        PurePosixPath("index.md"),
+    )
     original = b"\xef\xbb\xbf\r\n \t\r\n# Chosen\r\n\r\nContent."
     base = Snapshot(
         {
@@ -153,7 +160,7 @@ def test_document_merge_preserves_the_heading_after_blank_lines() -> None:
 
 
 def test_document_merge_maps_a_plain_link_even_without_a_slug() -> None:
-    donor, receiver, index = map(Path, ("notes.md", "handbook.md", "index.md"))
+    donor, receiver, index = map(PurePosixPath, ("notes.md", "handbook.md", "index.md"))
     base = Snapshot(
         {donor: b"# !!!\n", receiver: b"# Handbook\n", index: b"[Notes](notes.md)\n"}
     )
@@ -162,7 +169,11 @@ def test_document_merge_maps_a_plain_link_even_without_a_slug() -> None:
 
 
 def test_repair_links_in_heading_and_its_descendants() -> None:
-    source, target, index = Path("a.md"), Path("b.md"), Path("index.md")
+    source, target, index = (
+        PurePosixPath("a.md"),
+        PurePosixPath("b.md"),
+        PurePosixPath("index.md"),
+    )
     text = b"# [Guide](a.md)\n\n[Guide](a.md)\n\n## More\n\n[Guide](a.md)\n"
     base = Snapshot({source: b"# Guide\n", index: text})
     tx, _ = plan(base, (move_file(source, target),), repair_links=True)
@@ -174,10 +185,10 @@ def test_repair_links_in_heading_and_its_descendants() -> None:
 def test_relocation_undo_nested_and_duplicate_linked_headings() -> None:
     """QR-F02 recheck: clean undo succeeds with nested/duplicate linked headings in referrer and moved file."""
     source, target, index, extra = (
-        Path("a.md"),
-        Path("sub/a.md"),
-        Path("index.md"),
-        Path("x.md"),
+        PurePosixPath("a.md"),
+        PurePosixPath("sub/a.md"),
+        PurePosixPath("index.md"),
+        PurePosixPath("x.md"),
     )
     text = (
         b"# [H1](a.md)\n\n"
@@ -201,13 +212,13 @@ def test_relocation_undo_nested_and_duplicate_linked_headings() -> None:
 def test_link_to_existing_extended_heading_is_not_parsed_as_heading(
     authored: bool,
 ) -> None:
-    guide, index = Path("guide.md"), Path("index.md")
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     base = Snapshot(
         {
             guide: b"# Guide\n\n####### Details\n",
             index: b"# Index\n\nAbout.\n\n[Existing](guide.md#details)\n",
             **(
-                {Path("unrelated.md"): b"# Invalid\r\n\nElsewhere.\n"}
+                {PurePosixPath("unrelated.md"): b"# Invalid\r\n\nElsewhere.\n"}
                 if authored
                 else {}
             ),
@@ -222,7 +233,7 @@ def test_link_to_existing_extended_heading_is_not_parsed_as_heading(
             context=UpdateContext(),
         )
     else:
-        operation = move_file(index, Path("docs/index.md"))
+        operation = move_file(index, PurePosixPath("docs/index.md"))
     tx, tx_cand = plan(base, (operation,), repair_links=True)
     assert not any("H7" in warning for warning in tx_cand.effects.warnings)
     if not authored:
@@ -235,7 +246,7 @@ def test_link_to_existing_extended_heading_is_not_parsed_as_heading(
     if authored:
         assert b"[New](guide.md#details)" in live.files[index]
     else:
-        assert Path("docs/index.md") in live.files
+        assert PurePosixPath("docs/index.md") in live.files
 
 
 @pytest.mark.parametrize(
@@ -246,7 +257,7 @@ def test_link_to_existing_extended_heading_is_not_parsed_as_heading(
 def test_heading_rename_repairs_incoming_links_and_reverses(
     source: bytes, renamed: bytes
 ) -> None:
-    guide, readme = Path("docs/guide.md"), Path("README.md")
+    guide, readme = PurePosixPath("docs/guide.md"), PurePosixPath("README.md")
     base = Snapshot(
         {
             guide: source + b"\n[Self](#setup)\n",
@@ -268,13 +279,13 @@ def test_heading_rename_repairs_incoming_links_and_reverses(
 
 
 def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
-    guide, index = Path("guide.md"), Path("index.md")
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     base = Snapshot(
         {
             guide: b"## Topic\n",
             index: b"[Guide](guide.md#topic)\n",
-            Path(".gitignore"): b"guide.md\nunrelated.md\n",
-            Path("unrelated.md"): b"# Invalid\r\n\nIgnored.\n",
+            PurePosixPath(".gitignore"): b"guide.md\nunrelated.md\n",
+            PurePosixPath("unrelated.md"): b"# Invalid\r\n\nIgnored.\n",
         }
     )
     selected = path_to_vfs(guide).child(VfsPathPart.heading("Topic", 2))
@@ -299,13 +310,13 @@ def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
 def _plan_definition_removal(
     scope: UpdateScope, *, backlink: bytes | None = None
 ) -> tuple[Snapshot, PendingTransaction]:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     files = {
         guide: b"# [Shown][ref]\n\n[ref]: other.md\n",
-        Path("other.md"): b"# Other\n",
+        PurePosixPath("other.md"): b"# Other\n",
     }
     if backlink is not None:
-        files[Path("index.md")] = backlink
+        files[PurePosixPath("index.md")] = backlink
     base = Snapshot(files)
     operation = Update(
         target=path_to_vfs(guide).child("@references"),
@@ -326,7 +337,7 @@ def _plan_definition_removal(
 def test_definition_change_reconciles_existing_and_absent_backlinks(
     scope: UpdateScope, backlink: bytes | None
 ) -> None:
-    guide, index = Path("guide.md"), Path("index.md")
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     base, tx = _plan_definition_removal(scope, backlink=backlink)
     committed, live = commit(base, tx)
     assert live.files[guide] == b"# [Shown][ref]\n\n"
@@ -338,7 +349,7 @@ def test_definition_change_reconciles_existing_and_absent_backlinks(
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
     new_backlink = Snapshot(
-        dict(live.files) | {Path("late.md"): b"[Guide](guide.md#shownref)\n"}
+        dict(live.files) | {PurePosixPath("late.md"): b"[Guide](guide.md#shownref)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(new_backlink)
@@ -357,14 +368,14 @@ def test_definition_change_rejects_late_backlink_on_revalidate(
 ) -> None:
     base, tx = _plan_definition_removal(scope)
     changed = Snapshot(
-        dict(base.files) | {Path("index.md"): b"[Guide](guide.md#shown)\n"}
+        dict(base.files) | {PurePosixPath("index.md"): b"[Guide](guide.md#shown)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(changed)
 
 
 def test_anchor_retry_retains_earlier_edits_and_reverses_both_steps() -> None:
-    guide, index = Path("guide.md"), Path("index.md")
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     base = Snapshot(
         {
             guide: b"# [Shown][ref]\n\nFirst.\n\n[ref]: other.md\n",
@@ -390,7 +401,7 @@ def test_anchor_retry_retains_earlier_edits_and_reverses_both_steps() -> None:
 
 def _review_anchor_change() -> tuple[Snapshot, PendingTransaction]:
     """Removing the definition changes the slug of the linked heading."""
-    guide, index = Path("guide.md"), Path("index.md")
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     backlink = b"[Reviewed](guide.md#shown)\n"
     source = b"Intro.\n\n" + backlink + b"\nOutro.\n"
     base = Snapshot({guide: b"# [Shown][ref]\n\n[ref]: other.md\n", index: source})
@@ -409,7 +420,7 @@ def _review_anchor_change() -> tuple[Snapshot, PendingTransaction]:
 )
 def test_structural_revalidation_proves_the_reviewed_backlink(prefix: bytes) -> None:
     base, tx = _review_anchor_change()
-    index = Path("index.md")
+    index = PurePosixPath("index.md")
     source = prefix + base.files[index]
     live = Snapshot(dict(base.files) | {index: source})
     validated = tx.revalidate(live)
@@ -421,14 +432,14 @@ def test_structural_revalidation_proves_the_reviewed_backlink(prefix: bytes) -> 
 def test_structural_revalidation_rejects_substituted_backlink() -> None:
     base, tx = _review_anchor_change()
     replacement = b"Intro.\n\nOutro.\n\n[Later](guide.md#shown)\n"
-    live = Snapshot(dict(base.files) | {Path("index.md"): replacement})
+    live = Snapshot(dict(base.files) | {PurePosixPath("index.md"): replacement})
     with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(live)
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.BODY, UpdateScope.ALL])
 def test_revalidation_refuses_new_semantic_anchor_change(scope: UpdateScope) -> None:
-    guide = Path("guide.md")
+    guide = PurePosixPath("guide.md")
     original = b"[ref]: other.md\n\n# Plain\n"
     base = Snapshot({guide: original})
     op = Update(
@@ -444,7 +455,7 @@ def test_revalidation_refuses_new_semantic_anchor_change(scope: UpdateScope) -> 
 
 
 def test_reorder_duplicate_slugs_preserves_both_original_targets() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot(
         {
             path: b"[First](#notes) [Second](#notes-1)\n\n## Notes\n\nFirst.\n\n## Notes\n\nSecond.\n"
@@ -466,7 +477,7 @@ def test_reorder_duplicate_slugs_preserves_both_original_targets() -> None:
 
 
 def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     source = b"[Target](#notes)\n\n## Notes\n\nFirst.\n"
     base = Snapshot({path: source})
     _tx, tx_cand = plan(
@@ -492,7 +503,7 @@ def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
 
 
 def test_file_link_chains_a_document_update_and_a_closing_definition_update() -> None:
-    path = Path("index.md")
+    path = PurePosixPath("index.md")
     base = Snapshot({path: b"[one](a.md)\n\n[ref]: a.md\n"})
     first = Update(
         target=path_to_vfs(path), scope=UpdateScope.FILE_LINK, old="a.md", new="b.md"
@@ -510,7 +521,7 @@ def test_file_link_chains_a_document_update_and_a_closing_definition_update() ->
 
 
 def test_file_link_update_stays_inside_each_inline_block() -> None:
-    path = Path("index.md")
+    path = PurePosixPath("index.md")
     literal = (
         b"[x\n# Heading](a.md)\n\n"
         b"[y\n```\nexample\n```\n](a.md)\n\n"
@@ -527,9 +538,9 @@ def test_file_link_update_stays_inside_each_inline_block() -> None:
 
 
 def test_file_link_update_resolves_relative_spellings_and_preserves_query() -> None:
-    path = Path("docs/index.md")
+    path = PurePosixPath("docs/index.md")
     source = b"[One](foo.md) [Two](./foo.md?x=1) [Three](../docs/foo.md#setup) [Other](../foo.md)\n\n`[Code](foo.md)`\n"
-    base = Snapshot({path: source, Path("docs/foo.md"): b"## Setup\n"})
+    base = Snapshot({path: source, PurePosixPath("docs/foo.md"): b"## Setup\n"})
     update = Update(
         target=path_to_vfs(path),
         scope=UpdateScope.FILE_LINK,
@@ -542,9 +553,12 @@ def test_file_link_update_resolves_relative_spellings_and_preserves_query() -> N
 
 
 def test_copied_links_rebase_and_follow_original_internal_targets() -> None:
-    donor, receiver = Path("docs/guide.md"), Path("docs/tutorials/setup.md")
+    donor, receiver = (
+        PurePosixPath("docs/guide.md"),
+        PurePosixPath("docs/tutorials/setup.md"),
+    )
     source = b"## Setup\n\n[Image](../assets/icon.png) [Other](#usage)\n\n## Usage\n\nUse it.\n"
-    base = Snapshot({donor: source, Path("assets/icon.png"): b"image"})
+    base = Snapshot({donor: source, PurePosixPath("assets/icon.png"): b"image"})
     copy = Insert(
         content=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
         destination=VfsDestination(path_to_vfs(receiver)),
@@ -557,8 +571,12 @@ def test_copied_links_rebase_and_follow_original_internal_targets() -> None:
 
 
 def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> None:
-    guide, index, asset = Path("guide.md"), Path("index.md"), Path("asset.md")
-    directory = Path("docs")
+    guide, index, asset = (
+        PurePosixPath("guide.md"),
+        PurePosixPath("index.md"),
+        PurePosixPath("asset.md"),
+    )
+    directory = PurePosixPath("docs")
     base = Snapshot(
         {
             guide: b"# Guide\n\n### Notes\n\nFirst.\n\n### [Notes](asset.md)\n\nSecond.\n",
@@ -588,7 +606,11 @@ def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> Non
 
 
 def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
-    donor, target, readme = Path("guide.md"), Path("setup.md"), Path("README.md")
+    donor, target, readme = (
+        PurePosixPath("guide.md"),
+        PurePosixPath("setup.md"),
+        PurePosixPath("README.md"),
+    )
     base = Snapshot({donor: b"## Setup\n\nInstructions.\n", readme: b"Index.\n"})
     move = Move(
         source=path_to_vfs(donor).child(VfsPathPart.heading("Setup", 2)),
@@ -617,7 +639,7 @@ def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
 def test_file_link_update_only_touches_markdown_after_metadata(
     opener: bytes, closer: bytes, eol: bytes
 ) -> None:
-    path, target = Path("guide.md"), Path("old.md")
+    path, target = PurePosixPath("guide.md"), PurePosixPath("old.md")
     metadata = opener + eol + b'preview: "[Old](old.md)"' + eol + closer + eol
     base = Snapshot(
         {
@@ -640,7 +662,7 @@ def test_file_link_update_only_touches_markdown_after_metadata(
 
 @pytest.mark.parametrize("relocate", [False, True], ids=["explicit", "repair"])
 def test_link_updates_retry_after_headings_become_duplicates(*, relocate: bool) -> None:
-    page, old, new = map(Path, ("page.md", "old.md", "new.md"))
+    page, old, new = map(PurePosixPath, ("page.md", "old.md", "new.md"))
     text = b"# [Topic](old.md)\n\n[More](old.md)\n\n" * 2
     base = Snapshot({page: text, old: b"# Target\n"})
     op = (
@@ -661,7 +683,7 @@ def test_link_updates_retry_after_headings_become_duplicates(*, relocate: bool) 
 
 
 def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     base = Snapshot({path: b"Prior\n[Use](old.md)\n"})
     op = Update(
         target=path_to_vfs(path),
@@ -685,9 +707,9 @@ def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
 
 
 def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     source = b"## First\n\nEnd.\n\n## Next\n\n[Ref](target.md)\n"
-    base = Snapshot({path: source, Path("target.md"): b"# Target\n"})
+    base = Snapshot({path: source, PurePosixPath("target.md"): b"# Target\n"})
     old = "End.\n\n## Next\n\n"
     new = "Longer ending.\n\n## Next\n\nNew intro.\n\n"
     tx, _ = plan(
@@ -707,7 +729,11 @@ def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
 
 
 def test_heading_repair_uses_the_previously_relocated_link_source() -> None:
-    guide, original, relocated = Path("guide.md"), Path("a.md"), Path("b.md")
+    guide, original, relocated = (
+        PurePosixPath("guide.md"),
+        PurePosixPath("a.md"),
+        PurePosixPath("b.md"),
+    )
     base = Snapshot({guide: b"# Guide\n", original: b"[Read](guide.md#guide)\n"})
     rename = Update(
         target=VfsPath.parse("guide.md/# Guide"),
@@ -722,11 +748,11 @@ def test_heading_repair_uses_the_previously_relocated_link_source() -> None:
 
 
 def test_document_splice_skips_reference_index_per_contract() -> None:
-    path = Path("guide.md")
-    other = Path("other.md")
+    path = PurePosixPath("guide.md")
+    other = PurePosixPath("other.md")
     source = b"## First\n\nEnd.\n\n## Next\n\n[Ref](target.md)\n"
     base = Snapshot(
-        {path: source, Path("target.md"): b"# Target\n", other: b"# Other\n"}
+        {path: source, PurePosixPath("target.md"): b"# Target\n", other: b"# Other\n"}
     )
     operation = Update(
         target=path_to_vfs(path),
@@ -745,13 +771,17 @@ def test_document_splice_skips_reference_index_per_contract() -> None:
 def test_case_only_directory_rename_repairs_descendant_links() -> None:
     base = Snapshot(
         {
-            Path("docs/guide.md"): b"# Guide\n",
-            Path("index.md"): b"See [Guide](docs/guide.md).\n",
+            PurePosixPath("docs/guide.md"): b"# Guide\n",
+            PurePosixPath("index.md"): b"See [Guide](docs/guide.md).\n",
         }
     )
-    tx, _ = plan(base, (move_file(Path("docs"), Path("Docs")),), repair_links=True)
+    tx, _ = plan(
+        base,
+        (move_file(PurePosixPath("docs"), PurePosixPath("Docs")),),
+        repair_links=True,
+    )
     committed, live = commit(base, tx)
-    assert live.files[Path("index.md")] == b"See [Guide](Docs/guide.md).\n"
+    assert live.files[PurePosixPath("index.md")] == b"See [Guide](Docs/guide.md).\n"
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
@@ -774,7 +804,7 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
 ) -> None:
     base = Snapshot(
         {
-            Path("a.md"): (
+            PurePosixPath("a.md"): (
                 b"# A\n\n## Code\n\n`matrix[i][j]`\n\n"
                 b"## Ref\n\nSee [shortcut].\n\n"
                 b"## Img\n\n![pic][shortcut]\n\n"
@@ -784,7 +814,7 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
                 b"## [shortcut]\n\n"
                 b"## Footer\n\n[shortcut]: b.md\n"
             ),
-            Path("b.md"): b"# B\n",
+            PurePosixPath("b.md"): b"# B\n",
         }
     )
     _tx, tx_cand = plan(
@@ -808,7 +838,9 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
 def test_file_link_with_context_raises_invalid_operation(
     context: UpdateContext,
 ) -> None:
-    base = Snapshot({Path("a.md"): b"See [B](b.md).\n", Path("b.md"): b"# B\n"})
+    base = Snapshot(
+        {PurePosixPath("a.md"): b"See [B](b.md).\n", PurePosixPath("b.md"): b"# B\n"}
+    )
     with raises_input(InputErrorCode.INVALID_OPERATION):
         plan(
             base,
@@ -827,45 +859,53 @@ def test_file_link_with_context_raises_invalid_operation(
 def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> None:
     base = Snapshot(
         {
-            Path("donor.md"): "# Café\n\nBody.\n".encode(),
-            Path("recv.md"): b"# Guide\n\nIntro.\n",
-            Path(
+            PurePosixPath("donor.md"): "# Café\n\nBody.\n".encode(),
+            PurePosixPath("recv.md"): b"# Guide\n\nIntro.\n",
+            PurePosixPath(
                 "index.md"
             ): b"See [Cafe](donor.md) and [Ref](donor.md#caf\xc3\xa9).\n",
         }
     )
     _tx, tx_cand = plan(
         base,
-        (move_file(Path("donor.md"), Path("recv.md")),),
+        (move_file(PurePosixPath("donor.md"), PurePosixPath("recv.md")),),
         repair_links=True,
     )
     assert (
-        publish(base, tx_cand).files[Path("index.md")]
+        publish(base, tx_cand).files[PurePosixPath("index.md")]
         == "See [Cafe](recv.md) and [Ref](recv.md#café).\n".encode()
     )
 
 
 def test_insert_anchor_shift_repairs_links_by_default() -> None:
-    """F06: Insert shifting a heading slug triggers on-demand link repair with default repair_links=True."""
-    guide, index = Path("guide.md"), Path("index.md")
+    """Insert shifting a heading slug triggers on-demand link repair with default Step.repair_links."""
+    from mdrefit import engine
+    from mdrefit.domain.intents import Step
+    from mdrefit.storage.filesystem import FileSystem
+
+    guide, index = PurePosixPath("guide.md"), PurePosixPath("index.md")
     base = Snapshot(
         {
             guide: b"# Guide\n\n## Notes\n\nOriginal.\n",
             index: b"See [Notes](guide.md#notes).\n",
         }
     )
-    tx, _ = plan(
-        base,
+    planned = engine.plan(
+        FileSystem(base),
         (
-            Insert(
-                content="## Notes\n\nInserted.\n",
-                destination=VfsDestination(
-                    path_to_vfs(guide).child(VfsPathPart.heading("Guide", 1)),
-                    before=VfsPathPart.heading("Notes", 2),
-                ),
+            Step(
+                operation=Insert(
+                    content="## Notes\n\nInserted.\n",
+                    destination=VfsDestination(
+                        path_to_vfs(guide).child(VfsPathPart.heading("Guide", 1)),
+                        before=VfsPathPart.heading("Notes", 2),
+                    ),
+                )
             ),
         ),
     )
+    assert not isinstance(planned, engine.NoopResult)
+    tx, _, _ = planned
     committed, live = commit(base, tx)
     assert live.files[index] == b"See [Notes](guide.md#notes-1).\n"
     assert publish(live, committed.prepare_undo(live).inverse) == base
@@ -873,8 +913,8 @@ def test_insert_anchor_shift_repairs_links_by_default() -> None:
 
 def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
     """F07: Titled/angle inline links and definitions parse and wrap spaced targets in <...>."""
-    old_doc = Path("old.md")
-    index = Path("index.md")
+    old_doc = PurePosixPath("old.md")
+    index = PurePosixPath("index.md")
     base = Snapshot(
         {
             old_doc: b"# Old Guide\n\nBody.\n",
@@ -886,7 +926,7 @@ def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
             ),
         }
     )
-    tx, _ = plan(base, (move_file(old_doc, Path("my guide.md")),))
+    tx, _ = plan(base, (move_file(old_doc, PurePosixPath("my guide.md")),))
     committed, live = commit(base, tx)
     assert live.files[index] == (
         b'[Inline](<my guide.md> "My Title")\n'
@@ -900,13 +940,13 @@ def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
 
 def test_moving_file_repairs_outer_linked_image_badge() -> None:
     """R03: Relocating a badge's target repairs the outer link while leaving the image intact."""
-    old_doc = Path("docs/guide.md")
-    new_doc = Path("guides/guide.md")
-    readme = Path("README.md")
+    old_doc = PurePosixPath("docs/guide.md")
+    new_doc = PurePosixPath("guides/guide.md")
+    readme = PurePosixPath("README.md")
     base = Snapshot(
         {
             old_doc: b"# Guide\n",
-            Path("img.png"): b"png",
+            PurePosixPath("img.png"): b"png",
             readme: b"[![Badge](img.png)](docs/guide.md)\n",
         }
     )

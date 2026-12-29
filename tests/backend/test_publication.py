@@ -6,11 +6,12 @@ import signal
 import stat
 from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
 import pytest
 
+from mdrefit.domain.text import FileTextFormat
 from mdrefit.errors import (
     CommitError,
     Reason,
@@ -26,19 +27,22 @@ from mdrefit.storage.filesystem import (
     FileBatch,
     FileChange,
     FileSystem,
-    FileTextFormat,
     FsEntry,
     FsMove,
     PhysicalEvidence,
     Snapshot,
-    verify_fs_relocation,
 )
 from mdrefit.storage.workspace import (
     FileIdentity,
     FilePermissions,
     FileRevision,
 )
-from tests.assertions import raises_conflict, raises_storage, raises_transaction
+from tests.assertions import (
+    raises_conflict,
+    raises_storage,
+    raises_transaction,
+    snapshot_tree,
+)
 
 from .pub_helpers import dir_entry as _dir_entry
 from .pub_helpers import fail_replace_once, replacement_batch
@@ -47,7 +51,7 @@ from .pub_helpers import rev as _rev
 
 
 def test_publish_rejects_snapshot_reader() -> None:
-    fs = FileSystem(Snapshot({Path("a.md"): b"hello\n"}))
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b"hello\n"}))
     batch = FileBatch(files=())
     with pytest.raises(RuntimeError, match="Snapshot"):
         fs.publish(batch)
@@ -59,7 +63,7 @@ def test_empty_batch_skips_signal_change_and_verifies_guards(
     root = tmp_path.resolve()
     doc = root / "doc.md"
     doc.write_bytes(b"hello\n")
-    before = _rev(root, Path("doc.md"))
+    before = _rev(root, PurePosixPath("doc.md"))
 
     def default_handler(_signum: int) -> object:
         return signal.default_int_handler
@@ -71,31 +75,31 @@ def test_empty_batch_skips_signal_change_and_verifies_guards(
     monkeypatch.setattr(signal, "signal", unexpected_signal_change)
 
     fs = FileSystem(root)
-    result = fs.publish(FileBatch(files=(), guards={Path("doc.md"): before}))
+    result = fs.publish(FileBatch(files=(), guards={PurePosixPath("doc.md"): before}))
     assert result == PhysicalEvidence()
 
     doc.write_bytes(b"drifted\n")
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MODIFIED):
-        fs.publish(FileBatch(files=(), guards={Path("doc.md"): before}))
+        fs.publish(FileBatch(files=(), guards={PurePosixPath("doc.md"): before}))
 
     doc.unlink()
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.MISSING):
-        fs.publish(FileBatch(files=(), guards={Path("doc.md"): before}))
+        fs.publish(FileBatch(files=(), guards={PurePosixPath("doc.md"): before}))
 
     occupied = root / "new.md"
     occupied.write_bytes(b"taken\n")
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
-        fs.publish(FileBatch(files=(), guards={Path("new.md"): None}))
+        fs.publish(FileBatch(files=(), guards={PurePosixPath("new.md"): None}))
 
     cased = root / "Readme.md"
     cased.write_bytes(b"# Title\n")
-    rev_guard = _rev(root, Path("Readme.md"))
-    entry_guard = FsEntry(Path("Readme.md"), rev_guard.identity, False)
+    rev_guard = _rev(root, PurePosixPath("Readme.md"))
+    entry_guard = FsEntry(PurePosixPath("Readme.md"), rev_guard.identity, False)
     cased.rename(root / "readme.md")
     reason = Reason.MODIFIED if cased.exists() else Reason.MISSING
     for guard in (rev_guard, entry_guard):
         with raises_transaction(TransactionCode.FILE_CHANGED, reason=reason):
-            fs.publish(FileBatch(files=(), guards={Path("Readme.md"): guard}))
+            fs.publish(FileBatch(files=(), guards={PurePosixPath("Readme.md"): guard}))
 
 
 def test_guard_preflight_scans_each_directory_once(
@@ -104,9 +108,9 @@ def test_guard_preflight_scans_each_directory_once(
     root = tmp_path.resolve()
     directory = root / "docs"
     directory.mkdir()
-    guards: dict[Path, FsEntry | FileRevision | None] = {}
+    guards: dict[PurePosixPath, FsEntry | FileRevision | None] = {}
     for index in range(20):
-        rel = Path("docs") / f"{index}.md"
+        rel = PurePosixPath("docs") / f"{index}.md"
         (root / rel).write_bytes(b"content\n")
         revision = _rev(root, rel)
         guards[rel] = revision if index % 2 else FsEntry(rel, revision.identity, False)
@@ -132,14 +136,14 @@ def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) 
     raw_before = b"\xef\xbb\xbf# Title\r\n\r\nOld.\r\n"
     raw_after = b"\xef\xbb\xbf# Title\r\n\r\nNew.\r\n"
     existing.write_bytes(raw_before)
-    before_rev = _rev(root, Path("doc.md"))
+    before_rev = _rev(root, PurePosixPath("doc.md"))
 
-    new_rel = Path("nested/deep/created.md")
+    new_rel = PurePosixPath("nested/deep/created.md")
     new_raw = b"# Created\n"
     batch = FileBatch(
         files=(
             FileChange(
-                path=Path("doc.md"),
+                path=PurePosixPath("doc.md"),
                 before=raw_before,
                 after=raw_after,
                 format=FileTextFormat(bom=True, newline="\r\n"),
@@ -147,11 +151,11 @@ def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) 
             FileChange(path=new_rel, before=None, after=new_raw),
         ),
         guards={
-            Path("doc.md"): before_rev,
+            PurePosixPath("doc.md"): before_rev,
             new_rel: None,
-            Path("nested/deep"): None,
-            Path("nested"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("nested/deep"): None,
+            PurePosixPath("nested"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -159,7 +163,10 @@ def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) 
     assert existing.read_bytes() == raw_after
     assert (root / new_rel).read_bytes() == new_raw
     assert result.revisions[new_rel] == FileGuard.from_revision(_rev(root, new_rel))
-    assert set(result.created) == {Path("nested"), Path("nested/deep")}
+    assert set(result.created) == {
+        PurePosixPath("nested"),
+        PurePosixPath("nested/deep"),
+    }
     assert result.cleanup_warnings == ()
     assert not list(root.rglob(".mdrefit.tmp-*"))
 
@@ -170,10 +177,12 @@ def test_publish_preserves_posix_mode(tmp_path: Path) -> None:
     doc = root / "doc.md"
     doc.write_bytes(b"old\n")
     doc.chmod(0o640)
-    before = _rev(root, Path("doc.md"))
+    before = _rev(root, PurePosixPath("doc.md"))
     batch = FileBatch(
-        files=(FileChange(path=Path("doc.md"), before=b"old\n", after=b"new\n"),),
-        guards={Path("doc.md"): before},
+        files=(
+            FileChange(path=PurePosixPath("doc.md"), before=b"old\n", after=b"new\n"),
+        ),
+        guards={PurePosixPath("doc.md"): before},
     )
     FileSystem(root).publish(batch)
     assert doc.read_bytes() == b"new\n"
@@ -196,7 +205,7 @@ def test_publish_creation_falls_back_to_exclusive_open_without_fsync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, link_errno: int
 ) -> None:
     root = tmp_path.resolve()
-    dest_rel = Path("new.md")
+    dest_rel = PurePosixPath("new.md")
 
     def reject_fsync(_fd: int) -> None:
         raise AssertionError("publish must not call os.fsync")
@@ -206,7 +215,7 @@ def test_publish_creation_falls_back_to_exclusive_open_without_fsync(
 
     batch = FileBatch(
         files=(FileChange(path=dest_rel, before=None, after=b"# Fresh\n"),),
-        guards={dest_rel: None, Path(): _dir_entry(root, Path())},
+        guards={dest_rel: None, PurePosixPath(): _dir_entry(root, PurePosixPath())},
     )
     FileSystem(root).publish(batch)
     assert (root / dest_rel).read_bytes() == b"# Fresh\n"
@@ -237,11 +246,11 @@ def test_failed_creation_removes_only_the_owned_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, *, replaced: bool
 ) -> None:
     root = tmp_path.resolve()
-    rel = Path("new.md")
+    rel = PurePosixPath("new.md")
     target = root / rel
     batch = FileBatch(
         files=(FileChange(path=rel, before=None, after=b"created"),),
-        guards={rel: None, Path(): _dir_entry(root, Path())},
+        guards={rel: None, PurePosixPath(): _dir_entry(root, PurePosixPath())},
     )
 
     def fail_verification(*_args: object) -> None:
@@ -299,15 +308,19 @@ def test_publish_windows_readonly_file_compensates_and_attributes(
     readonly.chmod(stat.S_IREAD)
     try:
         guards = {
-            Path("a.md"): _rev(root, Path("a.md")),
-            Path("b.md"): _rev(root, Path("b.md")),
+            PurePosixPath("a.md"): _rev(root, PurePosixPath("a.md")),
+            PurePosixPath("b.md"): _rev(root, PurePosixPath("b.md")),
         }
         batch = FileBatch(
             files=(
                 FileChange(
-                    path=Path("a.md"), before=b"first-old\n", after=b"first-new\n"
+                    path=PurePosixPath("a.md"),
+                    before=b"first-old\n",
+                    after=b"first-new\n",
                 ),
-                FileChange(path=Path("b.md"), before=b"ro-old\n", after=b"ro-new\n"),
+                FileChange(
+                    path=PurePosixPath("b.md"), before=b"ro-old\n", after=b"ro-new\n"
+                ),
             ),
             guards=guards,
         )
@@ -337,14 +350,14 @@ def test_partial_parent_creation_rolls_back(
         real_mkdir(path)
 
     monkeypatch.setattr(Path, "mkdir", fail_child)
-    dest_rel = Path("new/nested/doc.md")
+    dest_rel = PurePosixPath("new/nested/doc.md")
     batch = FileBatch(
         files=(FileChange(path=dest_rel, before=None, after=b"new\n"),),
         guards={
             dest_rel: None,
-            Path("new/nested"): None,
-            Path("new"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("new/nested"): None,
+            PurePosixPath("new"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
     with pytest.raises(CommitError) as exc_info:
@@ -410,24 +423,28 @@ def test_rollback_restores_create_replace_and_delete(
     root = tmp_path.resolve()
     for name in ("replaced.md", "deleted.md", "failed.md"):
         (root / name).write_bytes(f"old-{name}\n".encode())
-    guards: dict[Path, FileRevision | FsEntry | None] = {
-        Path("created.md"): None,
-        Path(): _dir_entry(root, Path()),
-        Path("replaced.md"): _rev(root, Path("replaced.md")),
-        Path("deleted.md"): _rev(root, Path("deleted.md")),
-        Path("failed.md"): _rev(root, Path("failed.md")),
+    guards: dict[PurePosixPath, FileRevision | FsEntry | None] = {
+        PurePosixPath("created.md"): None,
+        PurePosixPath(): _dir_entry(root, PurePosixPath()),
+        PurePosixPath("replaced.md"): _rev(root, PurePosixPath("replaced.md")),
+        PurePosixPath("deleted.md"): _rev(root, PurePosixPath("deleted.md")),
+        PurePosixPath("failed.md"): _rev(root, PurePosixPath("failed.md")),
     }
     batch = FileBatch(
         files=(
-            FileChange(path=Path("created.md"), before=None, after=b"created\n"),
             FileChange(
-                path=Path("replaced.md"),
+                path=PurePosixPath("created.md"), before=None, after=b"created\n"
+            ),
+            FileChange(
+                path=PurePosixPath("replaced.md"),
                 before=b"old-replaced.md\n",
                 after=b"new-replaced.md\n",
             ),
-            FileChange(path=Path("deleted.md"), before=b"old-deleted.md\n", after=None),
             FileChange(
-                path=Path("failed.md"),
+                path=PurePosixPath("deleted.md"), before=b"old-deleted.md\n", after=None
+            ),
+            FileChange(
+                path=PurePosixPath("failed.md"),
                 before=b"old-failed.md\n",
                 after=b"new-failed.md\n",
             ),
@@ -462,15 +479,15 @@ def test_rollback_restores_create_replace_and_delete(
 
 def test_case_only_rename_publishes_and_verifies_result(tmp_path: Path) -> None:
     root = tmp_path.resolve()
-    src_rel = Path("Readme.md")
-    dst_rel = Path("readme.md")
+    src_rel = PurePosixPath("Readme.md")
+    dst_rel = PurePosixPath("readme.md")
     (root / src_rel).write_bytes(b"# Readme\n")
     entry = _file_entry(root, src_rel)
     move = FsMove(source=src_rel, destination=dst_rel, members=(entry,))
     batch = FileBatch(
         files=(),
         relocations=(move,),
-        guards={src_rel: entry, Path(): _dir_entry(root, Path())},
+        guards={src_rel: entry, PurePosixPath(): _dir_entry(root, PurePosixPath())},
     )
 
     result = FileSystem(root).publish(batch)
@@ -484,36 +501,52 @@ def test_explicit_directory_create_remove_and_compensation(
 ) -> None:
     root = tmp_path.resolve()
     create_batch = FileBatch(
-        files=(FileChange(path=Path("dir/sub/a.md"), before=None, after=b"hello\n"),),
+        files=(
+            FileChange(
+                path=PurePosixPath("dir/sub/a.md"), before=None, after=b"hello\n"
+            ),
+        ),
         directories=(
-            DirectoryChange(path=Path("dir"), action=DirectoryAction.CREATE),
-            DirectoryChange(path=Path("dir/sub"), action=DirectoryAction.CREATE),
+            DirectoryChange(path=PurePosixPath("dir"), action=DirectoryAction.CREATE),
+            DirectoryChange(
+                path=PurePosixPath("dir/sub"), action=DirectoryAction.CREATE
+            ),
         ),
         guards={
-            Path("dir"): None,
-            Path("dir/sub"): None,
-            Path("dir/sub/a.md"): None,
-            Path(): _dir_entry(root, Path()),
+            PurePosixPath("dir"): None,
+            PurePosixPath("dir/sub"): None,
+            PurePosixPath("dir/sub/a.md"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
         },
     )
     created_res = FileSystem(root).publish(create_batch)
-    assert created_res.revisions[Path("dir/sub")] == _dir_entry(root, Path("dir/sub"))
+    assert created_res.revisions[PurePosixPath("dir/sub")] == _dir_entry(
+        root, PurePosixPath("dir/sub")
+    )
     assert (root / "dir/sub/a.md").read_bytes() == b"hello\n"
     assert not created_res.created
 
     def fresh_remove_batch() -> FileBatch:
         return FileBatch(
             files=(
-                FileChange(path=Path("dir/sub/a.md"), before=b"hello\n", after=None),
+                FileChange(
+                    path=PurePosixPath("dir/sub/a.md"), before=b"hello\n", after=None
+                ),
             ),
             directories=(
-                DirectoryChange(path=Path("dir/sub"), action=DirectoryAction.REMOVE),
-                DirectoryChange(path=Path("dir"), action=DirectoryAction.REMOVE),
+                DirectoryChange(
+                    path=PurePosixPath("dir/sub"), action=DirectoryAction.REMOVE
+                ),
+                DirectoryChange(
+                    path=PurePosixPath("dir"), action=DirectoryAction.REMOVE
+                ),
             ),
             guards={
-                Path("dir/sub/a.md"): _rev(root, Path("dir/sub/a.md")),
-                Path("dir/sub"): _dir_entry(root, Path("dir/sub")),
-                Path("dir"): _dir_entry(root, Path("dir")),
+                PurePosixPath("dir/sub/a.md"): _rev(
+                    root, PurePosixPath("dir/sub/a.md")
+                ),
+                PurePosixPath("dir/sub"): _dir_entry(root, PurePosixPath("dir/sub")),
+                PurePosixPath("dir"): _dir_entry(root, PurePosixPath("dir")),
             },
         )
 
@@ -535,9 +568,9 @@ def test_explicit_directory_create_remove_and_compensation(
     remove_batch = fresh_remove_batch()
     removed_res = FileSystem(root).publish(remove_batch)
     assert removed_res.revisions == {
-        Path("dir/sub/a.md"): None,
-        Path("dir/sub"): None,
-        Path("dir"): None,
+        PurePosixPath("dir/sub/a.md"): None,
+        PurePosixPath("dir/sub"): None,
+        PurePosixPath("dir"): None,
     }
     assert not (root / "dir").exists()
 
@@ -554,10 +587,10 @@ def test_created_directories_cleanup_skips_populated_and_reports_warnings(
         folder.mkdir()
     (populated_dir / "keep.txt").write_bytes(b"keep")
     created = {
-        Path("empty"): FileIdentity.from_stat(empty_dir.lstat()),
-        Path("populated"): FileIdentity.from_stat(populated_dir.lstat()),
-        Path("replaced"): FileIdentity(0, 999_999_999),
-        Path("warn"): FileIdentity.from_stat(warn_dir.lstat()),
+        PurePosixPath("empty"): FileIdentity.from_stat(empty_dir.lstat()),
+        PurePosixPath("populated"): FileIdentity.from_stat(populated_dir.lstat()),
+        PurePosixPath("replaced"): FileIdentity(0, 999_999_999),
+        PurePosixPath("warn"): FileIdentity.from_stat(warn_dir.lstat()),
     }
 
     real_rmdir = Path.rmdir
@@ -597,10 +630,10 @@ def test_toctou_guards_reject_pre_write_drift(
     doc.write_bytes(b"old\n")
     sub = root / "sub"
     sub.mkdir()
-    guards: dict[Path, FileRevision | FsEntry | None] = {
-        Path("doc.md"): _rev(root, Path("doc.md")),
-        Path("absent.md"): None,
-        Path("sub"): _dir_entry(root, Path("sub")),
+    guards: dict[PurePosixPath, FileRevision | FsEntry | None] = {
+        PurePosixPath("doc.md"): _rev(root, PurePosixPath("doc.md")),
+        PurePosixPath("absent.md"): None,
+        PurePosixPath("sub"): _dir_entry(root, PurePosixPath("sub")),
     }
     if drift == "modified":
         doc.write_bytes(b"external\n")
@@ -613,13 +646,16 @@ def test_toctou_guards_reject_pre_write_drift(
         sub.write_bytes(b"now a file")
 
     batch = FileBatch(
-        files=(FileChange(path=Path("doc.md"), before=b"old\n", after=b"new\n"),),
+        files=(
+            FileChange(path=PurePosixPath("doc.md"), before=b"old\n", after=b"new\n"),
+        ),
         guards=guards,
     )
+    before = snapshot_tree(root)
     with raises_transaction(TransactionCode.FILE_CHANGED, reason=expected_reason):
         FileSystem(root).publish(batch)
-    if drift == "occupied":
-        assert (root / "absent.md").read_bytes() == b"claimed\n"
+    assert snapshot_tree(root) == before
+    assert sub.is_dir() == (drift != "dir_changed")
 
 
 def test_exclusive_fallback_collision_reports_file_changed_and_preserves_foreign(
@@ -634,8 +670,11 @@ def test_exclusive_fallback_collision_reports_file_changed_and_preserves_foreign
 
     monkeypatch.setattr(os, "link", collide_link)
     batch = FileBatch(
-        files=(FileChange(path=Path("new.md"), before=None, after=b"ours\n"),),
-        guards={Path("new.md"): None, Path(): _dir_entry(root, Path())},
+        files=(FileChange(path=PurePosixPath("new.md"), before=None, after=b"ours\n"),),
+        guards={
+            PurePosixPath("new.md"): None,
+            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+        },
     )
     with raises_transaction(TransactionCode.FILE_CHANGED):
         FileSystem(root).publish(batch)
@@ -647,8 +686,8 @@ def test_unlink_file_rejects_case_only_rename_before_deletion(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    first_rel = Path("first.md")
-    victim_rel = Path("Readme.md")
+    first_rel = PurePosixPath("first.md")
+    victim_rel = PurePosixPath("Readme.md")
     (root / first_rel).write_bytes(b"old\n")
     (root / victim_rel).write_bytes(b"# Victim\n")
     batch = FileBatch(
@@ -714,7 +753,7 @@ def test_verify_revision_guard_propagates_non_drift_storage_errors(
 
     target = tmp_path / "doc.md"
     target.write_bytes(b"hello\n")
-    expected = _rev(tmp_path, Path("doc.md"))
+    expected = _rev(tmp_path, PurePosixPath("doc.md"))
 
     def fail_read(
         _root: Path, _abs: Path, *, names: dict[tuple[str, ...], set[str]] | None = None
@@ -722,38 +761,99 @@ def test_verify_revision_guard_propagates_non_drift_storage_errors(
         raise StorageError(code, "non-drift error")
 
     batch = FileBatch(
-        files=(FileChange(path=Path("doc.md"), before=b"hello\n", after=b"new\n"),),
-        guards={Path("doc.md"): expected},
+        files=(
+            FileChange(path=PurePosixPath("doc.md"), before=b"hello\n", after=b"new\n"),
+        ),
+        guards={PurePosixPath("doc.md"): expected},
     )
     monkeypatch.setattr(fs_staging, "read_current", fail_read)
     with raises_storage(code):
         FileSystem(tmp_path).publish(batch)
 
 
-@pytest.mark.skipif(
-    Path("A") != Path("a"),
-    reason="Case-folding alias check applies only on case-insensitive hosts",
-)
 def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
     move = FsMove(
-        source=Path("docs"),
-        destination=Path("guides"),
+        source=PurePosixPath("docs"),
+        destination=PurePosixPath("guides"),
         members=(
-            FsEntry(Path("docs"), FileIdentity(0, 0), True),
-            FsEntry(Path("docs/a.md"), FileIdentity(0, 0), False),
+            FsEntry(PurePosixPath("docs"), FileIdentity(0, 0), True),
+            FsEntry(PurePosixPath("docs/a.md"), FileIdentity(0, 0), False),
         ),
     )
-    reoccupied = Snapshot({Path("guides/a.md"): b"# A\n", Path("DOCS/b.md"): b"# B\n"})
+    reoccupied = Snapshot(
+        {PurePosixPath("guides/a.md"): b"# A\n", PurePosixPath("DOCS/b.md"): b"# B\n"},
+        case_insensitive=True,
+    )
     with raises_conflict(Reason.OCCUPIED):
-        verify_fs_relocation(FileSystem(reoccupied), move)
+        FileSystem(reoccupied).verify_fs_relocation(move)
 
     nested = FsMove(
-        source=Path("Docs/a.md"),
-        destination=Path("other/a.md"),
-        members=(FsEntry(Path("Docs/a.md"), FileIdentity(0, 0), False),),
+        source=PurePosixPath("Docs/a.md"),
+        destination=PurePosixPath("other/a.md"),
+        members=(FsEntry(PurePosixPath("Docs/a.md"), FileIdentity(0, 0), False),),
     )
     ancestor_alias = Snapshot(
-        {Path("other/a.md"): b"# A\n", Path("docs/a.md"): b"# A\n"}
+        {PurePosixPath("other/a.md"): b"# A\n", PurePosixPath("docs/a.md"): b"# A\n"}
     )
     with raises_conflict(Reason.OCCUPIED):
-        verify_fs_relocation(FileSystem(ancestor_alias), nested)
+        FileSystem(ancestor_alias).verify_fs_relocation(nested)
+
+
+def test_undo_recreates_case_aliased_parent_before_nested_relocation(
+    folding_workspace: Path,
+) -> None:
+    """Undoing move(dst/sub -> src) + remove(dst) + extract(... -> DST/old.md) restores cleanly."""
+    from mdrefit.backend import Backend, PreparedEdit
+    from mdrefit.domain.intents import Move, Remove, Step
+    from mdrefit.domain.paths import VfsDestination, VfsPath
+
+    original = "# Title\n\n## Sec\n\nBody.\n"
+    workspace = folding_workspace
+    (workspace / "dst" / "sub").mkdir(parents=True)
+    (workspace / "dst" / "sub" / "x.md").write_text(original, encoding="utf-8")
+
+    backend = Backend.for_workspace(workspace)
+    prepared = backend.prepare(
+        (
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("dst/sub"),
+                    destination=VfsDestination(VfsPath.parse("src")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("dst"))),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("src/x.md/# Title/## Sec"),
+                    destination=VfsDestination(VfsPath.parse("DST/old.md")),
+                )
+            ),
+        )
+    )
+    assert isinstance(prepared, PreparedEdit)
+    backend.apply(prepared.edit_id)
+    assert (workspace / "DST" / "old.md").exists()
+    assert (workspace / "src" / "x.md").exists()
+
+    backend.undo(prepared.edit_id)
+    assert (workspace / "dst" / "sub" / "x.md").read_text(encoding="utf-8") == original
+    assert {entry.name for entry in workspace.iterdir()} == {"dst"}
+
+
+def test_cleanup_below_retains_populated_tracked_directory_until_empty(
+    tmp_path: Path,
+) -> None:
+    """cleanup_below must keep still-populated tracked directories until a later cleanup."""
+    tracker = fs_staging.DirectoryTracker()
+    nested = tmp_path / "dst" / "other.md"
+    tracker.ensure_parents(tmp_path, nested)
+    nested.write_bytes(b"temp")
+    assert PurePosixPath("dst") in tracker.snapshot()
+
+    tracker.cleanup_below(tmp_path, PurePosixPath("dst"))
+    assert PurePosixPath("dst") in tracker.snapshot()
+    assert (tmp_path / "dst").is_dir()
+
+    nested.unlink()
+    assert fs_staging.cleanup_directories(tmp_path, tracker.snapshot()) == ()
+    assert not (tmp_path / "dst").exists()

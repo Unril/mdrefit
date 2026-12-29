@@ -2,10 +2,7 @@
 
 __lazy_modules__ = [
     "mdrefit.engine",
-    "mdrefit.jq.edits",
     "mdrefit.persistence.store",
-    "mdrefit.storage.compensation",
-    "mdrefit.storage.fs_staging",
     "mdrefit.storage.locks",
     "mdrefit.storage.projection",
 ]
@@ -16,19 +13,18 @@ from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from enum import StrEnum
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, override
 
 from .common import EditId, EditRef
 from .domain.changes import FileChangeStats
 from .domain.intents import Step
 from .domain.paths import VfsPath
-from .domain.preview import Review
+from .domain.preview import PreviewMode
 from .domain.workspace import VirtualWorkspace
 from .engine import (
     CommittedTransaction,
     NoopResult,
     PendingTransaction,
-    ReviewedStep,
     ValidatedUndo,
     plan,
 )
@@ -37,10 +33,10 @@ from .errors import (
     InputError,
     InputErrorCode,
     StorageError,
+    StorageErrorCode,
     TransactionCode,
     TransactionError,
 )
-from .jq.edits import edit_object, summaries
 from .persistence import DEFAULT_TRANSACTION_TTL
 from .persistence.store import (
     PublicationGuard,
@@ -53,15 +49,20 @@ from .query import (
     QueryPage,
     QueryRoot,
     VfsQuery,
+    query_review,
     query_vfs,
 )
-from .storage.compensation import RestoredPublicationError
-from .storage.filesystem import FileSystem
-from .storage.fs_staging import defer_sigint
-from .storage.locks import WorkspaceLock, check_cancellation, try_workspace_lock
+from .storage.filesystem import FileSystem, RestoredPublicationError
+from .storage.locks import (
+    WorkspaceLock,
+    check_cancellation,
+    defer_sigint,
+    try_workspace_lock,
+)
 from .storage.projection import ProjectedWorkspace
-from .storage.workspace import (
+from .storage.roots import (
     WorkspaceInfo,
+    WorkspaceSource,
     discover_workspace,
     explicit_workspace,
     resolve_cli_workspace,
@@ -82,6 +83,7 @@ __all__ = [
     "TransactionStore",
     "TransactionSummary",
     "WorkspaceInfo",
+    "WorkspaceSource",
     "discover_workspace",
     "dispatch_query",
     "explicit_workspace",
@@ -93,13 +95,6 @@ __all__ = [
 def open_live_workspace(info: WorkspaceInfo) -> VirtualWorkspace:
     """Read the selected directory without opening history or creating state."""
     return FileSystem(info.root).workspace
-
-
-class PreviewMode(StrEnum):
-    """Result mode returned by prepare and edit queries."""
-
-    PREVIEW = "preview"
-    UNDO_PREVIEW = "undo_preview"
 
 
 class ApplyStatus(StrEnum):
@@ -141,12 +136,13 @@ class EditResult(QueryPage[object]):
             patch_error=patch_error,
         )
 
+    @override
     def to_dict(self) -> dict[str, object]:
         """Return the public wire dictionary shared by CLI JSON and MCP responses."""
         return {
             "edit_id": str(self.edit_id),
             "mode": self.mode.value,
-            **QueryPage[object].to_dict(self),
+            **super().to_dict(),
             "warnings": list(self.warnings),
         }
 
@@ -159,10 +155,11 @@ class PreparedEdit(EditResult):
     replacements: int | None
     diff_stats: str
 
+    @override
     def to_dict(self) -> dict[str, object]:
         """Include totals for the whole edit even when the item page is limited."""
         return {
-            **EditResult.to_dict(self),
+            **super().to_dict(),
             "stats": self.stats.to_dict(),
             "replacements": self.replacements,
             "diff_stats": self.diff_stats,
@@ -229,11 +226,11 @@ class EditBackend(Protocol):
         """Inspect the retained edit, optionally restricted to a path in its workspace."""
         ...
 
-    def apply(self, edit_id: EditRef) -> ApplyResult:
+    def apply(self, ref: EditRef) -> ApplyResult:
         """Publish a pending edit or idempotently verify a committed one."""
         ...
 
-    def undo(self, edit_id: EditRef) -> ApplyResult:
+    def undo(self, ref: EditRef) -> ApplyResult:
         """Mark pending edits undone or reverse committed effects under the original ID."""
         ...
 
@@ -304,44 +301,6 @@ def _noop_warnings(skipped: tuple[str, ...], limit: int | None) -> tuple[str, ..
     if limit is None or len(skipped) <= limit:
         return skipped
     return (*skipped[:limit], f"Showing {limit} of {len(skipped)} no-op steps.")
-
-
-def _review_page(
-    review: Review,
-    query: VfsQuery,
-    *,
-    edit_id: EditId,
-    mode: PreviewMode,
-    status: str,
-    steps: tuple[ReviewedStep, ...],
-    stats: FileChangeStats,
-    warnings: tuple[str, ...],
-) -> tuple[QueryPage[object], tuple[str, ...]]:
-    if query.select is None:
-        page = query.paginate(summaries(review, patch=query.patch))
-        shown = len(page.items)
-    else:
-        record = edit_object(
-            review,
-            edit_id=str(edit_id),
-            mode=mode.value,
-            status=status,
-            warnings=warnings,
-            steps=((item.step, item.fingerprint.source) for item in steps),
-            stats=stats.to_dict(),
-            max_lines=query.max_lines,
-        )
-        page = query.project(record)
-        shown = None
-    total = review.total
-    if shown == total:
-        return page, warnings
-    action = "Applying" if mode == PreviewMode.PREVIEW else "Undoing"
-    if shown is None:
-        warning = f"{action} this edit changes {total} {review.unit}."
-    else:
-        warning = f"Showing {shown} of {total} {review.unit}. {action} this edit changes all {total}."
-    return page, (*warnings, warning)
 
 
 class Backend:
@@ -468,14 +427,16 @@ class Backend:
             )
             stats = candidate.batch.file_change_counts()
             try:
-                page, warnings = _review_page(
+                page, warnings = query_review(
                     review,
                     query,
                     edit_id=edit_id,
                     mode=PreviewMode.PREVIEW,
                     status=TransactionStatus.PENDING.value,
-                    steps=pending.steps,
-                    stats=stats,
+                    steps=tuple(
+                        (item.step, item.fingerprint.source) for item in pending.steps
+                    ),
+                    stats=stats.to_dict(),
                     warnings=warnings,
                 )
             except (InputError, StorageError) as error:
@@ -528,14 +489,14 @@ class Backend:
                 mode = PreviewMode.UNDO_PREVIEW
 
             review = candidate.review(session.workspace)
-            page, warnings = _review_page(
+            page, warnings = query_review(
                 review,
                 query,
                 edit_id=edit_id,
                 mode=mode,
                 status=status.value,
-                steps=tx.steps,
-                stats=candidate.batch.file_change_counts(),
+                steps=tuple((item.step, item.fingerprint.source) for item in tx.steps),
+                stats=candidate.batch.file_change_counts().to_dict(),
                 warnings=candidate.effects.warnings,
             )
             return EditResult.from_page(
@@ -546,11 +507,11 @@ class Backend:
                 patch_error=review.patch_error if query.patch else None,
             )
 
-    def apply(self, edit_id: EditRef) -> ApplyResult:
+    def apply(self, ref: EditRef) -> ApplyResult:
         """Revalidate and publish a pending edit, or verify an already-committed edit without writing."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = self._resolve_edit_ref(edit_id)
+            edit_id = self._resolve_edit_ref(ref)
             _, tx = self._store.require(edit_id)
             session = self._open_session()
             if isinstance(tx, CommittedTransaction):
@@ -578,11 +539,11 @@ class Backend:
                 warnings=(*effects.warnings, *committed.evidence.cleanup_warnings),
             )
 
-    def undo(self, edit_id: EditRef) -> ApplyResult:
+    def undo(self, ref: EditRef) -> ApplyResult:
         """Retain the review under its original ID, even after repeated undo."""
         with self._workspace_lock:
             check_cancellation()
-            edit_id = self._resolve_edit_ref(edit_id)
+            edit_id = self._resolve_edit_ref(ref)
             prior = self._store.begin_undo(edit_id)
             if prior is not TransactionStatus.COMMITTED:
                 return ApplyResult(
@@ -594,7 +555,11 @@ class Backend:
             tx = self._store.get_if_present(edit_id)
             if tx is None:
                 return ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP)
-            assert isinstance(tx, CommittedTransaction)
+            if not isinstance(tx, CommittedTransaction):
+                raise StorageError(
+                    StorageErrorCode.STORE_ERROR,
+                    f"Expected committed transaction for {edit_id}.",
+                )
             session = self._open_session()
             validated = _validate(
                 tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED

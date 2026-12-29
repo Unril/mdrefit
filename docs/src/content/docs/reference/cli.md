@@ -45,6 +45,8 @@ Put global options before the command, as in `mdrefit -W ./project query docs`. 
 
 [Guide to `prepare`](/mdrefit/guides/cli-workflows/#combine-operations-in-one-edit)
 
+`--from-json` accepts a nonempty array of operation objects as in [MCP `prepare_edit`](/mdrefit/reference/mcp-tools/#prepare_edit) (excluding `patch`), plus optional CLI fields `include_ignored_glob` (all operations) and `before_context`, `after_context`, `unique` (`update`).
+
 ```console
 mdrefit prepare STEP [+ STEP ...] [OPTIONS]
 mdrefit prepare --from-json FILE [OPTIONS]
@@ -62,7 +64,7 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 
 **Parameters**:
 
-- `--from-json STR`: Read a nonempty JSON array of operations from file or '-'.
+- `--from-json STR`: Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'.
 - `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
 - `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch, raw]_
@@ -97,6 +99,8 @@ Move or rename entries. Merging into an existing page removes the source on appl
 
 [Guide to `prepare copy`](/mdrefit/guides/cli-workflows/#copy-content) · [Preview options](#mdrefit-prepare)
 
+With `--select`, each source path is queried in order in the current draft and its string results are written to the destination.
+
 ```console
 mdrefit prepare copy SOURCE DESTINATION [OPTIONS]
 mdrefit prepare copy SOURCES... --to DESTINATION [OPTIONS]
@@ -123,6 +127,8 @@ Copy entries. Merging into an existing page keeps the source.
 ### mdrefit prepare insert
 
 [Guide to `prepare insert`](/mdrefit/guides/cli-workflows/#insert-sections-and-manage-frontmatter) · [Preview options](#mdrefit-prepare)
+
+Omit the content options to read piped text when stdin is free. `--from` and `--select` replace `--content` and `--content-file`.
 
 ```console
 mdrefit prepare insert [OPTIONS] DESTINATION
@@ -165,6 +171,8 @@ Remove directories, files, sections, frontmatter or reference definitions.
 
 [Guide to `prepare update`](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) · [Preview options](#mdrefit-prepare)
 
+Omit the replacement options to read piped text when stdin is free. `--from` and `--select` replace `--new` and `--new-file` (and can still pair with `--old` or `--old-file`).
+
 ```console
 mdrefit prepare update --scope CHOICE [OPTIONS] [ARGS...]
 ```
@@ -187,7 +195,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 - `--before-context STR`: Required preceding context.
 - `--after-context STR`: Required following context.
 - `--unique`: Require exactly one match. _[default: False]_
-- `--no-repair-links`: Opt out of automatic inbound and rebased link repair. _[default: False]_
+- `--no-repair-links`: Opt out of automatic link repair (valid only with --scope heading). _[default: False]_
 - `--include-ignored STR`: Glob bypassing .gitignore for discovery and backlink scans.
 - `--from-json STR`: Read a JSON array or NDJSON stream of path strings from file or '-'.
 - `--from-lines STR`: Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines.
@@ -205,18 +213,16 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 **Parameters**:
 
 - `ROOT, --root`: Live path, ID[/path] or -1[/path]. Prefix ./ to force a live path. _[default: ""]_
-- `--max-depth, -d INT`: Limit filesystem traversal (0 stays at the root). Heading depth is separate.
-- `--heading-depth INT`: Limit heading traversal (0 omits child headings). Selected fields can still require parsing.
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
-- `--max-lines INT`: Excerpt size for .trimmed on edits (default 40).
-- `--select, -s STR`: jq expression over the addressed object. Use walk_nodes for descendants.
+- `--max-lines INT`: Excerpt size for .trimmed on edits, 1-500 lines (default 40).
+- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk_nodes to include headings.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
 - `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
 - `--limit INT`: Max records returned.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
-- `--fail-if-any`: Exit 4 on any result, or 5 on an incomplete audit without results. _[default: False]_
+- `--fail-if-any`: Exit 4 on any result (incomplete audits still exit 5 without results). _[default: False]_
 
 ## mdrefit apply
 
@@ -277,7 +283,7 @@ Remove old history and compact the database. Skip busy edits and leave workspace
 **Parameters**:
 
 - `--all`: Sweep records across all workspaces. _[default: False]_
-- `--older-than STR`: Time since last state change (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
+- `--older-than STR`: Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
 - `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
 
 ## mdrefit mcp
@@ -298,6 +304,6 @@ Start the FastMCP stdio server.
 | `1` | File, storage, store, symlink, or `EDIT_INCOMPLETE` failure |
 | `2` | Invalid input, CLI flag, glob, or `VfsPath` |
 | `3` | Conflict (including ambiguous edit ID prefixes, `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED` and `WORKSPACE_BUSY`) or zero matches with `-e` |
-| `4` | Broken local links found (takes precedence over exit `5`) |
-| `5` | Incomplete link scan (skipped files), with zero broken links found |
+| `4` | `--fail-if-any` found a match (takes precedence over exit `5`) |
+| `5` | The audit skipped paths. This takes precedence over `-e` unless `--fail-if-any` returned `4`. |
 | `130` | Interrupted (`SIGINT`) |

@@ -226,27 +226,27 @@ def _matches_local_context(
 
 
 def scoped_position(
-    text: str, before: TextSlice, new: str, excluded: tuple[Span, ...]
+    text: str, reviewed: TextSlice, other: str, excluded: tuple[Span, ...]
 ) -> CharOffset:
     """Follow a unique match when counts and local context hold, else require exact line context."""
-    matches = _matches(text, before.value, excluded) if before.value else []
-    if before.value and len(matches) != len(
-        _matches(before.source, before.value, before.excluded)
+    matches = _matches(text, reviewed.value, excluded) if reviewed.value else []
+    if reviewed.value and len(matches) != len(
+        _matches(reviewed.source, reviewed.value, reviewed.excluded)
     ):
         raise ConflictError(Reason.MODIFIED, "Scoped match set changed")
-    if new and len(_matches(text, new, excluded)) != len(
-        _matches(before.source, new, before.excluded)
+    if other and len(_matches(text, other, excluded)) != len(
+        _matches(reviewed.source, other, reviewed.excluded)
     ):
         raise ConflictError(Reason.MODIFIED, "Scoped collision set changed")
-    if len(matches) == 1 and new:
+    if len(matches) == 1 and other:
         candidate = matches[0]
         if not _matches_local_context(
-            before.source, before.start, text, candidate, len(before.value)
+            reviewed.source, reviewed.start, text, candidate, len(reviewed.value)
         ):
             raise ConflictError(Reason.MODIFIED, "Scoped occurrence context changed")
-        if not before.overlaps_at(text, candidate, new):
+        if not reviewed.overlaps_at(text, candidate, other):
             return CharOffset(candidate)
-    return exact_position(text, before)
+    return exact_position(text, reviewed)
 
 
 def resolve_inverse(

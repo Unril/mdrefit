@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
-from pathlib import Path
+from pathlib import PurePosixPath
 from typing import cast
 
 import pytest
@@ -32,7 +32,11 @@ from .store_helpers import body_update as _body_update
 
 
 def test_saved_move_undo_distinguishes_prior_and_repaired_duplicate_headings() -> None:
-    old, new, page = Path("old.md"), Path("new.md"), Path("page.md")
+    old, new, page = (
+        PurePosixPath("old.md"),
+        PurePosixPath("new.md"),
+        PurePosixPath("page.md"),
+    )
     base = Snapshot(
         {
             old: b"# Guide\n",
@@ -182,24 +186,28 @@ def test_codec_decode_rejects_corrupt_pending_payload(case: str) -> None:
 
 
 @pytest.mark.parametrize(
-    ("field", "value"),
+    ("location", "field", "value"),
     [
-        ("target", [["other.md", None]]),
-        ("context", None),
-        ("old", None),
-        ("old", "partial"),
-        ("scope", "heading"),
+        ("patch", "scope", "heading"),
+        ("patch", "hunks", []),
+        ("hunk", "old", None),
+        ("hunk", "old", "partial"),
+        ("hunk", "eof", "yes"),
     ],
 )
-def test_codec_rejects_invalid_second_hunk(field: str, value: object) -> None:
-    base = Snapshot({Path("doc.md"): b"one\ntwo\n"})
+def test_codec_rejects_invalid_patch(location: str, field: str, value: object) -> None:
+    base = Snapshot({PurePosixPath("doc.md"): b"one\ntwo\n"})
     patch = parse_v4a(VfsPath.parse("doc.md"), "@@\n-one\n+1\n@@\n-two\n+2\n")
-    pending, _ = plan(base, patch)
+    pending, _ = plan(base, (patch,))
     encoded, blobs = encode_record(pending)
     payload = json.loads(encoded)
-    hunks = _record(_step(payload)["operation"])["v"]
-    assert isinstance(hunks, list)
-    _record(cast(list[object], hunks)[1])[field] = value
+    body = _record(_record(_step(payload)["operation"])["v"])
+    if location == "patch":
+        body[field] = value
+    else:
+        hunks = body["hunks"]
+        assert isinstance(hunks, list)
+        _record(cast(list[object], hunks)[1])[field] = value
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(payload), blobs)
 
@@ -213,6 +221,19 @@ def test_codec_decode_rejects_invalid_blob_index(index: int) -> None:
     _first_record(_first_batch(payload)["files"])["blob_idx"] = index
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(payload), blobs)
+
+
+def test_codec_preserves_case_distinct_rel_path_keys() -> None:
+    _, (valid_json, valid_blobs) = _encoded_codec_fixtures()
+    payload = json.loads(valid_json)
+    revisions = payload["tx"]["evidence"]["revisions"]
+    revisions.extend([["docs/A.md", None], ["docs/a.md", None]])
+    decoded = decode_record(json.dumps(payload), valid_blobs)
+    assert isinstance(decoded, CommittedTransaction)
+    assert PurePosixPath("docs/A.md") in decoded.evidence.revisions
+    assert PurePosixPath("docs/a.md") in decoded.evidence.revisions
+    assert decoded.evidence.revisions[PurePosixPath("docs/A.md")] is None
+    assert decoded.evidence.revisions[PurePosixPath("docs/a.md")] is None
 
 
 def test_codec_rejects_duplicate_revision_path() -> None:
@@ -287,14 +308,14 @@ def _encode(tx: PendingTransaction | CommittedTransaction) -> _EncodedRecord:
 
 @cache
 def _encoded_removal() -> _EncodedRecord:
-    base = Snapshot({Path("asset.bin"): b"\x01\x02"})
+    base = Snapshot({PurePosixPath("asset.bin"): b"\x01\x02"})
     pending, _ = plan(base, (Remove(target=VfsPath.parse("asset.bin")),))
     return _encode(pending)
 
 
 @cache
 def _encoded_codec_fixtures() -> tuple[_EncodedRecord, _EncodedRecord]:
-    base = Snapshot({Path("doc.md"): b"# Guide\n\nalpha\n"})
+    base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
     pending, _ = plan(base, (_body_update(),))
     committed, _ = commit(base, pending)
     return _encode(pending), _encode(committed)
@@ -302,7 +323,7 @@ def _encoded_codec_fixtures() -> tuple[_EncodedRecord, _EncodedRecord]:
 
 @pytest.mark.parametrize("generated", [False, True], ids=["copy", "query"])
 def test_codec_preserves_external_copy_and_query_sources(generated: bool) -> None:
-    base = Snapshot({Path("doc.md"): b"# Guide\n\nalpha\n"})
+    base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
     pending, _ = plan(base, (_body_update(),))
     donor = VfsPath.parse_read("../guide.md")
     destination = VfsDestination(VfsPath.parse("doc.md"))
@@ -322,7 +343,7 @@ def test_codec_rejects_missing_committed_review_fields(field: str) -> None:
 
 
 def test_committed_round_trip_retains_forward_review_for_reapplication() -> None:
-    donor, receiver = Path("notes.md"), Path("guide.md")
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("guide.md")
     base = Snapshot({donor: b"Donor text.", receiver: b"# Guide\n\nBefore.\n\n"})
     pending, _ = plan(
         base,
@@ -358,7 +379,7 @@ def test_committed_round_trip_retains_forward_review_for_reapplication() -> None
 
 
 def test_prose_batch_shares_protection_and_keeps_each_replacement_on_disk() -> None:
-    path = Path("guide.md")
+    path = PurePosixPath("guide.md")
     source = b"# Guide\n\n" + b"Old and `Old`.\n" * 16
     base = Snapshot({path: source})
     op = Update(
@@ -434,3 +455,22 @@ def test_codec_mutated_real_record_fails_closed(data: st.DataObject) -> None:
     mutated = _mutate_record_dict(data, decoded_dict)
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(mutated), blobs)
+
+
+def test_codec_roundtrips_frozendict_field() -> None:
+    """Codec encodes and decodes dataclass fields annotated directly as frozendict."""
+    from dataclasses import dataclass
+
+    from mdrefit._compat import freeze
+    from mdrefit.persistence import codec
+
+    @dataclass(frozen=True, slots=True)
+    class _Sample:
+        mapping: frozendict[str, int]
+
+    sample = _Sample(mapping=freeze({"a": 1, "b": 2}))
+    # No persisted TransactionRecord field is annotated directly as frozendict yet.
+    encoded = codec._Encoder().encode_value(sample, _Sample)  # pyright: ignore[reportPrivateUsage]
+    decoded = codec._Decoder([], []).decode_value(encoded, _Sample, "_Sample")  # pyright: ignore[reportPrivateUsage]
+    assert decoded == sample
+    assert isinstance(decoded.mapping, frozendict)

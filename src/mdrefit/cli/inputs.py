@@ -14,6 +14,14 @@ from pydantic import ConfigDict, TypeAdapter, ValidationError
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .operations import CliEditOperation
 
+__all__ = [
+    "parse_duration",
+    "parse_from_lines",
+    "parse_jq_vars",
+    "parse_operations",
+    "parse_paths_json",
+]
+
 _DURATION_RE = re.compile(r"^(-?\d+)([smhd])$")
 _DURATION_SECONDS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
 

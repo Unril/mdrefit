@@ -19,7 +19,7 @@ from enum import IntEnum, StrEnum
 from functools import cache
 from io import StringIO
 from pathlib import Path
-from typing import BinaryIO, Literal, TextIO, cast
+from typing import BinaryIO, Literal, TextIO, assert_never, cast, overload
 
 from rich.console import Console, RenderableType
 from rich.highlighter import Highlighter, JSONHighlighter
@@ -57,16 +57,6 @@ __all__ = [
 ]
 
 
-_CONFLICT_TX_CODES = frozenset(
-    {
-        TransactionCode.FILE_CHANGED,
-        TransactionCode.UNDO_FILE_CHANGED,
-        TransactionCode.EDIT_EXPIRED,
-        TransactionCode.WORKSPACE_BUSY,
-    }
-)
-
-
 class ExitCode(IntEnum):
     """Stable CLI exit codes distinguishing input, conflict, and query outcomes."""
 
@@ -79,6 +69,42 @@ class ExitCode(IntEnum):
     INTERRUPTED = 130
 
     @classmethod
+    def _from_storage_code(cls, code: StorageErrorCode) -> ExitCode:
+        match code:
+            case (
+                StorageErrorCode.PATH_RESERVED
+                | StorageErrorCode.PATH_OUTSIDE_WORKSPACE
+                | StorageErrorCode.INVALID_WORKSPACE
+            ):
+                return cls.INVALID_INPUT
+            case (
+                StorageErrorCode.STORE_ERROR
+                | StorageErrorCode.SYMLINK_UNSUPPORTED
+                | StorageErrorCode.DECODE_ERROR
+                | StorageErrorCode.IO_ERROR
+                | StorageErrorCode.FILE_TOO_LARGE
+                | StorageErrorCode.UNSUPPORTED_LINE_ENDINGS
+            ):
+                return cls.FAILURE
+            case _:
+                assert_never(code)
+
+    @classmethod
+    def _from_transaction_code(cls, code: TransactionCode) -> ExitCode:
+        match code:
+            case (
+                TransactionCode.FILE_CHANGED
+                | TransactionCode.UNDO_FILE_CHANGED
+                | TransactionCode.EDIT_EXPIRED
+                | TransactionCode.WORKSPACE_BUSY
+            ):
+                return cls.CONFLICT
+            case TransactionCode.WRITE_FAILED | TransactionCode.EDIT_INCOMPLETE:
+                return cls.FAILURE
+            case _:
+                assert_never(code)
+
+    @classmethod
     def from_error(cls, error: MdrefitError) -> ExitCode:
         """Map any MdrefitError subclass and code to its documented ExitCode."""
         if isinstance(error, InputError):
@@ -86,14 +112,9 @@ class ExitCode(IntEnum):
         if isinstance(error, ConflictError):
             return cls.CONFLICT
         if isinstance(error, StorageError):
-            if (
-                error.code.is_invalid_path
-                or error.code is StorageErrorCode.INVALID_WORKSPACE
-            ):
-                return cls.INVALID_INPUT
-            return cls.FAILURE
+            return cls._from_storage_code(error.code)
         if isinstance(error, TransactionError):
-            return cls.CONFLICT if error.code in _CONFLICT_TX_CODES else cls.FAILURE
+            return cls._from_transaction_code(error.code)
         return cls.FAILURE
 
 
@@ -194,7 +215,7 @@ def validate_single_stdin(*sources: tuple[str, str | None]) -> bool:
     return bool(consumers)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, kw_only=True)
 class CliContext:
     """Per-invocation CLI state and stream/rendering I/O stored in a ContextVar."""
 
@@ -275,6 +296,20 @@ class CliContext:
             else (_stream_width(stream) if file is not None else None),
         )
 
+    def _pipe_console(
+        self, *, for_stderr: bool, force_terminal: bool
+    ) -> tuple[TextIO, StringIO, Console]:
+        """Build a non-TTY Console writing into a fresh StringIO sized to stream."""
+        stream = self.stderr_stream() if for_stderr else self.stdout_stream()
+        buf = StringIO()
+        console = self.make_console(
+            for_stderr=for_stderr,
+            file=buf,
+            force_terminal=force_terminal,
+            width=_stream_width(stream),
+        )
+        return stream, buf, console
+
     def write_renderable(
         self,
         renderable: RenderableType,
@@ -291,12 +326,8 @@ class CliContext:
             if not color and isinstance(renderable, str):
                 _write_utf8_pipe(stream, renderable + end)
                 return
-            buf = StringIO()
-            console = self.make_console(
-                for_stderr=for_stderr,
-                file=buf,
-                force_terminal=color,
-                width=_stream_width(stream),
+            stream, buf, console = self._pipe_console(
+                for_stderr=for_stderr, force_terminal=color
             )
             console.print(renderable, end=end, soft_wrap=soft_wrap)
             _write_utf8_pipe(stream, buf.getvalue())
@@ -328,14 +359,30 @@ class CliContext:
     def write_stdout_ndjson(self, items: Iterable[object]) -> None:
         """Stream items as UTF-8 newline-delimited JSON records to stdout."""
         stream = self.stdout_stream()
-        color = self.use_color()
-        highlighter = JSONHighlighter() if color else None
+        if not self.use_color():
+            for item in items:
+                _write_utf8_pipe(stream, json.dumps(item, ensure_ascii=False) + "\n")
+            return
+        highlighter = JSONHighlighter()
+        if self.stdout_is_tty():
+            console = self.make_console(force_terminal=True)
+            for item in items:
+                console.print(
+                    highlighter(json.dumps(item, ensure_ascii=False)),
+                    end="\n",
+                    soft_wrap=True,
+                )
+            return
+        stream, buf, console = self._pipe_console(for_stderr=False, force_terminal=True)
         for item in items:
-            encoded = json.dumps(item, ensure_ascii=False)
-            if highlighter is not None:
-                self.write_renderable(highlighter(encoded), end="\n", soft_wrap=True)
-            else:
-                _write_utf8_pipe(stream, encoded + "\n")
+            console.print(
+                highlighter(json.dumps(item, ensure_ascii=False)),
+                end="\n",
+                soft_wrap=True,
+            )
+            _write_utf8_pipe(stream, buf.getvalue())
+            buf.seek(0)
+            buf.truncate(0)
 
     def write_diagnostic(self, message: str, *, style: str | None = None) -> None:
         """Write a diagnostic line to stderr without interpreting Rich markup tags."""
@@ -369,6 +416,28 @@ class CliContext:
         else:
             self.write_diagnostic(f"mdrefit: {message}", style="mdrefit.error")
         return exit_code
+
+    @overload
+    def resolve_text_arg(
+        self,
+        text: str | None,
+        file_path: str | None,
+        *,
+        allow_stdin: bool,
+        required: Literal[True],
+        label: str,
+    ) -> str: ...
+
+    @overload
+    def resolve_text_arg(
+        self,
+        text: str | None,
+        file_path: str | None,
+        *,
+        allow_stdin: bool,
+        required: Literal[False],
+        label: str,
+    ) -> str | None: ...
 
     def resolve_text_arg(
         self,

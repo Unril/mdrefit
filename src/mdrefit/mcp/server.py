@@ -10,7 +10,7 @@ from fastmcp.server.lifespan import lifespan
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from ..backend import WorkspaceInfo, dispatch_query
+from ..backend import dispatch_query
 from ..common import EditRef
 from ..errors import InputError, InputErrorCode
 from ..operations import expand_steps
@@ -26,12 +26,19 @@ from .responses import (
     sample_audit,
     tool_errors,
 )
-from .workspace import McpDependencies, WorkspaceState, workspace_scope
+from .workspace import McpDependencies, McpWorkspace, WorkspaceState, workspace_scope
+
+__all__ = [
+    "create_server",
+    "run_server",
+]
 
 _PAGE_BYTES = 32 * 1024
+_DEFAULT_LIMIT = 100
 _SERVER_INSTRUCTIONS = (
     'List paths with query(select=".children[].path"). Read a section with query(root="a.md/# A"). '
-    'Use "walk_nodes | documents | .path" to recurse. Pass ordered operations to prepare_edit. '
+    'Use "walk_fs | files | .path" for files or "walk_nodes | sections | .path" for headings. '
+    "Pass ordered operations to prepare_edit. "
     "Inspect .stats, .changes[].trimmed or .changes[].diff on the edit. "
     "Review before apply_edit. Use the full ID for retries. A noop creates no ID."
 )
@@ -71,15 +78,13 @@ async def _run_tool[ResultT](
     deps: McpDependencies,
     call_workspace: str | None,
     fallback_state: WorkspaceState,
-    action: Callable[[WorkspaceInfo], ResultT],
+    action: Callable[[McpWorkspace], ResultT],
 ) -> ResultT:
-    """Resolve workspace inputs on the event loop and run blocking work in a thread."""
+    """Capture request metadata on the event loop. Resolve paths in the worker."""
     with tool_errors():
         state = WorkspaceState.for_context(ctx, fallback_state)
         inputs = state.workspace_inputs(ctx, deps, call_workspace)
-        return await anyio.to_thread.run_sync(
-            lambda: action(deps.resolve_workspace(inputs))
-        )
+        return await anyio.to_thread.run_sync(action, inputs)
 
 
 def _register_workspace_tool(
@@ -125,10 +130,8 @@ def _register_query_tool(
         select: Annotated[
             str | None, Field(description="jq filter on one node or edit")
         ] = None,
-        max_depth: Annotated[int | None, Field(ge=0)] = None,
-        heading_depth: Annotated[int | None, Field(ge=0)] = None,
         skip: Annotated[int, Field(ge=0)] = 0,
-        limit: Annotated[int, Field(ge=1, le=1000)] = 100,
+        limit: Annotated[int, Field(ge=1, le=1000)] = _DEFAULT_LIMIT,
         workspace: str | None = None,
     ) -> QueryResponse:
         """Read immediate children, exact text or edit summaries. Use ID/. for the projected workspace.
@@ -140,11 +143,9 @@ def _register_query_tool(
         with tool_errors():
             address = QueryRoot.parse(root)
 
-        def _exec(info: WorkspaceInfo) -> QueryResponse:
+        def _exec(inputs: McpWorkspace) -> QueryResponse:
             request = VfsQuery(
                 select=select,
-                max_depth=max_depth,
-                heading_depth=heading_depth,
                 skip=skip,
                 limit=limit,
                 max_page_bytes=_PAGE_BYTES,
@@ -153,7 +154,7 @@ def _register_query_tool(
             result = dispatch_query(
                 address,
                 request,
-                workspace=info,
+                workspace=deps.resolve_workspace(inputs),
                 open_workspace=deps.open_workspace,
                 open_backend=deps.open_backend,
             )
@@ -182,11 +183,12 @@ def _register_edit_tools(
         with tool_errors():
             steps = expand_steps(operations)
 
-        def _exec(info: WorkspaceInfo) -> PreviewResponse:
-            result = deps.open_backend(info).prepare(
+        def _exec(inputs: McpWorkspace) -> PreviewResponse:
+            backend = deps.open_backend(deps.resolve_workspace(inputs))
+            result = backend.prepare(
                 steps,
                 select=select,
-                limit=100,
+                limit=_DEFAULT_LIMIT,
                 max_page_bytes=_PAGE_BYTES,
                 max_noop_examples=MAX_EXAMPLES,
             )
@@ -205,8 +207,8 @@ def _register_edit_tools(
         with tool_errors():
             ref = EditRef.parse(edit_id)
 
-        def _exec(info: WorkspaceInfo) -> ApplyResponse:
-            backend = deps.open_backend(info)
+        def _exec(inputs: McpWorkspace) -> ApplyResponse:
+            backend = deps.open_backend(deps.resolve_workspace(inputs))
             result = backend.apply(ref) if action == "apply" else backend.undo(ref)
             return cast(ApplyResponse, result.to_dict())
 

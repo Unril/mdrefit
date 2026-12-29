@@ -12,7 +12,9 @@ Review the diff before you apply or undo an edit. If the files have changed, che
 
 ## How edits change state
 
-`mdrefit status` shows the saved state of each edit. A successful preparation creates a `pending` edit. If all steps are already satisfied, preparation returns `noop` with warnings and saves no ID.
+`mdrefit status` shows the saved state of each edit. Preparation saves a `pending` edit when at least one step changes something. If every step is already satisfied, it returns `noop` with warnings and saves no ID.
+
+If a result expression fails **after** the edit was saved, the error includes its ID. Run `mdrefit query EDIT_ID` to inspect it. Preparing again would create a second review.
 
 ```mermaid
 stateDiagram-v2
@@ -39,7 +41,7 @@ JSON and MCP label the forward diff `preview` and the reversal `undo_preview`. A
 
 ### Choose the right edit
 
-Keep the full eight-character ID from the preview. CLI and MCP also accept a unique 3-7 character lowercase hex prefix or a position in the same workspace. `-1` selects the most recently created edit. Applying or undoing an edit preserves its position.
+Keep the full eight-character ID from the preview. CLI and MCP also accept a unique 3-7 character lowercase hex prefix or a negative position in the same workspace (`-1` selects the most recently created edit, `-2` the second newest, and so on). Applying or undoing an edit preserves its position.
 
 A malformed reference returns `INVALID_OPERATION`. If a prefix matches multiple edits, mdrefit reports an `ambiguous` conflict. Use more characters or the full ID. An unmatched prefix, an out-of-range position or a full ID stored in another workspace returns `EDIT_EXPIRED`, even on undo.
 
@@ -50,26 +52,26 @@ If a full ID is absent from **all** history, query and apply return `EDIT_EXPIRE
 
 ### Upgrading to retained history
 
-Use the previous version to finish any edits you need to apply or undo. Save diagnostics and resolve [incomplete edits](#incomplete-edits). Opening an older database resets it to schema 15 and removes saved edits across all workspaces. Workspace files stay in place. If an active writer blocks the reset, wait for it to finish before retrying.
+Use the previous version to finish any edits you need to apply or undo. Save diagnostics and resolve [incomplete edits](#incomplete-edits). Opening an older database resets it to the current schema and removes saved edits across all workspaces. Workspace files stay in place. If an active writer blocks the reset, wait for it to finish before retrying.
 
 ## Global state directory
 
 The CLI and MCP server share history when they use the same workspace and state directory. By default, mdrefit keeps both the database and locks outside your repositories.
 
 - `~/.mdrefit/state.db` stores transaction records and binary payloads in SQLite. Set `MDREFIT_STATE_DIR` to change the state directory.
-- `~/.mdrefit/locks/<hash>.lock` holds the workspace lock. The operating system releases it when the process exits.
+- `~/.mdrefit/locks/<hash>.lock` holds the workspace lock. The operating system releases it when the process exits. If another mdrefit command holds the lock for more than 5 seconds, the waiting command exits with `WORKSPACE_BUSY` (exit `3`); wait for the active command to finish and retry.
 
 ### Manage saved edits
 
-Run `mdrefit status -n 0` to see the workspace's retained edits. One day after the last state change, an edit becomes eligible for cleanup. It stays available until collected.
+Run `mdrefit status -n 0` to see the workspace's retained edits ordered newest-first by creation time (the `updated_at` column reflects the last state change). One day after the last state change, an edit becomes eligible for cleanup. It stays available until collected.
 
 Preparing a new edit can collect old history. Near the approximate 1 GiB target for saved edits across all workspaces, mdrefit removes older records first and warns if it removes recent ones. SQLite can reuse freed space, so the database file may remain larger.
 
-`mdrefit gc` removes eligible records in this workspace and compacts the database. Add `--all` for all workspaces. **`--older-than 0s` removes even recent previews, undo data and diagnostics.** Cleanup skips active writers. Save [incomplete edit](#incomplete-edits) diagnostics before cleanup.
+`mdrefit gc` removes eligible records in this workspace and compacts the database. Add `--all` for all workspaces. Pass `--older-than` as `<N>s`, `<N>m`, `<N>h`, or `<N>d` (default `1d`). **`--older-than 0s` removes even recent previews, undo data and diagnostics.** Cleanup skips active writers. Save [incomplete edit](#incomplete-edits) diagnostics before cleanup.
 
 ## Size limits
 
-Budget about 5 MiB per file read, edited or deleted and 20 MiB of undo data for the whole edit. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `--heading-depth 0` and move or rename them if their content stays unchanged.
+Budget about 5 MiB per file read, edited or deleted and 20 MiB of undo data for the whole edit. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `-s 'walk_fs | files | .path'` and move or rename them if their content stays unchanged.
 
 ## Conflict checks and independent undo
 
@@ -78,8 +80,9 @@ Suppose you update Installation, then edit Configuration in the same file. You c
 When those checks fail, apply reports `FILE_CHANGED` or undo reports `UNDO_FILE_CHANGED` **before writing anything**. The saved state stays the same. Common causes include the following.
 
 - A target section, file, or destination changed incompatibly after preview.
-- A scoped edit's reviewed `old` match set changed externally, or a scoped/contextual undo's exact committed occurrences or local context no longer match.
-- Any part of a repeated heading path became ambiguous after an external edit. (When a document is unchanged, identical sibling headings remain undoable.)
+- The text you wanted to replace now matches in different places.
+- Before undo, someone changed the replacement text or the nearby context needed to identify it.
+- An external edit made a heading path ambiguous. Repeated sibling headings are safe to undo while the document stays unchanged.
 - A new unreviewed inbound link would need rewriting on apply or undo.
 
 Inspect the current files and prepare a new edit for the changes you still want. If a failure occurred **during** a write, mdrefit attempts to reverse only the writes it can verify. If it cannot confirm the result, follow the [incomplete edit procedure](#incomplete-edits).
@@ -98,15 +101,15 @@ Inspect the current files and prepare a new edit for the changes you still want.
 
 **Wait for any active writer to finish.** The status table shows `busy` during a write and `incomplete` when a write left a flag behind. Both remain visible beyond the `-n` limit. In JSON, check `incomplete` because both cases have `busy: true`.
 
-1. Check the paths in the error or run `mdrefit status -F json` in the affected workspace. Find the matching `edit_id` and inspect `uncertain_paths`. If no paths are listed, inspect all files involved in the edit.
+1. Run `mdrefit status -F json` in the affected workspace. Save the error and the record for your `edit_id` before [cleanup](#manage-saved-edits). Check `uncertain_paths`. If the list is empty, inspect every file involved in the edit.
 2. Compare the files with the intended result. For a move, check both the source and destination before removing any duplicate.
 3. Correct any remaining differences yourself or prepare a new edit. The incomplete ID cannot be previewed, applied or undone. You can continue working without clearing it.
 
-**Save diagnostics promptly.** Incomplete edits follow the [same cleanup rules](#manage-saved-edits) as other edits. Removing the record never repairs files.
+Incomplete edits expire like other edits. Removing the record never repairs files.
 
 ## Platform and filesystem notes
 
-- **Linked files and directories.** Query and copy follow readable links, including during scans and outside the workspace. A copy has its own contents. Writing through a symlink or junction fails with `SYMLINK_UNSUPPORTED`. Link audits report unreadable links and directory cycles as skipped.
+- **Linked files and directories.** Query and copy follow readable links, including during scans and outside the workspace (see [virtual paths](/mdrefit/concepts/virtual-paths/)). A copy has its own contents. Writing through a symlink or junction fails with `SYMLINK_UNSUPPORTED`. Link audits report unreadable links and directory cycles as skipped.
 - **Ignore-rule case sensitivity.** Name rules files exactly `.gitignore`. Their patterns match case-insensitively on Windows and case-sensitively elsewhere. `mdrefit` does not inspect Git's `core.ignoreCase` or per-volume settings.
-- **Concurrent file moves:** Avoid creating files at either end of a move while `mdrefit` applies or reverses it. On POSIX, another process can race into the destination after the final check.
-- **Windows file metadata:** Applying or undoing an edit replaces the file. On NTFS, this removes alternate data streams such as `Zone.Identifier`. Undo restores Markdown content only.
+- **Concurrent file moves.** Avoid creating files at either end of a move while `mdrefit` applies or reverses it. On POSIX, another process can race into the destination after the final check.
+- **Windows file metadata.** Applying or undoing an edit replaces the file. On NTFS, this removes alternate data streams such as `Zone.Identifier`. Undo restores Markdown content only.

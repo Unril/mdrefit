@@ -34,9 +34,8 @@ from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .changes import TextSlice
 from .edits import CharOffset, Edit, Edits
 from .intents import (
-    HunkConstraints,
-    Update,
-    UpdateContext,
+    Patch,
+    PatchHunk,
     UpdateScope,
 )
 from .markdown import LineIndex
@@ -116,8 +115,8 @@ def _read_hunk(lines: tuple[str, ...], index: int) -> tuple[str, str, int]:
     return "".join(old), "".join(new), index
 
 
-def parse_v4a(target: VfsPath, patch: str) -> tuple[Update, ...]:
-    """Return ordered ALL (document) or BODY (section) updates containing complete LF-terminated lines."""
+def parse_v4a(target: VfsPath, patch: str) -> Patch:
+    """Return an atomic ALL (document) or BODY (section) Patch of complete LF-terminated hunks."""
     patch = patch.replace("\r\n", "\n")
     if not patch.strip("\n") or "\r" in patch:
         raise InputError(
@@ -125,7 +124,7 @@ def parse_v4a(target: VfsPath, patch: str) -> tuple[Update, ...]:
         )
     lines = source_lines(patch)
     scope = UpdateScope.for_patch(target)
-    updates: list[Update] = []
+    hunks: list[PatchHunk] = []
     index = 0
     while index < len(lines):
         anchors, content_start = _read_anchors(lines, index)
@@ -137,16 +136,8 @@ def parse_v4a(target: VfsPath, patch: str) -> tuple[Update, ...]:
                 raise InputError(
                     InputErrorCode.INVALID_OPERATION, "V4A hunk follows EOF"
                 )
-        updates.append(
-            Update(
-                target=target,
-                scope=scope,
-                old=old,
-                new=new,
-                context=UpdateContext(hunk=HunkConstraints(anchors, eof)),
-            )
-        )
-    return tuple(updates)
+        hunks.append(PatchHunk(old, new, anchors, eof))
+    return Patch(target=target, scope=scope, hunks=tuple(hunks))
 
 
 def _anchor_ends(
@@ -184,19 +175,19 @@ def _hunk_start(
     lines: tuple[str, ...],
     old: tuple[str, ...],
     cursor: LineIndex,
-    constraints: HunkConstraints,
+    hunk: PatchHunk,
 ) -> LineIndex:
     """Locate the unique starting line of one hunk from cursor under its anchor and EOF constraints."""
-    anchor_ends = _anchor_ends(lines, constraints.anchors, cursor)
+    anchor_ends = _anchor_ends(lines, hunk.anchors, cursor)
     first = anchor_ends[0]
     last = len(lines) - len(old)
-    if constraints.eof:
+    if hunk.eof:
         return _unique_start(i for i in (last,) if i >= first and lines[i:] == old)
     if old:
         return _unique_start(
             i for i in range(first, last + 1) if lines[i : i + len(old)] == old
         )
-    if not constraints.anchors:
+    if not hunk.anchors:
         raise ConflictError(
             Reason.AMBIGUOUS, "V4A insertion requires context, an anchor or EOF"
         )
@@ -226,7 +217,7 @@ def _at_unterminated_end(new: str, *, append: bool, previous: str) -> str:
     return separator + new[:-1]
 
 
-def resolve_hunks(body: str, updates: tuple[Update, ...]) -> Edits:
+def resolve_hunks(body: str, hunks: tuple[PatchHunk, ...]) -> Edits:
     """Resolve all hunks in the same LF-normalized body, returning character offsets."""
     lines = source_lines(body)
     offsets = line_offsets(body, lines)
@@ -235,20 +226,16 @@ def resolve_hunks(body: str, updates: tuple[Update, ...]) -> Edits:
     edits: list[Edit] = []
     cursor = LineIndex(0)
     last_character = "\n"  # An empty prefix needs no separator before an insertion.
-    for update in updates:
-        assert update.old is not None
-        assert update.context is not None
-        assert update.context.hunk is not None
-        constraints = update.context.hunk
-        old = source_lines(update.old)
-        start = _hunk_start(lines, old, cursor, constraints)
+    for hunk in hunks:
+        old = source_lines(hunk.old)
+        start = _hunk_start(lines, old, cursor, hunk)
         end = LineIndex(start + len(old))
         left, right = CharOffset(offsets[start]), CharOffset(offsets[end])
         # The cursor already rules out a preceding replacement that extends past left.
         if edits and edits[-1].start == left == right:
             raise ConflictError(Reason.AMBIGUOUS, "V4A hunks insert at the same gap")
 
-        new = update.replacement
+        new = hunk.new
         if start > cursor:
             last_character = body[left - 1]
         if unterminated and right == len(body):

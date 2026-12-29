@@ -1,12 +1,18 @@
 """Expose one review and its ordered net changes to jq."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from functools import cache
 
-from ..domain.intents import Insert, Move, QuerySource, Remove, Step, Update
+from ..domain.intents import Insert, Move, Patch, QuerySource, Remove, Step, Update
 from ..domain.paths import VfsPath
 from ..domain.preview import Entry, Review
 from .records import LazyRecord
+
+__all__ = [
+    "changes",
+    "edit_object",
+    "summaries",
+]
 
 
 def _describe(step: Step, source: QuerySource | None) -> str:
@@ -26,15 +32,15 @@ def _describe(step: Step, source: QuerySource | None) -> str:
         case Update() as update:
             origin = f" (from {root})" if root is not None else ""
             return f"update: {update.target}{origin}"
-        case hunks:
-            return f"patch: {hunks[0].target}"
+        case Patch() as patch:
+            return f"patch: {patch.target}"
 
 
 def _identity(entry: Entry) -> dict[str, object]:
     suffix = "/" if entry.directory_action else ""
     row: dict[str, object] = {
         "path": str(entry.path) + suffix,
-        "action": entry.action,
+        "action": entry.action.value,
     }
     if entry.source:
         row["old_path"] = str(entry.source) + suffix
@@ -80,7 +86,7 @@ def edit_object(
     status: str,
     mode: str,
     warnings: tuple[str, ...],
-    steps: Iterator[tuple[Step, QuerySource | None]],
+    steps: Sequence[tuple[Step, QuerySource | None]],
     stats: dict[str, int],
     max_lines: int | None,
 ) -> dict[str, object]:
@@ -102,6 +108,8 @@ def edit_object(
             "operations": lambda: [_describe(step, source) for step, source in steps],
             "changes": rows,
             "diff": lambda: "".join(str(row["diff"]) for row in rows()),
-            "trimmed": lambda: "\n".join(str(row["trimmed"]) for row in rows()),
+            "trimmed": lambda: "\n".join(
+                text for row in rows() if (text := str(row["trimmed"]))
+            ),
         },
     )

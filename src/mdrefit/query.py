@@ -1,19 +1,23 @@
 """Evaluate a single address against a workspace or supplied edit object."""
 
+__lazy_modules__ = ["mdrefit.domain.preview", "mdrefit.jq.edits"]
+
 import json
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import cast
 
-from .common import EditRef
-from .domain.intents import QuerySource, Step, Update
+from .common import MAX_TRIMMED_LINES, EditId, EditRef
+from .domain.intents import QuerySource, Step, Update, operation_targets
 from .domain.paths import VfsPath, validate_glob
+from .domain.preview import PreviewMode, Review
 from .domain.workspace import VfsEntryKind, VirtualWorkspace
 from .errors import InputError, InputErrorCode
+from .jq.edits import edit_object, summaries
 from .jq.links import LinkStatus, QueryMeta
-from .jq.nodes import NodeTree, VfsNode
+from .jq.nodes import NodeTree
 from .jq.selection import Selection, string_values
 
 __all__ = [
@@ -22,10 +26,10 @@ __all__ = [
     "QueryMeta",
     "QueryPage",
     "QueryRoot",
-    "VfsNode",
     "VfsQuery",
+    "query_review",
     "query_vfs",
-    "walk_vfs",
+    "string_values",
 ]
 
 _ROOT_PATH = VfsPath()
@@ -57,10 +61,8 @@ class QueryRoot:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class VfsQuery:
-    """Bound traversal, bind jq variables and page the resulting values."""
+    """Select values from one root and page the results."""
 
-    max_depth: int | None = None
-    heading_depth: int | None = None
     select: str | None = None
     vars: Mapping[str, object] | None = None
     no_ignore: bool = False
@@ -70,19 +72,19 @@ class VfsQuery:
     skip: int = 0
     limit: int | None = None
     max_page_bytes: int | None = None
-    _selection: Selection | None = field(
+    selection: Selection | None = field(
         default=None, init=False, repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
         """Validate options and compile any selection before the first workspace read."""
-        _validate_non_negative("max_depth", self.max_depth)
-        _validate_non_negative("heading_depth", self.heading_depth)
-        _validate_non_negative("skip", self.skip)
+        if self.skip < 0:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                f"skip must be non-negative, got {self.skip}",
+            )
         if self.patch and (
             self.select is not None
-            or self.max_depth is not None
-            or self.heading_depth is not None
             or self.exclude
             or self.no_ignore
             or self.limit is not None
@@ -93,9 +95,10 @@ class VfsQuery:
                 InputErrorCode.INVALID_QUERY,
                 "Patch requires an unfiltered, unpaged edit without clipping",
             )
-        if self.max_lines is not None and not 1 <= self.max_lines <= 500:
+        if self.max_lines is not None and not 1 <= self.max_lines <= MAX_TRIMMED_LINES:
             raise InputError(
-                InputErrorCode.INVALID_QUERY, "max_lines must be between 1 and 500"
+                InputErrorCode.INVALID_QUERY,
+                f"max_lines must be between 1 and {MAX_TRIMMED_LINES}",
             )
         if self.limit is not None and self.limit < 1:
             raise InputError(
@@ -105,7 +108,7 @@ class VfsQuery:
             validate_glob(pattern)
         if self.select is not None:
             object.__setattr__(
-                self, "_selection", Selection.compile(self.select, variables=self.vars)
+                self, "selection", Selection.compile(self.select, variables=self.vars)
             )
 
     def paginate(self, items: Iterator[object]) -> QueryPage[object]:
@@ -118,7 +121,7 @@ class VfsQuery:
                 continue
             if len(page) == self.limit:
                 break
-            item = _export_value(value) if self.select is not None else value
+            item = _export_value(value)
             if self.max_page_bytes is not None:
                 used = _page_bytes_with(item, used=used, limit=self.max_page_bytes)
                 if used > self.max_page_bytes:
@@ -130,22 +133,6 @@ class VfsQuery:
             items=tuple(page),
             truncated=truncated,
             next_skip=offset if truncated else None,
-        )
-
-    def project(self, record: dict[str, object]) -> QueryPage[object]:
-        """Evaluate one jq input and detach only the results retained on this page."""
-        if self._selection is None:
-            raise InputError(
-                InputErrorCode.INVALID_QUERY, "An object projection requires select"
-            )
-        return self.paginate(self._selection.run(record))
-
-
-def _validate_non_negative(name: str, value: int | None) -> None:
-    """Reject negative depth or skip arguments with InputError."""
-    if value is not None and value < 0:
-        raise InputError(
-            InputErrorCode.INVALID_QUERY, f"{name} must be non-negative, got {value}"
         )
 
 
@@ -171,7 +158,7 @@ class QueryPage[T]:
 def _json_text(text: str) -> str:
     if not text.isascii() and re.search(r"[\ud800-\udfff]", text):
         raise InputError(
-            InputErrorCode.INVALID_QUERY, "jq emitted invalid Unicode text."
+            InputErrorCode.INVALID_QUERY, "Query result contains invalid Unicode text."
         )
     return text
 
@@ -210,6 +197,45 @@ def _page_bytes_with(item: object, *, used: int, limit: int) -> int:
     return size
 
 
+def query_review(
+    review: Review,
+    query: VfsQuery,
+    *,
+    edit_id: EditId,
+    mode: PreviewMode,
+    status: str,
+    steps: Sequence[tuple[Step, QuerySource | None]],
+    stats: dict[str, int],
+    warnings: tuple[str, ...],
+) -> tuple[QueryPage[object], tuple[str, ...]]:
+    """Project or paginate one review and append any truncation or filter warning."""
+    if query.selection is None:
+        page = query.paginate(summaries(review, patch=query.patch))
+        shown = len(page.items)
+    else:
+        record = edit_object(
+            review,
+            edit_id=str(edit_id),
+            mode=mode.value,
+            status=status,
+            warnings=warnings,
+            steps=steps,
+            stats=stats,
+            max_lines=query.max_lines,
+        )
+        page = query.paginate(query.selection.run(record))
+        shown = None
+    total = review.total
+    if shown == total:
+        return page, warnings
+    action = "Applying" if mode is PreviewMode.PREVIEW else "Undoing"
+    if shown is None:
+        warning = f"{action} this edit changes {total} {review.unit}."
+    else:
+        warning = f"Showing {shown} of {total} {review.unit}. {action} this edit changes all {total}."
+    return page, (*warnings, warning)
+
+
 def query_vfs(
     workspace: VirtualWorkspace,
     query: VfsQuery = VfsQuery(),
@@ -221,10 +247,10 @@ def query_vfs(
         raise InputError(
             InputErrorCode.INVALID_QUERY, "Patch and max_lines require a bare edit"
         )
-    tree = NodeTree(workspace, query, root)
+    tree = NodeTree(workspace, root, no_ignore=query.no_ignore, exclude=query.exclude)
     row = tree.address()
-    if query.select is not None:
-        page = query.project(tree.record(row))
+    if query.selection is not None:
+        page = query.paginate(tree.select(row, query.selection))
         return replace(page, meta=tree.meta)
     if row.node.kind is VfsEntryKind.DIRECTORY:
         return query.paginate(child.node.to_summary() for child in tree.children(row))
@@ -243,8 +269,9 @@ class GeneratedContent:
         """Generate the complete insertion or replacement against this step's input."""
         if source.select not in self._filters:
             self._filters[source.select] = Selection.compile(source.select)
-        tree = NodeTree(workspace, VfsQuery(), source.root)
-        items = self._filters[source.select].run(tree.record(tree.address()))
+        tree = NodeTree(workspace, source.root)
+        (target,) = operation_targets(step.operation, writes_only=True)
+        items = tree.select(tree.address(), self._filters[source.select], output=target)
         values = [
             _json_text(value)
             for value in string_values(items, hint="Select text to generate Markdown.")
@@ -260,20 +287,3 @@ class GeneratedContent:
                 'Replacement query returned no results. Emit "" to clear the text.',
             )
         return step.with_generated_text("\n".join(values))
-
-
-def walk_vfs(
-    workspace: VirtualWorkspace,
-    query: VfsQuery = VfsQuery(),
-    *,
-    roots: tuple[VfsPath, ...] = (_ROOT_PATH,),
-    kinds: frozenset[VfsEntryKind] | None = None,
-) -> Iterator[VfsNode]:
-    """Yield immutable structure without retaining document sources or query fields."""
-    for root in roots:
-        tree = NodeTree(workspace, query, root)
-        for row in tree.walk(tree.address()):
-            if (root.parts or row.node.path.parts) and (
-                kinds is None or row.node.kind in kinds
-            ):
-                yield row.node

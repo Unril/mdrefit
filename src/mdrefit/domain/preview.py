@@ -4,14 +4,17 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Iterator, Sequence
 from difflib import unified_diff
+from enum import StrEnum
 from functools import cached_property
 from itertools import groupby
 from typing import Literal
 
 from attrs import frozen
 
+from ..common import MAX_TRIMMED_LINES
 from .changes import (
     BatchPreview,
+    Change,
     ChangeSet,
     ConsumedDocument,
     DerivedKind,
@@ -30,8 +33,15 @@ from .paths import VfsPath
 from .text import split_lines_keepends
 from .workspace import VirtualWorkspace
 
+__all__ = [
+    "Entry",
+    "EntryAction",
+    "PreviewMode",
+    "Review",
+    "diff_stats",
+]
+
 _DEFAULT_MAX_LINES = 40
-_MAX_LINES_CEILING = 500
 _PREVIEW_CHAR_LIMIT = 40_000
 _LINE_LIMIT = 200
 _OMISSION = "…[omitted]…"
@@ -41,6 +51,22 @@ _ELIDE_MIN_RUN = 8
 _ELIDE_EDGE = 3
 
 
+class PreviewMode(StrEnum):
+    """Result mode returned by prepare and edit queries."""
+
+    PREVIEW = "preview"
+    UNDO_PREVIEW = "undo_preview"
+
+
+class EntryAction(StrEnum):
+    """Classify the net preview action for a file or directory entry."""
+
+    ADD = "add"
+    MODIFY = "modify"
+    DELETE = "delete"
+    MOVE = "move"
+
+
 @frozen(kw_only=True)
 class Entry:
     """One file change or an explicit directory change."""
@@ -48,26 +74,28 @@ class Entry:
     path: VfsPath
     source: VfsPath | None = None
     edit: FilePreview | None = None
-    directory_action: Literal["add", "delete", "move"] | None = None
+    directory_action: (
+        Literal[EntryAction.ADD, EntryAction.DELETE, EntryAction.MOVE] | None
+    ) = None
 
     @property
-    def action(self) -> str:
+    def action(self) -> EntryAction:
         """Report a move once, even when it also changes the file's contents."""
-        if self.directory_action:
+        if self.directory_action is not None:
             return self.directory_action
         if self.source is not None:
-            return "move"
+            return EntryAction.MOVE
         item = self.edit
         if item is None or item.is_creation:
-            return "add"
+            return EntryAction.ADD
         if item.is_deletion:
-            return "delete"
-        return "modify"
+            return EntryAction.DELETE
+        return EntryAction.MODIFY
 
 
 def _file_entries(batch: BatchPreview) -> Iterator[Entry]:
     """A deletion can clear a replacement before the original moves back to the same path."""
-    sources = {dst: src for src, dst in batch.relocations}
+    sources = {move.destination: move.source for move in batch.relocations}
     for item in batch.files:
         source = None if item.is_deletion else sources.pop(item.path, None)
         yield Entry(path=item.path, source=source, edit=item)
@@ -75,26 +103,30 @@ def _file_entries(batch: BatchPreview) -> Iterator[Entry]:
         yield Entry(path=dst, source=src)
 
 
-def _entries(batch: BatchPreview) -> list[Entry]:
+def _entries(batch: BatchPreview) -> tuple[Entry, ...]:
     """Keep edits in batch order, then remaining moves and empty directories."""
     entries = list(_file_entries(batch))
     entries.extend(
-        Entry(path=dst, source=src, directory_action="move")
-        for src, dst in batch.directory_relocations
+        Entry(
+            path=move.destination,
+            source=move.source,
+            directory_action=EntryAction.MOVE,
+        )
+        for move in batch.directory_relocations
     )
     entries.extend(
-        Entry(path=path, directory_action="delete")
+        Entry(path=path, directory_action=EntryAction.DELETE)
         for path in batch.removed_directories
     )
     if batch.created_directories:
         parents = {entry.path.parent for entry in entries}
         parents.update(path.parent for path in batch.created_directories)
         entries.extend(
-            Entry(path=path, directory_action="add")
+            Entry(path=path, directory_action=EntryAction.ADD)
             for path in batch.created_directories
             if path not in parents
         )
-    return entries
+    return tuple(entries)
 
 
 def _diff_margins(
@@ -354,29 +386,37 @@ def _git_file_lines(
     return out, counts
 
 
+def _direct_change_paths(
+    change: Change, known: frozenset[VfsPath]
+) -> Iterator[VfsPath]:
+    """Yield files touched directly by a non-text change."""
+    match change:
+        case SubtreeChange():
+            for endpoint in (change.before, change.after):
+                if isinstance(endpoint, PlacedSection):
+                    yield endpoint.path.owning_file(known)
+        case PhysicalChange() as physical:
+            yield physical.path
+            yield from (item.path for item in physical.files)
+        case Relocation(destination=path) | FrontmatterChange(document=path):
+            yield path
+        case ConsumedDocument():
+            yield change.path
+            yield change.receiver
+        case _:
+            return
+
+
 def _derived_files(effects: ChangeSet, known: frozenset[VfsPath]) -> set[VfsPath]:
     """A file with even one direct change cannot be automatic-only."""
     direct: set[VfsPath] = set()
     derived: set[VfsPath] = set()
     for change in effects.write_set:
-        match change:
-            case TextChange():
-                files = derived if change.derived_kind is not None else direct
-                files.add(change.final_owner.owning_file(known))
-            case SubtreeChange():
-                direct.update(
-                    endpoint.path.owning_file(known)
-                    for endpoint in (change.before, change.after)
-                    if isinstance(endpoint, PlacedSection)
-                )
-            case (
-                Relocation(destination=path)
-                | FrontmatterChange(document=path)
-                | PhysicalChange(path=path)
-            ):
-                direct.add(path)
-            case ConsumedDocument():
-                direct.update((change.path, change.receiver))
+        if isinstance(change, TextChange):
+            target = derived if change.derived_kind is not None else direct
+            target.add(change.final_owner.owning_file(known))
+        else:
+            direct.update(_direct_change_paths(change, known))
     return derived - direct
 
 
@@ -422,7 +462,7 @@ def _flush_op_counts(
 
 
 def _move_members(
-    entries: list[Entry], effects: ChangeSet
+    entries: Sequence[Entry], effects: ChangeSet
 ) -> dict[VfsPath, set[VfsPath]]:
     """Trace net file rows back through intermediate file and directory names."""
     members: defaultdict[VfsPath, set[VfsPath]] = defaultdict(set)
@@ -440,7 +480,7 @@ def _move_members(
 
 
 def _collect_op_notes(
-    effects: ChangeSet, entries: list[Entry], known: frozenset[VfsPath]
+    effects: ChangeSet, entries: Sequence[Entry], known: frozenset[VfsPath]
 ) -> dict[Entry, list[str]]:
     """Keep the replacement's notes separate when undo moves the original back."""
     notes: defaultdict[VfsPath, list[str]] = defaultdict(list)
@@ -471,7 +511,7 @@ def _collect_op_notes(
     _flush_op_counts(notes, *counts)
     return {
         entry: removed[entry.path]
-        if entry.action == "delete" and entry.path in removed
+        if entry.action is EntryAction.DELETE and entry.path in removed
         else notes.get(entry.path, [])
         for entry in entries
     }
@@ -496,6 +536,9 @@ def _physical_notes(
         case PhysicalChange():
             file = change.path
             notes[file].append(f"{change.action.value}: {file}")
+            for item in change.files:
+                if item.path != file:
+                    notes[item.path].append(f"{change.action.value}: {item.path}")
 
 
 def _record_subtree_note(
@@ -539,7 +582,7 @@ def diff_stats(batch: BatchPreview, counts: LineCounts | None = None) -> str:
 def _format_lines(lines: list[str], *, full: bool, max_lines: int | None) -> str:
     if full:
         return "".join(line + "\n" for line in lines)
-    limit = min(max_lines or _DEFAULT_MAX_LINES, _MAX_LINES_CEILING)
+    limit = min(max_lines or _DEFAULT_MAX_LINES, MAX_TRIMMED_LINES)
     if len(lines) > limit:
         lines = [
             *lines[: limit - 1],
@@ -565,7 +608,7 @@ class Review:
         return {}
 
     @cached_property
-    def entries(self) -> list[Entry]:
+    def entries(self) -> tuple[Entry, ...]:
         return _entries(self.batch)
 
     @property
@@ -579,7 +622,10 @@ class Review:
         return "file" if self.total == 1 else "files"
 
     def line_totals(self) -> str:
-        """Reuse displayed line counts and include files hidden by filtering or paging."""
+        """Count all files once and populate the cache for subsequent summary/row reads."""
+        for item in self.batch.files:
+            if item not in self._counts:
+                self._counts[item] = _count_file_lines(item)
         return diff_stats(self.batch, self._counts)
 
     @property
@@ -630,12 +676,14 @@ class Review:
         if entry.source is None or entry.directory_action:
             return None, None
         if entry.source not in self._moved_text:
-            try:
-                self._moved_text[entry.source] = self.workspace.read_bytes(
-                    entry.source
-                ).decode("utf-8")
-            except UnicodeDecodeError:
+            raw = self.workspace.read_bytes(entry.source)
+            if b"\x00" in raw:
                 self._moved_text[entry.source] = None
+            else:
+                try:
+                    self._moved_text[entry.source] = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    self._moved_text[entry.source] = None
         text = self._moved_text[entry.source]
         return text, text
 

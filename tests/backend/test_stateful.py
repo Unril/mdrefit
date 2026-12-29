@@ -2,7 +2,7 @@
 
 import os
 import tempfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from hypothesis import event, given, settings, target
@@ -26,7 +26,7 @@ from mdrefit.errors import (
 from mdrefit.persistence.codec import decode_record, encode_record
 from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import Snapshot, session
-from mdrefit.storage.workspace import resolve_cli_workspace
+from mdrefit.storage.roots import resolve_cli_workspace
 from tests.assertions import raises_transaction
 from tests.backend.support import commit, plan, prepare, publish
 
@@ -47,14 +47,14 @@ _SAFE_TOKEN = st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=3, max_siz
 def _seed_snapshot() -> Snapshot:
     return Snapshot(
         {
-            Path("guide.md"): _GUIDE_DOC.encode("utf-8"),
-            Path("notes.md"): _NOTES_DOC.encode("utf-8"),
+            PurePosixPath("guide.md"): _GUIDE_DOC.encode("utf-8"),
+            PurePosixPath("notes.md"): _NOTES_DOC.encode("utf-8"),
         }
     )
 
 
-def _notes_path(snap: Snapshot) -> Path | None:
-    for candidate in (Path("notes.md"), Path("docs/notes.md")):
+def _notes_path(snap: Snapshot) -> PurePosixPath | None:
+    for candidate in (PurePosixPath("notes.md"), PurePosixPath("docs/notes.md")):
         if candidate in snap.files:
             return candidate
     return None
@@ -82,7 +82,7 @@ def _section_destination(document: str) -> VfsDestination:
     return VfsDestination(VfsPath.parse(f"{document}/{heading}"))
 
 
-def _pick_prose_token(snap: Snapshot, doc_path: Path) -> str | None:
+def _pick_prose_token(snap: Snapshot, doc_path: PurePosixPath) -> str | None:
     raw = snap.files.get(doc_path)
     if raw is None:
         return None
@@ -109,44 +109,41 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         self._removed_any: bool = False
         self._max_history: int = 0
 
-    def _try_apply(
-        self, ops: tuple[Operation, ...], *, marks_removal: bool = False
-    ) -> bool:
+    def _apply(self, operation: Operation, *, may_conflict: bool = False) -> None:
         before = self.live
         try:
-            pending, _ = plan(before, ops, repair_links=True)
+            pending, _ = plan(before, (operation,))
         except ConflictError:
+            if not may_conflict:
+                raise
             event("rule:conflict")
-            return False
+            return
         _assert_codec_roundtrip(pending)
         committed, after = commit(before, pending)
         _assert_codec_roundtrip(committed)
         committed.verify_applied(after)
         self.history.append((committed, before))
         self.live = after
-        if marks_removal:
+        if isinstance(operation, Remove) and not operation.target.is_metadata:
             self._removed_any = True
         self._max_history = max(self._max_history, len(self.history))
-        return True
 
     @precondition(lambda self: _notes_path(self.live) is not None)
     @rule(use_guide=st.booleans())
     def update_prose(self, use_guide: bool) -> None:
         notes = _notes_path(self.live)
         assert notes is not None
-        doc_path = Path("guide.md") if use_guide else notes
+        doc_path = PurePosixPath("guide.md") if use_guide else notes
         old_word = _pick_prose_token(self.live, doc_path)
         if old_word is None:
             return
         self._counter += 1
-        self._try_apply(
-            (
-                Update(
-                    target=VfsPath.parse(doc_path.as_posix()),
-                    scope=UpdateScope.PROSE,
-                    old=old_word,
-                    new=f"tok{self._counter}",
-                ),
+        self._apply(
+            Update(
+                target=VfsPath.parse(doc_path.as_posix()),
+                scope=UpdateScope.PROSE,
+                old=old_word,
+                new=f"tok{self._counter}",
             )
         )
 
@@ -156,15 +153,14 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         sections = _h2_sections(self.live)
         _, sec_path, title = sections[index % len(sections)]
         self._counter += 1
-        self._try_apply(
-            (
-                Update(
-                    target=sec_path,
-                    scope=UpdateScope.HEADING,
-                    old=title,
-                    new=f"Topic {self._counter}",
-                ),
-            )
+        self._apply(
+            Update(
+                target=sec_path,
+                scope=UpdateScope.HEADING,
+                old=title,
+                new=f"Topic {self._counter}",
+            ),
+            may_conflict=True,
         )
 
     @precondition(lambda self: _notes_path(self.live) is not None)
@@ -174,12 +170,10 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         assert notes is not None
         doc_name = "guide.md" if use_guide else notes.as_posix()
         self._counter += 1
-        self._try_apply(
-            (
-                Insert(
-                    content=f"## Added {self._counter}\n\nAlpha body {self._counter}.\n",
-                    destination=_section_destination(doc_name),
-                ),
+        self._apply(
+            Insert(
+                content=f"## Added {self._counter}\n\nAlpha body {self._counter}.\n",
+                destination=_section_destination(doc_name),
             )
         )
 
@@ -196,7 +190,9 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         src_doc, sec_path, _ = sections[src_index % len(sections)]
         dest_name = notes.as_posix() if src_doc == "guide.md" else "guide.md"
         destination = _section_destination(dest_name)
-        self._try_apply((Insert(content=sec_path, destination=destination),))
+        self._apply(
+            Insert(content=sec_path, destination=destination), may_conflict=True
+        )
 
     @precondition(
         lambda self: (
@@ -216,7 +212,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         if src_doc == dest_name:
             return
         destination = _section_destination(dest_name)
-        self._try_apply((Move(source=sec_path, destination=destination),))
+        self._apply(Move(source=sec_path, destination=destination), may_conflict=True)
 
     @precondition(lambda self: _notes_path(self.live) is not None)
     @rule()
@@ -224,31 +220,29 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         current = _notes_path(self.live)
         assert current is not None
         dest = (
-            Path("docs/notes.md") if current == Path("notes.md") else Path("notes.md")
+            PurePosixPath("docs/notes.md")
+            if current == PurePosixPath("notes.md")
+            else PurePosixPath("notes.md")
         )
-        self._try_apply(
-            (
-                Move(
-                    source=VfsPath.parse(current.as_posix()),
-                    destination=VfsDestination(VfsPath.parse(dest.as_posix())),
-                ),
+        self._apply(
+            Move(
+                source=VfsPath.parse(current.as_posix()),
+                destination=VfsDestination(VfsPath.parse(dest.as_posix())),
             )
         )
 
     @rule()
     def toggle_frontmatter(self) -> None:
         fm_path = VfsPath.parse("guide.md/@frontmatter.yaml")
-        has_fm = self.live.files[Path("guide.md")].startswith(b"---\n")
+        has_fm = self.live.files[PurePosixPath("guide.md")].startswith(b"---\n")
         if has_fm:
-            self._try_apply((Remove(target=fm_path),))
+            self._apply(Remove(target=fm_path))
             return
         self._counter += 1
-        self._try_apply(
-            (
-                Insert(
-                    content=f"title: Guide\nrev: {self._counter}\n",
-                    destination=VfsDestination(fm_path),
-                ),
+        self._apply(
+            Insert(
+                content=f"title: Guide\nrev: {self._counter}\n",
+                destination=VfsDestination(fm_path),
             )
         )
 
@@ -257,7 +251,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
     def remove_section(self, index: int) -> None:
         sections = _h2_sections(self.live)
         _, sec_path, _ = sections[index % len(sections)]
-        self._try_apply((Remove(target=sec_path),), marks_removal=True)
+        self._apply(Remove(target=sec_path), may_conflict=True)
 
     @precondition(lambda self: bool(self.history))
     @rule()
@@ -346,12 +340,12 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
     live = _seed_snapshot()
     initial = live
     stack: list[CommittedTransaction] = []
-    notes = Path("notes.md")
+    notes = PurePosixPath("notes.md")
     last_word = "alpha"
     for idx, step in enumerate(steps, start=1):
         extra: tuple[Operation, ...] = ()
         if step == "prose":
-            found = _pick_prose_token(live, Path("guide.md"))
+            found = _pick_prose_token(live, PurePosixPath("guide.md"))
             word = found if found is not None else last_word
             next_word = f"rep{idx}"
             op: Operation = Update(
@@ -386,7 +380,9 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
             )
         elif step == "relocate":
             dest = (
-                Path("docs/notes.md") if notes == Path("notes.md") else Path("notes.md")
+                PurePosixPath("docs/notes.md")
+                if notes == PurePosixPath("notes.md")
+                else PurePosixPath("notes.md")
             )
             op = Move(
                 source=VfsPath.parse(notes.as_posix()),
@@ -397,7 +393,7 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
             fm = VfsPath.parse("guide.md/@frontmatter.yaml")
             op = (
                 Remove(target=fm)
-                if live.files[Path("guide.md")].startswith(b"---\n")
+                if live.files[PurePosixPath("guide.md")].startswith(b"---\n")
                 else Insert(content=f"rev: {idx}\n", destination=VfsDestination(fm))
             )
         pending, _ = plan(live, (op, *extra), repair_links=True)
@@ -605,23 +601,6 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
             assert exc.value.code is TransactionCode.WRITE_FAILED
             for name, original_raw in files.items():
                 assert (ws / name).read_bytes() == original_raw
-
-
-def test_query_vfs_depth_limits_are_non_vacuous() -> None:
-    """heading_depth=0 returns only physical entries; max_depth=0 stops at root."""
-    ws = session(_seed_snapshot()).workspace
-    paths = "walk_nodes | .path"
-    flat = query_vfs(ws, VfsQuery(heading_depth=0, select=paths))
-    assert flat.items == ("", "guide.md", "notes.md")
-    assert query_vfs(ws, VfsQuery(max_depth=0)).items == ()
-    root_doc = query_vfs(
-        ws,
-        VfsQuery(max_depth=0, heading_depth=0, select=paths),
-        root=VfsPath.parse("guide.md"),
-    )
-    assert root_doc.items == ("guide.md",)
-    depth_one = query_vfs(ws, VfsQuery(max_depth=1, heading_depth=0))
-    assert len(depth_one.items) == 2
 
 
 @given(

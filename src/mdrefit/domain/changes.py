@@ -5,10 +5,9 @@ from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import chain, pairwise
-from typing import NewType
+from typing import NewType, assert_never
 
 from .._compat import freeze
-from ..common import UNRESOLVED_REFERENCE_PREFIX
 from ..errors import ConflictError, Reason
 from .documents import Fragment, Owner, Section
 from .edits import CharOffset, Edit, Edits, apply_edits
@@ -22,6 +21,7 @@ from .paths import VfsPath, VfsPathPart
 from .text import Span
 
 __all__ = [
+    "UNRESOLVED_REFERENCE_PREFIX",
     "AnchorChange",
     "AnchorTarget",
     "BatchPreview",
@@ -39,6 +39,7 @@ __all__ = [
     "PhysicalAction",
     "PhysicalChange",
     "PlacedSection",
+    "ReferencePhase",
     "Relocation",
     "RemovedFile",
     "ReplayMode",
@@ -47,7 +48,10 @@ __all__ = [
     "TextSlice",
     "UndoScope",
     "net_relocations",
+    "surviving_restored_files",
 ]
+
+UNRESOLVED_REFERENCE_PREFIX = "Unresolved reference "
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -58,6 +62,11 @@ class FileChangeStats:
     added: int = 0
     deleted: int = 0
     moved: int = 0
+
+    @property
+    def total(self) -> int:
+        """Return the total count of changed files."""
+        return self.modified + self.added + self.deleted + self.moved
 
     def to_dict(self) -> dict[str, int]:
         """Return the public file totals shared by CLI and MCP."""
@@ -75,6 +84,10 @@ class FileDigest:
 
     size: int
     sha256: str
+
+    def __post_init__(self) -> None:
+        if self.size < 0:
+            raise ValueError("FileDigest.size must be >= 0")
 
     @classmethod
     def of(cls, raw: bytes) -> FileDigest:
@@ -112,8 +125,8 @@ class BatchPreview:
     """Storage-neutral input for a review of physical effects."""
 
     files: tuple[FilePreview, ...] = ()
-    relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
-    directory_relocations: tuple[tuple[VfsPath, VfsPath], ...] = ()
+    relocations: tuple[Relocation, ...] = ()
+    directory_relocations: tuple[Relocation, ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
 
@@ -173,6 +186,14 @@ class ReplayMode(StrEnum):
     SCOPED = "scoped"
 
 
+class ReferencePhase(StrEnum):
+    """Select which revision's virtual addresses are needed when referencing a change."""
+
+    APPLY = "apply"
+    UNDO = "undo"
+    RETRY = "retry"
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class FrontmatterChange:
     """Own only the top-level keys changed by one merge in this document."""
@@ -198,7 +219,10 @@ class FrontmatterChange:
             raise ConflictError(
                 Reason.MODIFIED, f"Frontmatter changed in {self.document}"
             )
-        result = current.restore_keys(self.before, self.after, self.keys)
+        # Verify keys against the expected image (`before`), then restore `after` (`original`).
+        result = current.restore_keys(
+            reviewed=self.before, original=self.after, keys=self.keys
+        )
         return None if self.after is None and not result.interior.strip() else result
 
 
@@ -245,6 +269,20 @@ class TextSlice:
         )
 
 
+def _validate_fragment_edits(edits: Edits, source_len: int) -> None:
+    """Reject out-of-bounds, inverted, or duplicate zero-width edits without allocating."""
+    if not edits or any(a.end > b.start for a, b in pairwise(edits)):
+        raise ValueError("Expected nonempty, ordered, disjoint edits")
+    last_insertion: int | None = None
+    for edit in edits:
+        if not 0 <= edit.start <= edit.end <= source_len:
+            raise ValueError("Overlapping or invalid edit range")
+        if edit.start == edit.end:
+            if edit.start == last_insertion:
+                raise ValueError("Combine insertions at the same position")
+            last_insertion = edit.start
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class TextChange:
     """One ordered splice against the input revision of a single fragment."""
@@ -264,11 +302,12 @@ class TextChange:
 
     def __post_init__(self) -> None:
         """Reject invalid or unordered evidence, including corrupt saved batches."""
-        if not self.edits or any(a.end > b.start for a, b in pairwise(self.edits)):
-            raise ValueError("Expected nonempty, ordered, disjoint edits")
+        source_len = len(self.source)
+        _validate_fragment_edits(self.edits, source_len)
+        result_len = source_len + sum(e.delta for e in self.edits)
         for spans, length in (
             (self.excluded, len(self.source)),
-            (self.final_excluded, len(self.result)),
+            (self.final_excluded, result_len),
         ):
             if any(not 0 <= left <= right <= length for left, right in spans):
                 raise ValueError("Protection span outside its fragment")
@@ -323,9 +362,9 @@ class TextChange:
             self.replay_mode,
         )
 
-    def referenced_paths(self, *, inverse: bool, retry: bool) -> list[VfsPath]:
-        result = [self.final_owner if inverse else self.owner]
-        if retry and self.retry_owner is not None:
+    def referenced_paths(self, phase: ReferencePhase) -> list[VfsPath]:
+        result = [self.owner if phase is ReferencePhase.APPLY else self.final_owner]
+        if phase is ReferencePhase.RETRY and self.retry_owner is not None:
             result.append(self.retry_owner)
         return result
 
@@ -457,23 +496,29 @@ class SubtreeChange:
             if isinstance(endpoint, PlacedSection)
         )
 
-    def referenced_paths(self, *, inverse: bool, retry: bool) -> list[VfsPath]:
+    def referenced_paths(self, phase: ReferencePhase) -> list[VfsPath]:
         """Collect virtual paths needed to locate this subtree change for apply, undo, or retry."""
-        if retry:
-            result = [self.after.path] if isinstance(self.after, PlacedSection) else []
-            if self.final_donor is not None:
-                result.append(self.final_donor)
-            elif isinstance(self.after, GapEvidence):
-                result.append(self.after.parent)
-            return result
-        if not inverse:
-            return self.before.paths()
-        result = self.after.paths()
-        if isinstance(self.before, PlacedSection):
-            result.extend(self.before.gap.paths())
-        if self.restore_gap is not None:
-            result.extend(self.restore_gap.paths())
-        return result
+        match phase:
+            case ReferencePhase.RETRY:
+                result = (
+                    [self.after.path] if isinstance(self.after, PlacedSection) else []
+                )
+                if self.final_donor is not None:
+                    result.append(self.final_donor)
+                elif isinstance(self.after, GapEvidence):
+                    result.append(self.after.parent)
+                return result
+            case ReferencePhase.APPLY:
+                return self.before.paths()
+            case ReferencePhase.UNDO:
+                result = self.after.paths()
+                if isinstance(self.before, PlacedSection):
+                    result.extend(self.before.gap.paths())
+                if self.restore_gap is not None:
+                    result.extend(self.restore_gap.paths())
+                return result
+            case _:
+                assert_never(phase)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -591,7 +636,7 @@ class ChangeSet:
     write_set: tuple[Change, ...]
     warnings: tuple[str, ...] = ()
     resolved_moves: tuple[ResolvedMove, ...] = ()
-    target_counts: Mapping[VfsPath, int] = field(default_factory=dict[VfsPath, int])
+    target_counts: Mapping[VfsPath, int] = field(default_factory=frozendict)
     exposed_definitions: tuple[tuple[VfsPath, str], ...] = ()
     prior_links: tuple[tuple[VfsPath, Fragment, str], ...] = ()
     replacements: int | None = None
@@ -706,19 +751,49 @@ class ChangeSet:
             for change in self.write_set
         )
 
-    def referenced_paths(self, *, inverse: bool, retry: bool = False) -> list[VfsPath]:
+    def referenced_paths(self, phase: ReferencePhase) -> list[VfsPath]:
         """Collect all virtual paths referenced by resolved moves and write-set entries."""
         result: list[VfsPath] = []
-        if inverse:
-            result.extend(owner for owner, _ in self.exposed_definitions)
-        else:
+        if phase is ReferencePhase.APPLY:
             for move in self.resolved_moves:
                 result.extend(move.destination_paths())
+        else:
+            result.extend(owner for owner, _ in self.exposed_definitions)
         for change in self.write_set:
-            if isinstance(change, (TextChange, SubtreeChange)):
-                result.extend(change.referenced_paths(inverse=inverse, retry=retry))
-            elif isinstance(change, FrontmatterChange):
-                result.append(change.document)
-            elif isinstance(change, ConsumedDocument):
-                result.extend((change.path, change.receiver))
+            match change:
+                case TextChange() | SubtreeChange():
+                    result.extend(change.referenced_paths(phase))
+                case FrontmatterChange():
+                    result.append(change.document)
+                case ConsumedDocument():
+                    result.extend((change.path, change.receiver))
+                case Relocation() | PhysicalChange():
+                    pass
+                case _:
+                    assert_never(change)
         return result
+
+
+def _update_physical_creations(restored: set[VfsPath], change: Change) -> set[VfsPath]:
+    """Advance the surviving PhysicalChange(RESTORE) set across one write-set change."""
+    match change:
+        case Relocation():
+            return {change.apply(path) for path in restored}
+        case PhysicalChange(action=PhysicalAction.RESTORE):
+            restored.update(item.path for item in change.files)
+        case PhysicalChange():
+            restored.difference_update(item.path for item in change.files)
+        case ConsumedDocument(action=PhysicalAction.REMOVE):
+            restored.discard(change.path)
+        case _:
+            pass
+    return restored
+
+
+def surviving_restored_files(effects: Iterable[ChangeSet]) -> frozenset[VfsPath]:
+    """Project surviving PhysicalChange(RESTORE) files through later moves and removals."""
+    restored: set[VfsPath] = set()
+    for effect in effects:
+        for change in effect.write_set:
+            restored = _update_physical_creations(restored, change)
+    return frozenset(restored)

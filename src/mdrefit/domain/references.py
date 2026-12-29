@@ -3,18 +3,19 @@
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = ["markdown_it.token"]
 
-from bisect import bisect_right
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator, Mapping, Sequence, Set
 from dataclasses import dataclass, field
-from operator import attrgetter
 
 from markdown_it.token import Token
-from more_itertools import unique_everseen
 
-from ..common import UNRESOLVED_REFERENCE_PREFIX
-from ..errors import ConflictError, InputError, InputErrorCode, Reason
-from .changes import AnchorChange, AnchorTarget, Relocation
+from ..errors import ConflictError, Reason
+from .changes import (
+    UNRESOLVED_REFERENCE_PREFIX,
+    AnchorChange,
+    AnchorTarget,
+    Relocation,
+)
 from .documents import (
     Document,
     Fragment,
@@ -25,9 +26,9 @@ from .documents import (
     walk,
 )
 from .edits import CharOffset, Edit, Edits, shift_offset
-from .intents import Update
 from .link_checks import (
     DefinitionTarget,
+    MergedDocument,
     Occurrence,
     ReferenceDocuments,
     anchor_fragment,
@@ -39,14 +40,14 @@ from .link_checks import (
     project_definition_target,
 )
 from .links import Link, inline_link_tokens
-from .markdown import parse_reference_uses
+from .markdown import LineIndex, parse_reference_uses
 from .paths import VfsPath
 from .workspace import VfsEntry, VfsEntryKind
 
 type PhysicalLookup = Callable[[VfsPath], VfsEntry | None]
 
 __all__ = [
-    "FragmentAppends",
+    "AppendedFragment",
     "LinkRepairs",
     "ReferenceIndex",
     "RepairPlan",
@@ -56,9 +57,16 @@ __all__ = [
 
 
 type _Fragments = dict[tuple[Owner, Fragment], tuple[Document, str, CharOffset]]
-type FragmentAppends = Mapping[
-    tuple[VfsPath, Fragment], tuple[Owner, Fragment, CharOffset, Edits]
-]
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class AppendedFragment:
+    """Offset and omission metadata for a donor fragment appended into a receiver."""
+
+    owner: Owner
+    fragment: Fragment
+    offset: CharOffset
+    omissions: Edits = ()
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -71,9 +79,11 @@ class RepairPlan:
         default_factory=frozendict
     )
     splices: Sequence[TextSplice] = ()
-    clones: Mapping[Owner, Owner] = field(default_factory=frozendict)
-    merged: Mapping[VfsPath, tuple[VfsPath, Owner]] = field(default_factory=frozendict)
-    appends: FragmentAppends = field(default_factory=frozendict)
+    clone_sources: Mapping[Owner, Owner] = field(default_factory=frozendict)
+    merged: Mapping[VfsPath, MergedDocument] = field(default_factory=frozendict)
+    appends: Mapping[tuple[VfsPath, Fragment], AppendedFragment] = field(
+        default_factory=frozendict
+    )
     retired_sections: tuple[Section, ...] = ()
     inverse: bool = False
 
@@ -165,28 +175,6 @@ def _path_present(lookup: PhysicalLookup, path: VfsPath | None, spelling: str) -
     )
 
 
-def _file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
-    """Parse and validate non-root workspace-relative endpoints for a FILE_LINK update."""
-    if update.context is not None:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "FILE_LINK does not support contextual matching flags",
-        )
-    if not update.old:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "FILE_LINK requires non-empty old path text",
-        )
-    old, new = VfsPath.parse(update.old), VfsPath.parse(update.replacement)
-    if not old.parts or not new.parts:
-        raise ConflictError(
-            Reason.CONSTRAINT, "FILE_LINK needs workspace-relative file paths"
-        )
-    old.physical_parts()
-    new.physical_parts()
-    return old, new
-
-
 def _use_labels(token: Token) -> Iterator[str]:
     """Only resolved reference links and images carry a normalized CommonMark label."""
     for child in inline_link_tokens(token):
@@ -200,9 +188,9 @@ def _inline_owners(doc: Document) -> Iterator[tuple[Owner, Token]]:
     sections = tuple(doc.children.walk())
     for token in parsed.tokens:
         if token.type == "inline":
-            line = token.require_map()[0]
-            index = bisect_right(parsed.headings, line, key=attrgetter("start")) - 1
-            yield (sections[index] if index >= 0 else doc), token
+            line = LineIndex(token.require_map()[0])
+            index = parsed.heading_index_at(line)
+            yield (sections[index] if index is not None else doc), token
 
 
 def reference_uses(documents: ReferenceDocuments) -> dict[Owner, set[str]]:
@@ -220,7 +208,7 @@ def reference_uses(documents: ReferenceDocuments) -> dict[Owner, set[str]]:
 def lost_reference_warnings(
     uses: Mapping[Owner, set[str]],
     documents: ReferenceDocuments,
-    clones: Mapping[Owner, Owner],
+    clone_sources: Mapping[Owner, Owner],
 ) -> Iterator[str]:
     """Check a surviving or copied use against the definitions in its final document."""
     if not uses:
@@ -230,7 +218,7 @@ def lost_reference_warnings(
         missing = {
             owner: prior - labels
             for owner in walk(doc)
-            if (prior := uses.get(clones.get(owner, owner)))
+            if (prior := uses.get(clone_sources.get(owner, owner)))
             and not prior.issubset(labels)
         }
         if missing and _unresolved_in_owner(doc, missing):
@@ -249,7 +237,7 @@ def _unresolved_in_owner(doc: Document, missing: Mapping[Owner, set[str]]) -> bo
 def _merged_target(
     reference: Reference,
     anchors: Mapping[Section, tuple[VfsPath, str]],
-    merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
+    merged: Mapping[VfsPath, MergedDocument],
 ) -> tuple[VfsPath, str, Section | None] | None:
     """Redirect a fragmentless link targeting a merged document to its root heading slug."""
     original = reference.occurrence
@@ -263,7 +251,7 @@ def _merged_target(
     root = merged.get(original.target)
     if root is None:
         return None
-    file, parent = root
+    file, parent = root.file, root.parent
     if isinstance(parent, Document):
         return file, "", None
     target, slug = anchors[parent]
@@ -407,19 +395,18 @@ class _ReferenceTargets:
 
 def _project_append(
     original: Occurrence,
-    appends: FragmentAppends,
+    appends: Mapping[tuple[VfsPath, Fragment], AppendedFragment],
     actual: Mapping[tuple[Owner, Fragment, CharOffset], Occurrence],
 ) -> Occurrence | None:
     """Locate a donor preamble or closing definition at its appended offset."""
     placement = appends.get((original.document, original.fragment))
     if placement is None:
         return None
-    previous, fragment, offset, omissions = placement
-    retained = original.link.after_edits(omissions)
+    retained = original.link.after_edits(placement.omissions)
     if retained is None:
         return None
-    shifted = retained.shifted(offset)
-    found = actual.get((previous, fragment, shifted.start))
+    shifted = retained.shifted(placement.offset)
+    found = actual.get((placement.owner, placement.fragment, shifted.start))
     return _require_same_spelling(found, original, shifted)
 
 
@@ -463,7 +450,7 @@ class ReferenceIndex:
     def project_merge_definitions(
         self,
         post_anchors: Mapping[Section, tuple[VfsPath, str]],
-        merged: Mapping[VfsPath, tuple[VfsPath, Owner]],
+        merged: Mapping[VfsPath, MergedDocument],
         shared: Mapping[str, DefinitionTarget],
     ) -> dict[str, DefinitionTarget]:
         """Project shared pre-merge definition targets pointing at consumed donors to post-merge anchors."""
@@ -509,20 +496,22 @@ class ReferenceIndex:
         )
 
     def explicit(
-        self, documents: ReferenceDocuments, owner: Owner, update: Update
+        self,
+        documents: ReferenceDocuments,
+        owner: Owner,
+        old: VfsPath,
+        new: VfsPath,
+        *,
+        target_is_references: bool = False,
     ) -> tuple[TextSplice, ...]:
         """Resolve FILE_LINK selectors against workspace paths, preserving URL syntax."""
         owners = set(walk(owner))
-        old, new = _file_link_endpoints(update)
         grouped: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(list)
         for reference in self.references:
             occurrence = reference.occurrence
             if occurrence.document not in documents:
                 continue
-            if (
-                update.target.is_references
-                and occurrence.fragment != Fragment.REFERENCES
-            ):
+            if target_is_references and occurrence.fragment != Fragment.REFERENCES:
                 continue
             if occurrence.owner not in owners or occurrence.target != old:
                 continue
@@ -545,7 +534,7 @@ class ReferenceIndex:
         for owner, fragment, edits in plan.splices:
             splices[owner, fragment].append(edits)
         clones: defaultdict[Owner, list[Owner]] = defaultdict(list)
-        for clone, source in plan.clones.items():
+        for clone, source in plan.clone_sources.items():
             clones[source].append(clone)
         actual = targets.occurrences
         for reference in self.references:
@@ -624,7 +613,7 @@ class ReferenceIndex:
                 warnings.append(warning)
         return LinkRepairs(
             edits=_splices(grouped),
-            warnings=tuple(unique_everseen(warnings)),
+            warnings=tuple(dict.fromkeys(warnings)),
             expected=tuple(expected),
         )
 
@@ -655,4 +644,4 @@ class ReferenceIndex:
                 ref, found, found.target, found.link.fragment
             ):
                 warnings.append(warning)
-        return tuple(unique_everseen(warnings))
+        return tuple(dict.fromkeys(warnings))

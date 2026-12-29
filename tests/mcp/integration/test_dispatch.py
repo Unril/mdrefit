@@ -5,19 +5,20 @@ from inline_snapshot import snapshot
 
 from mdrefit.common import EditRef
 from mdrefit.domain.intents import (
-    HunkConstraints,
     Insert,
     Move,
+    Patch,
+    PatchHunk,
     QuerySource,
     Remove,
     Step,
     Update,
-    UpdateContext,
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.mcp import create_server
 from mdrefit.query import QueryRoot, VfsQuery
+from tests.fakes import PrepareCall
 from tests.mcp.helpers import call_ok
 from tests.mcp.integration.dependencies import make_deps
 
@@ -68,7 +69,6 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
     docs = VfsDestination(path("docs"), path("last.md").parts[0])
     index = path("index.md")
     dest = VfsDestination(index)
-    hunk = UpdateContext(hunk=HunkConstraints())
     steps = (
         Step(operation=Move(source=path("b.md"), destination=docs), repair_links=False),
         Step(operation=Move(source=path("a.md"), destination=docs), repair_links=False),
@@ -90,26 +90,32 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
             )
         ),
         Step(
-            operation=(
-                Update(
-                    target=index,
-                    scope=UpdateScope.ALL,
-                    old="one\n",
-                    new="two\n",
-                    context=hunk,
-                ),
-                Update(
-                    target=index,
-                    scope=UpdateScope.ALL,
-                    old="three\n",
-                    new="four\n",
-                    context=hunk,
+            operation=Patch(
+                target=index,
+                scope=UpdateScope.ALL,
+                hunks=(
+                    PatchHunk("one\n", "two\n"),
+                    PatchHunk("three\n", "four\n"),
                 ),
             )
         ),
         Step(operation=Remove(target=path("docs/b.md"))),
     )
-    assert calls == [("prepare", "/ws/a", (steps, ".changes[].diff", False, None, 100))]
+    assert calls == [
+        (
+            "prepare",
+            "/ws/a",
+            PrepareCall(
+                steps=steps,
+                select=".changes[].diff",
+                patch=False,
+                max_lines=None,
+                limit=100,
+                max_page_bytes=32_768,
+                max_noop_examples=5,
+            ),
+        )
+    ]
     assert {
         key: preview[key] for key in ("edit_id", "replacements", "warnings")
     } == snapshot({"edit_id": "abcdef01", "replacements": 7, "warnings": ["warn-1"]})
@@ -125,7 +131,6 @@ async def test_edit_tools_forward_unresolved_references_and_query_options() -> N
                 "root": "abc/docs/guide.md",
                 "skip": 2,
                 "limit": 5,
-                "max_depth": 3,
                 "select": ".path",
             },
         )
@@ -140,7 +145,6 @@ async def test_edit_tools_forward_unresolved_references_and_query_options() -> N
                 VfsQuery(
                     skip=2,
                     limit=5,
-                    max_depth=3,
                     select=".path",
                     max_page_bytes=32768,
                 ),

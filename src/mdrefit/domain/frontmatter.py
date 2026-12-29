@@ -4,13 +4,14 @@
 __lazy_modules__ = [
     "ruamel.yaml",
     "ruamel.yaml.nodes",
+    "ruamel.yaml.tokens",
     "tomlkit",
     "tomlkit.items",
     "tomlkit.exceptions",
 ]
 
 import tomllib
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from collections.abc import Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, replace
@@ -23,6 +24,7 @@ import tomlkit
 from more_itertools import collapse
 from ruamel.yaml import YAML, YAMLError
 from ruamel.yaml.nodes import MappingNode, Node, ScalarNode, SequenceNode
+from ruamel.yaml.tokens import ValueToken
 from tomlkit.exceptions import TOMLKitError
 from tomlkit.items import AbstractTable, AoT, Array, Item, Table, Whitespace
 
@@ -36,6 +38,8 @@ __all__ = [
     "FrontmatterFormat",
     "FrontmatterMerge",
 ]
+
+_MISSING = sentinel("_MISSING")
 
 
 class FrontmatterFormat(StrEnum):
@@ -257,7 +261,11 @@ class Frontmatter:
         )
 
     def restore_keys(
-        self, reviewed: Frontmatter, original: Frontmatter | None, keys: tuple[str, ...]
+        self,
+        *,
+        reviewed: Frontmatter,
+        original: Frontmatter | None,
+        keys: tuple[str, ...],
     ) -> Frontmatter:
         """Restore owned keys only if their reviewed values and types still match."""
         current, target = self._parse_edit()
@@ -266,10 +274,9 @@ class Frontmatter:
             original._parse_edit() if original else (dict[str, object](), None)
         )
         live = dict(current)
-        missing = object()
         for key in keys:
-            if _typed_value(live.get(key, missing)) != _typed_value(
-                expected.get(key, missing)
+            if _typed_value(live.get(key, _MISSING)) != _typed_value(
+                expected.get(key, _MISSING)
             ):
                 raise ConflictError(Reason.MODIFIED, f"Frontmatter key changed: {key}")
             if key in prior:
@@ -354,17 +361,34 @@ class _YamlSource:
         assert root.start_mark is not None
         if not root.flow_style and root.start_mark.column:
             return None
+        value_colons = [
+            token.start_mark.index
+            for token in YAML(typ="safe", pure=True).scan(source)
+            if isinstance(token, ValueToken)
+        ]
         entries: dict[str, _YamlEntry] = {}
+        prev_end = 0
         for key, value in root.value:
             assert key.start_mark is not None
             start = key.start_mark.index
             if not root.flow_style:
                 # Include the explicit "? " key indicator.
                 start -= key.start_mark.column
-            colon = source.find(":", _end(key), _end(value) + 1)
-            if colon < 0 or _start(value) < start:
+            if key.tag == "tag:yaml.org,2002:merge":
                 return None
+            if start < prev_end:
+                return None
+            colon_index = bisect_left(value_colons, _end(key))
+            if (
+                colon_index >= len(value_colons)
+                or value_colons[colon_index] > _start(value)
+                or _has_external_alias(key, start)
+                or _has_external_alias(value, start)
+            ):
+                return None
+            colon = value_colons[colon_index]
             entries[str(key.value)] = _yaml_entry(source, start, colon, value)
+            prev_end = _end(value)
         return entries
 
     def replace_keys(self, source: _YamlSource, keys: tuple[str, ...]) -> str:
@@ -410,7 +434,9 @@ class _YamlSource:
                     text=base[old.start : old.end],
                 )
                 for key, entry in rendered.items()
-                if key not in keys and (old := original.get(key)) is not None
+                if key not in keys
+                and (old := original.get(key)) is not None
+                and old.end > old.colon + 1
             ]
             updated = compose(edits, updated)
         return base[:start] + updated + base[end:]
@@ -503,7 +529,8 @@ def _replace_toml(
     donor: tomlkit.TOMLDocument | None,
     keys: tuple[str, ...],
 ) -> str:
-    # tomlkit inserts an extra blank line before a table when a new scalar precedes it.
+    # tomlkit inserts an extra blank line before a table when a new scalar precedes it,
+    # and may place the scalar after a trailing table header comment (preserved as-is).
     indents = {
         key: table.trivia.indent
         for key in target
@@ -561,6 +588,27 @@ def _start(node: Node) -> int:
 def _end(node: Node) -> int:
     assert node.end_mark is not None
     return node.end_mark.index
+
+
+def _has_external_alias(root: Node, entry_start: int) -> bool:
+    """Report whether any node reachable from root aliases an anchor defined before entry_start."""
+    stack = [root]
+    visited: set[int] = set()
+    while stack:
+        node = stack.pop()
+        node_id = id(node)
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+        if _start(node) < entry_start:
+            return True
+        if isinstance(node, MappingNode):
+            for child_key, child_value in node.value:
+                stack.append(child_key)
+                stack.append(child_value)
+        elif isinstance(node, SequenceNode):
+            stack.extend(node.value)
+    return False
 
 
 def _last_value_end(node: Node) -> int:

@@ -8,6 +8,8 @@ See [how fields load today](#how-mdrefit-runs-a-query-today), [three ways to def
 
 The [selection compiler](../src/mdrefit/jq/selection.py) supplies jq helpers and bindings. The [adapter](../src/mdrefit/jq/records.py) exposes ordinary keys backed by lazy values. Reading a cheap key does not force the rest of the record. A dynamic key follows the same lookup as a literal one. Copying, comparing or exporting an object can require more fields. Only plain JSON leaves the query boundary.
 
+For files, `walk_fs | documents | select(.n_bytes < 10000) | {path, newline, bom}` inspects bytes only for the selected documents. It needs no UTF-8 decode or Markdown parse. See [node fields](./query-and-preview.md#node-fields) for the cost of each lookup.
+
 For an edit, `.changes[] | select(.path == "b.md") | [.diff, .diff]` renders one diff, even when the edit changes hundreds of files. [Edit fields](../src/mdrefit/jq/edits.py) reuse one review. Selecting a change path does not require rendering either diff style.
 
 ### Sharing work between sections
@@ -16,7 +18,7 @@ The outline reads the source and recognizes frontmatter fences. Heading discover
 
 Each written occurrence has one direct owner. Source syntax comes from the document. Resolve targets for `.resolved_links`, `.backlinks` and `.audit`. Preserve the owning node as `source` and its file as `document`. Repeated occurrences on the same line remain distinct. A backlink lookup uses the exact destination. Request `.audit.broken[]` for a complete scan with diagnostics.
 
-Use [Markdown functions](./query-and-preview.md#generate-a-contents-list) to format selected nodes without loading target links or decoding metadata. The syntax and link scan objects use slotted `attrs.frozen` values with `cached_property` for immutable computations. Keep caches that span paths scoped to the current traversal. Queries use the same preamble, section and closing definition ranges as edits without building the editable tree. Only editing and inline fields require the full inline parse.
+Use [Markdown functions](./query-and-preview.md#built-in-jq-helpers) to format selected nodes without loading target links or decoding metadata. The syntax and link scan objects use slotted `attrs.frozen` values with `cached_property` for immutable computations. Keep caches that span paths scoped to the current traversal. Queries use the same preamble, section and closing definition ranges as edits without building the editable tree. Only editing and inline fields require the full inline parse.
 
 ### Performance on selective and broad queries
 
@@ -36,7 +38,7 @@ Times are medians of five alternating runs per path. Small differences for broad
 
 1. Define which node kinds expose the field and how it appears in the [node record](./query-and-preview.md#node-fields). Keep absent keys distinct from empty strings and arrays.
 2. Add the field to the applicable record in `jq/`. Use an existing source range, property or provider when possible. Keep shared parsing on the document and resolution caches on the workspace pass.
-3. Check a selection that rejects the row, repeated access on the same row and whole-object export. Include depth limits when traversal is relevant.
+3. Check a selection that rejects the row, repeated access on the same row and whole-object export. For traversal, check both `walk_fs` (directory descent) and `walk_nodes` (all children).
 
 ## Read six books and load three titles
 
@@ -171,11 +173,11 @@ assert short_book.model_dump() == {"pages": 80, "title": "Night Sky"}
 assert loaded == ["sky"]
 ```
 
-Both experiments produce the same three titles with three lookups. mdrefit uses attrs for the shared source and explicit dictionaries for jq. This keeps one serialization path and avoids constructing and validating another model per node. Pydantic still owns validation at the MCP boundary.
+Both experiments produce the same three titles with three lookups. mdrefit shares parsed source data through slotted `attrs` objects. Pydantic validates MCP inputs. jq receives [lazy records](../src/mdrefit/jq/records.py) so each node can expose deferred fields without constructing a Pydantic model.
 
 ### Letting jq request a field
 
-The third experiment passes one dictionary subclass to the entire jq program. It uses `inputs` to pull books from a Python iterator. mdrefit normally supplies one plain record per call.
+The third experiment passes one dictionary subclass to the entire jq program. It uses `inputs` to pull books from a Python iterator. The [live adapter](#how-mdrefit-runs-a-query-today) starts with one node or edit. Nested records in `.children` and `.changes` can be read repeatedly within the same expression.
 
 ```py
 class LazyRecord(dict[str, object]):
@@ -426,13 +428,13 @@ The plain-record probe passed 100 dictionaries, one at a time, to `Program.run(i
 - Reading the helper twice in the same jq program produced counts of 100 and zero. The first call exhausted the iterator. Repeated array access must see the same values.
 - Building a complete plain tree up front constructed all 40 nodes even when only three immediate paths were needed. Building only the requested depth or streaming an explicit walk can avoid that expansion.
 
-Array indexing, slicing, `length`, sorting and repeated references rely on repeatable input. Replacing `.changes` or `.children` with `inputs` would change those semantics. A traversal helper defined over `inputs` also consumes the same iterator on its second call. The existing Python traversal works for queries that consume rows independently.
+Array indexing, slicing, `length`, sorting and repeated references rely on repeatable input. Replacing `.changes` or `.children` with `inputs` would change those semantics. A traversal helper defined over `inputs` also consumes the same iterator on its second call. Both jq walks use the same repeatable `.children` arrays.
 
 ### P04. Staged projection with real change records
 
 The former field scanner saw only the top-level key in expressions like `.changes[].path`. The experiment compared an eager edit with the old change stream and a prototype that evaluated the predicate separately.
 
-The plain-record probe passed seven comparisons with eager output, including whole-record equality and identity. The review probe then used 100 independent one-line Markdown replacements, actual `BatchPreview`, `Review.records`, `query_vfs` and purejq. The table counts each rendered diff once per row, even when the expression reads it twice.
+The plain-record probe passed seven comparisons with eager output, including whole-record equality and identity. The review probe then used 100 independent one-line Markdown replacements, actual `BatchPreview`, the pre-migration `Review.records` helper and `query_vfs`, and purejq. The table counts each rendered diff once per row, even when the expression reads it twice.
 
 | Selection | Eager nested object | Original change query | Staged prototype |
 | - | -: | -: | -: |

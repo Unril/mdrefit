@@ -5,7 +5,6 @@ __lazy_modules__ = [
     "mdrefit.backend",
     "rich.highlighter",
     "rich.table",
-    "rich.text",
 ]
 
 import json
@@ -17,9 +16,25 @@ from typing import ClassVar, cast
 from rich.highlighter import Highlighter, RegexHighlighter
 from rich.table import Table
 
-from ..backend import ApplyResult, EditResult, PreparedEdit, TransactionSummary
-from ..common import UNRESOLVED_REFERENCE_PREFIX
+from ..backend import (
+    ApplyResult,
+    EditResult,
+    PreparedEdit,
+    PreviewMode,
+    TransactionSummary,
+)
 from ..errors import InputError, InputErrorCode
+
+__all__ = [
+    "build_table",
+    "edit_summary",
+    "file_summary",
+    "format_status_json_rows",
+    "format_status_table_rows",
+    "review_label",
+    "review_totals",
+    "summary_highlighter",
+]
 
 
 @cache
@@ -46,7 +61,7 @@ def edit_summary(result: PreparedEdit | ApplyResult) -> str:
         if isinstance(result, PreparedEdit)
         else result.status.value.capitalize()
     )
-    files = sum(result.stats.to_dict().values())
+    files = result.stats.total
     parts = [f"{label} {result.edit_id}", _quantity(files, "file")]
     if isinstance(result, PreparedEdit):
         parts.append(result.diff_stats)
@@ -59,7 +74,7 @@ def review_label(result: EditResult) -> str:
     """Identify a newly prepared edit or the direction of a saved review."""
     if isinstance(result, PreparedEdit):
         return edit_summary(result)
-    direction = "Undo" if result.mode.value == "undo_preview" else "Apply"
+    direction = "Undo" if result.mode is PreviewMode.UNDO_PREVIEW else "Apply"
     return f"{direction} preview · Edit ID: {result.edit_id}"
 
 
@@ -95,27 +110,11 @@ def file_summary(row: Mapping[str, object]) -> str:
     return f"{path} ({', '.join(parts)})"
 
 
-def text_warnings(page: EditResult | ApplyResult) -> list[str]:
-    """Keep distinct review warnings visible even in a workspace with many broken links."""
-    limit = 5
-    visible: list[str] = []
-    unresolved = 0
-    for warning in page.warnings:
-        if warning.startswith(UNRESOLVED_REFERENCE_PREFIX):
-            unresolved += 1
-            if unresolved > limit:
-                continue
-        visible.append(warning)
-    if unresolved > limit:
-        hint = (
-            f"See all unresolved references with mdrefit query {page.edit_id} -F json"
-            if isinstance(page, EditResult)
-            else "Run mdrefit query -s '.audit.broken[]' --fail-if-any to audit the current workspace."
-        )
-        visible.append(
-            f"{_quantity(unresolved - limit, 'more unresolved reference')}. {hint}"
-        )
-    return visible
+def format_status_json_rows(
+    selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
+) -> list[dict[str, object]]:
+    """Build structured JSON rows for mdrefit status."""
+    return [s.to_dict(ref=None if all_workspaces else f"-{idx}") for idx, s in selected]
 
 
 def format_status_table_rows(

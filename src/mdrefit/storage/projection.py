@@ -4,7 +4,7 @@ from collections.abc import Callable
 
 from ..common import check_file_size
 from ..domain.paths import VfsPath
-from ..domain.text import decode_utf8_text
+from ..domain.text import FileTextFormat
 from ..domain.workspace import (
     DEFAULT_LISTING,
     EditWorkspace,
@@ -20,6 +20,8 @@ from .batch import (
     FileBatch,
 )
 from .workspace import path_to_vfs
+
+__all__ = ["ProjectedWorkspace"]
 
 
 class ProjectedWorkspace:
@@ -72,6 +74,10 @@ class ProjectedWorkspace:
             self._directories.update(path.parent.prefixes())
         for path in paths | self._directories:
             self._children.setdefault(path.parent, set()).add(path)
+
+    def relative_input(self, path: VfsPath) -> str | None:
+        """Link from the projected address, even when bytes come from a move source."""
+        return self.base.relative_input(path)
 
     def resolve(
         self, path: VfsPath, *, on_skipped: Callable[[VfsPath, str], None] | None = None
@@ -130,5 +136,5 @@ class ProjectedWorkspace:
 
     def read_text(self, path: VfsPath) -> str:
         if (raw := self._data.get(path)) is not None:
-            return decode_utf8_text(raw)[0]
+            return FileTextFormat.decode(raw)[0]
         return self.base.read_text(self._source(path))

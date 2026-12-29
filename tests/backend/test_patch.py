@@ -1,6 +1,6 @@
 """Exercise patch requests through the same backend as ordinary edits."""
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from hypothesis import given
@@ -8,8 +8,8 @@ from hypothesis import strategies as st
 
 from mdrefit.backend import Backend
 from mdrefit.domain.intents import (
-    HunkConstraints,
-    Step,
+    Patch,
+    PatchHunk,
     Update,
     UpdateContext,
     UpdateScope,
@@ -23,7 +23,7 @@ from tests.op_strategies import PLAIN_WORD
 
 from .support import commit, plan, prepare, publish
 
-GUIDE = Path("guide.md")
+GUIDE = PurePosixPath("guide.md")
 GUIDE_VFS = path_to_vfs(GUIDE)
 INSTALL = GUIDE_VFS.child(VfsPathPart.heading("Installation", 2))
 PATCH = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python.\n+Run uv.\n"
@@ -31,25 +31,38 @@ SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInsta
 
 
 @pytest.mark.parametrize(
-    "updates",
+    ("target", "scope", "hunks"),
     [
-        (),
-        (Update(target=GUIDE_VFS, scope=UpdateScope.ALL, old="a", new="b"),),
-        (*parse_v4a(INSTALL, PATCH), *parse_v4a(GUIDE_VFS, PATCH)),
-        (*parse_v4a(INSTALL, "@@\n+Last\n*** End of File"), *parse_v4a(INSTALL, PATCH)),
+        (INSTALL, UpdateScope.BODY, ()),
+        (GUIDE_VFS, UpdateScope.HEADING, (PatchHunk("a\n", "b\n"),)),
+        (
+            INSTALL,
+            UpdateScope.BODY,
+            (PatchHunk("", "Last\n", eof=True), PatchHunk("a\n", "b\n")),
+        ),
     ],
-    ids=["empty", "ordinary-update", "multiple-targets", "after-eof"],
+    ids=["empty", "wrong-scope", "after-eof"],
 )
-def test_step_rejects_invalid_patch_at_construction(
-    updates: tuple[Update, ...],
+def test_patch_rejects_invalid_construction(
+    target: VfsPath, scope: UpdateScope, hunks: tuple[PatchHunk, ...]
 ) -> None:
     with raises_conflict(Reason.CONSTRAINT):
-        Step(operation=updates)
+        Patch(target=target, scope=scope, hunks=hunks)
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [("", ""), ("partial", "b\n"), ("a\n", "partial")],
+    ids=["empty", "partial-old", "partial-new"],
+)
+def test_patch_hunk_rejects_invalid_lines(old: str, new: str) -> None:
+    with raises_conflict(Reason.CONSTRAINT):
+        PatchHunk(old, new)
 
 
 def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None:
     base = Snapshot({GUIDE: SOURCE})
-    tx, _ = plan(base, parse_v4a(INSTALL, PATCH))
+    tx, _ = plan(base, (parse_v4a(INSTALL, PATCH),))
     expected = b"## Installation\nInstall using uv.\nRun uv.\n### Advanced\nInstall using pip.\n"
 
     committed, applied = commit(base, tx)
@@ -66,7 +79,7 @@ def test_document_patch_cannot_follow_matching_lines_into_another_section(
     source = b"# Intro\nold\nTail\n# Other\nother\nTail\n"
     guide.write_bytes(source)
     backend = Backend.for_workspace(tmp_path)
-    edit = prepare(backend, *parse_v4a(GUIDE_VFS, f"{header}\n-old\n+new"))
+    edit = prepare(backend, parse_v4a(GUIDE_VFS, f"{header}\n-old\n+new"))
 
     drift = b"# Intro\nchanged\nTail\n# Other\nold\nTail\n"
     guide.write_bytes(drift)
@@ -83,7 +96,7 @@ def test_document_patch_cannot_follow_matching_lines_into_another_section(
 def test_document_patch_rejects_a_new_section_inside_matching_context() -> None:
     source = b"# Intro\n\n```\n# Other\nold\n```\nTail\n"
     patch = parse_v4a(GUIDE_VFS, "@@\n ```\n # Other\n-old\n+new")
-    tx, _ = plan(Snapshot({GUIDE: source}), patch)
+    tx, _ = plan(Snapshot({GUIDE: source}), (patch,))
 
     # The first context line now closes a fence, exposing a real heading.
     live = b"# Intro\n```\n\n```\n# Other\nold\n```\nTail\n"
@@ -97,8 +110,8 @@ def test_document_patch_edits_whole_post_frontmatter_document() -> None:
     section = b"\n# Installation\nInstall old\n"
     base = Snapshot({GUIDE: metadata + body + section})
     # Whole-document patch disambiguates with a heading anchor and leaves frontmatter untouched.
-    ops = parse_v4a(GUIDE_VFS, "@@ # Installation\n-Install old\n+Install new")
-    tx, _ = plan(base, ops)
+    op = parse_v4a(GUIDE_VFS, "@@ # Installation\n-Install old\n+Install new")
+    tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == metadata + body + b"\n# Installation\nInstall new\n"
     committed.verify_applied(live)
@@ -107,14 +120,14 @@ def test_document_patch_edits_whole_post_frontmatter_document() -> None:
 
 def test_undo_restores_adjacent_deletions_in_source_order() -> None:
     base = Snapshot({GUIDE: b"## Installation\nZulu\nAlpha\nKeep\n"})
-    tx, _ = plan(base, parse_v4a(INSTALL, "@@\n-Zulu\n@@\n-Alpha"))
+    tx, _ = plan(base, (parse_v4a(INSTALL, "@@\n-Zulu\n@@\n-Alpha"),))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nKeep\n"
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_stale_second_hunk_rejects_the_entire_patch() -> None:
-    tx, _ = plan(Snapshot({GUIDE: SOURCE}), parse_v4a(INSTALL, PATCH))
+    tx, _ = plan(Snapshot({GUIDE: SOURCE}), (parse_v4a(INSTALL, PATCH),))
     live = SOURCE.replace(b"Run python.", b"Run demo.")
     with raises_conflict(Reason.MISSING):
         tx.revalidate(Snapshot({GUIDE: live}))
@@ -159,7 +172,7 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
 )
 def test_line_boundaries(body: str, patch: str, expected: str) -> None:
     base = Snapshot({GUIDE: f"## Installation\n{body}".encode()})
-    _tx, tx_cand = plan(base, parse_v4a(INSTALL, patch))
+    _tx, tx_cand = plan(base, (parse_v4a(INSTALL, patch),))
     assert (
         publish(base, tx_cand).files[GUIDE] == f"## Installation\n{expected}".encode()
     )
@@ -234,23 +247,23 @@ def test_parse_v4a_refuses_invalid_patch_syntax(patch: str, match: str | None) -
 )
 def test_patch_refuses_ambiguous_or_unmatched_hunks(patch: str, reason: Reason) -> None:
     base = Snapshot({GUIDE: b"## Installation\nFirst\nA\nB\nA\nPartial line\n"})
-    ops = parse_v4a(INSTALL, patch)
+    op = parse_v4a(INSTALL, patch)
     with raises_conflict(reason):
-        plan(base, ops)
+        plan(base, (op,))
 
 
 def test_patch_refuses_hunk_before_next_anchor() -> None:
     base = Snapshot({GUIDE: b"## Installation\nAnchor\nFirst\nSecond\nAnchor\nTail\n"})
-    ops = parse_v4a(INSTALL, "@@ Anchor\n-First\n+One\n@@ Anchor\n-Second\n+Two")
+    op = parse_v4a(INSTALL, "@@ Anchor\n-First\n+One\n@@ Anchor\n-Second\n+Two")
     with raises_conflict(Reason.MISSING):
-        plan(base, ops)
+        plan(base, (op,))
 
 
 def test_two_edits_separated_by_context_in_one_hunk_fail_together_on_drift() -> None:
     source = b"## Installation\nFirst\nContext\nSecond\nTail\n"
     base = Snapshot({GUIDE: source})
-    ops = parse_v4a(INSTALL, "@@\n-First\n+One\n Context\n-Second\n+Two")
-    tx, _ = plan(base, ops)
+    op = parse_v4a(INSTALL, "@@\n-First\n+One\n Context\n-Second\n+Two")
+    tx, _ = plan(base, (op,))
     drifted = Snapshot({GUIDE: source.replace(b"Second", b"Changed")})
     with raises_conflict(Reason.MISSING):
         tx.revalidate(drifted)
@@ -263,11 +276,11 @@ def test_two_edits_separated_by_context_in_one_hunk_fail_together_on_drift() -> 
 
 def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
     base = Snapshot({GUIDE: "## Installation\nCafé\nSame\nMarker\nSame".encode()})
-    ops = parse_v4a(
+    op = parse_v4a(
         INSTALL,
         "@@\n-Marker\n+Marker!\n@@\n-Same\n+Different\n@@\n+☕\n*** End of File",
     )
-    assert ops[1].context == UpdateContext(hunk=HunkConstraints())
+    assert op.hunks[1] == PatchHunk("Same\n", "Different\n")
     with raises_conflict(Reason.AMBIGUOUS):
         plan(
             base,
@@ -281,7 +294,7 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
                 ),
             ),
         )
-    tx, _ = plan(base, ops)
+    tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert (
         live.files[GUIDE]
@@ -293,7 +306,7 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
 def test_patch_eof_is_the_end_of_the_direct_body() -> None:
     base = Snapshot({GUIDE: SOURCE})
     patch = "@@\n-Run python.\n+Run uv.\n*** End of File"
-    _tx, tx_cand = plan(base, parse_v4a(INSTALL, patch))
+    _tx, tx_cand = plan(base, (parse_v4a(INSTALL, patch),))
     assert publish(base, tx_cand).files[GUIDE] == SOURCE.replace(
         b"Run python.", b"Run uv."
     )
@@ -302,7 +315,7 @@ def test_patch_eof_is_the_end_of_the_direct_body() -> None:
 def test_patch_preserves_crlf_and_bom() -> None:
     source = b"\xef\xbb\xbf" + SOURCE.replace(b"\n", b"\r\n")
     base = Snapshot({GUIDE: source})
-    _tx, tx_cand = plan(base, parse_v4a(INSTALL, PATCH.replace("\n", "\r\n")))
+    _tx, tx_cand = plan(base, (parse_v4a(INSTALL, PATCH.replace("\n", "\r\n")),))
     expected = source.replace(
         b"Install using pip.\r\nRun python.", b"Install using uv.\r\nRun uv."
     )
@@ -321,14 +334,14 @@ def test_revalidation_rejects_drift_of_patch_constraints(
     patch: str, source: bytes, changed: bytes
 ) -> None:
     heading = b"## Installation\n"
-    tx, _ = plan(Snapshot({GUIDE: heading + source}), parse_v4a(INSTALL, patch))
+    tx, _ = plan(Snapshot({GUIDE: heading + source}), (parse_v4a(INSTALL, patch),))
     with raises_conflict(Reason.MISSING):
         tx.revalidate(Snapshot({GUIDE: heading + changed}))
 
 
 def test_revalidation_preserves_a_harmless_appended_anchor() -> None:
     source = b"## Installation\nEnv\nold\n"
-    tx, _ = plan(Snapshot({GUIDE: source}), parse_v4a(INSTALL, "@@ Env\n-old\n+new"))
+    tx, _ = plan(Snapshot({GUIDE: source}), (parse_v4a(INSTALL, "@@ Env\n-old\n+new"),))
     live = Snapshot({GUIDE: source + b"Env\nUnrelated.\n"})
     committed, applied = commit(live, tx)
     assert applied.files[GUIDE] == b"## Installation\nEnv\nnew\nEnv\nUnrelated.\n"
@@ -348,8 +361,8 @@ def test_revalidation_checks_patch_resolution_before_accepting_an_append(
     suffix: bytes, eof: str, expected_reason: Reason
 ) -> None:
     source = b"## Installation\nEnv\nold\n"
-    ops = parse_v4a(INSTALL, "@@ Env\n-old\n+new" + eof)
-    tx, _ = plan(Snapshot({GUIDE: source}), ops)
+    op = parse_v4a(INSTALL, "@@ Env\n-old\n+new" + eof)
+    tx, _ = plan(Snapshot({GUIDE: source}), (op,))
     with raises_conflict(expected_reason):
         tx.revalidate(Snapshot({GUIDE: source + suffix}))
 
@@ -359,8 +372,8 @@ def test_revalidation_preserves_the_selected_repeated_anchor_occurrence(
     target: VfsPath,
 ) -> None:
     source = b"## Installation\nEnv\nold\nTail\nEnv\nother\nTail\n"
-    ops = parse_v4a(target, "@@ Env\n-old\n+new")
-    tx, _ = plan(Snapshot({GUIDE: source}), ops)
+    op = parse_v4a(target, "@@ Env\n-old\n+new")
+    tx, _ = plan(Snapshot({GUIDE: source}), (op,))
     switched = source.replace(b"Env\nold", b"Env\nnew").replace(
         b"Env\nother", b"Env\nold"
     )
@@ -378,7 +391,7 @@ def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
     end: bytes,
 ) -> None:
     base = Snapshot({GUIDE: b"## Installation" + end})
-    tx, _ = plan(base, parse_v4a(INSTALL, "@@\n+Inserted\n*** End of File"))
+    tx, _ = plan(base, (parse_v4a(INSTALL, "@@\n+Inserted\n*** End of File"),))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nInserted" + end
     committed.verify_applied(live)
@@ -387,7 +400,9 @@ def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
 
 def test_revalidation_preserves_unrelated_changes_outside_patch_context() -> None:
     source = b"## Installation\nAnchor\nold\nTail\n"
-    tx, _ = plan(Snapshot({GUIDE: source}), parse_v4a(INSTALL, "@@ Anchor\n-old\n+new"))
+    tx, _ = plan(
+        Snapshot({GUIDE: source}), (parse_v4a(INSTALL, "@@ Anchor\n-old\n+new"),)
+    )
     live = Snapshot({GUIDE: source.replace(b"Tail", b"Changed")})
     assert publish(live, tx.revalidate(live).candidate).files[GUIDE] == live.files[
         GUIDE
@@ -436,8 +451,8 @@ def test_v4a_structured_patch_apply_and_undo_roundtrip(
     """Structured V4A patches apply cleanly to modified_doc and undo byte-for-byte."""
     original_doc, modified_doc, patch = case
     base = Snapshot({GUIDE: original_doc.encode("utf-8")})
-    updates = parse_v4a(GUIDE_VFS, patch)
-    pending, _ = plan(base, updates)
+    parsed = parse_v4a(GUIDE_VFS, patch)
+    pending, _ = plan(base, (parsed,))
     committed, after = commit(base, pending)
     assert after.files[GUIDE].decode("utf-8") == modified_doc
     committed.verify_applied(after)

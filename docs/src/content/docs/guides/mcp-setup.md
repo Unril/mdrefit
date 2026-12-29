@@ -92,26 +92,32 @@ If you want to review the edit yourself, set that expectation in your first mess
 
 > Prepare a move from `docs/tutorials` to `docs/guides` and repair affected links. Stop if the destination already exists. Show me the full edit ID, a summary of changes and any warnings. Wait for my approval before applying.
 
-The examples below show the arguments to each tool for a vacant destination.
+Use the following tool calls in order. When a result is truncated, continue with `skip=next_skip` before deciding what to do.
 
-1. Inspect incoming links with `query` and `{"root":"docs/tutorials","select":"walk_nodes | .backlinks[]?"}`.
-2. Call `prepare_edit` once with all steps in order. Even a single step goes in an array. Preparation saves the review without changing the files.
+1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Inspect incoming links to the source and its descendants with `{"root":"docs/tutorials","select":"walk_nodes | .backlinks[]?"}`.
+2. Call `prepare_edit` once. Even a single step goes in an array. Preparation saves the review without changing the files.
 
    ```json
    { "operations": [{ "op": "move", "paths": ["docs/tutorials"], "destination": "docs/guides" }] }
    ```
 
 3. Use the returned `edit_id` in place of `2e50d8e9`. If every step was already satisfied, the result is `noop` with warnings and no ID. Stop there.
-4. Call `query` with `{"root":"2e50d8e9","select":".changes[] | {path,diff}"}`. While `truncated` is true, repeat the query with `skip` set to `next_skip`. Review all pages and warnings. To read a projected file, use `{"root":"2e50d8e9/docs/index.md"}`.
-5. Once you approve the changes, either apply them in the CLI or have the agent call `apply_edit` with `{"edit_id":"2e50d8e9"}`. After application, `diff` previews the reversal and `raw` shows the applied file. Review that inverse diff before calling `undo_edit` with the same ID.
+4. Call `query` with `{"root":"2e50d8e9","select":".changes[] | {path, diff}"}`. Check the destinations, link repairs and warnings. Read a moved file at `{"root":"2e50d8e9/docs/guides/first-note.md"}`.
+5. Once you approve the changes, apply them in the CLI or have the agent call `apply_edit` with `{"edit_id":"2e50d8e9"}`.
+
+After apply, the same file query reads the verified applied file. Querying the bare ID now previews the reversal (`mode: "undo_preview"`). Review that inverse diff before calling `undo_edit` with the same ID.
 
 ### Keep reviews short
 
-List immediate paths with `select=".children[].path"` or written destinations with `select="walk_nodes | .links[]?.target"`. Read a section by its path. Review `.stats` first, then `.trimmed` for the edges of long changes and clipped paragraphs.
+List immediate paths with `select=".children[].path"` or written destinations with `select="walk_nodes | .links[]?.target"`. Read a section by its path.
 
-Each page holds up to 32 KiB of selected records. Keep the same query and continue with `skip=next_skip` while `truncated` is true. If one record is too large, select fewer fields, narrow the path or use the CLI for complete output. Lowering `limit` cannot split a record. If `prepare_edit` reports a saved ID on a result error, query that ID with a smaller selection.
+Review `.stats` first. For large edits, request one excerpt per file so the server can split the results across pages. Whole-edit `.trimmed` returns a single string.
 
-In a broken-link audit, `skipped_count` or `excluded_count` means the corresponding list shows only examples. Skipped files leave the audit incomplete. Narrow the root or use the CLI to inspect all diagnostics.
+```json
+{ "root": "2e50d8e9", "select": ".changes[] | {path, trimmed}" }
+```
+
+If `prepare_edit` reports a saved ID on a result error, query that ID with a smaller selection. For paging (`skip=next_skip`, 32 KiB limit) and audit sampling (`skipped_count`, `excluded_count`), see [Query from MCP](/mdrefit/guides/querying-with-jq/#query-from-mcp).
 
 ### Review an agent's edit in the CLI
 
@@ -200,9 +206,7 @@ If a hunk fails to match, read the current target with `query` and its exact pat
 | `apply_edit` | Apply a pending or undone edit, or verify a committed edit |
 | `undo_edit` | Reverse an applied edit or mark a pending review undone |
 
-Use a full ID, unique 3-7 character lowercase hex prefix or position such as `"-1"` for the newest edit. `query` on an edit, `apply_edit` and `undo_edit` return the full ID. **Retry with that ID.** Undo retains the review for reapplication. A new review or history cleanup can shift positions.
-
-See the [MCP tool reference](/mdrefit/reference/mcp-tools/) for inputs and results.
+See [Choose the right edit](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit) for ID prefixes, positions and retry rules, and the [MCP tool reference](/mdrefit/reference/mcp-tools/) for inputs and results.
 
 ## Choose the CLI or MCP
 
@@ -210,8 +214,9 @@ Both interfaces can query Markdown, prepare ordered edits, review changes, apply
 
 | Task | CLI | MCP |
 | - | - | - |
-| Edit with surrounding context | [Context flags](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) on `update` | [V4A hunks](#patch-a-section) in `patch` |
-| Process many results | [Shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) and jq arrays | [Page through records](/mdrefit/guides/querying-with-jq/#query-from-mcp) with `skip` and `limit` |
+| Edit with surrounding context | [Context flags](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits) (`--before-context`, `--after-context`, `--unique`) on `update` | [V4A hunks](#patch-a-section) in `patch` |
+| Process many results | [Shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines), `--arg`/`--argjson` variables, and jq arrays | [Page through records](/mdrefit/guides/querying-with-jq/#query-from-mcp) with `skip` and `limit` |
+| Control ignore rules & clipping | `--no-ignore`, `--exclude`, `--include-ignored`, and `--max-lines` | Standard `.gitignore` discovery and default excerpt clipping |
 | Save a complete patch file | [Export with `-F patch`](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) | Review diff records with `query`. Use the CLI for file export. |
 | List or clear history | [`status` and `gc`](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits) | Use the CLI for these tasks. |
 
@@ -228,7 +233,9 @@ Every read and edit tool accepts an optional per-call `workspace` override (abso
 
 For other clients, set `MCP_WORKSPACE_ROOT`, pass `workspace` per call or start the server in the target directory. mdrefit only reads roots from Codex turn metadata.
 
-Use `workspace(path="/abs/path")` to set an override or `workspace(reset=true)` to clear it. Antigravity can supply a conversation ID. Without one, clients sharing the server process share the default override. It takes precedence over client metadata. On a shared server, pass `workspace` explicitly to every query, preview, apply and undo.
+Use `workspace(path="/abs/path")` to set an override or `workspace(reset=true)` to clear it. Call `workspace()` to check the active root and scope.
+
+Only a nonblank `antigravity.google/conversation_id` string in the request metadata gives a conversation its own override. Otherwise, clients using the same server process share the `default` override, which takes precedence over client-provided roots. On a shared server, pass `workspace` explicitly to every query, preview, apply and undo.
 
 ## Troubleshooting
 
