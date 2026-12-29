@@ -61,7 +61,6 @@ dev = [
   "complexipy>=9.0.0",
   "deptry>=0.25.1",
   "jscpd>=5.5.0",
-  "pngquant>=3.0.3",
   "psutil>=7.2.2",
   "pyscn>=1.35.0",
   "ruff>=0.17.8",

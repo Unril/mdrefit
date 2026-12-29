@@ -16,6 +16,8 @@ Keep link repair, diff previews, multi-file transactions and rollback visible wi
 
 ## Regenerate and review
 
+Install the native `pngquant` CLI from the [prerequisites](../CONTRIBUTING.md#prerequisites) and check that `pngquant --version` works in your shell. `just setup` only installs Python dependencies.
+
 1. Run `just icons` from the repository root. It regenerates `favicon.svg`, `icon.png` and `og-image.png` in `docs/public/`, then runs `pngquant --speed 1 --quality 92-98` on both PNGs to limit gradient banding.
 2. Check the icon on light and dark backgrounds. Inspect the [card](../docs/public/og-image.png) at 1280 x 640 and as a 320 x 160 thumbnail.
 3. Commit changed SVG sources and generated assets together. For [GitHub's social preview](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/customizing-your-repositorys-social-media-preview), upload the PNG separately and keep it under 1 MB.

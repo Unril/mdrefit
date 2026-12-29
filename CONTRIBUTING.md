@@ -9,6 +9,7 @@ Thanks for helping improve `mdrefit`.
 - [`uv`](https://docs.astral.sh/uv/)
 - [`just`](https://github.com/casey/just) for the recipes below, plus PowerShell (`pwsh`) on Windows
 - `actionlint` and `dprint` on your `PATH` for `just check`, and `markdownlint-cli2` for `just md-check`
+- The native [`pngquant` CLI](https://pngquant.org/) on your `PATH` only if you run [`just icons`](dev-docs/icon-and-social-preview.md#regenerate-and-review)
 
 ## Local setup
 

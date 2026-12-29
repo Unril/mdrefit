@@ -177,7 +177,7 @@ _docs-ensure:
 [group('documentation')]
 icons: _docs-ensure
     npm --prefix docs run generate:og
-    uv run --locked pngquant --speed 1 --quality 92-98 --force --ext .png -- docs/public/og-image.png docs/public/icon.png
+    pngquant --speed 1 --quality 92-98 --force --ext .png -- docs/public/og-image.png docs/public/icon.png
 
 # Sync Astro content and check TypeScript and annotated JavaScript.
 [group('documentation')]
