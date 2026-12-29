@@ -41,17 +41,25 @@ def _assert_read_only_workflow(workflow: dict[str, Any], paths: list[str]) -> No
                 assert publish not in step.get("run", "")
 
 
+def test_ci_required_check_names_are_independent_of_runner_images() -> None:
+    test = _workflow("ci")["jobs"]["test"]
+    assert test["name"] == "test (${{ matrix.os }})"
+    assert test["runs-on"] == "${{ matrix.runner }}"
+    assert test["strategy"]["matrix"] == {
+        "include": [
+            {"os": "Linux", "runner": "ubuntu-latest"},
+            {"os": "Windows", "runner": "windows-latest"},
+            {"os": "macOS", "runner": "macos-15"},
+        ]
+    }
+
+
 def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     ci = _workflow("ci")
     expected_ci_paths = ["**", "!docs/**", "docs/src/content/docs/reference/**"]
     _assert_read_only_workflow(ci, expected_ci_paths)
     build, test = ci["jobs"]["build"], ci["jobs"]["test"]
     assert test["needs"] == "build"
-    assert set(test["strategy"]["matrix"]["os"]) == {
-        "ubuntu-latest",
-        "windows-latest",
-        "macos-latest",
-    }
     (upload,) = (
         s
         for s in build["steps"]
@@ -101,6 +109,8 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
         if step.get("uses", "").startswith("codecov/codecov-action@")
     ]
     assert len(codecov_steps) == 2
+    for step in codecov_steps:
+        assert step["with"]["name"] == "${{ matrix.os }}"
     coverage_step, results_step = codecov_steps
     codecov_ref = "${{ secrets.CODECOV_TOKEN }}"
     assert coverage_step["with"]["files"] == "coverage.xml"

@@ -16,6 +16,16 @@ Check the entry point, version, README and license in [pyproject.toml](../pyproj
 | Docs on Linux (`docs.yml`) | Install locked dependencies with `npm --prefix docs ci`. Run `npm --prefix docs run check` for `astro sync && tsc --noEmit`, then `npm --prefix docs run build` for the site, link validation and postbuild tests. |
 | Test on Linux, Windows and macOS (`ci.yml`) | Download the same artifact, verify SHA-256 checksums, run native tests with branch coverage and report skips, and upload `coverage.xml` plus standard JUnit XML `junit.xml` (`report_type: test_results`) to Codecov via `CODECOV_TOKEN`. Install each distribution in its own temporary environment outside the checkout. Exercise the CLI and the [five stdio tools](../tests/smoke/installed_mcp.py), including `workspace`, read-only queries, link audits, and preview/apply/undo round-trips across all six MCP edit operations (`update`, `insert`, `remove`, `move`, `copy`, `patch`). |
 
+The [`main` ruleset](https://github.com/Unril/mdrefit/rules/30533223) requires three GitHub Actions checks. Each check and its Codecov uploads use the platform name from `matrix.os`. To switch [runner images](https://github.com/actions/runner-images#available-images), change `runner` in the [CI matrix](../.github/workflows/ci.yml) and update the [workflow test](../tests/test_workflows.py). Keep the check names stable.
+
+| Required check | Runner |
+| - | - |
+| `test (Linux)` | `ubuntu-latest` |
+| `test (Windows)` | `windows-latest` |
+| `test (macOS)` | `macos-15` |
+
+We pinned macOS 15 after [hosted runners failed to pick up jobs](https://github.com/orgs/community/discussions/211885). If a job ends before any step runs, check its annotations and retry just that job. Increasing `timeout-minutes` only extends the time a job can run.
+
 For local verification, run `just build` in a checkout with an empty `dist/`. Use `just test tests/test_workflows.py --dist-dir dist` to inspect the artifacts without installing them. Opt into `just smoke --dist-dir dist` to test those exact files. Without `--dist-dir`, `just smoke` builds both formats once. The [distribution tests](../tests/test_distribution.py) require exactly one mdrefit wheel and one source archive.
 
 To rehearse on GitHub, select **Release rehearsal** on `main`. It runs the same CI jobs on the selected commit. Save the run URL, commit, matrix results and checksums. Treat a skipped job or a local build alone as incomplete evidence.
