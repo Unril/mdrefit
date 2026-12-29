@@ -1,5 +1,6 @@
 """Shared real-disk helpers for publication, lock, and compensation tests."""
 
+import errno
 import os
 import sys
 from asyncio import CancelledError
@@ -11,6 +12,17 @@ import pytest
 
 from mdrefit.storage.filesystem import FileBatch, FileChange, FsEntry, FsMove
 from mdrefit.storage.workspace import FileIdentity, FileRevision, read_revision
+
+
+def disable_hard_links(
+    monkeypatch: pytest.MonkeyPatch, link_errno: int = errno.ENOTSUP
+) -> None:
+    """Force the supported exclusive-open fallback for file creation."""
+
+    def unsupported_link(*_args: object, **_kwargs: object) -> None:
+        raise OSError(link_errno, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", unsupported_link)
 
 
 def dir_entry(root: Path, rel: PurePosixPath) -> FsEntry:

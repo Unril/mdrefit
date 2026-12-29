@@ -4,18 +4,18 @@ __lazy_modules__ = ["mdrefit.domain.preview", "mdrefit.jq.edits"]
 
 import json
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import cast
 
-from .common import MAX_TRIMMED_LINES, EditId, EditRef
+from .common import MAX_TRIMMED_LINES, EditRef
 from .domain.intents import QuerySource, Step, Update, operation_targets
 from .domain.paths import VfsPath, validate_glob
-from .domain.preview import PreviewMode, Review
+from .domain.preview import PreviewMode
 from .domain.workspace import VfsEntryKind, VirtualWorkspace
 from .errors import InputError, InputErrorCode
-from .jq.edits import edit_object, summaries
+from .jq.edits import EditView, summaries
 from .jq.links import LinkStatus, QueryMeta
 from .jq.nodes import NodeTree
 from .jq.selection import Selection, string_values
@@ -88,6 +88,7 @@ class VfsQuery:
             or self.exclude
             or self.no_ignore
             or self.limit is not None
+            or self.max_page_bytes is not None
             or self.skip
             or self.max_lines is not None
         ):
@@ -198,42 +199,26 @@ def _page_bytes_with(item: object, *, used: int, limit: int) -> int:
 
 
 def query_review(
-    review: Review,
+    edit: EditView,
     query: VfsQuery,
-    *,
-    edit_id: EditId,
-    mode: PreviewMode,
-    status: str,
-    steps: Sequence[tuple[Step, QuerySource | None]],
-    stats: dict[str, int],
-    warnings: tuple[str, ...],
 ) -> tuple[QueryPage[object], tuple[str, ...]]:
     """Project or paginate one review and append any truncation or filter warning."""
     if query.selection is None:
-        page = query.paginate(summaries(review, patch=query.patch))
+        page = query.paginate(summaries(edit.review, patch=query.patch))
         shown = len(page.items)
     else:
-        record = edit_object(
-            review,
-            edit_id=str(edit_id),
-            mode=mode.value,
-            status=status,
-            warnings=warnings,
-            steps=steps,
-            stats=stats,
-            max_lines=query.max_lines,
-        )
+        record = edit.record(max_lines=query.max_lines)
         page = query.paginate(query.selection.run(record))
         shown = None
-    total = review.total
+    total = edit.review.total
     if shown == total:
-        return page, warnings
-    action = "Applying" if mode is PreviewMode.PREVIEW else "Undoing"
+        return page, edit.warnings
+    action = "Applying" if edit.mode is PreviewMode.PREVIEW else "Undoing"
     if shown is None:
-        warning = f"{action} this edit changes {total} {review.unit}."
+        warning = f"{action} this edit changes {total} {edit.review.unit}."
     else:
-        warning = f"Showing {shown} of {total} {review.unit}. {action} this edit changes all {total}."
-    return page, (*warnings, warning)
+        warning = f"Showing {shown} of {total} {edit.review.unit}. {action} this edit changes all {total}."
+    return page, (*edit.warnings, warning)
 
 
 def query_vfs(
@@ -253,7 +238,7 @@ def query_vfs(
         page = query.paginate(tree.select(row, query.selection))
         return replace(page, meta=tree.meta)
     if row.node.kind is VfsEntryKind.DIRECTORY:
-        return query.paginate(child.node.to_summary() for child in tree.children(row))
+        return query.paginate(tree.summaries())
     return query.paginate(iter((tree.literal(row),)))
 
 

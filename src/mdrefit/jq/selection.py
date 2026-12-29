@@ -16,6 +16,8 @@ if TYPE_CHECKING:
     # Dataclass creation inspects annotations before a query needs the interpreter.
     from purejq import Program
 
+    from ..domain.paths import VfsPath
+
 __all__ = [
     "Selection",
     "string_values",
@@ -43,15 +45,19 @@ def documents: select(.kind == "document");
 def sections: select(.kind == "section");
 def frontmatter: documents | .frontmatter // empty;
 def broken: select(.status == "broken_file" or .status == "broken_fragment");
-def md_link_from($origin):
-    def workspace_path:
-        if $__mdrefit.source == null then .
-        elif $__mdrefit.relative == null then error("Cannot link across drives")
-        else $__mdrefit.relative + "/" + ltrimstr($__mdrefit.source) end;
-    def path_parts:
+def _path_parts:
+    if contains("\\") then
         gsub("\\\\\\\\"; "\u0000") | gsub("\\\\\\["; "[") | gsub("\\\\\\]"; "]") |
         if contains("\\") then error("Use '/' between path segments in md_link_from: " + .) else . end |
-        split("/") | map(select(. != "" and . != ".") | gsub("\u0000"; "\\"));
+        gsub("\u0000"; "\\")
+    else . end |
+    split("/") | map(select(. != "" and . != "."));
+def _md_link($origin):
+    def workspace_path:
+        if $__mdrefit.source == null then .
+        elif . != $__mdrefit.source and (startswith($__mdrefit.source + "/") | not) then .
+        elif $__mdrefit.relative == null then error("Cannot link across drives")
+        else $__mdrefit.relative + ltrimstr($__mdrefit.source) end;
     def relative($target; $base):
         (reduce range(0; ($base | length)) as $i
             (0; if . == $i and $target[$i] == $base[$i] then . + 1 else . end)) as $shared |
@@ -66,18 +72,27 @@ def md_link_from($origin):
     def href:
         if .kind == "section" and $origin == null then ""
         else
-            ((.document // .path) | workspace_path | path_parts) as $target |
-            (($origin // ".") | path_parts) as $out |
+            ((.document // .path) | workspace_path | _path_parts) as $target |
             if $origin == "/" and $target[0] == ".." then error("Site link target is outside the workspace")
             elif $origin == "/" then "/" + ($target | map(@uri) | join("/"))
-            elif ($origin // "" | endswith("/")) then relative($target; $out)
-            elif .kind == "section" and $out == $target then ""
-            else relative($target; $out[:-1]) end
+            elif .kind == "section" and $origin == $target then ""
+            else relative($target; ($origin // [])[:-1]) end
         end;
     select(.kind == "section" or .kind == "document" or .kind == "file") |
     "[" + ((.title // .name) | escape_label) + "](" + href +
         (if (.slug // "") != "" then "#" + .slug else "" end) + ")";
-def md_link: md_link_from($__mdrefit.output);
+def md_link_from($origin):
+    if $origin == "/" then _md_link("/")
+    else
+        ($origin | _path_parts) as $parts |
+        if ($origin | startswith("/")) or ($parts | index("..") != null) or
+            ($parts[0] // "" | contains(":") and test("^[A-Za-z][A-Za-z0-9+.-]*:")) then
+            error("md_link_from expects a workspace-relative path or '/'")
+        # Keep the empty filename so dropping the last part gives the whole directory.
+        elif ($origin | endswith("/")) then _md_link($parts + [""])
+        else _md_link($parts) end
+    end;
+def md_link: _md_link($__mdrefit.output);
 def toc($level):
     select(.kind == "section" and .level <= $level) |
     ("  " * ([0, .depth_h - $__mdrefit.depth_h - 1] | max) // "") + "- " + md_link;
@@ -117,15 +132,17 @@ class Selection:
         self,
         record: Mapping[str, object],
         *,
-        output: str | None = None,
+        output: VfsPath | None = None,
         source: str | None = None,
         relative: str | None = None,
     ) -> Iterator[object]:
         """Bind the origin and TOC indentation for this invocation of the filter."""
         context = {
-            "output": output,
+            "output": [part.name for part in output.parts]
+            if output is not None
+            else None,
             "depth_h": record.get("depth_h", 0),
-            "source": source,
+            "source": source.rstrip("/") if source is not None else None,
             "relative": relative,
         }
         try:

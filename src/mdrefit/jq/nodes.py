@@ -3,11 +3,10 @@
 __lazy_modules__ = ["mdrefit.jq.records"]
 
 from codecs import BOM_UTF8
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
-from datetime import date, datetime, time
 from functools import cached_property, partial
-from typing import NamedTuple, cast
+from typing import NamedTuple
 
 from ..common import REFERENCES_NAME
 from ..domain.markdown import LineNumber
@@ -39,21 +38,6 @@ __all__ = [
     "NodeTree",
     "VfsNode",
 ]
-
-
-def _metadata_value(value: object) -> object:
-    """Convert immutable frontmatter values to jq arrays, objects and scalars."""
-    if isinstance(value, Mapping):
-        mapping = cast(Mapping[object, object], value)
-        return {str(key): _metadata_value(item) for key, item in mapping.items()}
-    if isinstance(value, (tuple, list, frozenset, set)):
-        seq = cast(Iterable[object], value)
-        return [_metadata_value(item) for item in seq]
-    if isinstance(value, (datetime, date, time)):
-        return value.isoformat()
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -93,13 +77,6 @@ class VfsNode:
             document=entry.path if entry.kind == VfsEntryKind.DOCUMENT else None,
         )
 
-    def to_summary(self) -> dict[str, object]:
-        """List a directory child without loading its content."""
-        row: dict[str, object] = {"path": str(self.path), "kind": self.kind.value}
-        if self.kind != VfsEntryKind.DIRECTORY:
-            row["n_bytes"] = self.n_bytes
-        return row
-
     def fields(self) -> dict[str, object]:
         """Expose the populated structural fields to jq."""
         row: dict[str, object] = {
@@ -117,16 +94,18 @@ class VfsNode:
 
 
 class _Row(NamedTuple):
-    """Bind a structural node to its source only until projection."""
+    """Keep structural traversal independent of file reads and indexes."""
 
     node: VfsNode
-    source: DocumentFields | None = None
+    tracker: ScanTracker
     heading_index: int | None = None
 
-    def text(self, *, body: bool) -> str | None:
+    @property
+    def source(self) -> DocumentFields:
+        return self.tracker.document(self.node.document or self.node.path)
+
+    def text(self, *, body: bool) -> str:
         source = self.source
-        if source is None:
-            return None
         if self.heading_index is not None:
             parsed = source.parsed
             heading = parsed.headings[self.heading_index]
@@ -150,7 +129,7 @@ def _split_node_path(
         if not part.is_virtual:
             continue
         prefix = VfsPath(path.parts[: index + 1])
-        if part.occurrence is not None or workspace.resolve(prefix) is None:
+        if not part.is_physical or workspace.resolve(prefix) is None:
             return VfsPath(path.parts[:index]), path.parts[index:]
     return path, ()
 
@@ -183,7 +162,7 @@ def _section_row(
             else None,
             body_end=LineNumber(offset + heading.body_end) if has_body else None,
         ),
-        source,
+        source.tracker,
         index,
     )
 
@@ -198,9 +177,7 @@ def _virtual_root(
         return next(_references_rows(source, depth_fs), None)
     index = None
     for part in target.parts:
-        index = next(
-            (i for child, i in source.heading_children(index) if child == part), None
-        )
+        index = source.heading_children.get(index, {}).get(part)
         if index is None:
             return None
     assert index is not None
@@ -229,7 +206,7 @@ def _frontmatter_rows(
                 body_start=LineNumber(2) if fm.interior else None,
                 body_end=LineNumber(end - 1) if fm.interior else None,
             ),
-            source,
+            source.tracker,
         )
 
 
@@ -253,7 +230,7 @@ def _references_rows(source: DocumentFields, depth_fs: int) -> Iterator[_Row]:
             body_start=first,
             body_end=last,
         ),
-        source,
+        source.tracker,
     )
 
 
@@ -265,7 +242,7 @@ def _missing_virtual_root_error(
     detail = f"Path not found: {target}"
     if tail[-1].heading_key:
         return missing_heading_error(
-            detail, tail[-1], dict.fromkeys(source.heading_owners)
+            detail, tail[-1], dict.fromkeys(source.heading_owners.values())
         )
     if target.is_metadata and source.frontmatter is not None:
         name = source.frontmatter.format.name_in_document
@@ -299,6 +276,24 @@ class NodeTree:
         self.tracker = ScanTracker(workspace)
         self.root = root
         self.totals: AuditScope | None = None
+        self._prefix = VfsPath()
+        self._source: str | None = None
+        self._relative: str | None = None
+        if root.is_external:
+            physical, _ = _split_node_path(workspace, root)
+            relative = workspace.relative_input(physical)
+            self._source = str(physical)
+            if relative is not None:
+                self._relative = str(relative)
+                if not relative.is_external:
+                    self.root = root.rebased(physical, onto=relative)
+                    self._prefix = VfsPath(
+                        root.parts[: len(root.parts) - len(self.root.parts)]
+                    )
+
+    def _display(self, path: VfsPath) -> VfsPath:
+        """Restore the caller's workspace prefix only when presenting a node."""
+        return VfsPath(self._prefix.parts + path.parts) if self._prefix.parts else path
 
     @property
     def meta(self) -> QueryMeta | None:
@@ -319,13 +314,19 @@ class NodeTree:
             exclude_globs=self._exclude,
         )
 
+    def summaries(self) -> Iterator[dict[str, object]]:
+        """List visible children without building a query record for each one."""
+        for entry in self.tracker.workspace.list_children(self.root, self.options):
+            item: dict[str, object] = {
+                "path": str(self._display(entry.path)),
+                "kind": entry.kind.value,
+            }
+            if entry.kind != VfsEntryKind.DIRECTORY:
+                item["n_bytes"] = entry.size
+            yield item
+
     def _physical(self, entry: VfsEntry, depth: int) -> _Row:
-        source = (
-            self.tracker.document(entry.path)
-            if entry.kind == VfsEntryKind.DOCUMENT
-            else None
-        )
-        return _Row(VfsNode.physical(entry, depth), source)
+        return _Row(VfsNode.physical(entry, depth), self.tracker)
 
     def address(self) -> _Row:
         """Resolve only the addressed row. A document root need not be parsed."""
@@ -334,7 +335,7 @@ class NodeTree:
                 VfsEntry(path=self.root, kind=VfsEntryKind.DIRECTORY), 0
             )
         entry, tail = _resolve_root(self.root, self.tracker.workspace)
-        depth_fs = 0 if self.root.is_external else len(entry.path.parts)
+        depth_fs = 0 if self._source is not None else len(entry.path.parts)
         if not tail:
             return self._physical(entry, depth_fs)
         source = self.tracker.document(entry.path)
@@ -345,27 +346,24 @@ class NodeTree:
 
     def children(self, row: _Row) -> Iterator[_Row]:
         """Expose one level. The jq expression decides which children to visit."""
-        node, source, index = row
+        node, index = row.node, row.heading_index
         if node.kind == VfsEntryKind.DIRECTORY:
             for entry in self.tracker.workspace.list_children(node.path, self.options):
                 yield self._physical(entry, node.depth_fs + 1)
             return
-        if source is None or node.kind not in (
-            VfsEntryKind.DOCUMENT,
-            VfsEntryKind.SECTION,
-        ):
+        if node.kind not in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION):
             return
+        source = row.source
         if index is None:
             yield from _frontmatter_rows(source, node.depth_fs, VirtualTail())
-        for part, child in source.heading_children(index):
+        for part, child in source.heading_children.get(index, {}).items():
             yield _section_row(source, node.path.child(part), child, node.depth_fs)
         if index is None:
             yield from _references_rows(source, node.depth_fs)
 
     def literal(self, row: _Row) -> str:
         """Preserve BOM and line endings, including on selected Markdown spans."""
-        source = row.source or self.tracker.document(row.node.path)
-        return source.literal(
+        return row.source.literal(
             row.node.kind, line=row.node.line, end_line=row.node.end_line
         )
 
@@ -373,68 +371,71 @@ class NodeTree:
         self, row: _Row, selection: Selection, *, output: VfsPath | None = None
     ) -> Iterator[object]:
         """Bind link addresses once for the tree, preserving the original query paths."""
-        workspace = self.tracker.workspace
-        root = row.node.document or row.node.path
         document = (
-            _split_node_path(workspace, output)[0] if output is not None else None
+            _split_node_path(self.tracker.workspace, output)[0]
+            if output is not None
+            else None
         )
         return selection.run(
             self.record(row),
-            output=str(document) if document is not None else None,
-            source=str(root) if root.is_external else None,
-            relative=workspace.relative_input(root) if root.is_external else None,
+            output=document,
+            source=self._source,
+            relative=self._relative,
         )
 
     def record(self, row: _Row) -> LazyRecord:
         """Declare structural fields and bind each expensive field independently."""
-        node, source, index = row
-        deferred: dict[str, Callable[[], object]] = {
-            "children": lambda: [self.record(child) for child in self.children(row)],
-            "backlinks": lambda: self._incoming(row),
-            "audit": lambda: self._audit(row),
-        }
-        if node.kind != VfsEntryKind.DIRECTORY:
-            deferred["raw"] = partial(self.literal, row)
+        node, index = row.node, row.heading_index
+        record = LazyRecord(
+            node.fields(),
+            children=lambda: [self.record(child) for child in self.children(row)],
+            backlinks=lambda: self._incoming(row),
+            audit=lambda: self._audit(row),
+        )
+        if self._prefix.parts:
+            path = self._display(node.path)
+            record.update(path=str(path), parent=str(path.parent), name=path.name)
+            if node.document is not None:
+                record["document"] = str(self._display(node.document))
+        if node.kind == VfsEntryKind.DIRECTORY:
+            return record
+
+        record["raw"] = partial(self.literal, row)
         if node.kind in (VfsEntryKind.FILE, VfsEntryKind.DOCUMENT):
-            file = source or self.tracker.document(node.path)
-            deferred.update(
-                n_chars=lambda: len(file.text),
-                n_lines=lambda: file.n_lines,
-                bom=lambda: file.raw_bytes.startswith(BOM_UTF8),
-                newline=lambda: FileTextFormat.detect_newline(file.raw_bytes),
-                final_newline=lambda: file.raw_bytes.endswith((b"\n", b"\r")),
+            record.update(
+                n_chars=lambda: len(row.source.text),
+                n_lines=lambda: row.source.n_lines,
+                bom=lambda: row.source.raw_bytes.startswith(BOM_UTF8),
+                newline=lambda: FileTextFormat.detect_newline(row.source.raw_bytes),
+                final_newline=lambda: row.source.raw_bytes.endswith((b"\n", b"\r")),
             )
-        if index is not None and source is not None:
-            deferred["slug"] = lambda: source.inline.slugs[index]
-        if source is not None:
-            deferred.update(
-                content=partial(row.text, body=False),
-                body=partial(row.text, body=True),
-                links=partial(
-                    source.direct,
-                    node.kind,
-                    line=node.line,
-                    end_line=node.end_line,
-                    resolve=False,
-                ),
-                resolved_links=partial(
-                    source.direct,
-                    node.kind,
-                    line=node.line,
-                    end_line=node.end_line,
-                    resolve=True,
-                ),
+        if node.document is None:
+            return record
+
+        record.update(
+            content=partial(row.text, body=False), body=partial(row.text, body=True)
+        )
+        if node.kind == VfsEntryKind.FRONTMATTER:
+            record.update(
+                links=[], resolved_links=[], frontmatter=lambda: row.source.metadata
             )
-            if node.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.FRONTMATTER):
-                deferred["frontmatter"] = lambda: _metadata_value(source.metadata)
-            if node.kind == VfsEntryKind.DOCUMENT:
-                deferred.update(
-                    line=lambda: 1,
-                    end_line=lambda: source.end_line,
-                    body_start=lambda: source.body_start,
-                    body_end=lambda: source.body_end,
-                )
-        return LazyRecord(node.fields(), deferred)
+            return record
+
+        record.update(
+            links=lambda: row.source.direct(node.path, resolve=False),
+            resolved_links=lambda: row.source.direct(node.path, resolve=True),
+        )
+        if index is not None:
+            record["slug"] = lambda: row.source.inline.slugs[index]
+        elif node.kind == VfsEntryKind.DOCUMENT:
+            record.update(
+                frontmatter=lambda: row.source.metadata,
+                line=1,
+                end_line=lambda: row.source.end_line,
+                body_start=lambda: row.source.body_start,
+                body_end=lambda: row.source.body_end,
+            )
+        return record
 
     def _sources(self, row: _Row, options: ListingOptions) -> Iterator[_Row]:
         if row.node.kind == VfsEntryKind.DIRECTORY:
@@ -449,7 +450,7 @@ class NodeTree:
                 yield from self._sources(
                     self._physical(entry, row.node.depth_fs + 1), options
                 )
-        elif row.source is not None:
+        elif row.node.document is not None:
             yield row
 
     def _scan(
@@ -457,13 +458,11 @@ class NodeTree:
     ) -> Iterator[tuple[VfsPath, int, dict[str, object]]]:
         for owner in self._sources(row, options):
             source = owner.source
-            assert source is not None
             try:
-                indices = source.indices(
+                indices = source.subtree_indices(
                     owner.node.kind,
                     line=owner.node.line,
                     end_line=owner.node.end_line,
-                    subtree=True,
                 )
                 if self.tracker.audit is not None:
                     self.tracker.audit.scanned.add(source.path)
@@ -487,7 +486,7 @@ class NodeTree:
     def _incoming(self, row: _Row) -> list[dict[str, object]]:
         if row.node.kind in (VfsEntryKind.FRONTMATTER, VfsEntryKind.REFERENCES):
             return []
-        if row.heading_index is not None and row.source:
+        if row.heading_index is not None:
             key = (str(row.source.path), row.source.inline.slugs[row.heading_index])
         else:
             key = (str(row.node.path), None)

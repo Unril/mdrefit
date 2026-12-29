@@ -146,8 +146,8 @@ DEFAULT_LISTING = ListingOptions()
 class VirtualWorkspace(Protocol):
     """Read-only physical-entry seam (DIRECTORY/DOCUMENT/FILE only; zero Markdown parsing)."""
 
-    def relative_input(self, path: VfsPath) -> str | None:
-        """Return a workspace-relative spelling for a read address, or None across drives."""
+    def relative_input(self, path: VfsPath) -> VfsPath | None:
+        """Return a lexical read path relative to the workspace, or None across drives."""
         ...
 
     def resolve(

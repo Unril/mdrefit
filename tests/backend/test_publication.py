@@ -45,6 +45,7 @@ from tests.assertions import (
 )
 
 from .pub_helpers import dir_entry as _dir_entry
+from .pub_helpers import disable_hard_links as _disable_hard_links
 from .pub_helpers import fail_replace_once, replacement_batch
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import rev as _rev
@@ -187,15 +188,6 @@ def test_publish_preserves_posix_mode(tmp_path: Path) -> None:
     FileSystem(root).publish(batch)
     assert doc.read_bytes() == b"new\n"
     assert stat.S_IMODE(doc.stat().st_mode) == 0o640
-
-
-def _disable_hard_links(
-    monkeypatch: pytest.MonkeyPatch, link_errno: int = errno.ENOTSUP
-) -> None:
-    def unsupported_link(*_args: object, **_kwargs: object) -> None:
-        raise OSError(link_errno, "hard links unsupported")
-
-    monkeypatch.setattr(os, "link", unsupported_link)
 
 
 @pytest.mark.parametrize(
@@ -793,7 +785,8 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
         members=(FsEntry(PurePosixPath("Docs/a.md"), FileIdentity(0, 0), False),),
     )
     ancestor_alias = Snapshot(
-        {PurePosixPath("other/a.md"): b"# A\n", PurePosixPath("docs/a.md"): b"# A\n"}
+        {PurePosixPath("other/a.md"): b"# A\n", PurePosixPath("docs/a.md"): b"# A\n"},
+        case_insensitive=True,
     )
     with raises_conflict(Reason.OCCUPIED):
         FileSystem(ancestor_alias).verify_fs_relocation(nested)

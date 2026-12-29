@@ -756,10 +756,17 @@ def test_linked_ignore_rules_apply_to_live_and_projected_reads(tmp_path: Path) -
     rules = tmp_path / "rules"
     rules.write_bytes(b"hidden.md\n")
     create_symlink_or_skip(ws / ".gitignore", rules)
+    (ws / "hidden.md").write_bytes(b"# Hidden\n")
+    (ws / "visible.md").write_bytes(b"# Visible\n")
     fs = FileSystem(ws)
     target = VfsPath.parse("hidden.md")
-    assert fs.workspace.is_ignored(target)
-    assert ProjectedWorkspace(fs.workspace, FileBatch(files=())).is_ignored(target)
+    visible = VfsPath.parse("visible.md")
+    for workspace in (
+        fs.workspace,
+        ProjectedWorkspace(fs.workspace, FileBatch(files=())),
+    ):
+        assert workspace.is_ignored(target)
+        assert not workspace.is_ignored(visible)
 
 
 @pytest.mark.parametrize("name", [".gitignore", ".GITIGNORE"])

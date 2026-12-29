@@ -1,6 +1,6 @@
 """Exercise written and resolved occurrences, exact backlinks and scoped audits."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 import pytest
@@ -216,6 +216,44 @@ def test_backlinks_targets_and_duplicate_slugs() -> None:
         root=VfsPath.parse("assets/logo.png"),
     )
     assert len(file_back.items) == 1
+
+
+def test_absolute_section_resolves_local_links_and_exact_backlinks(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "# Project"
+    workspace.mkdir()
+    guide = workspace / "guide.md"
+    guide.write_bytes(b"# Guide\n[Local](other.md)\n# Guide\n[Gone](gone.md)\n")
+    (workspace / "other.md").write_bytes(
+        b"[First](guide.md#guide) [Next](guide.md#guide-1)\n"
+    )
+    first = guide.as_posix() + "/# Guide[1]"
+    result = query_vfs(
+        FileSystem(workspace).workspace,
+        VfsQuery(
+            select="[.path, .document, .depth_fs, .resolved_links[].resolved, .backlinks[].label, .audit.total]"
+        ),
+        root=VfsPath.parse_read(first),
+    )
+    assert result.items == ([first, guide.as_posix(), 0, "other.md", "First", 0],)
+
+
+@pytest.mark.parametrize("resolved_first", [False, True])
+def test_written_and_resolved_links_keep_distinct_fields(resolved_first: bool) -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b"[same](a.md)\n"}))
+    selection = (
+        "{resolved_links, links}" if resolved_first else "{links, resolved_links}"
+    )
+    page = query_vfs(
+        fs.workspace, VfsQuery(select=selection), root=VfsPath.parse("a.md")
+    )
+    rows = cast(dict[str, list[dict[str, object]]], page.items[0])
+    (written,) = rows["links"]
+    assert written["target"] == "a.md"
+    assert "status" not in written
+    assert "resolved" not in written
+    assert rows["resolved_links"] == [{**written, "status": "ok", "resolved": "a.md"}]
 
 
 def test_backlinks_across_nodes_use_one_scan_and_exact_owners() -> None:
@@ -487,16 +525,17 @@ def test_untitled_headings_report_broken_links_and_backlinks_order_independently
     )
     assert backlinks.items == (["doc.md", "target.md"],)
 
-    # Order independence: auditing before inspecting section resolved_links keeps canonical sources,
-    # and vice versa, including across two consecutive untitled headings.
-    both = query_vfs(
-        FileSystem(base).workspace,
-        VfsQuery(
-            select='[.audit.broken[2].source, (.children[] | select(.title == "Real") | .audit.broken[0].source)]'
-        ),
+    walked = query_vfs(
+        fs,
+        VfsQuery(select="walk_nodes | .links[]? | [.source, .label]"),
         root=VfsPath.parse("doc.md"),
     )
-    assert both.items == (["doc.md/# Real", "doc.md/# Real"],)
+    assert walked.items == (
+        ["doc.md", "broken1"],
+        ["doc.md", "ok"],
+        ["doc.md", "broken2"],
+        ["doc.md/# Real", "broken3"],
+    )
 
     nested_untitled = Snapshot(
         {
@@ -510,13 +549,13 @@ def test_untitled_headings_report_broken_links_and_backlinks_order_independently
     reversed_order = query_vfs(
         FileSystem(nested_untitled).workspace,
         VfsQuery(
-            select="[[.children[0].resolved_links[].source], [.audit.broken[].source]]",
+            select="[[.children[0].resolved_links[].label], [.audit.broken[].source]]",
         ),
         root=VfsPath.parse("doc.md"),
     )
     assert reversed_order.items == (
         [
-            ["doc.md/# Real"],
+            ["direct", "deep", "leaf"],
             ["doc.md/# Real", "doc.md/# Real", "doc.md/# Real"],
         ],
     )

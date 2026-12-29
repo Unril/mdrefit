@@ -18,9 +18,11 @@ Select just the fields you need. `-s '.content'` and `--arg field content -s '.[
 | All nodes | `path`, `kind`, `name`, `parent`, `depth_fs`, `depth_h`, `depth` | `children`, `backlinks`, `audit` |
 | All except directories | — | `raw` |
 | `file` and `document` | `stem`, `suffix`, `n_bytes` | `n_chars`, `n_lines`, `bom`, `newline`, `final_newline` |
-| `document`, `section`, `frontmatter` and `references` | `document` | `content`, `body`, `links`, `resolved_links` |
-| `document` | — | `line`, `end_line`, `body_start`, `body_end` |
-| `section`, `frontmatter` and `references` | `line`, `end_line`, `body_start`, `body_end` | — |
+| `document`, `section`, `frontmatter` and `references` | `document`, `line` | `content`, `body` |
+| `document`, `section` and `references` | — | `links`, `resolved_links` |
+| `frontmatter` | `links`, `resolved_links` | — |
+| `document` | — | `end_line`, `body_start`, `body_end` |
+| `section`, `frontmatter` and `references` | `end_line`, `body_start`, `body_end` | — |
 | `document` and `frontmatter` | — | `frontmatter` |
 | `section` | `title`, `level`, `occurrence` | `slug` |
 
@@ -31,7 +33,7 @@ Select just the fields you need. `-s '.content'` and `--arg field content -s '.[
 
 ### Depth and heading level
 
-`depth_fs` counts filesystem steps from the workspace root. An explicit outside path starts at zero on the selected file or directory. `depth_h` is zero on directories and files. Inside a document each child adds one, including frontmatter and closing references. `depth` is their sum.
+`depth_fs` counts filesystem steps from the workspace root. An absolute path or a path starting with `../` starts at zero on the selected file or directory. `depth_h` is zero on directories and files. Inside a document each child adds one, including frontmatter and closing references. `depth` is their sum.
 
 For example, an H3 directly under an H1 in `docs/setup.md` has `depth_fs` 2, `depth_h` 2, `depth` 4 and `level` 3. Querying the section directly gives the same values.
 
@@ -78,7 +80,9 @@ mdrefit adds these helpers to every `-s` / `select` program. See the [jq manual]
 
 For a section's contents list, use `.children[] | walk_nodes | toc`. Its direct subsections start flush left. Both link helpers escape labels, collapse multiline titles and URI-encode path segments. A same-document section uses just its fragment. Empty slugs omit the `#`.
 
-An absolute input keeps its original `.path`. Links use the target's position relative to the workspace. Relative links cannot cross drives. Site-root links require a target inside the workspace.
+Give `md_link_from` a workspace-relative origin such as `"docs/index.md"` or `"docs/"`. Avoid `..` segments, drive paths, URLs and absolute paths other than `"/"`. Relative links cannot cross drives. Site-root links require a target inside the workspace.
+
+An absolute input inside the workspace sees the same staged content and backlinks as the relative path. The node keeps its original `.path` and `.document`. Link records use workspace-relative addresses for workspace files.
 
 ## Closing reference definitions
 
@@ -135,7 +139,9 @@ Filtering changes only what you see. Apply and undo always act on the whole edit
 
 ## Link fields
 
-Use `.links[]` to inspect written destinations without reading target files. Use `.resolved_links[]`, `.audit.broken[]` or `.backlinks[]` when you need resolution and status. Backlinks search the workspace for links to the exact node. For links to any descendant as well, use `walk_nodes | .backlinks[]?`. The following table describes resolved records. Written records omit `resolved` and `status`.
+Use `.links[]` to inspect written destinations without reading target files. Each occurrence belongs to one node. Links under an untitled heading belong to the nearest section you can address, or to the document. Use `walk_nodes | .links[]?` to include descendants.
+
+Use `.resolved_links[]`, `.audit.broken[]` or `.backlinks[]` when you need resolution and status. Backlinks search the workspace for links to the exact node. For links to any descendant as well, use `walk_nodes | .backlinks[]?`. The following table describes resolved records. Written records omit `resolved` and `status`.
 
 | Field | Type | Description |
 | - | - | - |

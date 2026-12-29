@@ -1,6 +1,6 @@
 """Plan isolated transactions, build storage-neutral BatchSpecs, and guard replay."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Literal
 
@@ -60,6 +60,7 @@ __all__ = [
     "ValidatedCommit",
     "ValidatedUndo",
     "plan",
+    "review_inputs",
 ]
 
 
@@ -451,6 +452,14 @@ class CommittedTransaction:
 
 
 type TransactionRecord = PendingTransaction | CommittedTransaction
+
+
+def review_inputs(
+    record: TransactionRecord,
+) -> Iterator[tuple[Step, QuerySource | None]]:
+    """Pair each reviewed forward step with the query that supplied its text."""
+    for item in record.steps:
+        yield item.step, item.fingerprint.source
 
 
 def plan(

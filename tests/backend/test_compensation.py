@@ -1,6 +1,5 @@
 """Tests for WriteDependency ordering, reverse-order compensation, and EDIT_INCOMPLETE."""
 
-import errno
 import os
 from asyncio import CancelledError
 from collections.abc import Callable
@@ -31,7 +30,12 @@ from tests.assertions import raises_transaction
 from tests.backend.support import move_file, plan, prepare
 
 from .pub_helpers import dir_entry as _dir_entry
-from .pub_helpers import fail_replace_once, replacement_batch, tamper_after_replace_once
+from .pub_helpers import (
+    disable_hard_links,
+    fail_replace_once,
+    replacement_batch,
+    tamper_after_replace_once,
+)
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import moved_referrer_batch as _moved_referrer_batch
 from .pub_helpers import raise_cancelled as _raise_cancelled
@@ -909,14 +913,7 @@ def test_staged_file_create_records_unbuffered_bytes_and_post_chmod_mode(
     staged = fs_staging.StagedFile(staged_path, read_revision(staged_path))
     target = root / "dest.bin"
 
-    def force_fallback(
-        _src: str | os.PathLike[str], _dst: str | os.PathLike[str]
-    ) -> None:
-        if os.name == "nt":
-            raise OSError(errno.EPERM, "unsupported", None, 1)
-        raise OSError(errno.EXDEV, "cross-device link")
-
-    monkeypatch.setattr(os, "link", force_fallback)
+    disable_hard_links(monkeypatch)
     if os.name == "posix":
         real_fchmod = os.fchmod
 

@@ -581,7 +581,7 @@ def _apply_patch(directory: Path, page: EditResult) -> None:
     git = shutil.which("git")
     assert git
     subprocess.run(
-        [git, "apply", "--whitespace=nowarn", "-"],
+        [git, "-c", "core.autocrlf=false", "apply", "--whitespace=nowarn", "-"],
         input=diff.encode(),
         cwd=directory,
         check=True,

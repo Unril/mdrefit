@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from .._compat import freeze
 from ..common import check_file_size
 from ..domain.changes import FileDigest, UndoScope
-from ..domain.paths import VfsPath, has_drive_prefix
+from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix
 from ..domain.text import FileTextFormat
 from ..domain.workspace import (
     DEFAULT_LISTING,
@@ -765,15 +765,15 @@ class Workspace:
         """Share storage's prospective name comparison with the draft."""
         return self._fs.path_key(vfs_to_path(path)).parts
 
-    def relative_input(self, path: VfsPath) -> str | None:
+    def relative_input(self, path: VfsPath) -> VfsPath | None:
         """Keep the supplied spelling through symlinks. Never use this for writes."""
         if not path.is_external or isinstance(self._source, Snapshot):
-            return str(path)
+            return path
         try:
             relative = os.path.relpath(self._source / path.as_posix(), self._source)
         except ValueError:  # Different Windows drives.
             return None
-        return Path(relative).as_posix()
+        return VfsPath(tuple(VfsPathPart(part) for part in Path(relative).parts))
 
     def resolve(
         self,

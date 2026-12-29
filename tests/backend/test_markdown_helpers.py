@@ -24,6 +24,7 @@ from .support import CountingReader
         ("out/index.md", "../docs/notes%20%5B1%5D.md#line1-line2"),
         ("out/sub/", "../../docs/notes%20%5B1%5D.md#line1-line2"),
         (".", "docs/notes%20%5B1%5D.md#line1-line2"),
+        ("./", "docs/notes%20%5B1%5D.md#line1-line2"),
         ("/", "/docs/notes%20%5B1%5D.md#line1-line2"),
     ],
 )
@@ -39,6 +40,39 @@ def test_link_from_a_document_directory_or_root(origin: str, href: str) -> None:
         ),
     )
     assert result.items == (f"[Line1 Line2]({href})",)
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "../out.md",
+        "docs/../out.md",
+        "/docs/",
+        "//server/share",
+        "C:/out.md",
+        "c:out.md",
+        "https://example.com",
+        "mailto:me",
+    ],
+)
+def test_link_from_rejects_origins_outside_the_workspace(origin: str) -> None:
+    target = {"kind": "file", "path": "docs/a.txt", "name": "a.txt"}
+    selection = Selection.compile("md_link_from($origin)", variables={"origin": origin})
+    with raises_input(InputErrorCode.INVALID_QUERY, match="md_link_from"):
+        tuple(selection.run(target))
+
+
+def test_link_from_the_selected_document_overrides_the_receiving_page() -> None:
+    selection = Selection.compile("md_link_from(.document)")
+    section = {
+        "kind": "section",
+        "document": r"docs/\[new\].md",
+        "title": "Intro",
+        "slug": "intro",
+    }
+    assert tuple(selection.run(section, output=VfsPath.parse("out/list.md"))) == (
+        "[Intro](#intro)",
+    )
 
 
 def test_links_escape_labels_and_paths_and_skip_empty_fragments() -> None:
@@ -107,6 +141,22 @@ def test_external_file_can_have_a_relative_link_but_no_site_url(tmp_path: Path) 
         query_vfs(workspace, VfsQuery(select='md_link_from("/")'), root=root)
 
 
+def test_absolute_query_formats_node_and_resolved_target_from_the_same_origin(
+    tmp_path: Path,
+) -> None:
+    guide = tmp_path / "guide.md"
+    guide.write_bytes(b"[Setup](setup.md)\n")
+    (tmp_path / "setup.md").write_bytes(b"# Setup\n")
+    result = query_vfs(
+        FileSystem(tmp_path).workspace,
+        VfsQuery(
+            select='md_link_from("."), (.resolved_links[] | {kind: "document", path: .resolved, name: .label} | md_link_from("."))'
+        ),
+        root=VfsPath.parse_read(guide.as_posix()),
+    )
+    assert result.items == ("[guide.md](guide.md)", "[Setup](setup.md)")
+
+
 def test_cross_drive_source_allows_local_fragments_only() -> None:
     source = "D:/guide.md"
     section = {"kind": "section", "document": source, "title": "Intro", "slug": "intro"}
@@ -114,8 +164,9 @@ def test_cross_drive_source_allows_local_fragments_only() -> None:
     assert tuple(local.run(section, source=source, relative=None)) == (
         "[Intro](#intro)",
     )
+    output = VfsPath.parse("index.md")
     with raises_input(InputErrorCode.INVALID_QUERY, match="across drives"):
-        tuple(local.run(section, source=source, relative=None, output="index.md"))
+        tuple(local.run(section, source=source, relative=None, output=output))
 
 
 def test_helper_context_cannot_silently_hide_a_user_variable() -> None:

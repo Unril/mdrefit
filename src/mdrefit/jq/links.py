@@ -1,11 +1,13 @@
 """One query's shared Markdown sources, destination checks and scan diagnostics."""
 
 from bisect import bisect_right
-from collections.abc import Iterator
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from enum import StrEnum
 from functools import cached_property
 from operator import attrgetter
+from typing import cast
 
 import attrs
 
@@ -53,7 +55,6 @@ class ResolvedLinkTarget:
 
     status: LinkStatus
     resolved: VfsPath | None = None
-    fragment: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -160,9 +161,10 @@ class ScanTracker:
             else LinkStatus.BROKEN_FILE
         )
 
-    def resolve_link_target(self, link: Link, document: VfsPath) -> ResolvedLinkTarget:
-        """Resolve a syntactic link into status, path and decoded fragment."""
-        frag = anchor_slug(link.fragment) or None
+    def resolve_link_target(
+        self, link: Link, document: VfsPath, fragment: str | None
+    ) -> ResolvedLinkTarget:
+        """Check the target path and the same decoded fragment shown by jq."""
         local = resolve_local_path(link, document)
         if local is None or local[1] is None:
             status = (
@@ -170,7 +172,7 @@ class ScanTracker:
                 if local is None and is_backslash_relative_spelling(link.spelling)
                 else LinkStatus.EXTERNAL
             )
-            return ResolvedLinkTarget(status=status, resolved=None, fragment=frag)
+            return ResolvedLinkTarget(status=status)
         target_path = local[1]
         entry = self._resolve_cached(target_path)
         if entry is None:
@@ -178,26 +180,34 @@ class ScanTracker:
             return ResolvedLinkTarget(
                 status=status,
                 resolved=None if status is LinkStatus.BROKEN_FILE else target_path,
-                fragment=frag,
             )
-        if not frag:
-            return ResolvedLinkTarget(
-                status=LinkStatus.OK, resolved=target_path, fragment=None
-            )
+        if not fragment:
+            return ResolvedLinkTarget(status=LinkStatus.OK, resolved=target_path)
         if entry.kind is not VfsEntryKind.DOCUMENT:
             return ResolvedLinkTarget(
-                status=LinkStatus.BROKEN_FRAGMENT, resolved=target_path, fragment=frag
+                status=LinkStatus.BROKEN_FRAGMENT, resolved=target_path
             )
         slugs = self._target_slugs(target_path)
         if slugs is None:
-            return ResolvedLinkTarget(
-                status=LinkStatus.SKIPPED, resolved=target_path, fragment=frag
-            )
+            return ResolvedLinkTarget(status=LinkStatus.SKIPPED, resolved=target_path)
         return ResolvedLinkTarget(
-            status=LinkStatus.OK if frag in slugs else LinkStatus.BROKEN_FRAGMENT,
+            status=LinkStatus.OK if fragment in slugs else LinkStatus.BROKEN_FRAGMENT,
             resolved=target_path,
-            fragment=frag,
         )
+
+
+def _metadata_value(value: object) -> object:
+    """Convert immutable frontmatter values to jq arrays, objects and scalars."""
+    if isinstance(value, Mapping):
+        mapping = cast(Mapping[object, object], value)
+        return {str(key): _metadata_value(item) for key, item in mapping.items()}
+    if isinstance(value, (tuple, list, frozenset, set)):
+        return [_metadata_value(item) for item in cast(Iterable[object], value)]
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value
 
 
 @attrs.define(eq=False)
@@ -207,7 +217,7 @@ class DocumentFields:
     path: VfsPath
     tracker: ScanTracker
     _parsed: ParsedSource | None = attrs.field(default=None, init=False)
-    resolved: dict[int, dict[str, object]] = attrs.field(
+    _records: dict[int, dict[str, object]] = attrs.field(
         factory=dict, init=False, repr=False
     )
 
@@ -269,8 +279,9 @@ class DocumentFields:
         return Frontmatter.leading(self.text)
 
     @cached_property
-    def metadata(self) -> frozendict[str, object] | None:
-        return self.frontmatter.data() if self.frontmatter is not None else None
+    def metadata(self) -> object:
+        """Share one JSON mapping between the document and its frontmatter child."""
+        return _metadata_value(self.frontmatter.data()) if self.frontmatter else None
 
     @cached_property
     def fm_lines(self) -> int:
@@ -309,11 +320,18 @@ class DocumentFields:
         return self.parsed
 
     @cached_property
-    def _child_indices(self) -> dict[int | None, list[int]]:
-        """Index immediate siblings by parent without constructing edit objects."""
-        children: dict[int | None, list[int]] = {}
+    def heading_children(self) -> dict[int | None, dict[VfsPathPart, int]]:
+        """Address siblings once for lookup, traversal and link ownership."""
+        siblings: dict[int | None, list[int]] = {}
         for index, parent in enumerate(self.parsed.parent_indices()):
-            children.setdefault(parent, []).append(index)
+            siblings.setdefault(parent, []).append(index)
+        headings = self.parsed.headings
+        children: dict[int | None, dict[VfsPathPart, int]] = {}
+        for parent, indices in siblings.items():
+            keys = [heading_key(headings[i].title, headings[i].level) for i in indices]
+            children[parent] = {
+                part: indices[position] for part, position in addressed_headings(keys)
+            }
         return children
 
     @cached_property
@@ -322,121 +340,104 @@ class DocumentFields:
             return ()
         return LinkScan(self.inline).links
 
-    def heading_children(
-        self, parent_index: int | None
-    ) -> Iterator[tuple[VfsPathPart, int]]:
-        """Yield addressable siblings in source order with their parsed indices."""
-        indices = self._child_indices.get(parent_index)
-        if not indices:
-            return
-        headings = self.parsed.headings
-        keys = [heading_key(headings[i].title, headings[i].level) for i in indices]
-        for part, position in addressed_headings(keys):
-            yield part, indices[position]
-
     @cached_property
-    def heading_owners(self) -> tuple[VfsPath, ...]:
-        """Map each parsed heading index to its own VfsPath or nearest addressable ancestor."""
-        owners = [self.path] * len(self.parsed.headings)
-        stack: list[tuple[int | None, VfsPath, bool]] = [(None, self.path, True)]
-        while stack:
-            parent_index, parent_path, addressable = stack.pop()
-            child_indices = self._child_indices.get(parent_index, ())
-            addressed = (
-                {
-                    idx: parent_path.child(part)
-                    for part, idx in self.heading_children(parent_index)
-                }
-                if addressable and child_indices
-                else {}
-            )
-            for idx in child_indices:
-                child_path = addressed.get(idx)
-                owner = child_path if child_path is not None else parent_path
-                owners[idx] = owner
-                stack.append((idx, owner, child_path is not None))
-        return tuple(owners)
+    def heading_owners(self) -> dict[int | None, VfsPath]:
+        """Only descendants of reachable headings have addresses of their own."""
+        owners: dict[int | None, VfsPath] = {None: self.path}
+        for parent, children in self.heading_children.items():
+            if parent in owners:
+                for part, index in children.items():
+                    owners[index] = owners[parent].child(part)
+        if len(owners) <= len(self.parsed.headings):
+            for index, parent in enumerate(self.parsed.parent_indices()):
+                owners.setdefault(index, owners[parent])
+        return owners
 
-    def owner_of(self, index: int) -> VfsPath:
-        """Return the canonical nearest-addressable owner VfsPath for link `index`."""
-        line_idx = self.links[index].line - 1
+    def _owner(self, link: Link) -> VfsPath:
+        line_idx = link.line - 1
         if (
             self.parsed.references_start is not None
             and line_idx >= self.parsed.references_start
         ):
             return self.path.child(REFERENCES_NAME)
-        pos = self.parsed.heading_index_at(LineIndex(line_idx))
-        if pos is None:
-            return self.path
-        return self.heading_owners[pos]
+        return self.heading_owners[self.parsed.heading_index_at(LineIndex(line_idx))]
+
+    @cached_property
+    def _direct(self) -> dict[VfsPath, list[int]]:
+        """An untitled branch can give one owner several disjoint source ranges."""
+        groups: dict[VfsPath, list[int]] = {}
+        for index, link in enumerate(self.links):
+            groups.setdefault(self._owner(link), []).append(index)
+        return groups
+
+    def _record(self, index: int) -> dict[str, object]:
+        if index not in self._records:
+            link = self.links[index]
+            self._records[index] = {
+                "source": str(self._owner(link)),
+                "document": str(self.path),
+                "label": link.label,
+                "target": link.target,
+                "fragment": anchor_slug(link.fragment) or None,
+                "kind": link.kind.value,
+                "line": link.line + self.fm_lines,
+            }
+        return self._records[index]
 
     def written(self, index: int) -> dict[str, object]:
-        """Report written syntax without consulting the target workspace."""
-        link = self.links[index]
+        """Expose only source syntax, even after an audit resolved this link."""
+        record = self._record(index)
+        if "status" not in record:
+            return record
         return {
-            "source": str(self.owner_of(index)),
-            "document": str(self.path),
-            "label": link.label,
-            "target": link.target,
-            "fragment": anchor_slug(link.fragment) or None,
-            "kind": link.kind.value,
-            "line": link.line + self.fm_lines,
+            key: value
+            for key, value in record.items()
+            if key not in ("resolved", "status")
         }
 
     def resolve(self, index: int) -> dict[str, object]:
         """Resolve once and retain the written label in both representations."""
-        if index not in self.resolved:
-            target = self.tracker.resolve_link_target(self.links[index], self.path)
-            record: dict[str, object] = {
-                **self.written(index),
-                "resolved": str(target.resolved)
-                if target.resolved is not None
-                else None,
-                "status": target.status.value,
-            }
-            if target.status is LinkStatus.SKIPPED:
-                return record
-            self.resolved[index] = record
-        return self.resolved[index]
+        record = self._record(index)
+        if "status" in record:
+            return record
+        target = self.tracker.resolve_link_target(
+            self.links[index], self.path, cast(str | None, record["fragment"])
+        )
+        resolved = {
+            **record,
+            "resolved": str(target.resolved) if target.resolved is not None else None,
+            "status": target.status.value,
+        }
+        if target.status is not LinkStatus.SKIPPED:
+            self._records[index] = resolved
+        return resolved
 
     def direct(
         self,
-        kind: VfsEntryKind,
+        path: VfsPath,
         *,
-        line: LineNumber | None = None,
-        end_line: LineNumber | None = None,
         resolve: bool,
     ) -> list[dict[str, object]]:
         """Return each direct occurrence in order, preserving same-line repeats."""
         project = self.resolve if resolve else self.written
-        return [
-            project(index) for index in self.indices(kind, line=line, end_line=end_line)
-        ]
+        return [project(index) for index in self._direct.get(path, ())]
 
-    def indices(
+    def subtree_indices(
         self,
         kind: VfsEntryKind,
         *,
         line: LineNumber | None = None,
         end_line: LineNumber | None = None,
-        subtree: bool = False,
     ) -> range:
-        """Bound each direct owner by its first child or the closing definitions."""
+        """Scan the complete source slice, including inaccessible descendants."""
         if kind == VfsEntryKind.FRONTMATTER or not self.links:
             return range(0)
         if kind == VfsEntryKind.DOCUMENT:
-            if subtree:
-                return range(len(self.links))
-            start, end = 0, self.parsed.preamble_end
-        else:
-            assert line is not None
-            assert end_line is not None
-            start = line - self.fm_lines - 1
-            end = end_line - self.fm_lines
-            if kind == VfsEntryKind.SECTION and not subtree:
-                heading = self.parsed.heading_at(LineIndex(start))
-                assert heading is not None
-                end = heading.body_end
+            return range(len(self.links))
+        assert line is not None
+        assert end_line is not None
+        start = line - self.fm_lines - 1
+        end = end_line - self.fm_lines
         first = bisect_right(self.links, start, key=attrgetter("line"))
         stop = bisect_right(self.links, end, key=attrgetter("line"))
         return range(first, stop)

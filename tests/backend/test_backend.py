@@ -319,6 +319,33 @@ def test_uncertain_publication_paths_survive_retry(
     assert blocked.value.uncertain_paths == ("doc.md",)
 
 
+def test_saved_review_counts_files_only_when_selected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit = prepare(backend, _body_update())
+    counts = FileBatch.file_change_counts
+    calls = 0
+
+    def count_files(batch: FileBatch) -> FileChangeStats:
+        nonlocal calls
+        calls += 1
+        return counts(batch)
+
+    monkeypatch.setattr(FileBatch, "file_change_counts", count_files)
+    assert inspect_edit(backend, edit.edit_id).items == edit.items
+    identity = inspect_edit(backend, edit.edit_id, select=".edit_id")
+    assert identity.items == (str(edit.edit_id),)
+    assert calls == 0
+
+    selected = inspect_edit(
+        backend, edit.edit_id, select=".stats.modified, .stats.modified"
+    )
+    assert selected.items == (1, 1)
+    assert calls == 1
+
+
 def test_oversized_review_can_be_requeried_without_preparing_again(
     tmp_path: Path,
 ) -> None:

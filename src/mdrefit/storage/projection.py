@@ -75,7 +75,7 @@ class ProjectedWorkspace:
         for path in paths | self._directories:
             self._children.setdefault(path.parent, set()).add(path)
 
-    def relative_input(self, path: VfsPath) -> str | None:
+    def relative_input(self, path: VfsPath) -> VfsPath | None:
         """Link from the projected address, even when bytes come from a move source."""
         return self.base.relative_input(path)
 

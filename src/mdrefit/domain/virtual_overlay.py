@@ -580,7 +580,7 @@ class DraftWorkspace:
             self._ignored_cache.clear()
         return self._base
 
-    def relative_input(self, path: VfsPath) -> str | None:
+    def relative_input(self, path: VfsPath) -> VfsPath | None:
         """Staging changes content and names, never the workspace root."""
         return self.overlay.workspace.relative_input(path)
 

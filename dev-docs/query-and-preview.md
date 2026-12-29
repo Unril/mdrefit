@@ -23,6 +23,7 @@ Within the selected workspace, `root` chooses a single object and `select` proje
 - **Exact spelling and ignored roots.** Use the exact spelling shown by `query` for every file and directory. A differently capitalized source counts as missing on all platforms. An explicitly named ignored root is eligible for traversal; deeper ignore rules still apply and `.git/` stays excluded.
 - **Separators and missing headings.** Use `/` between path segments even in PowerShell. If a heading is missing, query and edit diagnostics suggest up to five full paths by heading title. An exact title can reveal a missing parent. Missing metadata and reference blocks never suggest unrelated headings.
 - **External read sources.** Queries, copy sources and generated inputs can read outside the workspace, such as `../shared/guide.md/# Setup`, `/home/me/notes.md` on POSIX and `C:/notes/guide.md` on Windows. Scans follow readable links, even outside the workspace.
+- **Absolute paths inside the workspace.** An absolute path and its workspace-relative spelling see the same staged content, link targets and backlinks. The node keeps the supplied address in `.path` and `.document`. Filesystem depth starts at 0 for an absolute root.
 
 ## Running queries
 
@@ -179,12 +180,13 @@ The **Applies to** column shows when each [node field](../src/mdrefit/jq/nodes.p
 | `newline` | string or null | **L** · `file`, `document` | Observed line endings, one of `"lf"`, `"crlf"`, `"cr"` or `"mixed"`. Null when there are no line breaks. |
 | `final_newline` | boolean | **L** · `file`, `document` | The last bytes form a line break. False for an empty file. |
 | `document` | string | **E** · `document`, `section`, `frontmatter`, `references` | Owning Markdown file. |
-| `line`, `end_line` | integers | **L** · `document` / **E** · `section`, `frontmatter`, `references` | First and last document lines of the node, including descendants. One-based and inclusive. |
+| `line` | integer | **E** · `document`, `section`, `frontmatter`, `references` | First line of the node, starting at 1 for the document. |
+| `end_line` | integer | **L** · `document` / **E** · `section`, `frontmatter`, `references` | Last line of the node, including descendants. One-based and inclusive. |
 | `body_start`, `body_end` | integers or null | **L** · `document` / **E** · `section`, `frontmatter`, `references` | First and last lines of direct text, one-based and inclusive. An empty document preamble gives null bounds. Empty block and section bodies omit them. |
 | `content` | string | **L** · `document`, `section`, `frontmatter`, `references` | Whole document, section including heading and descendants, frontmatter interior or closing definitions. |
 | `body` | string | **L** · `document`, `section`, `frontmatter`, `references` | Document preamble, direct section text before child headings, frontmatter interior or closing definitions. |
-| `links` | array | **L** · `document`, `section`, `frontmatter`, `references` | Written links owned directly by this node. Frontmatter has none. Read labels, destinations and locations without opening targets. |
-| `resolved_links` | array | **L** · `document`, `section`, `frontmatter`, `references` | The same occurrences with workspace resolution and status. |
+| `links` | array | **L** · `document`, `section`, `references` / **E** · `frontmatter` | Written links owned directly by this node. Frontmatter has none. Read labels, destinations and locations without opening targets. |
+| `resolved_links` | array | **L** · `document`, `section`, `references` / **E** · `frontmatter` | The same occurrences with workspace resolution and status. |
 | `frontmatter` | object or null | **L** · `document`, `frontmatter` | Parsed YAML or TOML mapping, or null on a document without frontmatter. |
 | `title` | string | **E** · `section` | Section heading text without the heading markers. |
 | `level` | integer | **E** · `section` | Section heading level, 1-6. An H3 directly under an H1 has level 3 but heading depth 2 from the document. |
@@ -237,7 +239,9 @@ Both link helpers collapse multiline titles, escape labels, unescape VFS path co
 | `md_link_from(".")` or `md_link_from("index.md")` | `[Install](docs/setup.md#install)` |
 | `md_link_from("/")` | `[Install](/docs/setup.md#install)` |
 
-Use the last form when the workspace mirrors a site's URL tree. Link checks and repairs leave site-root URLs alone. For absolute read paths, keep the original address in `.path` and calculate links relative to the workspace. A link across drives or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
+Use the last form when the workspace mirrors a site's URL tree. Link checks and repairs leave site-root URLs alone. Choose an origin inside the workspace. URLs, drive paths, absolute paths other than `"/"` and `..` components fail with `INVALID_QUERY`.
+
+The target may come from an absolute read. A relative link across drives or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
 
 The jq adapter reserves the variable name `__mdrefit` for the link origin and TOC context. It rejects a conflicting user binding before opening the workspace.
 
@@ -247,7 +251,7 @@ The jq adapter reserves the variable name `__mdrefit` for the link origin and TO
 
 ### Link fields
 
-- **Direct ownership.** A preamble link belongs to its document. A heading's direct links belong to that section. Use `walk_nodes | .links[]?` for every occurrence in a subtree.
+- **Direct ownership.** A preamble link belongs to its document. A heading's direct links belong to that section. An untitled heading and its descendants have no address, so their links belong to the nearest addressable section or the document. Use `walk_nodes | .links[]?` for every occurrence in a subtree.
 - **Written vs resolved.** Written links expose `source`, `document`, `label`, `target`, `fragment`, `kind` and `line`. Resolved links and backlinks add `resolved` and `status`. Self-links and repeats count individually.
 - **Exact backlinks.** A link to `docs/setup.md#install` appears only in the target section's backlinks. Use `walk_nodes | .backlinks[]?` to include descendants.
 
@@ -269,7 +273,7 @@ The jq adapter reserves the variable name `__mdrefit` for the link origin and TO
 
 | Field | Meaning |
 | - | - |
-| `source`, `document` | Node that owns the link and the file containing it. The owner can be a section or `@references`. |
+| `source`, `document` | Node that owns the link and the file containing it. Link records use workspace-relative addresses for workspace files, even when the query root is absolute. The owner can be a section or `@references`. |
 | `label` | Original link label. |
 | `target`, `resolved` | Written destination and resolved workspace path. `resolved` is `null` for `external` and `broken_file`. Both `broken_fragment` and `skipped` keep the resolved file path. |
 | `fragment` | Anchor without `#`, or `null` when absent. |

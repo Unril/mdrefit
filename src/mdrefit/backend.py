@@ -2,6 +2,7 @@
 
 __lazy_modules__ = [
     "mdrefit.engine",
+    "mdrefit.jq.edits",
     "mdrefit.persistence.store",
     "mdrefit.storage.locks",
     "mdrefit.storage.projection",
@@ -27,6 +28,7 @@ from .engine import (
     PendingTransaction,
     ValidatedUndo,
     plan,
+    review_inputs,
 )
 from .errors import (
     ConflictError,
@@ -37,6 +39,7 @@ from .errors import (
     TransactionCode,
     TransactionError,
 )
+from .jq.edits import EditView
 from .persistence import DEFAULT_TRANSACTION_TTL
 from .persistence.store import (
     PublicationGuard,
@@ -427,18 +430,16 @@ class Backend:
             )
             stats = candidate.batch.file_change_counts()
             try:
-                page, warnings = query_review(
-                    review,
-                    query,
+                edit = EditView(
+                    review=review,
                     edit_id=edit_id,
                     mode=PreviewMode.PREVIEW,
                     status=TransactionStatus.PENDING.value,
-                    steps=tuple(
-                        (item.step, item.fingerprint.source) for item in pending.steps
-                    ),
-                    stats=stats.to_dict(),
+                    steps=lambda: review_inputs(pending),
+                    stats=lambda: stats,
                     warnings=warnings,
                 )
+                page, warnings = query_review(edit, query)
             except (InputError, StorageError) as error:
                 message = f"Prepared edit {edit_id}. Inspect it with query {edit_id}. {error.detail}"
                 if isinstance(error, StorageError):
@@ -489,16 +490,16 @@ class Backend:
                 mode = PreviewMode.UNDO_PREVIEW
 
             review = candidate.review(session.workspace)
-            page, warnings = query_review(
-                review,
-                query,
+            edit = EditView(
+                review=review,
                 edit_id=edit_id,
                 mode=mode,
                 status=status.value,
-                steps=tuple((item.step, item.fingerprint.source) for item in tx.steps),
-                stats=candidate.batch.file_change_counts().to_dict(),
+                steps=lambda: review_inputs(tx),
+                stats=candidate.batch.file_change_counts,
                 warnings=candidate.effects.warnings,
             )
+            page, warnings = query_review(edit, query)
             return EditResult.from_page(
                 page,
                 edit_id,

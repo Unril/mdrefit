@@ -136,6 +136,12 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
     backend = Backend.for_workspace(tmp_path)
     review = prepare(
         backend,
+        Update(
+            target=VfsPath.parse("docs/guide.md"),
+            scope=UpdateScope.ALL,
+            old="Start",
+            new="Install",
+        ),
         Insert(
             content=QuerySource(
                 root=VfsPath.parse_read(guide.as_posix()), select="walk_nodes | toc"
@@ -143,10 +149,17 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
             destination=VfsDestination(VfsPath.parse("lists/index.md")),
         ),
     )
+    projected = backend.query(
+        review.edit_id,
+        path=VfsPath.parse_read(guide.parent.as_posix()),
+        query=VfsQuery(select="walk_nodes | sections | [.document, .title]"),
+    )
+    assert projected.items == ([guide.as_posix(), "Install"],)
+    assert guide.read_bytes() == b"# Start\n"
     backend.apply(review.edit_id)
     assert (
         tmp_path / "lists/index.md"
-    ).read_bytes() == b"- [Start](../docs/guide.md#start)"
+    ).read_bytes() == b"- [Install](../docs/guide.md#install)"
 
 
 def test_repaired_link_needs_encoding_for_size_but_not_discovery() -> None:

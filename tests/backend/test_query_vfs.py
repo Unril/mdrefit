@@ -578,9 +578,19 @@ def test_query_vfs_pagination_no_ignore_and_exclude(query_snapshot: Snapshot) ->
         (lambda: VfsQuery(select="select(bad syntax"), InputErrorCode.INVALID_QUERY),
         (lambda: VfsQuery(skip=-1), InputErrorCode.INVALID_QUERY),
         (lambda: VfsQuery(limit=0), InputErrorCode.INVALID_QUERY),
+        (
+            lambda: VfsQuery(patch=True, max_page_bytes=1024),
+            InputErrorCode.INVALID_QUERY,
+        ),
         (lambda: VfsQuery(exclude=("../outside/*.md",)), InputErrorCode.INVALID_GLOB),
     ],
-    ids=["bad-jq", "negative-skip", "zero-limit", "outside-exclude-glob"],
+    ids=[
+        "bad-jq",
+        "negative-skip",
+        "zero-limit",
+        "byte-paged-patch",
+        "outside-exclude-glob",
+    ],
 )
 def test_query_rejects_invalid_parameters_before_reading(
     make_query: Callable[[], VfsQuery], expected_code: InputErrorCode
@@ -871,6 +881,22 @@ def test_one_root_and_children_listing_are_lazy() -> None:
     assert reader.read == []
 
 
+def test_jq_update_preserves_unread_fields_and_nulls() -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b"# Read / write\nBody\n"}))
+    result = query_vfs(
+        fs.workspace,
+        VfsQuery(select='.name = "alias" | [.name, .frontmatter, .children[0].body]'),
+        root=VfsPath.parse("a.md"),
+    )
+    assert result.items == (["alias", None, "Body\n"],)
+
+
+def test_escaped_slash_in_a_heading_is_never_a_physical_lookup() -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("a.md"): b"# Read / write\nBody\n"}))
+    section = VfsPath.parse(r"a.md/# Read \/ write")
+    assert query_vfs(fs.workspace, root=section).items == ("# Read / write\nBody\n",)
+
+
 def test_unfiltered_paginate_rejects_unpaired_surrogates() -> None:
     """A25: unfiltered query pagination validates Unicode scalars like filtered pages."""
     with raises_input(InputErrorCode.INVALID_QUERY, match="invalid Unicode"):
@@ -879,11 +905,17 @@ def test_unfiltered_paginate_rejects_unpaired_surrogates() -> None:
         VfsQuery().paginate(iter(({"path": "bad\ud800.md", "kind": "file"},)))
 
 
-def test_edit_object_trimmed_skips_empty_directory_entries() -> None:
+def test_trimmed_skips_empty_directory_entries() -> None:
     """A25: aggregate .trimmed omits empty directory-only entries without blank lines."""
-    from mdrefit.domain.changes import BatchPreview, ChangeSet, FilePreview
-    from mdrefit.domain.preview import Review
-    from mdrefit.jq.edits import edit_object
+    from mdrefit.common import EditId
+    from mdrefit.domain.changes import (
+        BatchPreview,
+        ChangeSet,
+        FileChangeStats,
+        FilePreview,
+    )
+    from mdrefit.domain.preview import PreviewMode, Review
+    from mdrefit.jq.edits import EditView
 
     review = Review(
         effects=ChangeSet(write_set=()),
@@ -895,17 +927,16 @@ def test_edit_object_trimmed_skips_empty_directory_entries() -> None:
             created_directories=(VfsPath.parse("empty_dir"),),
         ),
     )
-    record = edit_object(
-        review,
-        edit_id="0123abcd",
+    edit = EditView(
+        review=review,
+        edit_id=EditId("0123abcd"),
         status="pending",
-        mode="preview",
+        mode=PreviewMode.PREVIEW,
         warnings=(),
-        steps=(),
-        stats={},
-        max_lines=None,
+        steps=lambda: iter(()),
+        stats=FileChangeStats,
     )
-    trimmed = str(record["trimmed"])
+    trimmed = str(edit.record(max_lines=None)["trimmed"])
     assert not trimmed.startswith("\n")
     assert not trimmed.endswith("\n")
     assert "--- a.md" in trimmed

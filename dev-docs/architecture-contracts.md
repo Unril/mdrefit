@@ -817,8 +817,8 @@ class VirtualWorkspace(Protocol):
     def is_ignored(self, path: VfsPath) -> bool: ...
     def read_text(self, path: VfsPath) -> str: ...
     def read_bytes(self, path: VfsPath) -> bytes: ...
-    def relative_input(self, path: VfsPath) -> str | None:
-        """Return a workspace-relative spelling for a read address, or None across drives."""
+    def relative_input(self, path: VfsPath) -> VfsPath | None:
+        """Return a lexical read path relative to the workspace, or None across drives."""
         ...
 
 
@@ -1688,6 +1688,13 @@ class CommittedTransaction:
 type TransactionRecord = PendingTransaction | CommittedTransaction
 
 
+def review_inputs(
+    record: TransactionRecord,
+) -> Iterator[tuple[Step, QuerySource | None]]:
+    """Pair each reviewed forward step with the query that supplied its text."""
+    ...
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class NoopResult:
     """Preparation found no steps to save."""
@@ -2502,7 +2509,6 @@ class ResolvedLinkTarget:
     resolved: VfsPath | None = (
         None  # None when external (URI scheme or workspace-escaping relative path like ../outside.md) or invalid
     )
-    fragment: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -2520,7 +2526,9 @@ class VfsQuery:
     skip: int = 0
     limit: int | None = None
     max_page_bytes: int | None = None  # Compact UTF-8 JSON items array, after jq
-    selection: Selection | None = field(default=None, init=False, repr=False, compare=False)
+    selection: Selection | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
 
     def __post_init__(self) -> None:
         """Validate options and compile any selection once before reading the workspace."""
@@ -2579,7 +2587,7 @@ def query_vfs(
 ) -> QueryPage[object]: ...
 ```
 
-- Validate exclusions, limits, patch restrictions and excerpt size before use. Compile the expression once with its variable bindings. Preserve ordering, duplicates and jq errors.
+- Validate exclusions, limits, patch restrictions and excerpt size before use. Patch export rejects every paging option, including `max_page_bytes`, before preparing or loading an edit. Compile the expression once with its variable bindings. Preserve ordering, duplicates and jq errors.
 - Reject jq `halt` and `halt_error`, including code zero, with `INVALID_QUERY`. Report the jq code without exposing its payload or terminating the host. A halted scan cannot certify a complete audit.
 - Reject non-finite numbers anywhere in an emitted JSON result with `INVALID_QUERY`. Filters can still transform non-finite inputs into valid JSON values.
 - When an explicit non-empty `root` does not resolve, raise `ConflictError(Reason.MISSING)`. For headings in an existing document, match the requested title independently of its ancestors and return up to five close, fully qualified paths with occurrence indices. Suggest only another frontmatter format for a missing frontmatter block.
@@ -2590,11 +2598,12 @@ The [jq adapter](./purejq-lazy-fields.md) exposes the [node fields](./query-and-
 
 - `.children` lists immediate children. Directories expose physical entries. Documents expose frontmatter, top-level sections and closing definitions in source order, omitting absent blocks. Sections expose direct subsections. Other nodes have no children.
 - Both walks yield the starting node first. `walk_fs` descends only through directories. `walk_nodes` follows every child, including document blocks and sections. The same jq helpers run on live, projected and draft nodes.
-- Listing names, depths and `n_bytes` with `walk_fs` requires no document reads. Directory summaries use the same byte count as file nodes. Compute `n_chars` and `n_lines` from cached normalized text without Markdown parsing. Opening a heading tree needs source ranges but no metadata decode or target resolution.
+- List a directory directly from its filtered entries. Listing names, depths and `n_bytes` with `walk_fs` needs no document state. Allocate that state on first use and compute `n_chars` and `n_lines` from cached normalized text without Markdown parsing. Opening a heading tree needs source ranges but no metadata decode or target resolution.
 - Inspect the selected file's bytes for `bom`, `newline` and `final_newline` only on demand. Share line-ending detection with `FileTextFormat.decode`. Expose mixed endings and bare CR for inspection while keeping normalized reads strict. A file without line breaks has no observed style, even though a rewrite defaults to LF.
-- Bind the receiving file for each generated step, including replay. A cached filter can write to several destinations. `md_link` and `toc` use the receiving file as their link origin. `md_link_from(path)` supplies an explicit origin. For external reads, translate only the physical root for link formatting. Keep the requested node addresses in the results.
-- Resolve each written occurrence at most once per query. Share an exact-target backlink index across nodes in the same workspace pass. Retain the source owner and line. Do not retain the index across draft changes.
-- Render diffs and counts for requested rows. Reuse line work within a review. Selecting a path alone requires no diff.
+- Use the workspace-relative spelling for lookups when an absolute input names a path inside the workspace. Apply the same rule to drafts, projected entries, link resolution, audits and backlink keys. Preserve the requested spelling and depth origin on returned nodes. Do not follow symlinks to decide path identity or expand write permissions.
+- Bind the receiving file's path components once per generated step, including replay. A cached filter can write to several destinations. `md_link` and `toc` use the receiving file as their link origin. Validate explicit [link origins](./query-and-preview.md#built-in-jq-helpers) when jq evaluates them.
+- Use the same heading addresses for traversal and direct link ownership. Share each written occurrence across link fields and resolve its target only on demand. Share successful results and the exact-target backlink index within one query. A skipped probe during an audit cannot mask a later required read.
+- Render diffs and counts for requested rows. Reuse line work within a review. Load saved-edit operations and file statistics only when selected. Preparation still returns its required totals.
 
 #### Query views and scan metadata
 

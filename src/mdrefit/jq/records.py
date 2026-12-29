@@ -1,6 +1,6 @@
 """Read-only input records for purejq. Only ordinary JSON values leave the adapter."""
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, final
 
 from ._compat import register_record
@@ -10,34 +10,23 @@ if TYPE_CHECKING:
 
 __all__ = ["LazyRecord"]
 
-_PENDING = sentinel("_PENDING")
-
 
 @final
 class LazyRecord(dict[str, object]):
     """Advertise all keys immediately and load each deferred field once."""
 
-    __slots__ = ("_load",)
-
-    def __init__(
-        self,
-        fields: dict[str, object],
-        deferred: dict[str, Callable[[], object]],
-    ) -> None:
-        super().__init__(fields)
-        self.update(dict.fromkeys(deferred, _PENDING))
-        self._load = deferred
+    __slots__ = ()
 
     def _materialize(self) -> None:
-        for key in tuple(self._load):
+        for key in self:
             self[key]
 
     def __getitem__(self, key: str) -> object:
         value = super().__getitem__(key)
-        if value is _PENDING:
-            value = self._load[key]()
+        # Only loaders are callable. JSON values include cached nulls.
+        if callable(value):
+            value = value()
             self[key] = value
-            del self._load[key]
         return value
 
     def get(self, key: object, default: object = None, /) -> object:
