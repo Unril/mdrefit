@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import InitVar, dataclass, field, replace
 from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
+from itertools import pairwise
 from pathlib import PurePosixPath
 
 from .._compat import freeze
@@ -354,40 +355,39 @@ class PhysicalEvidence:
         )
 
     def replacements(
-        self, move: FsMove, *, path_key: PathKey
-    ) -> dict[PurePosixPath, FsEntry | FileGuard]:
-        """Only committed creations can occupy a vacated name before undo."""
-        source = path_key(move.source)
-
-        def under_source(path: PurePosixPath) -> bool:
-            return not path.is_relative_to(move.destination) and path_key(
-                path
-            ).is_relative_to(source)
-
-        entries = {
-            path: entry
-            for path, entry in self.revisions.items()
-            if entry is not None and under_source(path)
-        }
-        entries.update(
-            {
-                path: FsEntry(path, identity, True)
-                for path, identity in self.created.items()
-                if under_source(path)
-            }
-        )
-        return entries
+        self, *, path_key: PathKey
+    ) -> dict[PurePosixPath, dict[PurePosixPath, FsEntry | FileGuard]]:
+        """Group committed replacements by vacated source, respecting case-only moves."""
+        sources = {path_key(move.source): move for move in self.relocations}
+        result: dict[PurePosixPath, dict[PurePosixPath, FsEntry | FileGuard]] = {}
+        if not sources:
+            return result
+        for path in self.revisions.keys() | self.created.keys():
+            entry = self.revisions.get(path)
+            if path in self.created:
+                entry = FsEntry(path, self.created[path], True)
+            if entry is None:
+                continue
+            key = path_key(path)
+            for prefix in (key, *key.parents):
+                move = sources.get(prefix)
+                if move is not None and not path.is_relative_to(move.destination):
+                    result.setdefault(move.source, {})[path] = entry
+        return result
 
     def verify_inverse_relocations(self, relocations: tuple[FsMove, ...]) -> None:
-        """Check that undo reverses the committed moves in reverse order."""
+        """Match inverse moves to the committed endpoints and member identities."""
         if not self.relocations:
             return
-        if len(relocations) != len(self.relocations) or not all(
-            actual.is_inverse_of(previous)
-            for previous, actual in zip(
-                reversed(self.relocations), relocations, strict=True
-            )
-        ):
+        # Interleaved chains can finish in a different order on inverse replay.
+        remaining = {move.destination: move for move in self.relocations}
+        for actual in relocations:
+            previous = remaining.pop(actual.source, None)
+            if previous is None or not actual.is_inverse_of(previous):
+                raise ConflictError(
+                    Reason.MODIFIED, "Relocation inventory changed before undo"
+                )
+        if remaining:
             raise ConflictError(
                 Reason.MODIFIED, "Relocation inventory changed before undo"
             )
@@ -425,18 +425,6 @@ class RestoredPublicationError(CommitError):
         return replace(
             evidence, revisions=revisions, created=created, relocations=relocations
         )
-
-
-def _decode_preview_side(raw: bytes | None) -> tuple[str | None, int | None]:
-    """Keep BOM and line endings intact for lossless patch export."""
-    if raw is None:
-        return None, None
-    if b"\x00" in raw:
-        return None, len(raw)
-    try:
-        return raw.decode("utf-8"), None
-    except UnicodeDecodeError:
-        return None, len(raw)
 
 
 type _PreviewMoves = tuple[Relocation, ...]
@@ -481,8 +469,8 @@ def _preview_files(
     previews: list[FilePreview] = []
     for change in changes:
         path = path_to_vfs(change.path)
-        before_text, before_bin = _decode_preview_side(change.before)
-        after_text, after_bin = _decode_preview_side(change.after)
+        before_text, before_bin = FilePreview.decode_side(change.before)
+        after_text, after_bin = FilePreview.decode_side(change.after)
         previews.append(
             FilePreview(
                 path=deleted_sources.get(path, path),
@@ -521,13 +509,14 @@ def index_path_changes(
     return creates, removes
 
 
-def _order_directory_entries(
+def _order_entry_changes(
     order: TopologicalSorter[int],
     actions: tuple[_Action, ...],
     creates: dict[PurePosixPath, int],
     removes: dict[PurePosixPath, int],
+    writes: dict[PurePosixPath, int],
 ) -> None:
-    """A parent arrives before its children and leaves after them."""
+    """Create parents before children, remove them last and rename before rewriting."""
     for path, i in removes.items():
         parent = next((p for p in path.parents if p in removes), None)
         if parent is not None:
@@ -535,6 +524,8 @@ def _order_directory_entries(
     for i, action in enumerate(actions):
         path = action.destination if isinstance(action, FsMove) else action.path
         order.add(i, *(creates[p] for p in path.parents if p in creates))
+        if isinstance(action, FsMove) and path in writes:
+            order.add(writes[path], i)
 
 
 def _order_name_reuse(
@@ -555,6 +546,33 @@ def _order_name_reuse(
                 order.add(i, blocker)
 
 
+def _relax_receiver_priority(
+    error: CycleError,
+    actions: tuple[_Action, ...],
+    dependencies: dict[tuple[int, int], None],
+) -> None:
+    """Only staged in-place writes can trade receiver priority for compensation."""
+    cycle: list[int] = error.args[1]
+    in_place = {
+        i
+        for i in cycle
+        if isinstance(action := actions[i], FileChange)
+        and action.action is CommittedFileAction.MODIFIED
+    }
+    for receiver, donor in pairwise(cycle):
+        if (
+            donor in in_place
+            and receiver in in_place
+            and (donor, receiver) in dependencies
+        ):
+            del dependencies[donor, receiver]
+            return
+    raise ConflictError(
+        Reason.CONSTRAINT,
+        "Circular file write and case-alias dependency. Use separate edits.",
+    ) from error
+
+
 def _publication_order(batch: FileBatch, path_key: PathKey) -> tuple[_Action, ...]:
     """Sort actual actions once, preserving receiver priority among independent files."""
     receivers = {dep.receiver for dep in batch.dependencies}
@@ -564,29 +582,25 @@ def _publication_order(batch: FileBatch, path_key: PathKey) -> tuple[_Action, ..
         else batch.files
     )
     actions: tuple[_Action, ...] = (*batch.directories, *files, *batch.relocations)
-    if len(actions) < 2 and not receivers:
+    if len(actions) < 2:
         return actions
 
     # Indices avoid hashing file bytes and entire move inventories.
-    order: TopologicalSorter[int] = TopologicalSorter()
     writes = {f.path: i for i, f in enumerate(files, start=len(batch.directories))}
     creates, removes = index_path_changes(actions)
-    _order_directory_entries(order, actions, creates, removes)
-    for move in batch.relocations:
-        # A rewrite can target the renamed file itself as well as a child.
-        if move.destination in writes:
-            order.add(writes[move.destination], creates[move.destination])
-    for dep in batch.dependencies:
-        order.add(writes[dep.donor], writes[dep.receiver])
-    _order_name_reuse(order, path_key, creates, removes)
-
-    try:
-        return tuple(actions[i] for i in order.static_order())
-    except CycleError as error:
-        raise ConflictError(
-            Reason.CONSTRAINT,
-            "Circular file write and case-alias dependency. Use separate edits.",
-        ) from error
+    dependencies = dict.fromkeys(
+        (writes[dep.donor], writes[dep.receiver]) for dep in batch.dependencies
+    )
+    while True:
+        order: TopologicalSorter[int] = TopologicalSorter()
+        _order_entry_changes(order, actions, creates, removes, writes)
+        for donor, receiver in dependencies:
+            order.add(donor, receiver)
+        _order_name_reuse(order, path_key, creates, removes)
+        try:
+            return tuple(actions[i] for i in order.static_order())
+        except CycleError as error:
+            _relax_receiver_priority(error, actions, dependencies)
 
 
 @dataclass(frozen=True, slots=True)

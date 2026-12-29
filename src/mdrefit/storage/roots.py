@@ -22,6 +22,7 @@ __all__ = [
     "explicit_workspace",
     "global_state_dir",
     "lock_file_path",
+    "lock_path_for_key",
     "resolve_cli_workspace",
     "state_db_path",
 ]
@@ -188,13 +189,14 @@ def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
             StorageErrorCode.INVALID_WORKSPACE,
             "Client workspace paths must be absolute directories.",
         )
-    if len(paths) == 1:
+    resolved = {_safe_resolve(path) for path in paths}
+    if len(resolved) == 1:
         return WorkspaceInfo(
-            root=_checked_workspace_dir(_safe_resolve(paths[0])),
+            root=_checked_workspace_dir(resolved.pop()),
             source=WorkspaceSource.CLIENT,
         )
     cwd = _safe_resolve(Path.cwd())
-    if any(_safe_resolve(path) == cwd for path in paths):
+    if cwd in resolved:
         return WorkspaceInfo(
             root=_checked_workspace_dir(cwd), source=WorkspaceSource.CLIENT_CWD
         )
@@ -212,8 +214,21 @@ def canonical_workspace_key(root: Path) -> str:
 def global_state_dir() -> Path:
     """Return the global `~/.mdrefit` state directory (overridable via `MDREFIT_STATE_DIR`)."""
     override = os.environ.get(STATE_DIR_ENV)
-    base = Path(override).expanduser() if override else Path.home() / ".mdrefit"
-    return base.resolve()
+    if override is not None and not override.strip():
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR, f"{STATE_DIR_ENV} cannot be blank."
+        )
+    try:
+        base = (
+            Path(override).expanduser()
+            if override is not None
+            else Path.home() / ".mdrefit"
+        )
+        return base.resolve()
+    except (OSError, RuntimeError, ValueError) as error:
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR, f"Cannot resolve state directory: {error}"
+        ) from error
 
 
 def state_db_path() -> Path:
@@ -223,5 +238,10 @@ def state_db_path() -> Path:
 
 def lock_file_path(root: Path) -> Path:
     """Return the persistent 0-byte OS lock anchor path under `~/.mdrefit/locks/<sha256>.lock`."""
-    digest = hashlib.sha256(canonical_workspace_key(root).encode("utf-8")).hexdigest()
+    return lock_path_for_key(canonical_workspace_key(root))
+
+
+def lock_path_for_key(key: str) -> Path:
+    """Hash the stored key without consulting a potentially changed workspace."""
+    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
     return global_state_dir() / LOCKS_DIR_NAME / f"{digest}.lock"

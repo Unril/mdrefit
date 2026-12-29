@@ -10,6 +10,7 @@ __lazy_modules__ = [
     "tomlkit.exceptions",
 ]
 
+import re
 import tomllib
 from bisect import bisect_left, bisect_right
 from collections import Counter
@@ -169,6 +170,7 @@ class Frontmatter:
     @classmethod
     def extract(cls, source: str) -> tuple[Frontmatter | None, str]:
         """Split optional leading YAML or TOML frontmatter from Markdown body text."""
+        source = source.removeprefix("\ufeff")
         block = cls.leading(source)
         if block is None:
             return None, source
@@ -187,6 +189,7 @@ class Frontmatter:
     @classmethod
     def leading(cls, source: str) -> Frontmatter | None:
         """Read the leading block without decoding metadata or copying the body."""
+        source = source.removeprefix("\ufeff")
         if not source.startswith(("---", "+++")):
             return None
         start = source.find("\n") + 1
@@ -562,7 +565,7 @@ class _YamlEntry:
         if not self.block:
             return value, source[self.end : source.index("\n", self.end)], ""
         header, newline, body = value.partition("\n")
-        prefix = header.partition("#")[0].rstrip()
+        prefix = re.split(r"[ \t]#", header, maxsplit=1)[0].rstrip()
         return prefix, header[len(prefix) :], newline + body
 
     def replacement(self, base: str, new: _YamlEntry | None, incoming: str) -> Edit:

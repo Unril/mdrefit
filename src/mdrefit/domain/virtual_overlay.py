@@ -147,9 +147,7 @@ class VirtualOverlay:
 
     def create_file(self, path: VfsPath) -> None:
         """Make a new or restored file visible even after an earlier removal."""
-        existing = self._removed.get(path)
-        if existing is not None and existing.kind is not _RemovalKind.DIRECTORY:
-            del self._removed[path]
+        # A staged replacement hides the deletion only until it moves away.
         self._created.add(path)
         self._added(path)
 
@@ -167,9 +165,6 @@ class VirtualOverlay:
 
     def create_directory(self, path: VfsPath) -> None:
         """Make a restored directory visible and schedule explicit creation."""
-        existing = self._removed.get(path)
-        if existing is not None and existing.kind is not _RemovalKind.FILE:
-            del self._removed[path]
         self._created_directories[path] = None
         self._added(path)
 
@@ -198,7 +193,7 @@ class VirtualOverlay:
         return frozenset(
             path
             for path, entry in self._removed.items()
-            if entry.kind is _RemovalKind.FILE
+            if entry.kind is _RemovalKind.FILE and path not in self._created
         )
 
     def _mask_destination_removals(self, move: Relocation) -> None:
@@ -212,7 +207,7 @@ class VirtualOverlay:
             return
         for path in dropped:
             del self._removed[path]
-        self._superseded_removals[move] = dropped
+        self._superseded_removals.setdefault(move, {}).update(dropped)
 
     def _restore_superseded(self, move: Relocation) -> None:
         """Restore masked destination removals once `move` is cancelled or moved away."""
@@ -243,14 +238,28 @@ class VirtualOverlay:
             self._remap_removals(Relocation(source=path, destination=original))
         for move in cancelled:
             self._restore_superseded(move)
+        if cancelled:
+            for move in net_relocations(self._relocations):
+                self._mask_destination_removals(move)
         self._invalidate_staged()
 
-    def _is_explicitly_removed(self, path: VfsPath) -> bool:
-        """Report whether path or an ancestor was explicitly removed (excluding undo cleanup markers)."""
-        return any(
+    def cancel_created_moves(self, owned: tuple[VfsPath, ...]) -> None:
+        """Undo an implicit parent's creation by deleting owned children at their live addresses."""
+        for move in reversed(self.relocations):
+            if self.origin_of(move.destination) in owned:
+                self.cancel_removed_move(move.destination)
+
+    def _has_physical_source(self, path: VfsPath) -> bool:
+        """Only surviving disk entries can carry removals through a physical rename."""
+        if path in self._created or path in self._created_directories:
+            return False
+        if any(
             entry.kind is not _RemovalKind.CLEANED and path.has_prefix(removed)
             for removed, entry in self._removed.items()
-        )
+        ):
+            return False
+        # A parent created implicitly by inserting a child has no disk entry either.
+        return self._origin_kind(path) is not None
 
     def relocate_entries(self, move: Relocation) -> None:
         """Carry staged descendants, including prior deletions, to their final addresses."""
@@ -260,10 +269,10 @@ class VirtualOverlay:
                 Reason.CONSTRAINT,
                 "Cannot move entries into or out of a relocated directory. Use separate edits.",
             )
-        source_removed = self._is_explicitly_removed(move.source)
-        self._mask_destination_removals(move)
-        if not source_removed:
+        if self._has_physical_source(move.source):
+            self._mask_destination_removals(move)
             self._remap_removals(move)
+            self._relocations.append(move)
         self._created = {move.apply(path) for path in self._created}
         self._created_directories = dict.fromkeys(
             move.apply(path) for path in self._created_directories
@@ -271,10 +280,6 @@ class VirtualOverlay:
         for prior in list(self._superseded_removals):
             if prior.destination.has_prefix(move.source):
                 self._restore_superseded(prior)
-        # Undo can move a restored tree out of a name already vacated by a rename.
-        # Its staged entries move, but there is no second physical source.
-        if not source_removed and self.origin_of(move.source) is not None:
-            self._relocations.append(move)
         self._invalidate_staged()
 
     def _trace_origin(self, path: VfsPath) -> tuple[VfsPath | None, list[Relocation]]:
@@ -401,7 +406,9 @@ class VirtualOverlay:
         return tuple(
             path
             for path, entry in self._removed.items()
-            if entry.kind is _RemovalKind.DIRECTORY and path not in parents
+            if entry.kind is _RemovalKind.DIRECTORY
+            and path not in parents
+            and path not in self._created_directories
         )
 
     def resolve_physical(

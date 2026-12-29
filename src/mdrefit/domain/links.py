@@ -50,7 +50,7 @@ __all__ = [
 ]
 
 _INLINE_TOKEN = re.compile(r"!?\[|\]\(|\]|`+")
-_BRACKETS = re.compile(r"\[|\]\(?")
+_BRACKETS = re.compile(r"!?\[|\]\(?")
 _LINK_SPACE = re.compile(r"[ \t]*(?:\r?\n[ \t>]*)?")
 _AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\x00-\x20]*>")
 _BACKTICKS = re.compile(r"`+")
@@ -85,17 +85,25 @@ def _skip_link_space(text: str, start: int, end: int) -> int:
 
 
 def _destination_span(
-    text: str, bracket: re.Match[str], end: int
+    text: str, bracket: re.Match[str], stack: list[tuple[int, bool]]
 ) -> tuple[int, int] | None:
-    """Return the protected destination-and-title span after a closing bracket, or None."""
+    """Consume one closing bracket and protect the destination and title of a valid link."""
+    if not stack:
+        return None
+    _, image = stack.pop()
     if bracket.group() != "](":
         return None
+    end = bracket.endpos
     start = _skip_link_space(text, bracket.end(), end)
     destination = parseLinkDestination(text, start, end)
     if not destination.ok:
         return None
     matched = _match_inline_close(text, destination.pos, end)
-    return (start, matched[0]) if matched is not None else None
+    if matched is None:
+        return None
+    if not image:
+        _discard_outer_links(stack)
+    return start, matched[0]
 
 
 def _code_span(
@@ -163,7 +171,7 @@ def _inline_exclusions(text: str, start: int, end: int, token: Token) -> Iterato
     )
     last_end = _backtick_ends(text, start, end)
     cursor = start
-    depth = 0
+    stack: list[tuple[int, bool]] = []
     for match in _inline_markers(
         text, start, end, _BACKTICKS, include_brackets=has_title or bool(last_end)
     ):
@@ -173,14 +181,11 @@ def _inline_exclusions(text: str, start: int, end: int, token: Token) -> Iterato
             span = _code_span(text, match, end, last_end)
         elif match.re is not _BRACKETS:
             span = match.span()
-        elif match.group() == "[":
-            depth += 1
-            continue
-        elif not depth:
+        elif match.group().endswith("["):
+            _push_inline_opener(text, match, stack)
             continue
         else:
-            depth -= 1
-            span = _destination_span(text, match, end)
+            span = _destination_span(text, match, stack)
         if span:
             yield (CharOffset(span[0]), CharOffset(span[1]))
             cursor = span[1]
@@ -273,6 +278,12 @@ def _push_inline_opener(
     stack.append((start, image))
 
 
+def _discard_outer_links(stack: list[tuple[int, bool]]) -> None:
+    """A link invalidates enclosing links up to the nearest image description."""
+    last_image = next(rlocate(stack, itemgetter(1)), -1)
+    del stack[last_image + 1 :]
+
+
 def _resolve_inline_close(
     text: str, match: re.Match[str], stack: list[tuple[int, bool]]
 ) -> tuple[_LinkMatch | None, int]:
@@ -286,9 +297,7 @@ def _resolve_inline_close(
     if close_end is None:
         return None, match.start() + 1
     if not is_image:
-        # CommonMark forbids nested links, but an enclosing image isolates alt text from outer links.
-        last_image = next(rlocate(stack, itemgetter(1)), -1)
-        del stack[last_image + 1 :]
+        _discard_outer_links(stack)
     return parsed, close_end
 
 
@@ -623,17 +632,14 @@ def _destination_pattern(*, inline: bool, use_angle: bool) -> str:
     return r"[^()\x00-\x20\x7f#<>\\]+" if inline else r"[^\x00-\x20\x7f#<>\\]+"
 
 
-def _needs_percent_encoding(target: str, relative: str, *, encode: bool) -> bool:
+def _needs_percent_encoding(target: str, relative: str) -> bool:
     """Report whether a rebased destination requires URL percent-encoding."""
     return (
         "%" in target
         or "%" in relative
-        or "?" in relative
+        or any(c in relative for c in "?#<>")
         or any(ord(c) < 0x20 or ord(c) == 0x7F for c in relative)
-        or (
-            encode
-            and (any(c in relative for c in "#<>") or unescapeAll(relative) != relative)
-        )
+        or unescapeAll(relative) != relative
     )
 
 
@@ -644,7 +650,6 @@ def rebase_spelling(
     parent: str,
     inline: bool,
     angle: bool = False,
-    encode: bool = False,
     preserve_valid: bool = True,
 ) -> tuple[str, bool]:
     """Compute a valid relative Markdown spelling and angle-bracket flag for final from parent."""
@@ -654,7 +659,7 @@ def rebase_spelling(
     use_angle = angle or any(c in relative for c in " ()")
     if ":" in relative.partition("/")[0]:
         relative = f"./{relative}"
-    if _needs_percent_encoding(target, relative, encode=encode):
+    if _needs_percent_encoding(target, relative):
         relative = quote(relative, safe="/ ()" if use_angle else "/")
     if target.endswith("/"):
         relative += "/"

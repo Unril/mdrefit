@@ -8,28 +8,14 @@ def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
     """Keep physical paths out of the domain, shared types and virtual entry points."""
 
     src_root = Path(__file__).resolve().parents[1] / "src" / "mdrefit"
-    pure_files = (
-        sorted((src_root / "domain").glob("*.py"))
-        + sorted((src_root / "jq").glob("*.py"))
-        + sorted((src_root / "mcp").glob("*.py"))
-        + [p for p in sorted((src_root / "cli").glob("*.py")) if p.name != "context.py"]
-        + [
-            src_root / name
-            for name in (
-                "__init__.py",
-                "__main__.py",
-                "_compat.py",
-                "common.py",
-                "errors.py",
-                "engine.py",
-                "query.py",
-                "operations.py",
-            )
-        ]
-    )
+    physical = {"backend.py", "cli/context.py", "storage", "persistence"}
+    assert all((src_root / name).exists() for name in physical)
     offenders: list[str] = []
-    for path in pure_files:
-        name = path.relative_to(src_root).as_posix()
+    for path in sorted(src_root.rglob("*.py")):
+        relative = path.relative_to(src_root)
+        name = relative.as_posix()
+        if name in physical or relative.parts[0] in physical:
+            continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
         offenders.extend(
             f"{name}:{node.lineno}"

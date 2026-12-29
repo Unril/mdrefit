@@ -388,13 +388,17 @@ _LINK_TOKEN_STRATEGY = st.lists(
 
 @given(source=_LINK_TOKEN_STRATEGY)
 def test_scan_links_bounds_never_crash(source: str) -> None:
-    """Syntactic link scanning never crashes and keeps every span inside source bounds."""
+    """Source-ordered destinations reconstruct the exact token and its line."""
     links = scan_links(source)
     event("links:found" if links else "links:none")
     target(float(len(links)), label="link_count")
+    previous_end = 0
     for link in links:
-        assert 0 <= link.start <= link.end <= len(source)
-        assert link.line >= 1
+        assert previous_end <= link.start <= link.end <= len(source)
+        assert source[link.start : link.end] == link.raw_token
+        assert link.spelling + link.query + link.fragment == link.target
+        assert link.line == source.count("\n", 0, link.start) + 1
+        previous_end = link.end
 
 
 @st.composite

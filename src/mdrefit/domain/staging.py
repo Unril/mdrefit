@@ -16,11 +16,9 @@ from .documents import (
     Document,
     Fragment,
     Owner,
-    Section,
     collect_addresses,
 )
 from .draft import VfsDraft
-from .edits import CharOffset, Edit
 from .intents import (
     Insert,
     Move,
@@ -49,8 +47,8 @@ from .references import (
     reference_uses,
 )
 from .transfers import Transfer, TransferTracker, remove_entry
-from .updates import apply_update, file_link_endpoints, review_update
-from .v4a import resolve_hunks
+from .updates import apply_update, file_link_endpoints, join_empty_body, review_update
+from .v4a import resolve_hunks, without_final_lf
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
 __all__ = ["stage"]
@@ -289,14 +287,12 @@ def _bind_step_references(
         return (), None
     operands = _operands(draft, step, bound)
     _warn_ignored_operands(draft, step, operands, bound)
-    target = bound.target if isinstance(bound, Transfer) else bound
-    # Structural transfers cannot be retried by resetting fragment text alone.
-    occupied_receiver = (
-        isinstance(op, Insert)
-        and isinstance(target, VfsEntry)
-        and target.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION)
+    # A copy can change multiple owners. Only a literal insert can retry as text.
+    discover = discover_links or (
+        isinstance(bound, Transfer)
+        and isinstance(bound.target, VfsEntry)
+        and bound.target.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION)
     )
-    discover = discover_links or occupied_receiver
     loaded = draft.load_documents(operands, discover_links=discover)
     if not discover and not _needs_reference_index(step):
         return operands, None
@@ -307,17 +303,18 @@ def _bind_step_references(
 def _text_operands(
     draft: VfsDraft,
     operands: tuple[VfsPath | ResolvedDestination, ...],
-    step: Step,
+    bound: Transfer | ResolvedDestination | None,
     *,
     discover: bool,
 ) -> dict[VfsPath, str]:
-    """Only fragment edits can be retried by restoring a document's pre-step text."""
-    if discover or isinstance(step.operation, Insert):
+    """Keep the original receiver text for a possible retry after a slug shift."""
+    if discover or isinstance(bound, Transfer):
         return {}
+    paths = (item if isinstance(item, VfsPath) else item.path for item in operands)
     return {
         path: draft.documents[path].render()
-        for path in operands
-        if isinstance(path, VfsPath) and path in draft.documents
+        for path in paths
+        if path in draft.documents
     }
 
 
@@ -337,7 +334,7 @@ def _stage_attempt(
     uses = reference_uses(sources)
     before = _snapshot_anchors(sources, bound)
     original = (
-        _text_operands(draft, operands, step, discover=discover) if before else {}
+        _text_operands(draft, operands, bound, discover=discover) if before else {}
     )
     transfers = _execute(draft, index, op, bound, sources)
     moves = draft.step.active_relocations()
@@ -348,14 +345,13 @@ def _stage_attempt(
     _repair_references(draft, index, uses, plan, repair_links=step.repair_links)
     if transfers is not None:
         transfers.finalize(index)
-    shifts = _diff_anchor_snapshots(before, draft.reference_documents())
+    documents = draft.reference_documents()
+    shifts = _diff_anchor_snapshots(before, documents)
+    verify_anchor_slugs(documents, (change.after for change in shifts))
     prior = index.prior_links(moves) if index and step.repair_links else ()
     effects = replace(draft.changes(), anchor_changes=shifts, prior_links=prior)
-    if shifts:
-        verify_anchor_slugs(
-            draft.reference_documents(),
-            (change.after for change in shifts),
-        )
+    if isinstance(op, Patch):
+        return effects.with_direct_replacements()
     return review_update(draft, op, effects) if isinstance(op, Update) else effects
 
 
@@ -385,23 +381,8 @@ def _patch_body(draft: VfsDraft, patch: Patch) -> None:
         body = fragment.read(bound.owner)
     owner = bound.owner
     edits = resolve_hunks(body, patch.hunks)
-    if (
-        not body
-        and isinstance(owner, Section)
-        and not owner.heading.source.endswith("\n")
-    ):
-        # The join belongs to the heading; the hunk remains body-relative.
-        end = CharOffset(len(owner.heading.source))
-        draft.splice(
-            target,
-            Fragment.HEADING,
-            (Edit(start=end, end=end, text="\n"),),
-            owner=owner,
-            replay_mode=ReplayMode.EXACT,
-        )
-        edits = tuple(
-            replace(edit, text=edit.text.removesuffix("\n")) for edit in edits
-        )
+    if not body and join_empty_body(draft, bound):
+        edits = tuple(replace(edit, text=without_final_lf(edit.text)) for edit in edits)
     draft.splice(target, fragment, edits, owner=owner, replay_mode=ReplayMode.EXACT)
 
 

@@ -1,33 +1,669 @@
-# Shared Project Atlas commands. Each entry runs independently on a fresh copy.
-# Add examples="list-sections read-section" to the opening sh fence in a guide
-# or the skill's workflows.md. Run just docs to fill it. Keep jq lookups in jq.yaml.
+# Run just docs. Each example starts on a fresh Project Atlas copy.
+# Tags select page/slot destinations. Steps run in order with the same edit.
+# EDIT_ID stands for the returned ID. Each page uses the example name as the
+# field prefix, e.g. RENAME_ID. The skill omits output and skill: false steps.
+# note introduces a command. effect explains the result. after records a history
+# transition. Omitted stderr is empty. Exit status defaults to 0.
+# Use | for output ending in LF and |- for output without a final newline.
+states:
+  setup: "`docs/setup.md` has a Setup heading with two subsections, Requirements and Install."
+  links: "Both `docs/guide.md` and `README.md` link to the Install heading in `docs/setup.md`."
+  guide: "In `docs/guide.md`, `First steps` comes first under Guide and `Before sharing` comes last."
+  copy: "The `First steps` section links to Setup. The directory `docs/tutorials` exists and has no `first-steps.md`."
+  status: "`docs/operations.md` has a YAML block with `status: reviewed`."
+  prose: "The Install section of `docs/setup.md` mentions the repository root once and contains a shell example."
+  target: "The Operations link in `docs/guide.md` points to `operations.md`. Both it and `index.md` exist in `docs`."
+  audit: "The `docs` directory contains 15 readable Markdown documents with no broken local links."
+  index: "`docs/setup.md` has three headings. There is no `index.md` at the workspace root."
+  rename: "Two pages link to `docs/setup.md#install`. The path `docs/install.md` is vacant."
+  contents: "`docs/setup.md` contains Requirements and Install under Setup. It has no Contents section."
+  tutorials: "Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant."
+  merge: "`docs/guide.md` exists. The three Markdown files directly inside `docs/tutorials` will be merged into it."
+  metadata: "`docs/operations.md` has YAML frontmatter. `docs/guide.md` has none."
+  requirements: "The Requirements section in `docs/setup.md` links to an environment sample one directory above `docs`."
+  images: "Two images live in `assets`. A third image in the Markdown has an external URL."
+  filters: "Only `docs/operations.md` has `status: reviewed`. There are no drafts."
+  endings: "Atlas Markdown files use LF, end in a newline and have no byte order mark."
+  introduction: "The `# Index` heading in `docs/index.md` has introductory text followed by `## Paths through the collection`."
+  documents: "The `docs` directory contains 15 Markdown documents in several subdirectories."
 
-# Find and inspect targets
-list-sections: |-
-  mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
-read-section: |-
-  mdrefit query 'docs/setup.md/# Setup/## Install'
-heading-backlinks: |-
-  mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}'
-subtree-backlinks: |-
-  mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}'
-audit-docs: |-
-  mdrefit query docs -s '.audit.broken[]' --fail-if-any
+examples:
+  list-sections:
+    tags: [skill/read, cli/find, query/start]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+        stdout: |
+          docs/setup.md/# Setup
+          docs/setup.md/# Setup/## Requirements
+          docs/setup.md/# Setup/## Install
+        note: List section paths. Copy the full path, including parent headings.
 
-# Prepare one edit at a time
-rename-and-update: |-
-  mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation
-reorder-section: |-
-  mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'
-copy-section: |-
-  mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md
-remove-section: |-
-  mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'
-replace-prose: |-
-  mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique
-retarget-link: |-
-  mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
-update-frontmatter: |-
-  mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'
-new-contents: |-
-  mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[] | {path, trimmed}'
+  read-section:
+    tags: [skill/read, query/start]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Install'
+        stdout: |
+          ## Install
+
+          Run the installation command from the repository root.
+
+          ```sh
+          uv sync
+          ```
+        note: Read Install verbatim, including its heading and code fence.
+
+  heading-style:
+    tags: [query/start]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query docs/setup.md -s '.heading_style' -F plain
+        stdout: |
+          atx
+        note: Check the document’s heading style.
+        effect: The H1 and H2 headings use `#` markers (`atx`).
+
+  backlinks:
+    tags: [skill/links, query/links]
+    before: links
+    steps:
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}' -F ndjson
+        stdout: |
+          {"source": "docs/guide.md/# Guide/## First steps", "line": 7}
+          {"source": "README.md/# Project Atlas", "line": 5}
+        note: Find incoming links to this exact heading and their source lines.
+      - command: |-
+          mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}' -F ndjson
+        stdout: |
+          {"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
+          {"source": "README.md/# Project Atlas", "line": 5, "target": "docs/setup.md#install"}
+        note: Include links to the document and all its descendants.
+        effect: Both targets end in `#install` because no other node in this document has incoming links.
+
+  audit-docs:
+    tags: [skill/links, cli/audit]
+    before: audit
+    steps:
+      - command: |-
+          mdrefit query docs -s '.audit.broken[]' --fail-if-any -F ndjson
+        stdout: ""
+        stderr: |
+          meta: scanned=15 excluded=0 skipped=0 total=0
+        note: Check outgoing links in `docs` and fail on broken targets.
+        effect: Empty stdout and zero skipped files confirm a clean scan.
+
+  reorder-section:
+    tags: [skill/sections, cli/reorder]
+    before: guide
+    steps:
+      - command: |-
+          mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'
+        stdout: |
+          docs/guide.md (+8 -7)
+          Prepared EDIT_ID · 1 file · +8 -7
+        after: pending
+        note: Give the destination parent and the next sibling.
+        effect: The draft places `Before sharing` first, ahead of `First steps`.
+
+  copy-section:
+    tags: [skill/sections, cli/copy]
+    before: copy
+    steps:
+      - command: |-
+          mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md
+        stdout: |
+          docs/tutorials/first-steps.md (+4 -0, new)
+          Prepared EDIT_ID · 1 file · +4 -0
+        after: pending
+        note: Copy a section into a new file.
+        effect: The original section stays in place. The copy links back to `../setup.md#install`.
+
+  remove-section:
+    tags: [skill/sections, cli/remove]
+    before: guide
+    steps:
+      - command: |-
+          mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'
+        stdout: |
+          docs/guide.md (+0 -7)
+          Prepared EDIT_ID · 1 file · +0 -7
+        after: pending
+        note: Remove a section and its descendants. Check for links that would lose their targets.
+        effect: Only `docs/guide.md` changes. The preview removes seven lines.
+
+  replace-prose:
+    tags: [skill/update, cli/unique]
+    before: prose
+    steps:
+      - command: |-
+          mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique
+        stdout: |
+          docs/setup.md (+1 -1)
+          Prepared EDIT_ID · 1 file · +1 -1 · 1 replacement
+        after: pending
+        note: Replace one match in prose.
+        effect: The sentence ends in `project root.` The `uv sync` code block stays intact.
+
+  retarget-link:
+    tags: [skill/update, cli/retarget]
+    before: target
+    steps:
+      - command: |-
+          mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
+        stdout: |
+          docs/guide.md (+1 -1)
+          Prepared EDIT_ID · 1 file · +1 -1 · 1 replacement
+        after: pending
+        note: Use workspace paths to change a link destination.
+        effect: The proposed link is `[Operations](index.md)`. Its label stays the same.
+
+  update-frontmatter:
+    tags: [skill/update, cli/metadata]
+    before: status
+    steps:
+      - command: |-
+          mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'
+        stdout: |
+          docs/operations.md (+1 -1)
+          Prepared EDIT_ID · 1 file · +1 -1 · 1 replacement
+        after: pending
+        note: Target the YAML block directly.
+        effect: The draft changes `status` to `published` and preserves the other keys.
+
+  new-contents:
+    tags: [skill/index, query/index]
+    before: index
+    steps:
+      - command: |-
+          mdrefit query docs/setup.md -s 'walk_nodes | toc(3)' -F plain
+        stdout: |
+          - [Setup](#setup)
+            - [Requirements](#requirements)
+            - [Install](#install)
+        note: Print a contents list through H3. A query on the source uses local fragments.
+        skill: false
+      - command: |-
+          mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[].after' -F raw
+        stdout: |-
+          - [Setup](docs/setup.md#setup)
+            - [Requirements](docs/setup.md#requirements)
+            - [Install](docs/setup.md#install)
+        stderr: |
+          warning: Applying this edit changes 1 file.
+          Prepared EDIT_ID · 1 file · +3 -0
+        after: pending
+        note: Generate a new index through H3. Review its proposed content with `--result`.
+        effect: Links start at the receiving file, so each target now includes `docs/setup.md`.
+
+  rename:
+    tags: [skill/rename, advanced/rename]
+    before: rename
+    steps:
+      - command: |-
+          mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation
+        stdout: |
+          docs/guide.md (+1 -1, derived)
+          docs/setup.md -> docs/install.md (+1 -1, moved)
+          README.md (+1 -1, derived)
+          Prepared EDIT_ID · 3 files · +3 -3 · 1 replacement
+        after: pending
+        note: Rename the file, then the heading at its new path.
+        effect: The preview covers one move and two automatic link repairs. All three files on disk are unchanged.
+      - command: |-
+          mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path' -F plain
+        stdout: |
+          docs/guide.md
+          README.md
+        stderr: |
+          warning: Applying this edit changes 3 files.
+          Apply preview · Edit ID: EDIT_ID
+        note: List files changed only by automatic repairs. Filtering the preview leaves the entire edit in scope.
+        skill: false
+      - command: |-
+          mdrefit query EDIT_ID/docs/install.md -s 'walk_nodes | sections | select(.title == "Installation") | .backlinks[].target' -F plain
+        stdout: |
+          install.md#installation
+          docs/install.md#installation
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check the repaired targets in the proposed document’s backlinks.
+        effect: &review_diff |-
+          **Review the full diff before applying.** Check every change against the preview.
+
+          ```sh placeholder="EDIT_ID"
+          mdrefit query EDIT_ID -s '.diff' -F raw
+          ```
+      - command: |-
+          mdrefit apply EDIT_ID
+        stdout: |
+          Applied EDIT_ID · 3 files · 1 replacement
+        after: committed
+        note: Check the rename, heading and both link destinations. If the labels stayed the same and you have approval, apply the edit.
+        effect: The file is now `docs/install.md` on disk. Both referring files link to the new heading.
+      - command: |-
+          mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks[].document' -F plain
+        stdout: |
+          docs/guide.md
+          README.md
+        note: Verify the two incoming links on disk using the new address.
+        skill: false
+      - command: |-
+          mdrefit undo EDIT_ID
+        stdout: |
+          Undone EDIT_ID · 3 files · 1 replacement
+        after: undone
+        note: Undo the same ID to restore the file, heading and links.
+        effect: The original filename, Install heading and both links are back on disk.
+      - command: |-
+          mdrefit undo EDIT_ID
+        stdout: |
+          Noop EDIT_ID · 0 files
+        note: Repeat undo with the same ID.
+        effect: The edit stays undone. No other edit is affected.
+        skill: false
+
+  audit:
+    tags: [advanced/audit]
+    before: rename
+    steps:
+      - command: |-
+          mdrefit prepare move docs/setup.md docs/install.md --no-repair-links
+        stdout: |
+          docs/setup.md -> docs/install.md (+0 -0, moved)
+          Prepared EDIT_ID · 1 file · +0 -0
+        after: pending
+        note: Deliberately disable repairs in a disposable copy. Leave this preview unapplied.
+      - command: |-
+          mdrefit query EDIT_ID/. -s '.audit.broken[] | {document, target, status}' --fail-if-any -F ndjson
+        stdout: |
+          {"document": "docs/guide.md", "target": "setup.md#install", "status": "broken_file"}
+          {"document": "README.md", "target": "docs/setup.md#install", "status": "broken_file"}
+        stderr: |
+          meta: scanned=20 excluded=0 skipped=0 total=2
+          Apply preview · Edit ID: EDIT_ID
+        exit_code: 4
+        note: Scan the entire projected workspace, including `README.md` outside `docs`.
+        effect: Both links still use the old filename. The scan found two broken targets and skipped no files.
+      - command: |-
+          mdrefit undo EDIT_ID
+        stdout: |
+          Undone EDIT_ID · 0 files
+        after: undone
+        note: Mark the pending edit undone.
+        effect: No files need restoring because the move never ran. The same ID remains in history.
+
+  contents:
+    tags: [skill/index, advanced/contents]
+    before: contents
+    steps:
+      - command: |-
+          mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
+            update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md \
+            -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
+            --result '.changes[].path' -F plain
+        stdout: |
+          docs/setup.md
+        stderr: |
+          warning: Applying this edit changes 1 file.
+          Prepared EDIT_ID · 1 file · +3 -0 · 1 replacement
+        after: pending
+        note: Insert Contents first, then fill its body from the same draft. Exclude Contents from its own list. Use `--result` to print only changed paths.
+        effect: Only `docs/setup.md` would change. The new section still exists only in the preview.
+        skill: false
+      - command: |-
+          mdrefit query 'EDIT_ID/docs/setup.md/# Setup/## Contents'
+        stdout: &contents_body |
+          ## Contents
+          - [Requirements](#requirements)
+          - [Install](#install)
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check that the list contains exactly two local links.
+        effect: *review_diff
+        skill: false
+      - command: |-
+          mdrefit apply EDIT_ID
+        stdout: |
+          Applied EDIT_ID · 1 file · 1 replacement
+        after: committed
+        note: Apply only if the diff adds those three lines before Requirements and leaves the rest of the file unchanged.
+        effect: The Contents section is now on disk.
+        skill: false
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Contents'
+        stdout: *contents_body
+        note: Drop the edit ID to verify the saved heading and both links against the preview.
+        skill: false
+      - command: |-
+          mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
+        stdout: |
+          {"status": "noop", "warnings": ["docs/setup.md/# Setup/## Contents (noop)"]}
+        note: Refresh just the body, excluding the Contents heading from the generated list.
+        effect: With unchanged headings, `noop` creates no ID. Stop here to avoid applying an older edit.
+
+  move:
+    tags: [readme/move, home/move, cli/move]
+    before: tutorials
+    steps:
+      - command: |-
+          mdrefit prepare move docs/tutorials guides/tutorials
+        stdout: |
+          docs/concepts/index.md (+1 -1, derived)
+          docs/concepts/notes.md (+1 -1, derived)
+          docs/index.md (+2 -2, derived)
+          docs/operations.md (+1 -1, derived)
+          docs/reference/index.md (+1 -1, derived)
+          docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
+          docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
+          docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
+          notes/glossary.md (+1 -1, derived)
+          README.md (+1 -1, derived)
+          Prepared EDIT_ID · 10 files · +16 -16
+        after: pending
+        note: Preview moving the tutorials and repairing their links.
+        effect: The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
+
+  combined:
+    tags: [cli/combined]
+    before: tutorials
+    steps:
+      - command: |-
+          mdrefit prepare move docs/tutorials guides/tutorials + \
+            update 'guides/tutorials/first-note.md/# First note/## Troubleshooting' \
+            --scope heading --old Troubleshooting --new 'Common problems' \
+            --result '.stats' -F ndjson
+        stdout: |
+          {"modified": 7, "added": 0, "deleted": 0, "moved": 3}
+        stderr: |
+          warning: Applying this edit changes 10 files.
+          Prepared EDIT_ID · 10 files · +17 -17 · 1 replacement
+        after: pending
+        note: Use the new folder name in the second step. Request counts for the combined edit.
+        effect: The heading change is inside a moved file. Three moves and seven other modifications share one ID.
+      - command: |-
+          mdrefit query EDIT_ID/guides/tutorials/first-note.md \
+            -s 'walk_nodes | sections | select(.title == "Common problems") | .path' -F plain
+        stdout: |
+          guides/tutorials/first-note.md/# First note/## Common problems
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check the renamed heading in the proposed file at its new path.
+      - command: |-
+          mdrefit query EDIT_ID/README.md -s 'walk_nodes | .links[]? | select(.label == "Tutorials") | .target' -F plain
+        stdout: |
+          guides/tutorials/index.md
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check where the Tutorials link in `README.md` now points.
+
+  merge:
+    tags: [cli/merge]
+    before: merge
+    steps:
+      - command: |-
+          mdrefit prepare move docs/tutorials docs/guide.md \
+            --result '.changes[] | select(.action == "delete") | .path' -F plain
+        stdout: |
+          docs/tutorials/first-note.md
+          docs/tutorials/index.md
+          docs/tutorials/organize.md
+        stderr: |
+          warning: Append 3 files from docs/tutorials to docs/guide.md and remove the source files on apply.
+          warning: Applying this edit changes 11 files.
+          Prepared EDIT_ID · 11 files · +115 -115
+        after: pending
+        note: Preview the merge and list only the source files that applying it would remove.
+        effect: Three source files would disappear. The full edit also updates the receiver and repairs links in seven other files.
+
+  discard-metadata:
+    tags: [cli/discard]
+    before: metadata
+    steps:
+      - command: |-
+          mdrefit prepare remove docs/operations.md/@frontmatter.yaml + \
+            move docs/operations.md --to docs/guide.md --result '.stats' -F ndjson
+        stdout: |
+          {"modified": 3, "added": 0, "deleted": 1, "moved": 0}
+        stderr: |
+          warning: Append docs/operations.md to docs/guide.md and remove docs/operations.md on apply.
+          warning: Applying this edit changes 4 files.
+          Prepared EDIT_ID · 4 files · +88 -94
+        after: pending
+        note: To discard the source metadata, remove it before moving the document in the same edit.
+      - command: |-
+          mdrefit query EDIT_ID/docs/guide.md -s '.frontmatter' -F ndjson
+        stdout: |
+          null
+        stderr: |
+          warning: Append docs/operations.md to docs/guide.md and remove docs/operations.md on apply.
+          Apply preview · Edit ID: EDIT_ID
+        note: Inspect the receiver in the draft.
+        effect: The receiver gained the source body without acquiring its YAML block.
+
+  extract:
+    tags: [cli/extract]
+    before: copy
+    steps:
+      - command: |-
+          mdrefit prepare move 'docs/guide.md/# Guide/## First steps' docs/tutorials
+        stdout: |
+          docs/guide.md (+0 -4)
+          docs/tutorials/first-steps.md (+4 -0, new)
+          Prepared EDIT_ID · 2 files · +4 -4
+        after: pending
+        note: Move a section into an existing directory to derive a filename from its heading.
+        effect: The draft removes four lines from the guide and creates `first-steps.md`. To choose another name, supply a vacant file path.
+      - command: |-
+          mdrefit query EDIT_ID/docs/tutorials/first-steps.md -s 'walk_nodes | .links[]? | .target' -F plain
+        stdout: |
+          ../setup.md#install
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check the link from the new location. It goes up one directory to reach Setup.
+
+  context:
+    tags: [cli/context]
+    before: prose
+    steps:
+      - command: |-
+          mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope body \
+            --old installation --new setup --after-context ' command'
+        stdout: |
+          docs/setup.md (+1 -1)
+          Prepared EDIT_ID · 1 file · +1 -1 · 1 replacement
+        after: pending
+        note: Match `installation` only before `' command'`. Include the leading space in the context.
+        effect: The sentence begins `Run the setup command`. The context itself is preserved.
+
+  boundary:
+    tags: [cli/boundary]
+    before: prose
+    steps:
+      - command: |-
+          mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope body \
+            --before-context 'Run the ' --old '' --after-context 'installation command' --new 'local '
+        stdout: |
+          docs/setup.md (+1 -1)
+          Prepared EDIT_ID · 1 file · +1 -1 · 1 replacement
+        after: pending
+        note: Insert at a boundary with an empty `--old` and at least one nonempty context. Keep the trailing space in `'local '`.
+      - command: |-
+          mdrefit query 'EDIT_ID/docs/setup.md/# Setup/## Install'
+        stdout: |
+          ## Install
+
+          Run the local installation command from the repository root.
+
+          ```sh
+          uv sync
+          ```
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Read the proposed section to check spacing and the unchanged code block.
+
+  images:
+    tags: [query/images]
+    before: images
+    steps:
+      - command: |-
+          mdrefit query docs -s 'walk_nodes | .links[]? | select(.kind == "image") | .target' -F plain
+        stdout: |
+          ../assets/teal.png
+          ../assets/amber.jpg
+          https://example.com/example.png
+        note: List image destinations as written in the Markdown without opening the images.
+
+  resolved:
+    tags: [query/resolved]
+    before: requirements
+    steps:
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Requirements' \
+            -s '.resolved_links[] | {target, resolved, line, status}' -F json
+        stdout: |
+          [{"target": "../notes/environment.txt", "resolved": "notes/environment.txt", "line": 18, "status": "ok"}]
+        note: Compare the written target with its resolved workspace path.
+        effect: The link on line 18 of `docs/setup.md` goes up one directory. The target exists.
+
+  origins:
+    tags: [query/origins]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Install' -F plain \
+            -s 'md_link, md_link_from("docs/index.md"), md_link_from("."), md_link_from("/")'
+        stdout: |
+          [Install](#install)
+          [Install](setup.md#install)
+          [Install](docs/setup.md#install)
+          [Install](/docs/setup.md#install)
+        note: Link to Install from the same document, a sibling document, the workspace root and the site root, in that order.
+
+  introduction:
+    tags: [query/introduction]
+    before: introduction
+    steps:
+      - command: |-
+          mdrefit prepare update 'docs/index.md/# Index' --scope body --from docs/setup.md \
+            -s 'walk_nodes | sections | "- " + md_link'
+        stdout: |
+          docs/index.md (+3 -3)
+          Prepared EDIT_ID · 1 file · +3 -3 · 1 replacement
+        after: pending
+        note: Replace the introduction with links to headings in `docs/setup.md`.
+        effect: The update stops before `## Paths through the collection`. All child sections stay intact.
+      - command: |-
+          mdrefit query 'EDIT_ID/docs/index.md/# Index' -s '.body' -F raw
+        stdout: |
+          - [Setup](setup.md#setup)
+          - [Requirements](setup.md#requirements)
+          - [Install](setup.md#install)
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Inspect the generated body. Both documents are inside `docs`.
+
+  copy-links:
+    tags: [query/copy-links]
+    before: index
+    steps:
+      - command: |-
+          mdrefit prepare copy docs/setup.md -s 'walk_nodes | sections | md_link' \
+            --to index.md --result '.changes[].after' -F raw
+        stdout: |-
+          [Setup](docs/setup.md#setup)
+          [Requirements](docs/setup.md#requirements)
+          [Install](docs/setup.md#install)
+        stderr: |
+          warning: Applying this edit changes 1 file.
+          Prepared EDIT_ID · 1 file · +3 -0
+        after: pending
+        note: Generate links in a new file at the workspace root using `copy` with a selection.
+        effect: The new file would contain one link per line. Each path includes `docs/` because the receiver is outside that directory.
+
+  size-filter:
+    tags: [query/small]
+    before: documents
+    steps:
+      - command: |-
+          mdrefit query docs -s 'walk_fs | documents | select(.n_bytes < 10000) | walk_nodes | sections | .title' --limit 3 -F plain
+        stdout: |
+          Old guide
+          Historical approach
+          Migration notes
+        note: Filter documents by byte size before walking headings. Show the first three titles.
+
+  status-filter:
+    tags: [query/filter]
+    before: filters
+    steps:
+      - command: |-
+          mdrefit query docs --arg status reviewed -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain
+        stdout: |
+          docs/operations.md
+        note: Use `--arg` to bind a string and list matching documents.
+      - command: |-
+          mdrefit query docs --arg status draft -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain -e
+        stdout: ""
+        exit_code: 3
+        note: Add `-e` to detect a selection with no results.
+        effect: There is no stdout. A script can use exit code 3 to stop before preparing an edit.
+
+  numeric-filter:
+    tags: [query/filter]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query docs/setup.md --argjson level 2 -s 'walk_nodes | sections | select(.level == $level) | .title' -F plain
+        stdout: |
+          Requirements
+          Install
+        note: Use `--argjson` for a number. Here the filter keeps H2 headings.
+
+  largest:
+    tags: [query/rank]
+    before: documents
+    steps:
+      - command: |-
+          mdrefit query docs -s '[walk_fs | documents | {path, n_bytes}] | sort_by(.n_bytes) | reverse | .[:3][]' -F ndjson
+        stdout: |
+          {"path": "docs/operations.md", "n_bytes": 3006}
+          {"path": "docs/guide.md", "n_bytes": 1430}
+          {"path": "docs/index.md", "n_bytes": 1429}
+        note: Collect the stream in brackets before sorting. Emit the three largest documents as separate records.
+
+  file-format:
+    tags: [query/format]
+    before: endings
+    steps:
+      - command: |-
+          mdrefit query docs -s 'walk_fs | documents | select(.newline == "crlf") | .path' -F json
+        stdout: |
+          []
+        note: Look for documents with Windows line endings.
+      - command: |-
+          mdrefit query docs -s 'walk_fs | documents | select(.bom or (.final_newline | not)) | {path, bom, final_newline}' -F json
+        stdout: |
+          []
+        note: Look for a UTF-8 byte order mark or a missing final line break.
+        effect: Both empty arrays are expected on Atlas. Add `-e` if an empty selection should fail.
+      - command: |-
+          mdrefit query docs/setup.md -s '{n_bytes, n_lines, n_chars}' -F json
+        stdout: |
+          [{"n_bytes": 818, "n_lines": 34, "n_chars": 818}]
+        note: Compare byte, line and character counts in one document.
+
+  assets:
+    tags: [query/assets]
+    before: images
+    steps:
+      - command: |-
+          mdrefit query assets -s 'walk_fs | files | {path, n_bytes}' -F ndjson
+        stdout: |
+          {"path": "assets/amber.jpg", "n_bytes": 634}
+          {"path": "assets/teal.png", "n_bytes": 120}
+        note: Select only file metadata to list binary assets without reading their contents.

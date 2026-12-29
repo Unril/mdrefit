@@ -119,8 +119,10 @@ def _entries(batch: BatchPreview) -> tuple[Entry, ...]:
         for path in batch.removed_directories
     )
     if batch.created_directories:
-        parents = {entry.path.parent for entry in entries}
-        parents.update(path.parent for path in batch.created_directories)
+        parents = {p for entry in entries for p in entry.path.parent.prefixes()}
+        parents.update(
+            p for path in batch.created_directories for p in path.parent.prefixes()
+        )
         entries.extend(
             Entry(path=path, directory_action=EntryAction.ADD)
             for path in batch.created_directories
@@ -398,7 +400,7 @@ def _direct_change_paths(
         case PhysicalChange() as physical:
             yield physical.path
             yield from (item.path for item in physical.files)
-        case Relocation(destination=path) | FrontmatterChange(document=path):
+        case FrontmatterChange(document=path):
             yield path
         case ConsumedDocument():
             yield change.path
@@ -415,6 +417,10 @@ def _derived_files(effects: ChangeSet, known: frozenset[VfsPath]) -> set[VfsPath
         if isinstance(change, TextChange):
             target = derived if change.derived_kind is not None else direct
             target.add(change.final_owner.owning_file(known))
+        elif isinstance(change, Relocation):
+            direct = {change.apply(path) for path in direct}
+            derived = {change.apply(path) for path in derived}
+            direct.add(change.destination)
         else:
             direct.update(_direct_change_paths(change, known))
     return derived - direct
@@ -467,7 +473,7 @@ def _move_members(
     """Trace net file rows back through intermediate file and directory names."""
     members: defaultdict[VfsPath, set[VfsPath]] = defaultdict(set)
     for entry in entries:
-        if entry.source and not entry.directory_action:
+        if not entry.directory_action:
             for root in entry.path.prefixes():
                 members[root].add(entry.path)
     for move in reversed(effects.write_set):
@@ -650,6 +656,8 @@ class Review:
                 absent_after=False,
                 rename_from=entry.source.as_posix(),
             )
+            if not full:
+                lines = lines[1:]
         else:
             lines, self._counts[entry.edit] = _git_file_lines(
                 entry.edit,
@@ -677,13 +685,7 @@ class Review:
             return None, None
         if entry.source not in self._moved_text:
             raw = self.workspace.read_bytes(entry.source)
-            if b"\x00" in raw:
-                self._moved_text[entry.source] = None
-            else:
-                try:
-                    self._moved_text[entry.source] = raw.decode("utf-8")
-                except UnicodeDecodeError:
-                    self._moved_text[entry.source] = None
+            self._moved_text[entry.source], _ = FilePreview.decode_side(raw)
         text = self._moved_text[entry.source]
         return text, text
 

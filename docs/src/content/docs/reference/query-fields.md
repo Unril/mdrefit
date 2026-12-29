@@ -3,7 +3,7 @@ title: Query Fields
 description: Look up jq fields, built-in helpers, link and file-change records, and output formats in the CLI and MCP.
 ---
 
-Use `-s` in the CLI or `select` in MCP. A path gives you a [node](#node-fields). A bare edit ID gives you an [edit](#edit-fields). See [built-in helpers](#built-in-jq-helpers), [output formats](#output-formats) or the [jq guide](/mdrefit/guides/querying-with-jq/) for filtering and sorting.
+Use `-s` in the CLI or `select` in MCP. A [virtual path](/mdrefit/concepts/virtual-paths/) gives you a [node](#node-fields). A bare edit ID gives you an [edit](#edit-fields). See [built-in helpers](#built-in-jq-helpers), [output formats](#output-formats) or the [jq guide](/mdrefit/guides/querying-with-jq/) for filtering and sorting.
 
 <!-- jq:example -->
 
@@ -83,6 +83,7 @@ A path or `ID/path` selects one directory, file, document, section, frontmatter 
 | `links` | `link[]` | E · frontmatter / L · document, section, references | Written links owned directly by this node. No target lookup. Empty on frontmatter. `.links[].target` → `"missing.md#faq"` |
 | `resolved_links` | `link[]` | E · frontmatter / L · document, section, references | Direct links with target resolution and status. Empty on frontmatter. `.resolved_links[].status` → `"broken_file"` |
 | `frontmatter` | `object or null` | L · document, frontmatter | Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key. `.frontmatter.title` → `"Guide"` |
+| `heading_style` | `string or null` | L · document, section | A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX. `.heading_style` → `"atx"` |
 | `title` | `string` | E · section | Heading text without markers. |
 | `level` | `integer` | E · section | Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2. |
 | `occurrence` | `integer` | E · section | One-based position among sibling headings with the same title and level. Omitted for a unique heading. |
@@ -97,6 +98,7 @@ A path or `ID/path` selects one directory, file, document, section, frontmatter 
 - `.content | contains("# FAQ")` → `true`
 - `.frontmatter` → `{"title": "Guide"}`
 - `[walk_nodes | select(has("frontmatter")) | .kind]` → `["document", "frontmatter"]`
+- `[walk_nodes | sections | .heading_style]` → `["atx", "atx", "atx"]`
 - `[walk_nodes | sections | .title]` → `["FAQ", "Tips", "FAQ"]`
 - `[walk_nodes | sections | .level]` → `[1, 2, 1]`
 - `[walk_nodes | sections | .occurrence]` → `[1, null, 2]`
@@ -167,7 +169,7 @@ An absolute input inside the workspace sees the same staged content and backlink
 
 ## Closing reference definitions
 
-Use `mdrefit query docs/operations.md/@references` to read the final block of link definitions. Editing the last section leaves that block intact. If you remove a chapter and expose earlier definitions at the end, they become part of this block. Inserting definitions skips equivalent labels and rejects conflicting targets.
+Use `mdrefit query guide.md/@references` to read the final block of link definitions in the sample document. Editing the last section leaves that block intact. If you remove a chapter and expose earlier definitions at the end, they become part of this block. Inserting definitions skips equivalent labels and rejects conflicting targets.
 
 ## Audit fields
 
@@ -189,7 +191,7 @@ Use `mdrefit query docs/operations.md/@references` to read the final block of li
 
 <!-- /jq -->
 
-Scans respect `.gitignore` and `--exclude`. MCP’s `meta` combines all evaluated scopes and counts each occurrence once if scopes overlap. Check `skipped` even when `total` is zero.
+Scans respect `.gitignore` and `--exclude`. MCP returns `meta` across all evaluated scopes and counts each occurrence once if scopes overlap. Check `skipped` even when `total` is zero.
 
 ## Edit fields
 
@@ -231,6 +233,8 @@ The same limits apply to the whole edit and to individual `.changes[]` entries. 
 | Long body lines | Show up to 200 characters around the change and mark omissions. | Complete lines |
 | Runs of additions or deletions | For 8 or more consecutive additions or deletions, keep the first and last 3 lines and show the omitted count. | Complete runs |
 | `diff --git` header | Omitted | Included |
+
+A pure rename shows only `rename from` and `rename to` in `.trimmed`. For a complete text patch use `.diff` or `-F patch`. A response limit can reject an oversized item. It never shortens a patch.
 
 **`mdrefit query EDIT_ID -s '.diff' -F raw`**
 
@@ -313,7 +317,7 @@ Each `.changes[]` entry describes one affected file or empty directory. A path c
 
 <!-- /jq -->
 
-The default summary includes `path`, `old_path` for moves, `action`, `derived`, `added` and `removed`. Select other fields explicitly. Replace `EDIT_ID` with a [saved review](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). These queries list automatic changes and show the text that would be deleted.
+The default summary includes `path`, `old_path` for moves, `action`, `derived`, `added` and `removed`. Select other fields explicitly. Try the following filters on a [multi-file edit](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). They return no matches for the single-file rename above. Its link repair is part of the move and no files are deleted.
 
 ```sh
 mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path' -F plain
@@ -382,7 +386,7 @@ With `-F json`, the stdout shape depends on the command.
 | `query PATH` | Array of records or selected values. |
 | `query EDIT_ID` or `query EDIT_ID/PATH` | Object with `edit_id`, `mode`, `items`, `truncated`, `next_skip`, `meta` and `warnings`. |
 | `prepare` with changes | Same review fields plus whole-edit `stats`, `diff_stats` and `replacements`. |
-| `prepare` with every step skipped | `status: "noop"` and `warnings`, without an ID. |
+| `prepare` with no net changes | `status: "noop"` and `warnings`, without an ID. |
 
 CLI `--limit` caps the number of results. Omit it to get all results. Only MCP accepts `skip=next_skip` to continue a page.
 

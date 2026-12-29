@@ -54,6 +54,10 @@ async def test_extract_section_previews_both_directions_and_repairs_links(
         {"root": edit_id, "select": ".changes[].trimmed"},
     )
     assert undo_preview["mode"] == "undo_preview"
+    assert any(
+        "-## Install" in diff and "docs/install.md" in diff
+        for diff in undo_preview["items"]
+    )
 
     undone = await call_ok(mcp_client, "undo_edit", ref)
     assert undone["status"] == "undone"
@@ -195,6 +199,10 @@ async def test_move_without_link_repair_preserves_file_bytes_and_backlinks(
     preview = await call_ok(
         mcp_client, "prepare_edit", {"operations": [move], "select": ".changes[].diff"}
     )
+    (diff,) = preview["items"]
+    assert "src_dir/guide.md" in diff
+    assert "moved/guide.md" in diff
+    assert "index.md" not in diff
     ref = {"edit_id": preview["edit_id"]}
 
     await call_ok(mcp_client, "apply_edit", ref)

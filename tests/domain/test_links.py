@@ -161,7 +161,7 @@ def test_rebase_spelling_encodes_html_entities_without_escaping_plain_ampersands
     final: str, should_encode: bool
 ) -> None:
     rebased, use_angle = rebase_spelling(
-        target="old.md", final=final, parent="", inline=True, encode=True
+        target="old.md", final=final, parent="", inline=True
     )
     assert use_angle is False
     assert target_path(rebased, "") == final
@@ -215,6 +215,13 @@ def test_link_free_source_keeps_line_coordinates() -> None:
     assert scan.line_at(6) == 2
     assert scan.line_at(len(text)) == 2
     assert ParsedSource(text + "\n").line_at(len(text) + 1) == 3
+
+
+def test_invalid_outer_link_leaves_its_literal_title_editable() -> None:
+    body = '[outer [inner](a.md "t") ](b.md "secret")\n'
+    assert [body[a:b] for a, b in Document.parse(body).analysis().prose_exclusions] == [
+        'a.md "t"'
+    ]
 
 
 def test_body_thematic_breaks_preserve_links_and_exclusions_after_frontmatter() -> None:

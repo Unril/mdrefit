@@ -19,17 +19,14 @@ from mdrefit.storage.batch import (
     DirectoryChange,
     FileBatch,
     FileChange,
+    FsEntry,
     FsMove,
+    PhysicalEvidence,
     WriteDependency,
     WriteOrderSpec,
 )
 from mdrefit.storage.compilation import compile_batch
-from mdrefit.storage.filesystem import (
-    FileSystem,
-    FsEntry,
-    PhysicalEvidence,
-    Snapshot,
-)
+from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
@@ -823,7 +820,10 @@ def test_exact_physical_self_move_requires_existing_source(
         plan(missing, (operation,))
 
 
-def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
+def test_round_trip_move_repairs_backlinks_before_noop() -> None:
+    from mdrefit import engine
+    from mdrefit.domain.intents import Step
+
     old, new, index = (
         PurePosixPath("guide.md"),
         PurePosixPath("moved.md"),
@@ -831,8 +831,9 @@ def test_draft_round_trip_cancels_but_public_batch_is_rejected() -> None:
     )
     base = Snapshot({old: b"# Guide\n", index: b"[Guide](guide.md)\n"})
     moves = (move_file(old, new), move_file(new, old))
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(base, moves)
+    assert engine.plan(
+        base, tuple(Step(operation=move) for move in moves)
+    ) == engine.NoopResult(warnings=())
 
 
 @pytest.mark.parametrize(

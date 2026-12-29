@@ -4,54 +4,69 @@ These examples use CLI syntax. In MCP, use the same paths and jq expressions wit
 
 For a truncated MCP response, continue with `query` and `skip=next_skip`. Keep the workspace, selection and root. Replace only an edit prefix or position with the full returned ID, preserving the path suffix. For example, `-1/.` becomes `2e50d8e9/.`. A page holds at most 32 KiB of items. If one item is too large, select smaller fields or split the output into separate records.
 
-These examples use [Project Atlas](https://unril.github.io/mdrefit/guides/getting-started/#example-workspace). Start each workflow from the original files. `mdrefit prepare` saves a preview without applying it.
+Start each workflow from the original [Project Atlas](https://unril.github.io/mdrefit/guides/getting-started/#example-workspace) files. `prepare` saves a preview. Substitute its full ID for `EDIT_ID`. Stop after review unless asked to apply or undo.
 
 ## Find and read a section
 
-```sh examples="list-sections read-section"
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
-mdrefit query 'docs/setup.md/# Setup/## Install'
-```
+<!-- examples:read -->
+
+- List section paths. Copy the full path, including parent headings. `mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain`
+- Read Install verbatim, including its heading and code fence. `mdrefit query 'docs/setup.md/# Setup/## Install'`
+
+<!-- /examples -->
 
 Copy the returned spelling, including parent headings, `#` markers and any sibling suffix like `[2]`. Use `/` on every platform. Omit the selection for the whole section or select `.body` for its direct text.
 
 ## Find incoming links or audit outgoing links
 
-```sh examples="heading-backlinks subtree-backlinks audit-docs"
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}'
-mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}'
-mdrefit query docs -s '.audit.broken[]' --fail-if-any
-```
+<!-- examples:links -->
 
-The first query finds links to exactly one heading. The second includes the document and every heading. The audit checks outgoing links in the whole directory. Report skipped paths from CLI stderr or MCP `meta` even when no broken links were found.
+- Find incoming links to this exact heading and their source lines. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}' -F ndjson`
+- Include links to the document and all its descendants. `mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}' -F ndjson`
+- Check outgoing links in `docs` and fail on broken targets. `mdrefit query docs -s '.audit.broken[]' --fail-if-any -F ndjson`
+
+<!-- /examples -->
+
+Report skipped paths from CLI stderr or MCP `meta` even when no broken links were found.
 
 ## Rename a file and heading together
 
-```sh examples="rename-and-update"
-mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation
-```
+Check that `docs/install.md` is vacant. The second step uses the file’s new path. [Review the full diff](#review-apply-or-undo) before applying.
 
-Check that `docs/install.md` is vacant for a rename. The second step sees the new path. Review inbound links for both the new filename and `#installation`.
+<!-- examples:rename -->
+
+- Rename the file, then the heading at its new path. `mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation`
+- Check the repaired targets in the proposed document’s backlinks. `mdrefit query EDIT_ID/docs/install.md -s 'walk_nodes | sections | select(.title == "Installation") | .backlinks[].target' -F plain`
+- Check the rename, heading and both link destinations. If the labels stayed the same and you have approval, apply the edit. `mdrefit apply EDIT_ID`
+- Undo the same ID to restore the file, heading and links. `mdrefit undo EDIT_ID`
+
+<!-- /examples -->
 
 **If the destination document exists**, move and copy append before closing definitions and merge frontmatter. Incoming top-level keys win. YAML and TOML cannot merge. Move removes the donor and copy retains it. Use copy to bring external content into the workspace.
 
 ## Reorder, extract or remove a section
 
-Choose one operation. For reordering, give the destination parent and the next sibling. To extract while keeping the original, copy to a vacant path. To delete the subtree, remove its root and check for dangling links.
+Choose one operation. For a copy into a new file, check that the destination is vacant.
 
-```sh examples="reorder-section copy-section remove-section"
-mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'
-mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md
-mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'
-```
+<!-- examples:sections -->
+
+- Give the destination parent and the next sibling. `mdrefit prepare move 'docs/guide.md/# Guide/## Before sharing' 'docs/guide.md/# Guide' --before '## First steps'`
+- Copy a section into a new file. `mdrefit prepare copy 'docs/guide.md/# Guide/## First steps' docs/tutorials/first-steps.md`
+- Remove a section and its descendants. Check for links that would lose their targets. `mdrefit prepare remove 'docs/guide.md/# Guide/## Before sharing'`
+
+<!-- /examples -->
 
 ## Limit a replacement
 
-```sh examples="replace-prose retarget-link update-frontmatter"
-mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique
-mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md
-mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'
-```
+Choose one command. Use `--unique` when each target must match exactly once.
+
+<!-- examples:update -->
+
+- Replace one match in prose. `mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope prose --old 'repository root' --new 'project root' --unique`
+- Use workspace paths to change a link destination. `mdrefit prepare update docs/guide.md --scope file_link --old docs/operations.md --new docs/index.md`
+- Target the YAML block directly. `mdrefit prepare update docs/operations.md/@frontmatter.yaml --scope all --old 'status: reviewed' --new 'status: published'`
+
+<!-- /examples -->
 
 | Scope | What changes | When to supply `old` |
 | - | - | - |
@@ -65,27 +80,30 @@ For a contextual MCP change, read the current target first and use the MCP-only 
 
 ## Generate a table of contents
 
-```sh examples="new-contents"
-mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[] | {path, trimmed}'
-```
+Choose one command. The first creates a new file in Atlas. The second assumes `## Contents` already exists under `# Setup`. Read it first because the update replaces its entire direct body.
 
-This creates a new index through H3 with links relative to `index.md`. To refresh an existing contents section, update its `body` without `--old` and exclude that section from the input. The generator reads the draft at that step.
+<!-- examples:index -->
 
-Strings join with LF. No results produce empty text for insert and generated copy. An update rejects no results to prevent accidental deletion. Emit `""` to clear a body deliberately.
+- Generate a new index through H3. Review its proposed content with `--result`. `mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[].after' -F raw`
+- Refresh just the body, excluding the Contents heading from the generated list. `mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json`
+
+<!-- /examples -->
+
+The query reads the draft at that step. Strings join with LF. No results produce empty text for insert and generated copy. An update rejects no results to prevent accidental deletion. Emit `""` to clear a body deliberately.
 
 ## Review, apply or undo
 
-Replace `2e50d8e9` with the full ID from the rename preview.
+Before applying the rename, review every affected path, read the proposed file and audit the draft.
 
 ```sh
-mdrefit query 2e50d8e9 -s '.changes[] | {path, old_path, derived, trimmed}'
-mdrefit query 2e50d8e9/docs/install.md
-mdrefit query 2e50d8e9/. -s '.audit.broken[]'
+mdrefit query EDIT_ID -s '.diff' -F raw
+mdrefit query EDIT_ID/docs/install.md
+mdrefit query EDIT_ID/. -s '.audit.broken[]'
 ```
 
-Review every affected path, including automatic link repairs. Select `.diff` for full changes. Filtering the preview leaves the whole edit in scope. Use `mdrefit status` to recover an ID. A new preview changes what `-1` selects.
+For large edits, select `.changes[] | {path, old_path, derived, trimmed}` first. Filtering the preview leaves the whole edit in scope. Use `mdrefit status` to recover an ID. A new preview changes what `-1` selects.
 
-- Apply a reviewed change with `mdrefit apply 2e50d8e9`. The bare ID now previews undo. A path under the ID reads the verified applied state.
-- Reverse it with `mdrefit undo 2e50d8e9`. Undoing a pending preview only marks it undone. An undone edit can be applied again after revalidation.
+- After apply, the bare ID previews undo. A path under the ID reads the verified applied state.
+- Undoing a pending preview only marks it undone. An undone edit can be applied again after revalidation.
 - If the preview needs revision, prepare a new sequence. If output fails after saving an ID, query that ID with a narrower selection.
 - On a conflict, inspect the current files before retrying. For `EDIT_INCOMPLETE`, stop retrying that ID, report any `uncertain_paths` and follow the [recovery guide](https://unril.github.io/mdrefit/concepts/safety-and-transactions/#incomplete-edits).

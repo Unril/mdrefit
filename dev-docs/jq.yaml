@@ -41,62 +41,62 @@ types:
         lazy: false
         description: 'Escaped address. The workspace root is `""`. Absolute and external reads retain their supplied prefix.'
         examples:
-          '.path': 'guide.md'
+          ".path": "guide.md"
       kind:
         type: string
         lazy: false
         description: One of `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`.
         examples:
-          '.kind': 'document'
+          ".kind": "document"
       name:
         type: string
         lazy: false
         description: Last path component, including heading markers for a section. Empty at the workspace root.
         examples:
-          '.name': 'guide.md'
+          ".name": "guide.md"
       parent:
         type: string
         lazy: false
         description: Actual parent path even for a subtree query. Omitted at the workspace root.
         examples:
-          '.parent': ''
+          ".parent": ""
       depth_fs:
         type: integer
         lazy: false
         description: Filesystem steps from the workspace. An absolute or external root starts at 0. Blocks and headings inherit their file's depth.
         examples:
-          '.depth_fs': 1
+          ".depth_fs": 1
       depth_h:
         type: integer
         lazy: false
         description: Steps inside a document. Physical nodes have 0, top-level sections and blocks have 1. Each subsection adds 1.
         examples:
-          '.depth_h': 0
-          '[walk_nodes | sections | .depth_h]': [1, 2, 1]
+          ".depth_h": 0
+          "[walk_nodes | sections | .depth_h]": [1, 2, 1]
       depth:
         type: integer
         lazy: false
         description: Total depth, `depth_fs + depth_h`.
         examples:
-          '.depth': 1
+          ".depth": 1
       children:
         type: node[]
         lazy: true
         description: Direct children in traversal order. Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
         examples:
-          '[.children[].kind]': ['frontmatter', 'section', 'section', 'references']
+          "[.children[].kind]": ["frontmatter", "section", "section", "references"]
       backlinks:
         type: link[]
         lazy: true
         description: Resolved links from the workspace targeting exactly this node. Traverse children to include their incoming links.
         examples:
-          '.backlinks[].source': 'guide.md/@references'
+          ".backlinks[].source": "guide.md/@references"
       audit:
         type: audit
         lazy: true
         description: Complete outgoing link audit of this node and its subtree, before filtering or paging.
         examples:
-          '.audit.total': 1
+          ".audit.total": 1
       raw:
         type: string
         kinds: [document, file, section, frontmatter, references]
@@ -112,50 +112,50 @@ types:
         lazy: false
         description: Filename without its last extension.
         examples:
-          '.stem': 'guide'
+          ".stem": "guide"
       suffix:
         type: string
         kinds: [file, document]
         lazy: false
         description: Last extension, including the dot if present.
         examples:
-          '.suffix': '.md'
+          ".suffix": ".md"
       n_bytes:
         type: integer
         kinds: [file, document]
         lazy: false
         description: File size in bytes including the BOM and original line endings. Uses metadata for live files.
         examples:
-          '.n_bytes': 163
-          'select(.n_bytes < 1000) | .path': 'guide.md'
+          ".n_bytes": 163
+          "select(.n_bytes < 1000) | .path": "guide.md"
       n_chars:
         type: integer
         kinds: [file, document]
         lazy: true
         description: Unicode code points in normalized text. CRLF counts as one character and the BOM counts as zero.
         examples:
-          '.n_chars': 162
+          ".n_chars": 162
       n_lines:
         type: integer
         kinds: [file, document]
         lazy: true
         description: Logical lines, including a final unterminated line. A trailing break adds no extra line. Empty text has 0.
         examples:
-          '.n_lines': 22
+          ".n_lines": 22
       bom:
         type: boolean
         kinds: [file, document]
         lazy: true
         description: Whether the file starts with a UTF-8 byte order mark.
         examples:
-          '.bom': false
+          ".bom": false
       newline:
         type: string or null
         kinds: [file, document]
         lazy: true
         description: 'Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks.'
         examples:
-          '.newline': 'lf'
+          ".newline": "lf"
           '.newline == "crlf"': false
       final_newline:
         type: boolean
@@ -163,7 +163,7 @@ types:
         lazy: true
         description: Whether the file ends in a line break. False for an empty file.
         examples:
-          '.final_newline': true
+          ".final_newline": true
 
       # Markdown source ranges and content
       document:
@@ -172,35 +172,35 @@ types:
         lazy: false
         description: Path of the owning Markdown file.
         examples:
-          '.document': 'guide.md'
+          ".document": "guide.md"
       line:
         type: integer
         kinds: [document, section, frontmatter, references]
         lazy: false
         description: First line of the node, starting at 1 for the document.
         examples:
-          '.line': 1
+          ".line": 1
       end_line:
         type: integer
         kinds: [section, frontmatter, references, document]
         lazy: [document]
         description: Last line of the node including descendants, one-based and inclusive.
         examples:
-          '.end_line': 22
+          ".end_line": 22
       body_start:
         type: integer or null
         kinds: [section, frontmatter, references, document]
         lazy: [document]
         description: First line of direct text. An empty document preamble gives null. Empty sections and blocks omit the field.
         examples:
-          '.body_start': 4
+          ".body_start": 4
       body_end:
         type: integer or null
         kinds: [section, frontmatter, references, document]
         lazy: [document]
         description: Last line of direct text, inclusive. Same empty-body rules as `body_start`.
         examples:
-          '.body_end': 6
+          ".body_end": 6
       content:
         type: string
         kinds: [document, section, frontmatter, references]
@@ -214,60 +214,68 @@ types:
         lazy: true
         description: Document preamble after frontmatter, direct section text (including code and lists) before child headings, frontmatter interior or closing definitions. LF, no BOM.
         examples:
-          '.body': "\n[Help](missing.md#faq)\n\n"
+          ".body": "\n[Help](missing.md#faq)\n\n"
       links:
         type: link[]
         kinds: [frontmatter, document, section, references]
         lazy: [document, section, references]
         description: Written links owned directly by this node. No target lookup. Empty on frontmatter.
         examples:
-          '.links[].target': 'missing.md#faq'
+          ".links[].target": "missing.md#faq"
       resolved_links:
         type: link[]
         kinds: [frontmatter, document, section, references]
         lazy: [document, section, references]
         description: Direct links with target resolution and status. Empty on frontmatter.
         examples:
-          '.resolved_links[].status': 'broken_file'
+          ".resolved_links[].status": "broken_file"
       frontmatter:
         type: object or null
         kinds: [document, frontmatter]
         lazy: true
         description: Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key.
         examples:
-          '.frontmatter.title': 'Guide'
-          '.frontmatter': { 'title': 'Guide' }
-          '[walk_nodes | select(has("frontmatter")) | .kind]': ['document', 'frontmatter']
+          ".frontmatter.title": "Guide"
+          ".frontmatter": { "title": "Guide" }
+          '[walk_nodes | select(has("frontmatter")) | .kind]': ["document", "frontmatter"]
 
       # Headings
+      heading_style:
+        type: string or null
+        kinds: [document, section]
+        lazy: true
+        description: "A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX."
+        examples:
+          ".heading_style": "atx"
+          "[walk_nodes | sections | .heading_style]": ["atx", "atx", "atx"]
       title:
         type: string
         kinds: [section]
         lazy: false
         description: Heading text without markers.
         examples:
-          '[walk_nodes | sections | .title]': ['FAQ', 'Tips', 'FAQ']
+          "[walk_nodes | sections | .title]": ["FAQ", "Tips", "FAQ"]
       level:
         type: integer
         kinds: [section]
         lazy: false
         description: Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2.
         examples:
-          '[walk_nodes | sections | .level]': [1, 2, 1]
+          "[walk_nodes | sections | .level]": [1, 2, 1]
       occurrence:
         type: integer
         kinds: [section]
         lazy: false
         description: One-based position among sibling headings with the same title and level. Omitted for a unique heading.
         examples:
-          '[walk_nodes | sections | .occurrence]': [1, null, 2]
+          "[walk_nodes | sections | .occurrence]": [1, null, 2]
       slug:
         type: string
         kinds: [section]
         lazy: true
         description: Anchor without `#`. Duplicate anchors gain suffixes such as `-1`.
         examples:
-          '[walk_nodes | sections | .slug]': ['faq', 'tips', 'faq-1']
+          "[walk_nodes | sections | .slug]": ["faq", "tips", "faq-1"]
 
   link:
     description: One occurrence in `.links[]`. Entries in `.resolved_links[]`, `.backlinks[]` and `.audit.broken[]` also include `resolved` and `status`. For workspace files, `source` and `document` use workspace-relative paths even for absolute queries.
@@ -277,91 +285,91 @@ types:
         lazy: false
         description: Address of the owning document, section or closing `@references` block.
         examples:
-          '.resolved_links[].source': 'guide.md'
+          ".resolved_links[].source": "guide.md"
       document:
         type: string
         lazy: false
         description: Containing Markdown file.
         examples:
-          '.resolved_links[].document': 'guide.md'
+          ".resolved_links[].document": "guide.md"
       label:
         type: string
         lazy: false
         description: Link text or reference label.
         examples:
-          '.resolved_links[].label': 'Help'
+          ".resolved_links[].label": "Help"
       target:
         type: string
         lazy: false
         description: Destination as written in Markdown.
         examples:
-          '.resolved_links[].target': 'missing.md#faq'
+          ".resolved_links[].target": "missing.md#faq"
       fragment:
         type: string or null
         lazy: false
         description: Anchor without `#`, or `null` if absent.
         examples:
-          '.resolved_links[].fragment': 'faq'
+          ".resolved_links[].fragment": "faq"
       kind:
         type: string
         lazy: false
         description: One of `link`, `image` or `definition`.
         examples:
-          '.resolved_links[].kind': 'link'
+          ".resolved_links[].kind": "link"
       line:
         type: integer
         lazy: false
         description: One-based line number in the original document.
         examples:
-          '.resolved_links[].line': 5
+          ".resolved_links[].line": 5
       resolved:
         type: string or null
         lazy: false
         description: Workspace path. Null for external URLs and missing files. Skipped targets and missing fragments retain the file path.
         examples:
-          '.resolved_links[].resolved': null
+          ".resolved_links[].resolved": null
       status:
         type: string
         lazy: false
         description: One of `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked.
         examples:
-          '.resolved_links[].status': 'broken_file'
-          '.resolved_links[] | select(.status == "broken_file") | .target': 'missing.md#faq'
+          ".resolved_links[].status": "broken_file"
+          '.resolved_links[] | select(.status == "broken_file") | .target': "missing.md#faq"
 
   audit:
-    description: '`.audit` checks outgoing links in the entire selected subtree, even if you filter or page the results.'
+    description: "`.audit` checks outgoing links in the entire selected subtree, even if you filter or page the results."
     fields:
       broken:
         type: link[]
         lazy: false
         description: Resolved link records with status `broken_file` or `broken_fragment`.
         examples:
-          '.audit.broken[].line': 5
-          '.audit.broken[] | {line, target}': { 'line': 5, 'target': 'missing.md#faq' }
+          ".audit.broken[].line": 5
+          ".audit.broken[] | {line, target}": { "line": 5, "target": "missing.md#faq" }
       scanned:
         type: integer
         lazy: false
         description: Number of distinct readable Markdown documents scanned.
         examples:
-          '.audit.scanned': 1
+          ".audit.scanned": 1
       excluded:
         type: string[]
         lazy: false
         description: Topmost paths omitted by ignore rules or exclusions.
         examples:
-          '.audit.excluded': []
+          ".audit.excluded": []
       skipped:
         type: string[]
         lazy: false
         description: Unchecked paths with reasons. A nonempty array means the scan was incomplete even if `total` is zero.
         examples:
-          '.audit.skipped': []
+          ".audit.skipped": []
       total:
         type: integer
         lazy: false
         description: Broken occurrences before filtering or paging. Repeated links count separately.
         examples:
-          '.audit.total': 1
+          ".audit.total": 1
 
   edit:
     description: A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo. The examples use the pending move from `guide.md` to `manual.md`.
@@ -376,66 +384,68 @@ types:
       | Long body lines | Show up to 200 characters around the change and mark omissions. | Complete lines |
       | Runs of additions or deletions | For 8 or more consecutive additions or deletions, keep the first and last 3 lines and show the omitted count. | Complete runs |
       | `diff --git` header | Omitted | Included |
+
+      A pure rename shows only `rename from` and `rename to` in `.trimmed`. For a complete text patch use `.diff` or `-F patch`. A response limit can reject an oversized item. It never shortens a patch.
     fields:
       edit_id:
         type: string
         lazy: false
         description: Full eight-character lowercase hex identifier.
         examples:
-          '.edit_id | length': 8
+          ".edit_id | length": 8
       status:
         type: string
         lazy: false
         description: One of `pending`, `committed` or `undone`.
         examples:
-          '.status': 'pending'
+          ".status": "pending"
       mode:
         type: string
         lazy: false
-        description: '`preview` for a pending or undone edit, `undo_preview` for a committed edit.'
+        description: "`preview` for a pending or undone edit, `undo_preview` for a committed edit."
         examples:
-          '.mode': 'preview'
+          ".mode": "preview"
       warnings:
         type: string[]
         lazy: false
         description: Problems to review before applying. The move can repair the self-link but the Help target is missing.
         examples:
-          '.warnings': ['Unresolved reference [Help](missing.md#faq) in manual.md']
-          '.warnings | length': 1
-          '[.warnings[] | select(contains("missing.md"))]': ['Unresolved reference [Help](missing.md#faq) in manual.md']
+          ".warnings": ["Unresolved reference [Help](missing.md#faq) in manual.md"]
+          ".warnings | length": 1
+          '[.warnings[] | select(contains("missing.md"))]': ["Unresolved reference [Help](missing.md#faq) in manual.md"]
       operations:
         type: string[]
         lazy: true
         description: Effective forward steps in order, even during undo. See `.changes[].operations` for effects such as link repairs.
         examples:
-          '.operations': ['move: guide.md -> manual.md']
-          '.operations | length': 1
+          ".operations": ["move: guide.md -> manual.md"]
+          ".operations | length": 1
       stats:
         type: stats
         lazy: true
         description: File counts for the whole review. Repairing a link inside the moved file does not count it a second time.
         examples:
-          '.stats': { 'modified': 0, 'added': 0, 'deleted': 0, 'moved': 1 }
-          '.stats | .added + .modified + .deleted + .moved': 1
+          ".stats": { "modified": 0, "added": 0, "deleted": 0, "moved": 1 }
+          ".stats | .added + .modified + .deleted + .moved": 1
       changes:
         type: change[]
         lazy: true
         description: Affected entries in review order. Filter these to inspect part of an edit. Apply and undo always act on the whole edit.
         examples:
-          '.changes[].action': 'move'
-          '.changes[] | {action, path, added, removed}': {
-            'action': 'move',
-            'path': 'manual.md',
-            'added': 1,
-            'removed': 1,
+          ".changes[].action": "move"
+          ".changes[] | {action, path, added, removed}": {
+            "action": "move",
+            "path": "manual.md",
+            "added": 1,
+            "removed": 1,
           }
-          '[.changes[] | select(.derived) | .path]': []
+          "[.changes[] | select(.derived) | .path]": []
       diff:
         type: string
         lazy: true
         description: Complete textual diff in the review direction, including the rename and full changed lines. Use CLI `-F patch` without a selector for patch export.
         examples:
-          '.diff': |
+          ".diff": |
             diff --git a/guide.md b/manual.md
             rename from guide.md
             rename to manual.md
@@ -453,7 +463,7 @@ types:
         lazy: true
         description: Excerpts for review. Never apply them as a patch.
         examples:
-          '.trimmed': |-
+          ".trimmed": |-
             --- guide.md
             +++ manual.md
             @@ -21,2 +21,2 @@
@@ -463,94 +473,94 @@ types:
           '.trimmed | contains("rename from guide.md")': false
 
   stats:
-    description: '`.stats` counts files in the review direction. Empty directories do not count.'
+    description: "`.stats` counts files in the review direction. Empty directories do not count."
     fields:
       modified:
         type: integer
         lazy: false
         description: Existing files changed in place.
         examples:
-          '.stats.modified': 0
+          ".stats.modified": 0
       added:
         type: integer
         lazy: false
         description: Files created.
         examples:
-          '.stats.added': 0
+          ".stats.added": 0
       deleted:
         type: integer
         lazy: false
         description: Files removed.
         examples:
-          '.stats.deleted': 0
+          ".stats.deleted": 0
       moved:
         type: integer
         lazy: false
         description: Files moved.
         examples:
-          '.stats.moved': 1
+          ".stats.moved": 1
 
   change:
-    description: 'Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once. Here the move rewrites `[home]: guide.md` to `[home]: manual.md`.'
+    description: "Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once. Here the move rewrites `[home]: guide.md` to `[home]: manual.md`."
     fields:
       path:
         type: string
         lazy: false
         description: Result path, or original path for a deletion. Empty directory paths end in `/`.
         examples:
-          '.changes[].path': 'manual.md'
+          ".changes[].path": "manual.md"
       old_path:
         type: string
         lazy: false
         description: Previous path of a moved entry, with a trailing `/` for an empty directory. Omitted otherwise.
         examples:
-          '.changes[].old_path': 'guide.md'
-          '.changes[] | {old_path, path}': { 'old_path': 'guide.md', 'path': 'manual.md' }
+          ".changes[].old_path": "guide.md"
+          ".changes[] | {old_path, path}": { "old_path": "guide.md", "path": "manual.md" }
       action:
         type: string
         lazy: false
         description: One of `add`, `modify`, `delete` or `move`.
         examples:
-          '.changes[].action': 'move'
+          ".changes[].action": "move"
       derived:
         type: boolean
         lazy: true
         description: True when every change to this file is automatic, such as a link repair.
         examples:
-          '.changes[].derived': false
+          ".changes[].derived": false
       added:
         type: integer
         lazy: true
         description: Lines added before clipping. Zero for binary files and empty directories.
         examples:
-          '.changes[].added': 1
+          ".changes[].added": 1
       removed:
         type: integer
         lazy: true
         description: Lines removed before clipping. Zero for binary files and empty directories.
         examples:
-          '.changes[].removed': 1
+          ".changes[].removed": 1
       operations:
         type: string[]
         lazy: true
         description: Ordered effects on this entry in the review direction, including placement shifts, merged keys and link repairs.
         examples:
-          '.changes[].operations': ['move: guide.md -> manual.md', 'repair links (1)']
-          '.changes[].operations[] | select(startswith("repair"))': 'repair links (1)'
+          ".changes[].operations": ["move: guide.md -> manual.md", "repair links (1)"]
+          '.changes[].operations[] | select(startswith("repair"))': "repair links (1)"
       before:
         type: string or null
         lazy: true
         description: Text before the change. Null for an absent side, binary file or empty directory.
         examples:
           '.changes[].before | contains("[home]: guide.md")': true
-          '.changes[].before | split("\n")[] | select(startswith("[home]:"))': '[home]: guide.md'
+          '.changes[].before | split("\n")[] | select(startswith("[home]:"))': "[home]: guide.md"
       after:
         type: string or null
         lazy: true
         description: Text after the change. Null for a deletion, binary file or empty directory.
         examples:
           '.changes[].after | contains("[home]: guide.md")': false
-          '.changes[].after | split("\n")[] | select(startswith("[home]:"))': '[home]: manual.md'
+          '.changes[].after | split("\n")[] | select(startswith("[home]:"))': "[home]: manual.md"
       diff:
         type: string
         lazy: true
@@ -569,74 +579,74 @@ functions:
     input: node
     output: nodes
     description: Emit the input and descend through directories in child order. Stop at files and documents.
-    example_root: '.'
+    example_root: "."
     examples:
-      '[walk_fs | .path]': ['', 'guide.md']
+      "[walk_fs | .path]": ["", "guide.md"]
   walk_nodes:
     input: node
     output: nodes
     description: Emit the input and every descendant in child order, including headings and metadata blocks.
     examples:
-      '[walk_nodes | .kind]': ['document', 'frontmatter', 'section', 'section', 'section', 'references']
+      "[walk_nodes | .kind]": ["document", "frontmatter", "section", "section", "section", "references"]
   files:
     input: node
     output: node
     description: Keep `file` and `document` nodes.
-    example_root: '.'
+    example_root: "."
     examples:
-      'walk_fs | files | .name': 'guide.md'
+      "walk_fs | files | .name": "guide.md"
   documents:
     input: node
     output: document
     description: Keep Markdown documents.
-    example_root: '.'
+    example_root: "."
     examples:
-      'walk_fs | documents | .stem': 'guide'
+      "walk_fs | documents | .stem": "guide"
   sections:
     input: node
     output: section
     description: Keep heading sections.
     examples:
-      '[walk_nodes | sections | .path]': ['guide.md/# FAQ[1]', 'guide.md/# FAQ[1]/## Tips', 'guide.md/# FAQ[2]']
+      "[walk_nodes | sections | .path]": ["guide.md/# FAQ[1]", "guide.md/# FAQ[1]/## Tips", "guide.md/# FAQ[2]"]
   frontmatter:
     input: node
     output: object
     description: Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
     examples:
-      'frontmatter | .title': 'Guide'
+      "frontmatter | .title": "Guide"
   broken:
     input: resolved link
     output: resolved link
     description: Keep links with status `broken_file` or `broken_fragment`.
     examples:
-      '.resolved_links[] | broken | .target': 'missing.md#faq'
+      ".resolved_links[] | broken | .target": "missing.md#faq"
   md_link:
     input: section, document or file
     output: string
     description: Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
-    example_root: 'guide.md/# FAQ[1]'
+    example_root: "guide.md/# FAQ[1]"
     examples:
-      'md_link': '[FAQ](#faq)'
+      "md_link": "[FAQ](#faq)"
   md_link_from($origin):
     input: section, document or file
     output: string
     description: 'Override the origin with a document, a directory ending in `/`, `"."` for workspace-relative paths or `"/"` for site-root paths.'
-    example_root: 'guide.md/# FAQ[1]'
+    example_root: "guide.md/# FAQ[1]"
     examples:
-      'md_link_from("guide.md")': '[FAQ](#faq)'
-      'md_link_from("docs/index.md")': '[FAQ](../guide.md#faq)'
-      'md_link_from("docs/")': '[FAQ](../guide.md#faq)'
-      'md_link_from(".")': '[FAQ](guide.md#faq)'
-      'md_link_from("/")': '[FAQ](/guide.md#faq)'
+      'md_link_from("guide.md")': "[FAQ](#faq)"
+      'md_link_from("docs/index.md")': "[FAQ](../guide.md#faq)"
+      'md_link_from("docs/")': "[FAQ](../guide.md#faq)"
+      'md_link_from(".")': "[FAQ](guide.md#faq)"
+      'md_link_from("/")': "[FAQ](/guide.md#faq)"
   toc:
     input: section
     output: string
     description: Format one section as a Markdown bullet. Use `walk_nodes` to visit its descendants. Shorthand for `toc(6)`.
     examples:
-      '[walk_nodes | toc]': ['- [FAQ](#faq)', '  - [Tips](#tips)', '- [FAQ](#faq-1)']
+      "[walk_nodes | toc]": ["- [FAQ](#faq)", "  - [Tips](#tips)", "- [FAQ](#faq-1)"]
   toc($level):
     input: section
     output: string
     description: Emit a bullet for the input section if its heading level is at most `$level`. Direct children of the query root start flush left. Each further step adds two spaces.
     examples:
-      '[walk_nodes | toc(1)]': ['- [FAQ](#faq)', '- [FAQ](#faq-1)']
+      "[walk_nodes | toc(1)]": ["- [FAQ](#faq)", "- [FAQ](#faq-1)"]

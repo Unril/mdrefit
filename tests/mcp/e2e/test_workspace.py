@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from mdrefit.mcp import McpDependencies, create_server
 from mdrefit.storage.roots import WORKSPACE_ROOT_ENV
@@ -66,7 +66,7 @@ async def test_server_pin_beats_client_metadata_until_overridden(
         info = await call_ok(client, "workspace", meta=meta)
         assert info == snapshot(
             {
-                "workspace": str(pinned.resolve()),
+                "workspace": Is(str(pinned.resolve())),
                 "source": "server",
                 "override_active": False,
                 "scope": "default",
@@ -78,7 +78,7 @@ async def test_server_pin_beats_client_metadata_until_overridden(
         )
         assert selected == snapshot(
             {
-                "workspace": str(override.resolve()),
+                "workspace": Is(str(override.resolve())),
                 "source": "override",
                 "override_active": True,
                 "scope": "default",
@@ -156,7 +156,7 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
     )
     assert selected == snapshot(
         {
-            "workspace": str(project.resolve()),
+            "workspace": Is(str(project.resolve())),
             "source": "override",
             "scope": "it-b",
             "override_active": True,
@@ -200,7 +200,7 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
     reset_b = await call_ok(mcp_client, "workspace", {"reset": True}, meta=meta_b)
     assert reset_b == snapshot(
         {
-            "workspace": str(cwd.resolve()),
+            "workspace": Is(str(cwd.resolve())),
             "source": "cwd",
             "scope": "it-b",
             "override_active": False,

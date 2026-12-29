@@ -84,9 +84,9 @@ def _md_link($origin):
 def md_link_from($origin):
     if $origin == "/" then _md_link("/")
     else
-        ($origin | _path_parts) as $parts |
+        ($origin | if contains("\\\\") then error("Use '/' between path segments in md_link_from: " + .) else _path_parts end) as $parts |
         if ($origin | startswith("/")) or ($parts | index("..") != null) or
-            ($parts[0] // "" | contains(":") and test("^[A-Za-z][A-Za-z0-9+.-]*:")) then
+            ($origin | test("^[A-Za-z][A-Za-z0-9+.-]*:")) then
             error("md_link_from expects a workspace-relative path or '/'")
         # Keep the empty filename so dropping the last part gives the whole directory.
         elif ($origin | endswith("/")) then _md_link($parts + [""])

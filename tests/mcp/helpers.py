@@ -1,10 +1,9 @@
-"""Compact helpers for calling FastMCP tools, decoding payloads, and inspecting store state."""
+"""Call FastMCP tools and decode their results and errors."""
 
 import json
 from typing import Any, cast
 
 from fastmcp import Client
-from fastmcp.client.transports import FastMCPTransport
 from mcp.types import TextContent
 
 
@@ -24,7 +23,7 @@ async def call_ok(
 
 
 async def call_error_payload(
-    client: Client[FastMCPTransport],
+    client: Client[Any],
     name: str,
     args: dict[str, object] | None = None,
     *,

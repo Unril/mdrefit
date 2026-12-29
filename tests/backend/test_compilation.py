@@ -80,7 +80,7 @@ def test_compile_guards_unobserved_creation_against_late_occupancy(
 def test_guard_file_records_revision_and_markdown_deletion_captures_format(
     tmp_path: Path,
 ) -> None:
-    """guard_file registers a revision guard and .markdown deletions retain BOM/EOL format."""
+    """Guard tracked bytes and preserve BOM/EOL only for .md deletions. Treat .markdown as opaque."""
     from mdrefit.domain.text import FileTextFormat
 
     (tmp_path / "tracked.bin").write_bytes(b"abc")

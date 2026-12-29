@@ -72,7 +72,6 @@ def _build_batch_spec(
     cleanup_dirs: tuple[VfsPath, ...] = (),
 ) -> BatchSpec:
     """Translate pure virtual draft outputs and logical ChangeSet into storage-neutral BatchSpec."""
-    draft.namespace.validate_publishable()
     outputs = draft.outputs()
     donor_digests = base.capture_exact_files(
         origin
@@ -286,24 +285,11 @@ class PendingTransaction:
         check_undo_budget(total, "Transaction undo payload")
         spec = _build_batch_spec(draft, summary, fs)
         batch = compile_batch(fs, spec)
-        unchanged = (
-            {
-                path: origin
-                for path in draft.documents.keys() - draft.view.files.keys()
-                if (origin := draft.namespace.origin_of(path)) in indexed_origins
-            }
-            if indexed_origins
-            else {}
-        )
+        unchanged = draft.unchanged_origins(indexed_origins) if indexed_origins else {}
         restored = surviving_restored_files(item.effects for item in self.steps)
         if unchanged or restored:
             batch = fs.guard_unchanged(batch, unchanged, restored=restored)
-        candidate = CommitCandidate(effects=summary, batch=batch)
-        if not candidate.has_writes:
-            raise ConflictError(
-                Reason.CONSTRAINT, "Edit cancels to an empty net result"
-            )
-        return candidate
+        return CommitCandidate(effects=summary, batch=batch)
 
     def replay(self, live: Snapshot | FileSystem) -> CommitCandidate:
         """Verify each reviewed transition against its staged input before compiling once."""
@@ -325,7 +311,12 @@ class PendingTransaction:
             )
             actual.append(staged)
         pending = PendingTransaction(steps=tuple(actual))
-        return pending, pending.compile(draft, fs, indexed_origins)
+        candidate = pending.compile(draft, fs, indexed_origins)
+        if not candidate.has_writes:
+            raise ConflictError(
+                Reason.MODIFIED, "Reviewed edit no longer writes anything"
+            )
+        return pending, candidate
 
     def revalidate(self, live: Snapshot | FileSystem) -> ValidatedCommit:
         """Capture the full forward totals before publication starts."""
@@ -431,6 +422,7 @@ class CommittedTransaction:
                 if position == len(self.steps):
                     break
             inverse.append(reviewed.reverse(draft, scope))
+        draft.namespace.cancel_created_moves(scope.cleanup_dirs)
         return draft, tuple(inverse)
 
     def _verified_scope(self, fs: FileSystem) -> UndoScope:
@@ -496,4 +488,7 @@ def plan(
     if not saved:
         return NoopResult(warnings=tuple(skipped))
     pending = PendingTransaction(steps=tuple(saved))
-    return pending, pending.compile(draft, fs), tuple(skipped)
+    candidate = pending.compile(draft, fs)
+    if not candidate.has_writes:
+        return NoopResult(warnings=tuple(skipped))
+    return pending, candidate, tuple(skipped)

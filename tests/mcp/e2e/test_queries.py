@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from tests.mcp.helpers import call_error_payload, call_ok
 
@@ -77,7 +77,7 @@ async def test_directory_lists_only_immediate_children(
                 {
                     "path": "docs/guide.md",
                     "kind": "document",
-                    "n_bytes": (atlas_workspace / "docs/guide.md").stat().st_size,
+                    "n_bytes": Is((atlas_workspace / "docs/guide.md").stat().st_size),
                 },
             ],
             "truncated": True,
@@ -183,6 +183,7 @@ async def test_full_document_record_includes_computed_fields(
         "line",
         "end_line",
         "body_start",
+        "heading_style",
         "body_end",
         "body",
         "content",
@@ -279,7 +280,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
             "items": ["missing-3.md"],
             "truncated": False,
             "next_skip": None,
-            "meta": first["meta"],
+            "meta": Is(first["meta"]),
         }
     )
 

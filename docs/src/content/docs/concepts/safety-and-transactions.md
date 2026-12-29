@@ -12,7 +12,7 @@ Review the diff before you apply or undo an edit. If the files have changed, che
 
 ## How edits change state
 
-`mdrefit status` shows the saved state of each edit. Preparation saves a `pending` edit when at least one step changes something. If every step is already satisfied, it returns `noop` with warnings and saves no ID.
+`mdrefit status` shows the saved state of each edit. Preparation saves a `pending` edit when changes remain after the final step. If all steps skip or their effects cancel, it returns `noop` with any warnings and saves no ID.
 
 If a result expression fails **after** the edit was saved, the error includes its ID. Run `mdrefit query EDIT_ID` to inspect it. Preparing again would create a second review.
 
@@ -71,7 +71,7 @@ Preparing a new edit can collect old history. Near the approximate 1 GiB target 
 
 ## Size limits
 
-Budget about 5 MiB per file read, edited or deleted and 20 MiB of undo data for the whole edit. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `-s 'walk_fs | files | .path'` and move or rename them if their content stays unchanged.
+Budget about 5 MiB per file read, edited or deleted and 20 MiB of retained data for the whole edit. Undoing a copy needs proof of ownership. Undoing a deletion needs the original bytes. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `-s 'walk_fs | files | .path'` and move them unchanged. Review the size warning before applying.
 
 ## Conflict checks and independent undo
 

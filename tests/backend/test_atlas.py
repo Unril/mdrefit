@@ -8,7 +8,8 @@ from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import Snapshot, WriteDependency, path_to_vfs
+from mdrefit.storage.batch import WriteDependency
+from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, commit_validated, plan, publish
@@ -200,7 +201,7 @@ def test_undo_refuses_unreviewed_fragment_repairs(
         committed.prepare_undo(with_late)
 
 
-def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() -> None:
+def test_split_adapts_setext_and_preserves_hard_breaks_bom_and_line_endings() -> None:
     receiver = PurePosixPath("docs/setup.md")
     base = {
         OPS: b"\xef\xbb\xbf# Operations\r\n\r\nSetup\r\n-----\r\n\r\nKeep this  \r\nLast line",
@@ -212,7 +213,7 @@ def test_split_preserves_setext_hard_breaks_bom_and_each_files_line_endings() ->
     )
     assert applied == {
         OPS: b"\xef\xbb\xbf# Operations\r\n\r\n",
-        receiver: b"# Receiver\n\nSetup\n-----\n\nKeep this  \nLast line",
+        receiver: b"# Receiver\n## Setup\n\nKeep this  \nLast line",
     }
 
 
@@ -231,7 +232,7 @@ def test_split_undo_recovers_crlf_when_donor_has_no_lines_left() -> None:
     applied = _round_trip(base, move)
     assert applied == {
         OPS: b"\xef\xbb\xbf",
-        receiver: b"# Receiver\n\nSetup\n-----\n\nLast line",
+        receiver: b"# Receiver\n## Setup\n\nLast line",
     }
 
 

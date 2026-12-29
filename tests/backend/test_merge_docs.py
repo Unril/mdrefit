@@ -15,15 +15,42 @@ from mdrefit.errors import (
     Reason,
     StorageErrorCode,
 )
+from mdrefit.storage.batch import WriteDependency
 from mdrefit.storage.filesystem import (
     FileSystem,
     Snapshot,
-    WriteDependency,
     path_to_vfs,
 )
 from tests.assertions import raises_conflict, raises_storage
 
 from .support import commit, commit_validated, move_file, plan, publish
+
+
+@pytest.mark.parametrize(
+    ("receiver", "donor", "expected"),
+    [
+        (
+            b"# Existing\n",
+            b"# One\n\n- first\n- second\n",
+            b"# One\n\n- first\n- second\n",
+        ),
+        (b"# Existing\n", b"*Title*\n===\n", b"# *Title*\n"),
+        (b"Existing\n===\n", b"# *Title*\n", b"*Title*\n=======\n"),
+        (b"Existing\n===\n", b"# - item\n", b"# - item\n"),
+    ],
+)
+def test_merge_conforms_safe_headings_and_undo(
+    receiver: bytes, donor: bytes, expected: bytes
+) -> None:
+    source, target = PurePosixPath("source.md"), PurePosixPath("target.md")
+    base = Snapshot({source: donor, target: receiver})
+    tx, _ = plan(base, (move_file(source, target),))
+    committed, applied = commit(base, tx)
+    assert (
+        applied.files[target]
+        == receiver + (b"\n" if not expected.startswith(b"#") else b"") + expected
+    )
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 def test_eof_terminated_frontmatter_merge_onto_nonempty_body_and_undo() -> None:
@@ -112,7 +139,7 @@ def test_equal_donors_count_separately_but_share_identical_splices(
         (
             "handbook.md",
             b"# Handbook\n\nKept.\n",
-            b"\nNotes\n=====\n\n#### Detail\n\nKeep  \nLast",
+            b"# Notes\n\n#### Detail\n\nKeep  \nLast",
         ),
         (
             "handbook.md/# Handbook/## Parent",
@@ -259,10 +286,12 @@ def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
     ("source", "destination", "receiver_text"),
     [
         (b"- # Notes\n\n  Body.\n", "handbook.md", b"# Handbook\n"),
+        (b"# Notes\n\n- ## Two\n", "handbook.md", b"# Handbook\n"),
         (b"# Notes\n", "notes.md/# Notes", b"# Handbook\n"),
     ],
     ids=[
         "list-embedded-root",
+        "list-embedded-child",
         "merge-into-self",
     ],
 )

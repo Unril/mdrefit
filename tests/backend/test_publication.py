@@ -20,18 +20,17 @@ from mdrefit.errors import (
     TransactionCode,
 )
 from mdrefit.storage import fs_staging
-from mdrefit.storage.batch import FileGuard
-from mdrefit.storage.filesystem import (
+from mdrefit.storage.batch import (
     DirectoryAction,
     DirectoryChange,
     FileBatch,
     FileChange,
-    FileSystem,
+    FileGuard,
     FsEntry,
     FsMove,
     PhysicalEvidence,
-    Snapshot,
 )
+from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import (
     FileIdentity,
     FilePermissions,
@@ -230,9 +229,39 @@ def _fail_exclusive_close(
     monkeypatch.setattr(fs_staging, "exclusive_open", fail_close)
 
 
+def _fail_exclusive_write(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    *,
+    replaced: bool,
+    unknown_offset: bool,
+) -> None:
+    write = fs_staging.write_contents
+
+    def unavailable_offset(*_args: object) -> int:
+        raise OSError("cannot seek")
+
+    def partial_write(
+        stream: BinaryIO, path: Path, raw: bytes, mode: FilePermissions | None
+    ) -> None:
+        if path != target:
+            write(stream, path, raw, mode)
+            return
+        stream.write(raw[:3])
+        stream.flush()
+        if replaced:
+            target.write_bytes(b"independent")
+        if unknown_offset:
+            monkeypatch.setattr(os, "lseek", unavailable_offset)
+        raise OSError(errno.ENOSPC, "disk full")
+
+    _disable_hard_links(monkeypatch)
+    monkeypatch.setattr(fs_staging, "write_contents", partial_write)
+
+
 @pytest.mark.parametrize("replaced", [False, True], ids=["owned", "foreign"])
 @pytest.mark.parametrize(
-    "phase", ["verification", "exclusive-write", "exclusive-close"]
+    "phase", ["verification", "exclusive-write", "exclusive-close", "unknown-offset"]
 )
 def test_failed_creation_removes_only_the_owned_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str, *, replaced: bool
@@ -255,32 +284,25 @@ def test_failed_creation_removes_only_the_owned_file(
 
     if phase == "exclusive-close":
         _fail_exclusive_close(monkeypatch, target, fail_verification)
-    elif phase == "exclusive-write":
-        write = fs_staging.write_contents
-
-        def partial_write(
-            stream: BinaryIO, path: Path, raw: bytes, mode: FilePermissions | None
-        ) -> None:
-            if path != target:
-                write(stream, path, raw, mode)
-                return
-            stream.write(raw[:3])
-            stream.flush()
-            if replaced:
-                target.write_bytes(b"independent")
-            raise OSError(errno.ENOSPC, "disk full")
-
-        _disable_hard_links(monkeypatch)
-        monkeypatch.setattr(fs_staging, "write_contents", partial_write)
+    elif phase in {"exclusive-write", "unknown-offset"}:
+        _fail_exclusive_write(
+            monkeypatch,
+            target,
+            replaced=replaced,
+            unknown_offset=phase == "unknown-offset",
+        )
     else:
         monkeypatch.setattr(
             "mdrefit.storage.publication_session.verify_publication", fail_verification
         )
-    if replaced:
+    if replaced or phase == "unknown-offset":
         with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as error:
             FileSystem(root).publish(batch)
         assert rel.as_posix() in error.value.uncertain_paths
-        assert target.read_bytes() == b"independent"
+        assert target.read_bytes() == (b"independent" if replaced else b"cre")
+        if phase == "unknown-offset":
+            assert error.value.__cause__ is not None
+            assert "disk full" in str(error.value.__cause__.__cause__)
     else:
         with pytest.raises(CommitError) as error_owned:
             FileSystem(root).publish(batch)

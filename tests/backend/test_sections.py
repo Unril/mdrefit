@@ -17,11 +17,8 @@ from mdrefit.engine import (
 from mdrefit.errors import (
     Reason,
 )
-from mdrefit.storage.filesystem import (
-    Snapshot,
-    WriteDependency,
-    path_to_vfs,
-)
+from mdrefit.storage.batch import WriteDependency
+from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_conflict
 
@@ -71,6 +68,43 @@ def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
         WriteDependency(donor=receiver, receiver=donor),
     )
     assert publish(live, result) == current
+
+
+@pytest.mark.parametrize(
+    ("body", "child"),
+    [
+        (b"body\n", b"## Two\n"),
+        (b"body\n\n", b"Two\n---\n"),
+        (b"", b"Two\n---\n"),
+    ],
+)
+def test_setext_move_does_not_absorb_preceding_prose(body: bytes, child: bytes) -> None:
+    source, target = PurePosixPath("a.md"), PurePosixPath("b.md")
+    base = Snapshot(
+        {source: b"# One\n" + body + b"## Two\nother\n", target: b"Root\n====\n"}
+    )
+    move = Move(
+        source=VfsPath.parse("a.md/# One"), destination=VfsDestination.parse("b.md")
+    )
+    tx, _ = plan(base, (move,))
+    committed, applied = commit(base, tx)
+    assert (
+        applied.files[target] == b"Root\n====\n\nOne\n===\n" + body + child + b"other\n"
+    )
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_cross_document_move_conforms_after_changing_level() -> None:
+    source, target = PurePosixPath("source.md"), PurePosixPath("target.md")
+    base = Snapshot({source: b"# Child\n\n### Detail\n", target: b"Root\n====\n"})
+    move = Move(
+        source=VfsPath.parse("source.md/# Child"),
+        destination=VfsDestination.parse("target.md/# Root"),
+    )
+    tx, _ = plan(base, (move,))
+    committed, applied = commit(base, tx)
+    assert applied.files[target] == b"Root\n====\n\nChild\n-----\n\n#### Detail\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 @pytest.mark.parametrize("directory", [False, True], ids=["document", "directory"])
@@ -346,13 +380,11 @@ def test_preview_pins_existing_move_forms_in_request_order() -> None:
             kind=MoveKind.MOVE_SECTION,
             source=setup,
             destination=VfsDestination(guide, end),
-            original_anchor=guide.child(end),
         ),
         ResolvedMove(
             kind=MoveKind.MOVE_SECTION,
             source=use,
             destination=VfsDestination(guide),
-            original_anchor=guide,
         ),
     )
     assert (

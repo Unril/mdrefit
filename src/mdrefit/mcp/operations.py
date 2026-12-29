@@ -26,7 +26,7 @@ class PatchOp(EditOperation):
     @override
     def to_steps(self) -> Iterator[Step]:
         """Keep all hunks together so they match the same source revision."""
-        yield Step(operation=parse_v4a(VfsPath.parse(self.path), self.patch))
+        yield Step(operation=parse_v4a(VfsPath.parse_operation(self.path), self.patch))
 
 
 type McpEditOperation = Annotated[

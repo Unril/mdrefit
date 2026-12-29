@@ -106,10 +106,16 @@ class BatchPublisher:
     def run(self) -> PhysicalEvidence:
         """Execute the batch under SIGINT deferral and compensate on failure."""
         with defer_sigint():
-            for change in self._batch.files:
-                self._before_revisions[change.path] = self._resolve_before_revision(
-                    change
-                )
+            try:
+                for change in self._batch.files:
+                    self._before_revisions[change.path] = self._resolve_before_revision(
+                        change
+                    )
+            except OSError as error:
+                raise StorageError(
+                    StorageErrorCode.IO_ERROR,
+                    f"Cannot read publication inputs: {error}",
+                ) from error
             try:
                 self._execute()
                 revisions = self._assemble_revisions()
@@ -195,7 +201,12 @@ class BatchPublisher:
 
 def publish_batch(root: Path, batch: FileBatch) -> PhysicalEvidence:
     """Verify guards, publish a physical FileBatch atomically, and compensate failures."""
-    verify_guards(root, batch)
+    try:
+        verify_guards(root, batch)
+    except OSError as error:
+        raise StorageError(
+            StorageErrorCode.IO_ERROR, f"Cannot verify publication guards: {error}"
+        ) from error
     if batch.is_empty():
         return PhysicalEvidence()
     check_cancellation()

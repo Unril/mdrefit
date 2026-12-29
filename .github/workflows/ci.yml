@@ -62,7 +62,7 @@ jobs:
         run: |
           uv build --no-sources
           uvx twine@7.0.0 check --strict dist/*
-          uv run --locked --group test pytest -q tests/test_workflows.py --dist-dir dist
+          uv run --locked --group test pytest -q tests/test_distribution.py::test_built_metadata --dist-dir dist
           cp server.json dist/
           cd dist
           sha256sum -- *.whl *.tar.gz server.json > SHA256SUMS

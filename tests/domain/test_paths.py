@@ -40,6 +40,38 @@ def test_oversized_heading_occurrence_reports_invalid_path() -> None:
         QueryRoot.parse(f"doc.md/# Guide[{digits}]")
 
 
+def test_destination_accepts_indexed_heading_sibling() -> None:
+    dest = VfsDestination.parse("doc.md", before="## Setup[2]")
+    assert dest.before == VfsPathPart.heading("Setup", 2, occurrence=2)
+
+
+@pytest.mark.parametrize("before", ["notes.md/", ".", "..", "/", "a/b", "", "a[2]"])
+def test_invalid_sibling_anchor(before: str) -> None:
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsDestination.parse("doc.md", before=before)
+
+
+@pytest.mark.parametrize(
+    "address", ["docs/guide.md[2]", "guide.md/@references[1]", "guide.md/Setup[1]"]
+)
+def test_occurrences_require_headings(address: str) -> None:
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsPath.parse(address)
+
+
+@pytest.mark.parametrize(
+    "root", ["# Notes.md", "../# Notes.md", "/# Notes.md", "../../# Notes.md"]
+)
+def test_first_filename_can_look_like_a_heading(root: str) -> None:
+    path = VfsPath.parse_read(f"{root}/## Intro")
+    assert path.physical_prefix == path.split_virtual()[0] == VfsPath.parse_read(root)
+
+
+def test_projected_workspace_root_retains_separator() -> None:
+    assert QueryRoot.parse("-1/") == QueryRoot.parse("-1/.")
+    assert QueryRoot.parse("-1/").path == VfsPath()
+
+
 def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> None:
     source = b"Guide\n=====\n\n#### Input/Output [label] \\ Source\n\nDetails.\n"
     path = VfsPath.parse(

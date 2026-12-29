@@ -18,7 +18,8 @@ from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
 from mdrefit.errors import InputErrorCode, Reason, StorageError, StorageErrorCode
 from mdrefit.query import VfsQuery, query_vfs
-from mdrefit.storage.filesystem import FileSystem, FsEntry, Snapshot, Workspace
+from mdrefit.storage.batch import FsEntry
+from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from mdrefit.storage.projection import ProjectedWorkspace
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
@@ -75,6 +76,24 @@ def test_generated_strings_must_be_complete_and_writable(
     )
     with raises_input(InputErrorCode.INVALID_QUERY, match=message):
         plan(base, (Step(operation=insert),))
+
+
+def test_generated_index_includes_explicitly_requested_ignored_entries() -> None:
+    base = Snapshot(
+        {
+            PurePosixPath(".gitignore"): b"old.md\nother.md\n",
+            PurePosixPath("old.md"): b"old",
+            PurePosixPath("other.md"): b"other",
+        }
+    )
+    index = Insert(
+        content=QuerySource(root=VfsPath(), select="walk_fs | documents | .path"),
+        destination=VfsDestination(VfsPath.parse("index.md")),
+    )
+    planned = plan(base, (Step(operation=index, include_ignored_glob="old.md"),))
+    assert isinstance(planned, tuple)
+    _, applied = commit(base, planned[0])
+    assert applied.files[PurePosixPath("index.md")] == b"old.md"
 
 
 def test_generated_index_needs_only_paths_even_on_replay() -> None:

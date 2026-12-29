@@ -1,6 +1,7 @@
 """Check the published jq catalogue against real queries and an unapplied move."""
 
 import re
+import shlex
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, cast
 
@@ -13,6 +14,7 @@ from mdrefit.jq import selection
 from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.backend.support import move_file, prepare
+from tests.cli.helpers import DiskCli
 
 if TYPE_CHECKING:
     from scripts.generate_docs import Catalogue
@@ -77,6 +79,21 @@ def test_node_and_helper_examples() -> None:
     assert records.items == (
         sorted(types["audit"]["fields"]),
         sorted(types["link"]["fields"]),
+    )
+
+
+def test_closing_definitions_command_uses_the_reference_sample(tmp_path: Path) -> None:
+    sample = _catalogue()["types"]["node"].get("sample", "")
+    (tmp_path / "guide.md").write_bytes(sample.encode())
+    page = (
+        Path(__file__).resolve().parents[1]
+        / "docs/src/content/docs/reference/query-fields.md"
+    )
+    (command,) = re.findall(
+        r"`mdrefit (query [^`\n]+/@references)`", page.read_text(encoding="utf-8")
+    )
+    assert DiskCli(tmp_path).text(*shlex.split(command)) == (
+        "[first]: #faq\n[tips]: #tips\n[second]: #faq-1\n[home]: guide.md\n"
     )
 
 

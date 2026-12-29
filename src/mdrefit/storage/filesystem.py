@@ -30,22 +30,13 @@ from ..errors import (
 )
 from .batch import (
     UNTRACKED,
-    BatchSpec,
-    CommittedFile,
-    CommittedFileAction,
-    CreatedDirectories,
-    DirectoryAction,
-    DirectoryChange,
     FileBatch,
-    FileChange,
     FileGuard,
     FsEntry,
     FsMove,
     LiveInventory,
     PhysicalEvidence,
-    RestoredPublicationError,
     StoredInventory,
-    WriteDependency,
     physical_origin,
     same_physical_entry,
 )
@@ -68,27 +59,9 @@ from .workspace import (
 )
 
 __all__ = [
-    "UNTRACKED",
-    "BatchSpec",
-    "CommittedFile",
-    "CommittedFileAction",
-    "CreatedDirectories",
-    "DirectoryAction",
-    "DirectoryChange",
-    "FileBatch",
-    "FileChange",
-    "FileGuard",
     "FileSystem",
-    "FileTextFormat",
-    "FsEntry",
-    "FsMove",
-    "LiveInventory",
-    "PhysicalEvidence",
-    "RestoredPublicationError",
     "Snapshot",
-    "StoredInventory",
     "Workspace",
-    "WriteDependency",
     "path_to_vfs",
     "session",
     "vfs_to_path",
@@ -179,14 +152,12 @@ class FileSystem:
             return self.inputs[path]
         try:
             return self.resolve_physical(path)
-        except PermissionError:
-            # A known name may be readable even if we cannot list its parent.
-            pass
         except StorageError as exc:
+            # A known name may be readable even if we cannot list its parent.
             if exc.code not in (
                 StorageErrorCode.SYMLINK_UNSUPPORTED,
                 StorageErrorCode.PATH_OUTSIDE_WORKSPACE,
-            ):
+            ) and not isinstance(exc.__cause__, PermissionError):
                 raise
         if isinstance(self.source, Snapshot):
             return None
@@ -246,10 +217,13 @@ class FileSystem:
                 key=_child_sort_key,
             )
         abs_dir = source / path
-        return sorted(
-            (path / name for name in directory_names(abs_dir, self._names)),
-            key=_child_sort_key,
-        )
+        try:
+            names = directory_names(abs_dir, self._names)
+        except OSError as error:
+            raise StorageError(
+                StorageErrorCode.IO_ERROR, f"Cannot list '{path}': {error}"
+            ) from error
+        return sorted((path / name for name in names), key=_child_sort_key)
 
     def donor_text_format(self, donor: VfsPath | None) -> FileTextFormat:
         """Inherit a single donor's BOM/newline format for newly created files, else LF."""
@@ -259,16 +233,6 @@ class FileSystem:
             return self.text_format(PurePosixPath(*donor.physical_parts()))
         except StorageError:
             return FileTextFormat()
-
-    def _check_relocation_symlinks(self, move: FsMove) -> None:
-        """Reject symlinks or junctions added inside a relocated directory post-commit."""
-        if not isinstance(self.source, Path):
-            return
-        for member in move.members:
-            if not member.is_directory:
-                continue
-            for child in self.raw_direct_children(move.map_path(member.path)):
-                reject_symlink(self.source / child, child.as_posix())
 
     def verify_evidence(self, evidence: PhysicalEvidence) -> UndoScope:
         """Verify the published tree and keep only directories still owned by this edit."""
@@ -300,11 +264,11 @@ class FileSystem:
             strict_paths=strict,
             committed_aliases=committed_aliases,
         )
+        replacements = evidence.replacements(path_key=self.path_key)
         for move in evidence.relocations:
-            self._check_relocation_symlinks(move)
             self.verify_fs_relocation(
                 move,
-                replacements=evidence.replacements(move, path_key=self.path_key),
+                replacements=replacements.get(move.source, {}),
                 committed_aliases=committed_aliases,
             )
         return evidence.undo_scope(owned)
@@ -359,10 +323,12 @@ class FileSystem:
         expected: Mapping[tuple[str, bool], FileIdentity],
     ) -> None:
         """Verify exact membership and identities of one published tree."""
-        actual = {
-            (entry.path.as_posix(), entry.is_directory): entry.identity
-            for entry in self.walk_entries(root)
-        }
+        actual: dict[tuple[str, bool], FileIdentity] = {}
+        for entry in self.walk_entries(root):
+            if entry.is_directory and isinstance(self.source, Path):
+                for child in self.raw_direct_children(entry.path):
+                    reject_symlink(self.source / child, child.as_posix())
+            actual[entry.path.as_posix(), entry.is_directory] = entry.identity
         if actual.keys() != expected.keys() or any(
             identity != UNTRACKED and actual[key] != identity
             for key, identity in expected.items()
@@ -546,7 +512,12 @@ class FileSystem:
             )
         if path in self._entries:
             return self._entries[path]
-        entry = self._entry(path)
+        try:
+            entry = self._entry(path)
+        except OSError as error:
+            raise StorageError(
+                StorageErrorCode.IO_ERROR, f"Cannot inspect '{path}': {error}"
+            ) from error
         self._entries[path] = entry
         if entry is not None and entry.path != path:
             path = entry.path
@@ -782,6 +753,8 @@ class Workspace:
         on_skipped: Callable[[VfsPath, str], None] | None = None,
     ) -> VfsEntry | None:
         """Resolve a readable entry without giving its target a writable address."""
+        if not path.has_physical_spelling:
+            return None
         rel = PurePosixPath(*path.physical_parts())
         try:
             entry = self._fs.read_entry(rel)
@@ -824,6 +797,8 @@ class Workspace:
         self, path: VfsPath, options: ListingOptions = DEFAULT_LISTING
     ) -> tuple[VfsEntry, ...]:
         """List direct physical children evaluating ignore/exclude globs before symlink probing."""
+        if not path.has_physical_spelling:
+            return ()
         rel = PurePosixPath(*path.physical_parts())
         parent = self._fs.read_entry(rel)
         if parent is None or not parent.is_directory:
@@ -847,30 +822,39 @@ class Workspace:
         is_dir: bool | None = None,
         opt_in: VfsPath | None = None,
     ) -> bool:
+        if not path.has_physical_spelling:
+            return False
         child = PurePosixPath(*path.physical_parts())
-        root = PurePosixPath(*opt_in.physical_parts()) if opt_in is not None else None
+        root = (
+            PurePosixPath(*opt_in.physical_parts())
+            if opt_in is not None and opt_in.has_physical_spelling
+            else None
+        )
         if is_dir is None:
             entry = self._fs.read_entry(child)
             is_dir = entry is not None and entry.is_directory
         if path.is_external and isinstance(self._source, Path):
-            absolute = Path(os.path.abspath(self._source / child))
-            anchor = absolute.anchor
-            if anchor not in self._external_ignores:
-                self._external_ignores[anchor] = IgnoreCache(Path(anchor))
-            rel_abs = PurePosixPath(*absolute.relative_to(anchor).parts)
-            opt_abs = (
-                PurePosixPath(
-                    *Path(os.path.abspath(self._source / root))
-                    .relative_to(anchor)
-                    .parts
-                )
-                if root
-                else None
-            )
-            return self._external_ignores[anchor].is_ignored(
-                rel_abs, is_dir=is_dir, opt_in=opt_abs
-            )
-        return self._ignore.is_ignored(child, is_dir=is_dir, opt_in=root)
+            cache, child, root = self._external_scope(child, root)
+        else:
+            cache = self._ignore
+        return cache.is_ignored(child, is_dir=is_dir, opt_in=root)
+
+    def _external_scope(
+        self, child: PurePosixPath, root: PurePosixPath | None
+    ) -> tuple[IgnoreCache, PurePosixPath, PurePosixPath | None]:
+        """Address the input and any same-volume selection from the filesystem anchor."""
+        assert isinstance(self._source, Path)
+        absolute = Path(os.path.abspath(self._source / child))
+        anchor = absolute.anchor
+        if anchor not in self._external_ignores:
+            self._external_ignores[anchor] = IgnoreCache(Path(anchor))
+        relative = PurePosixPath(*absolute.relative_to(anchor).parts)
+        selected_root = None
+        if root is not None:
+            selected = Path(os.path.abspath(self._source / root))
+            if selected.is_relative_to(anchor):
+                selected_root = PurePosixPath(*selected.relative_to(anchor).parts)
+        return self._external_ignores[anchor], relative, selected_root
 
     def _require_file_path(self, path: VfsPath, kind: str) -> PurePosixPath:
         """Resolve path and confirm it is an existing regular file for read_text/read_bytes."""

@@ -6,6 +6,7 @@ from operator import attrgetter
 from typing import NamedTuple
 
 from .._compat import freeze
+from ..common import MAX_FILE_BYTES
 from ..errors import ConflictError, Reason, StorageError
 from .changes import (
     AnchorChange,
@@ -361,7 +362,7 @@ class VfsDraft:
             if self.resolve_physical(directory) is not None:
                 retained.append(directory)
                 self.namespace.remove_directory(directory)
-        self.namespace.cancel_removed_move(change.path)
+            self.namespace.cancel_removed_move(directory)
         self.step.record_change(replace(change, directories=tuple(reversed(retained))))
 
     def remove_physical_file(self, physical: VfsPath) -> None:
@@ -379,16 +380,20 @@ class VfsDraft:
         """Share one pre-move observation between input verification and staging in this step."""
         inventories = self.step.relocation_inventories
         if source not in inventories:
-            inventories[source] = tuple(
-                sorted(
-                    (
-                        entry.path
-                        for entry in self.physical_entries(
-                            source, include_ignored=True, links="reject"
-                        )
-                    ),
-                    key=str,
+            entries = self.physical_entries(
+                source, include_ignored=True, links="reject"
+            )
+            large = [
+                entry.path
+                for entry in entries
+                if entry.size is not None and entry.size > MAX_FILE_BYTES
+            ]
+            if large:
+                self.step.warn(
+                    f"Moving {len(large)} oversized file(s) with metadata-only checks, starting with {large[0]}."
                 )
+            inventories[source] = tuple(
+                sorted((entry.path for entry in entries), key=str)
             )
         return inventories[source]
 
@@ -591,8 +596,17 @@ class VfsDraft:
         )
         return replace(changes, exposed_definitions=exposed) if exposed else changes
 
+    def unchanged_origins(self, indexed: set[VfsPath]) -> dict[VfsPath, VfsPath]:
+        """Map surviving indexed documents to their inputs for publication guards."""
+        return {
+            path: origin
+            for path in self.documents.keys() - self._files.keys()
+            if (origin := self.namespace.origin_of(path)) in indexed
+        }
+
     def outputs(self) -> DraftOutputs:
         """Export validated writes without rendering documents loaded only for inspection."""
+        self.namespace.validate_publishable()
         return DraftOutputs(
             documents=freeze(
                 {

@@ -11,7 +11,7 @@ import signal
 import stat
 from asyncio import CancelledError
 from collections.abc import Generator
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from threading import current_thread, get_ident, main_thread
 from types import TracebackType
@@ -26,7 +26,7 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .roots import LOCKS_DIR_NAME, lock_file_path
+from .roots import LOCKS_DIR_NAME, canonical_workspace_key, lock_path_for_key
 from .workspace import (
     ensure_real_directory,
     is_symlink_or_junction,
@@ -114,49 +114,55 @@ def _validate_lock_entry(path: Path) -> None:
         )
 
 
+def _acquire(path: Path, timeout: float) -> FileLock:
+    ensure_real_directory(path.parent, parents=True, label=LOCKS_DIR_NAME)
+    _validate_lock_entry(path)
+    lock = FileLock(path, preserve_lock_file=True)
+    lock.acquire(timeout=timeout, cancel_check=_abort_if_cancelled)
+    try:
+        check_cancellation()
+    except BaseException:
+        lock.release()
+        raise
+    return lock
+
+
 class WorkspaceLock:
     """Reusable cooperative cross-process lock at `~/.mdrefit/locks/<sha256>.lock`."""
 
     def __init__(self, root: Path, *, timeout: float = _DEFAULT_LOCK_TIMEOUT) -> None:
         """Bind the lock to the canonical workspace root and acquisition timeout."""
         self._root = root.resolve()
+        self._key = canonical_workspace_key(self._root)
         self._timeout = timeout
         self._active: FileLock | None = None
         self._owner: int | None = None
 
     @property
-    def held_root(self) -> Path | None:
-        """Expose the root only while the caller owns this lock."""
-        return self._root if self._owner == get_ident() else None
+    def held_key(self) -> str | None:
+        """Expose the acquired key only while the caller owns this lock."""
+        return self._key if self._owner == get_ident() else None
 
     @property
     def path(self) -> Path:
         """Return the persistent 0-byte lock anchor path under `~/.mdrefit/locks/`."""
-        return lock_file_path(self._root)
+        return lock_path_for_key(self._key)
 
     def __enter__(self) -> Self:
         """Verify global locks dir and acquire the cross-process OS kernel lock."""
         require_unchanged_root(self._root)
-        lock_path = self.path
-        ensure_real_directory(lock_path.parent, parents=True, label=LOCKS_DIR_NAME)
-        _validate_lock_entry(lock_path)
-        lock = FileLock(lock_path, preserve_lock_file=True)
-        try:
-            lock.acquire(
-                timeout=self._timeout,
-                cancel_check=_abort_if_cancelled,
+        if self.held_key is not None:
+            raise TransactionError(
+                TransactionCode.WORKSPACE_BUSY,
+                "Workspace lock already held by this thread.",
             )
+        try:
+            self._active = _acquire(self.path, self._timeout)
         except Timeout as error:
             raise TransactionError(
                 TransactionCode.WORKSPACE_BUSY,
                 "Another edit holds the workspace lock. Retry shortly.",
             ) from error
-        try:
-            check_cancellation()
-        except BaseException:
-            lock.release()
-            raise
-        self._active = lock
         self._owner = get_ident()
         return self
 
@@ -167,23 +173,22 @@ class WorkspaceLock:
         _exc_tb: TracebackType | None,
     ) -> None:
         """Release the active workspace lock."""
-        if self._active is not None:
+        active = self._active
+        if active is not None:
             self._owner = None
-            self._active.release()
             self._active = None
+            active.release()
 
 
 @contextmanager
-def try_workspace_lock(root: Path) -> Generator[bool]:
-    """Probe once and hold the lock through the caller's status read or collection."""
-    with ExitStack() as stack:
+def try_workspace_lock(key: str) -> Generator[bool]:
+    """Probe a stored canonical key without accessing the historical workspace."""
+    try:
+        lock = _acquire(lock_path_for_key(key), timeout=0)
+    except Timeout, OSError:
+        yield False
+    else:
         try:
-            stack.enter_context(WorkspaceLock(root, timeout=0))
-        except TransactionError as error:
-            if error.code is not TransactionCode.WORKSPACE_BUSY:
-                raise
-            yield False
-        except OSError:
-            yield False
-        else:
             yield True
+        finally:
+            lock.release()

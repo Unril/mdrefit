@@ -2,6 +2,7 @@ import os
 import shutil
 from importlib.util import find_spec
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from hypothesis import HealthCheck, Verbosity, settings
@@ -83,7 +84,14 @@ def atlas_dir(tmp_path: Path, atlas_source: Path) -> Path:
     return root
 
 
+@pytest.fixture(scope="session")
+def _state_parent(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    return tmp_path_factory.mktemp("mdrefit-state")
+
+
 @pytest.fixture(autouse=True)
-def _isolate_mdrefit_state_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def _isolate_mdrefit_state_dir(
+    monkeypatch: pytest.MonkeyPatch, _state_parent: Path
+) -> None:
     """Keep every test isolated from the user's real ~/.mdrefit/ state directory."""
-    monkeypatch.setenv("MDREFIT_STATE_DIR", str(tmp_path / "mdrefit-state"))
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(_state_parent / uuid4().hex))

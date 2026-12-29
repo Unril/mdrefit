@@ -55,7 +55,8 @@ from .query import (
     query_review,
     query_vfs,
 )
-from .storage.filesystem import FileSystem, RestoredPublicationError
+from .storage.batch import RestoredPublicationError
+from .storage.filesystem import FileSystem
 from .storage.locks import (
     WorkspaceLock,
     check_cancellation,
@@ -368,7 +369,7 @@ class Backend:
         """Recheck flags under each available lock after the initial status snapshot."""
         incomplete: set[EditId] = set()
         for root in flagged:
-            with try_workspace_lock(Path(root)) as acquired:
+            with try_workspace_lock(root) as acquired:
                 if acquired:
                     current = self._store.list_records(workspace_root=root)
                     incomplete.update(row.edit_id for row in current if row.busy)
@@ -526,7 +527,7 @@ class Backend:
                 )
             validated = _validate(tx.revalidate, session)
             check_cancellation()
-            with self._store.publication(edit_id) as guard, defer_sigint():
+            with defer_sigint(), self._store.publication(edit_id) as guard:
                 evidence = session.publish(validated.candidate.batch)
                 guard.mark_published()
                 committed = validated.commit(evidence)
@@ -566,7 +567,7 @@ class Backend:
                 tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
             )
             check_cancellation()
-            with ExitStack() as stack:
+            with defer_sigint(), ExitStack() as stack:
                 try:
                     guard = stack.enter_context(self._store.publication(edit_id))
                 except TransactionError as err:
@@ -577,7 +578,6 @@ class Backend:
                     ):
                         raise
                     return ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP)
-                stack.enter_context(defer_sigint())
                 cleanup_warnings = _publish_inverse(session, validated, guard)
             inverse = validated.inverse
             return ApplyResult(

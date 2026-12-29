@@ -25,6 +25,7 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 
+import re
 from collections import Counter
 from collections.abc import Iterable
 
@@ -36,16 +37,16 @@ from .edits import CharOffset, Edit, Edits
 from .intents import (
     Patch,
     PatchHunk,
-    UpdateScope,
 )
 from .markdown import LineIndex
 from .paths import VfsPath
-from .text import line_offsets, source_lines
+from .text import line_offsets, normalize_input, source_lines
 
 __all__ = [
     "anchor_context",
     "parse_v4a",
     "resolve_hunks",
+    "without_final_lf",
 ]
 
 _END_FILE = "*** End of File"
@@ -117,13 +118,12 @@ def _read_hunk(lines: tuple[str, ...], index: int) -> tuple[str, str, int]:
 
 def parse_v4a(target: VfsPath, patch: str) -> Patch:
     """Return an atomic ALL (document) or BODY (section) Patch of complete LF-terminated hunks."""
-    patch = patch.replace("\r\n", "\n")
-    if not patch.strip("\n") or "\r" in patch:
+    patch = normalize_input(patch)
+    if not patch.strip("\n"):
         raise InputError(
             InputErrorCode.INVALID_OPERATION, "Empty V4A patch or invalid line ending"
         )
     lines = source_lines(patch)
-    scope = UpdateScope.for_patch(target)
     hunks: list[PatchHunk] = []
     index = 0
     while index < len(lines):
@@ -137,7 +137,7 @@ def parse_v4a(target: VfsPath, patch: str) -> Patch:
                     InputErrorCode.INVALID_OPERATION, "V4A hunk follows EOF"
                 )
         hunks.append(PatchHunk(old, new, anchors, eof))
-    return Patch(target=target, scope=scope, hunks=tuple(hunks))
+    return Patch(target=target, hunks=tuple(hunks))
 
 
 def _anchor_ends(
@@ -154,7 +154,10 @@ def _anchor_ends(
         raise ConflictError(Reason.MISSING, "V4A anchor sequence not found") from exc
     ends = [i + 1 for i in range(first, len(lines)) if lines[i] == anchors[-1]]
     if not ends:
-        raise ConflictError(Reason.MISSING, "V4A anchor not found")
+        message = "V4A anchor not found"
+        if re.match(r"^-\d+(?:,\d+)? \+\d+(?:,\d+)? @@", anchors[-1]):
+            message += ". Remove unified diff coordinates and use @@ or @@ followed by an exact source line."
+        raise ConflictError(Reason.MISSING, message)
     return ends
 
 
@@ -209,12 +212,17 @@ def anchor_context(
     )
 
 
+def without_final_lf(new: str) -> str:
+    """An empty last line needs its LF to distinguish it from EOF."""
+    return new if new == "\n" or new.endswith("\n\n") else new.removesuffix("\n")
+
+
 def _at_unterminated_end(new: str, *, append: bool, previous: str) -> str:
     """Keep the original missing LF while separating any appended lines."""
     if not new:
         return ""
     separator = "\n" if append and previous != "\n" else ""
-    return separator + new[:-1]
+    return separator + without_final_lf(new)
 
 
 def resolve_hunks(body: str, hunks: tuple[PatchHunk, ...]) -> Edits:

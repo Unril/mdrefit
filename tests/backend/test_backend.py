@@ -41,14 +41,10 @@ from mdrefit.errors import (
     TransactionError,
 )
 from mdrefit.persistence.store import PublicationGuard
-from mdrefit.storage.filesystem import (
-    FileBatch,
-    FileSystem,
-    PhysicalEvidence,
-    Snapshot,
-)
+from mdrefit.storage.batch import FileBatch, PhysicalEvidence
+from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.locks import WorkspaceLock, defer_sigint, try_workspace_lock
-from mdrefit.storage.roots import lock_file_path
+from mdrefit.storage.roots import canonical_workspace_key, lock_file_path
 from tests.assertions import (
     raises_conflict,
     raises_input,
@@ -175,6 +171,31 @@ def test_missing_short_reference_expires(tmp_path: Path, ref: str, action: str) 
             backend.apply(parsed)
         else:
             backend.undo(parsed)
+
+
+@pytest.mark.parametrize("undo", [False, True], ids=["apply", "undo"])
+def test_preflight_io_failure_allows_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, undo: bool
+) -> None:
+    doc = tmp_path / "doc.md"
+    _write_text(doc, "# Guide\n\nalpha\n")
+    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    edit_id = prepare(backend, _body_update()).edit_id
+    if undo:
+        backend.apply(edit_id)
+    original = doc.read_bytes()
+    action = backend.undo if undo else backend.apply
+
+    def denied(*_args: object) -> None:
+        raise PermissionError("preflight")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("mdrefit.storage.publication.verify_guards", denied)
+        with raises_storage(StorageErrorCode.IO_ERROR):
+            action(edit_id)
+    assert doc.read_bytes() == original
+    expected = ApplyStatus.UNDONE if undo else ApplyStatus.APPLIED
+    assert action(edit_id).status is expected
 
 
 def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
@@ -1026,13 +1047,16 @@ assert_unloaded()
     assert result.returncode == 0, result.stderr
 
 
-def test_update_context_counts_toward_undo_payload_limit() -> None:
+def test_update_context_counts_toward_undo_payload_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """UpdateContext before/after bytes count toward MAX_UNDO_PAYLOAD_BYTES via public plan()."""
     from mdrefit.domain.intents import UpdateContext
     from tests.backend.support import plan
 
-    before_ctx = "a" * 2_000_000
-    after_ctx = "b" * 500_000
+    monkeypatch.setattr("mdrefit.common.MAX_UNDO_PAYLOAD_BYTES", 600)
+    before_ctx = "a" * 64
+    after_ctx = "b" * 16
     base = Snapshot(
         {
             PurePosixPath(
@@ -1140,7 +1164,7 @@ def test_try_workspace_lock_skips_busy_but_surfaces_corrupt_lock_entry(
     other_thread_acquired: list[bool] = []
 
     def probe() -> None:
-        with try_workspace_lock(resolved) as acq:
+        with try_workspace_lock(canonical_workspace_key(resolved)) as acq:
             other_thread_acquired.append(acq)
 
     with WorkspaceLock(resolved):
@@ -1156,6 +1180,6 @@ def test_try_workspace_lock_skips_busy_but_surfaces_corrupt_lock_entry(
         raises_storage(
             StorageErrorCode.INVALID_WORKSPACE, match="Unsafe workspace lock"
         ),
-        try_workspace_lock(resolved),
+        try_workspace_lock(canonical_workspace_key(resolved)),
     ):
         pass

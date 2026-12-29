@@ -61,14 +61,6 @@ class EditOperation(_StrictModel):
         return None
 
 
-def _parse_operation_path(text: str, *, read_only: bool) -> VfsPath:
-    """Normalize leading ./ and workspace-root . consistently with QueryRoot.parse."""
-    normalized = text.removeprefix("./")
-    if normalized == ".":
-        return VfsPath()
-    return VfsPath.parse_read(normalized) if read_only else VfsPath.parse(normalized)
-
-
 class ContentQuery(_StrictModel):
     """Generate Markdown from string results in the current draft."""
 
@@ -78,7 +70,7 @@ class ContentQuery(_StrictModel):
     def to_source(self) -> QuerySource:
         """Preserve the selection until the engine reaches this step."""
         return QuerySource(
-            root=_parse_operation_path(self.root, read_only=True),
+            root=VfsPath.parse_operation(self.root, read_only=True),
             select=self.select,
         )
 
@@ -93,7 +85,7 @@ class _PathsOp(EditOperation):
                 InputErrorCode.INVALID_OPERATION, "paths must not be empty."
             )
         return tuple(
-            _parse_operation_path(path, read_only=read_only) for path in self.paths
+            VfsPath.parse_operation(path, read_only=read_only) for path in self.paths
         )
 
 
@@ -191,49 +183,14 @@ class UpdateOp(_PathsOp):
         """Adapters supporting contextual matches supply their selectors here."""
         return None
 
-    def _validate_match(self, context: UpdateContext | None) -> None:
-        """Check the request once before expanding paths. V4A hunks have their own rules."""
+    @override
+    def to_steps(self) -> Iterator[Step]:
+        ctx = self._context()
         if self.repair_links is not None and self.scope is not UpdateScope.HEADING:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
                 "repair_links is only valid for scope='heading'.",
             )
-        if self.scope is UpdateScope.FILE_LINK and context is not None:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION,
-                "Contextual selectors are not supported for scope='file_link'.",
-            )
-        self._validate_old(context)
-
-    def _validate_old(self, context: UpdateContext | None) -> None:
-        """Omitting old replaces a whole fragment. Empty old inserts at a matched gap."""
-        if self.old is None:
-            if self.scope in {UpdateScope.PROSE, UpdateScope.FILE_LINK}:
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    f"old is required for scope={self.scope.value!r}.",
-                )
-            if context is not None:
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    "Contextual selectors cannot be used when old is omitted.",
-                )
-        elif self.old == "":
-            if self.scope is UpdateScope.FILE_LINK:
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    "old cannot be empty for scope='file_link'.",
-                )
-            if context is None or not (context.before or context.after):
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    "old='' requires non-empty before_context or after_context.",
-                )
-
-    @override
-    def to_steps(self) -> Iterator[Step]:
-        ctx = self._context()
-        self._validate_match(ctx)
         new = self.new.to_source() if isinstance(self.new, ContentQuery) else self.new
         for path in self.targets():
             update = Update(

@@ -140,7 +140,7 @@ mdrefit query 'docs/setup.md/# Setup/## Install' --arg field title -s '.[$field]
 
 ## Query record reference
 
-[`jq.yaml`](./jq.yaml) defines record types, fields, loading rules and helpers. Run `just docs` to update the [public reference](../docs/src/content/docs/reference/query-fields.md) and [portable skill](../src/mdrefit/skills/mdrefit/references/jq.md). Shared Project Atlas commands live in [examples.yaml](./examples.yaml).
+[`jq.yaml`](./jq.yaml) defines record types, fields, loading rules and helpers. Run `just docs` to update the [public reference](../docs/src/content/docs/reference/query-fields.md) and [portable skill](../src/mdrefit/skills/mdrefit/references/jq.md). [examples.yaml](./examples.yaml) pairs Project Atlas commands with their results and workspace state.
 
 ### Node fields
 
@@ -217,7 +217,7 @@ mdrefit query -1 -s '.changes[] | select(.derived) | {path, trimmed}'
 
 ### Generate a contents list
 
-The [contents workflow](../docs/src/content/docs/guides/querying-with-jq.md#generate-a-table-of-contents) creates a section and refreshes it. These variants replace existing sections with a directory index or sibling links. Exclude the receiver from its own list.
+The [contents workflow](../docs/src/content/docs/guides/advanced-workflows.md#create-and-refresh-a-contents-section) creates a section and refreshes it. These variants replace existing sections with a directory index or sibling links. Exclude the receiver from its own list.
 
 ```sh
 mdrefit prepare update 'docs/index.md/# Index/## Paths through the collection' --scope body --from docs \
@@ -250,9 +250,11 @@ If both files are absent, MCP and CLI JSON return this entire result.
 
 The CLI exits successfully. Outside JSON, it sends the warnings to stderr and leaves stdout empty, including for patch and raw output. No review was created. Only proceed to apply when preparation returned an `edit_id`.
 
+A sequence can also return `noop` when valid steps cancel. For example, rename a document to a vacant path and move it back. The two steps ran, so neither generates a skipped-step notice. Any invalid intermediate step fails the request.
+
 ### Trimmed and full diffs
 
-The [edit reference](../docs/src/content/docs/reference/query-fields.md#edit-fields) compares the same change in both formats. Keep clipping limits and examples in [jq.yaml](./jq.yaml) under `types.edit`. `--max-lines` bounds each excerpt. `--limit` controls how many results the query returns. Neither changes the saved edit.
+The [edit reference](../docs/src/content/docs/reference/query-fields.md#edit-fields) compares the same change in both formats. Keep clipping limits and examples in [jq.yaml](./jq.yaml) under `types.edit`. `--max-lines` bounds each excerpt. `--limit` controls how many results the query returns. Neither changes the saved edit. A pure rename needs only its two paths in `.trimmed`. Use `.diff` for complete Git-compatible text. If one item is too large for MCP, export the patch from the CLI. Never apply a clipped excerpt.
 
 ### Exporting patches and raw content
 

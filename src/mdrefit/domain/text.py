@@ -9,7 +9,7 @@ from operator import itemgetter
 from typing import Literal
 
 from ..common import check_file_size
-from ..errors import StorageError, StorageErrorCode
+from ..errors import InputError, InputErrorCode, StorageError, StorageErrorCode
 from .edits import CharOffset
 
 __all__ = [
@@ -21,6 +21,7 @@ __all__ = [
     "line_offsets",
     "merge_overlapping_spans",
     "missing_blank_separator",
+    "normalize_input",
     "occurrences",
     "source_lines",
     "split_lines_keepends",
@@ -53,12 +54,6 @@ class FileTextFormat:
     def decode(cls, raw: bytes) -> tuple[str, FileTextFormat]:
         """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings to LF text and its original format."""
         check_file_size(len(raw))
-        style = cls.detect_newline(raw)
-        if style in ("cr", "mixed"):
-            raise StorageError(
-                StorageErrorCode.UNSUPPORTED_LINE_ENDINGS,
-                "bare CR line ending" if style == "cr" else "mixed line endings",
-            )
         try:
             text = raw.decode("utf-8-sig").replace("\r\n", "\n")
         except UnicodeDecodeError as error:
@@ -66,13 +61,28 @@ class FileTextFormat:
                 StorageErrorCode.DECODE_ERROR,
                 f"UTF-8 decode error at byte {error.start}: {error.reason}.",
             ) from error
+        style = cls.detect_newline(raw)
+        if style in ("cr", "mixed"):
+            raise StorageError(
+                StorageErrorCode.UNSUPPORTED_LINE_ENDINGS,
+                "bare CR line ending" if style == "cr" else "mixed line endings",
+            )
         return text, cls(raw.startswith(BOM_UTF8), "\r\n" if style == "crlf" else "\n")
 
     def encode(self, text: str) -> bytes:
         """Restore the captured UTF-8 BOM and line-ending style onto LF text."""
+        assert "\r" not in text
         return (BOM_UTF8 if self.bom else b"") + text.replace(
             "\n", self.newline
         ).encode()
+
+
+def normalize_input(text: str) -> str:
+    """Normalize external Markdown and selectors to the draft's LF convention."""
+    text = text.replace("\r\n", "\n")
+    if "\r" in text:
+        raise InputError(InputErrorCode.INVALID_OPERATION, "Bare CR in Markdown input")
+    return text
 
 
 def occurrences(text: str, value: str, *, overlapping: bool = False) -> list[int]:
@@ -110,7 +120,7 @@ def split_lines_keepends(source: str) -> list[str]:
 
 
 def line_offsets(text: str, lines: Sequence[str] | None = None) -> tuple[int, ...]:
-    """Precompute character start offsets for every line plus an EOF sentinel."""
+    """Compute line starts plus an EOF sentinel. Supply LF-stripped lines from source_lines()."""
     if lines is None:
         starts = [0, *(index + 1 for index in occurrences(text, "\n"))]
         if starts[-1] != len(text):

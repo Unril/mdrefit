@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastmcp import Client
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from mdrefit.cli import ExitCode
 from mdrefit.mcp import create_server
@@ -212,7 +212,7 @@ diff --git a/docs/guide.md b/docs/guide.md
 
     assert guide_cli.json("apply", edit_id) == snapshot(
         {
-            "edit_id": edit_id,
+            "edit_id": Is(edit_id),
             "status": "applied",
             "stats": {"modified": 1, "added": 0, "deleted": 0, "moved": 0},
             "replacements": 1,
@@ -408,11 +408,22 @@ def test_latest_reference_survives_apply_undo_and_retry(atlas_cli: DiskCli) -> N
     assert not (atlas_cli.root / "docs/tutorials").exists()
     assert (atlas_cli.root / "guides/tutorials/index.md").exists()
     assert atlas_cli.json("status")[0]["status"] == "committed"
+    assert atlas_cli.text("apply", "-1") == f"Verified {edit_id} · 0 files\n"
 
     assert atlas_cli.json("undo", "-1")["status"] == "undone"
     assert snapshot_tree(atlas_cli.root) == before
     assert atlas_cli.json("status")[0]["status"] == "undone"
     assert atlas_cli.json("undo", "-1")["status"] == "noop"
+    assert atlas_cli.text("undo", "-1") == f"Noop {edit_id} · 0 files\n"
+
+
+def test_noop_reports_skipped_path_only_on_stderr(guide_cli: DiskCli) -> None:
+    assert guide_cli.run("prepare", "remove", "missing.md") == (
+        ExitCode.SUCCESS,
+        "",
+        "warning: missing.md (noop)\n",
+    )
+    assert guide_cli.json("status") == []
 
 
 def test_version_and_live_query_load_only_their_dependencies(tmp_path: Path) -> None:
@@ -426,6 +437,7 @@ assert main(["--workspace", sys.argv[1], "query", "guide.md"]) == 0
 unneeded = {
     "mdrefit.engine", "mdrefit.persistence.store", "mdrefit.persistence.codec",
     "mdrefit.storage.compilation", "mdrefit.storage.publication", "sqlite3",
+    "fastmcp", "mdrefit.mcp", "pydantic",
 }
 assert not (loaded := unneeded & sys.modules.keys()), loaded
 """

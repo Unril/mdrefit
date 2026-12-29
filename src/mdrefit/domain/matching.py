@@ -1,5 +1,8 @@
 """Scope-aware text matching and contextual location over pure text slices."""
 
+from collections.abc import Callable
+from functools import cache
+
 from ..errors import ConflictError, Reason
 from .changes import (
     DerivedKind,
@@ -9,6 +12,7 @@ from .changes import (
 )
 from .documents import (
     Fragment,
+    Heading,
 )
 from .edits import CharOffset, Edit, Edits, inverse
 from .intents import (
@@ -17,7 +21,6 @@ from .intents import (
     UpdateScope,
 )
 from .links import relabeled_destinations
-from .markdown import ParsedSource
 from .text import Span, occurrences
 
 __all__ = [
@@ -26,7 +29,7 @@ __all__ = [
     "is_heading_level_edit",
     "replacement_starts",
     "resolve_inverse",
-    "scoped_position",
+    "scoped_locator",
     "substitution_edits",
 ]
 
@@ -45,9 +48,9 @@ def substitution_edits(operation: Update, starts: list[int]) -> Edits:
     )
 
 
-def is_heading_level_edit(text: str, edits: Edits) -> bool:
+def is_heading_level_edit(heading: Heading, edits: Edits) -> bool:
     """Report whether any edit intersects an ATX `#` marker prefix or Setext underline."""
-    _, (level_start, level_end) = ParsedSource(text).heading_regions()
+    _, (level_start, level_end) = heading.regions()
     return any(edit.start < level_end and edit.end > level_start for edit in edits)
 
 
@@ -67,7 +70,11 @@ def _matches(text: str, value: str, excluded: tuple[Span, ...]) -> list[int]:
 
 
 def replacement_starts(
-    text: str, operation: Update, *, excluded: tuple[Span, ...] = ()
+    text: str,
+    operation: Update,
+    *,
+    heading: Heading | None = None,
+    excluded: tuple[Span, ...] = (),
 ) -> list[int]:
     """Return non-overlapping offsets outside excluded, clipped to the heading for HEADING and context."""
     assert operation.old is not None
@@ -79,9 +86,8 @@ def replacement_starts(
             start for start in matches if context.matches(text, start, start + old_len)
         ]
     if operation.scope == UpdateScope.HEADING:
-        (title_start, title_end), (level_start, level_end) = ParsedSource(
-            text
-        ).heading_regions()
+        assert heading is not None
+        (title_start, title_end), (level_start, level_end) = heading.regions()
         title_hits = [
             start
             for start in matches
@@ -116,9 +122,14 @@ def _matches_context_boundary(
     if not endpoint.value and endpoint.start == 0 and start != 0:
         return False
     gap_at_end = not endpoint.value and endpoint.end == len(endpoint.source)
+    end = start + right - left
+    if gap_at_end and end != len(text):
+        return False
     if (
-        gap_at_end or not endpoint.source.endswith("\n", left, right)
-    ) and start + right - left != len(text):
+        not endpoint.source.endswith("\n", left, right)
+        and end < len(text)
+        and text[end] != "\n"
+    ):
         return False
     position = start + endpoint.start - left
     return required is None or required.matches(
@@ -225,28 +236,36 @@ def _matches_local_context(
     )
 
 
-def scoped_position(
-    text: str, reviewed: TextSlice, other: str, excluded: tuple[Span, ...]
-) -> CharOffset:
-    """Follow a unique match when counts and local context hold, else require exact line context."""
-    matches = _matches(text, reviewed.value, excluded) if reviewed.value else []
-    if reviewed.value and len(matches) != len(
-        _matches(reviewed.source, reviewed.value, reviewed.excluded)
-    ):
-        raise ConflictError(Reason.MODIFIED, "Scoped match set changed")
-    if other and len(_matches(text, other, excluded)) != len(
-        _matches(reviewed.source, other, reviewed.excluded)
-    ):
-        raise ConflictError(Reason.MODIFIED, "Scoped collision set changed")
-    if len(matches) == 1 and other:
-        candidate = matches[0]
-        if not _matches_local_context(
-            reviewed.source, reviewed.start, text, candidate, len(reviewed.value)
-        ):
-            raise ConflictError(Reason.MODIFIED, "Scoped occurrence context changed")
-        if not reviewed.overlaps_at(text, candidate, other):
-            return CharOffset(candidate)
-    return exact_position(text, reviewed)
+def scoped_locator(
+    text: str, excluded: tuple[Span, ...]
+) -> Callable[[TextSlice, str], CharOffset]:
+    """Share scans of the live and reviewed fragments across edits in one change."""
+
+    @cache
+    def checked(source: str, exclusions: tuple[Span, ...], value: str) -> list[int]:
+        if not value:
+            return []
+        hits = _matches(text, value, excluded)
+        if len(hits) != len(_matches(source, value, exclusions)):
+            raise ConflictError(Reason.MODIFIED, "Scoped occurrence count changed")
+        return hits
+
+    def locate(reviewed: TextSlice, other: str) -> CharOffset:
+        matches = checked(reviewed.source, reviewed.excluded, reviewed.value)
+        checked(reviewed.source, reviewed.excluded, other)
+        if len(matches) == 1 and other:
+            candidate = matches[0]
+            if not _matches_local_context(
+                reviewed.source, reviewed.start, text, candidate, len(reviewed.value)
+            ):
+                raise ConflictError(
+                    Reason.MODIFIED, "Scoped occurrence context changed"
+                )
+            if not reviewed.overlaps_at(text, candidate, other):
+                return CharOffset(candidate)
+        return exact_position(text, reviewed)
+
+    return locate
 
 
 def resolve_inverse(
@@ -257,21 +276,27 @@ def resolve_inverse(
     retry: bool = False,
 ) -> tuple[Edits, list[tuple[TextSlice, CharOffset]]]:
     """Rebind a whole splice against one live revision for retry or undo."""
-    if change.fragment == Fragment.REFERENCES and text and not change.result:
-        raise ConflictError(
-            Reason.MODIFIED, "Removed closing definitions were replaced"
-        )
+    locate = scoped_locator(text, excluded)
     positions: list[CharOffset] = []
     links: list[tuple[TextSlice, CharOffset]] = []
     relabeled: dict[CharOffset, CharOffset] = {}
     for edit, after in change.after_slices(retry=retry):
+        if (
+            not positions
+            and change.fragment == Fragment.REFERENCES
+            and text
+            and not after.source
+        ):
+            raise ConflictError(
+                Reason.MODIFIED, "Removed closing definitions were replaced"
+            )
         if not positions and change.derived_kind == DerivedKind.LINK_REPAIR:
             relabeled = relabeled_destinations(after.source, text)
         if text == after.source or change.replay_mode is ReplayMode.EXACT:
             start = exact_position(text, after, change.context, relabeled=relabeled)
         else:
             original = change.source[edit.start : edit.end]
-            start = scoped_position(text, after, original, excluded)
+            start = locate(after, original)
         _verify_postimage(change, after, text, start, excluded)
         if change.scope == UpdateScope.FILE_LINK:
             links.append((after, start))

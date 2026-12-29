@@ -59,9 +59,11 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 - `--from-json STR`: Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'.
 - `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
-- `--format, -F CHOICE`: Export the whole edit with patch. _[choices: ndjson, json, table, plain, text, patch, raw]_
+- `--format, -F CHOICE`: Choose the review format. Use patch without --result to export the complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
 
 ### Shared step options
+
+The position of `--from-json` determines the input. `prepare --from-json FILE` reads an array of operations. `prepare move --from-json FILE --to DESTINATION` reads paths for one step.
 
 | Option | Applies to | Meaning |
 | - | - | - |
@@ -121,7 +123,9 @@ Insert a section, new file, frontmatter or reference definitions.
 ### mdrefit prepare remove
 
 ```console
-mdrefit prepare remove [OPTIONS] [ARGS...]
+mdrefit prepare remove TARGETS... [OPTIONS]
+mdrefit prepare remove --from-json FILE [OPTIONS]
+mdrefit prepare remove --from-lines FILE [OPTIONS]
 ```
 
 Remove directories, files, sections, frontmatter or reference definitions.
@@ -133,7 +137,9 @@ Remove directories, files, sections, frontmatter or reference definitions.
 ### mdrefit prepare update
 
 ```console
-mdrefit prepare update --scope CHOICE [OPTIONS] [ARGS...]
+mdrefit prepare update TARGETS... --scope CHOICE [OPTIONS]
+mdrefit prepare update --from-json FILE --scope CHOICE [OPTIONS]
+mdrefit prepare update --from-lines FILE --scope CHOICE [OPTIONS]
 ```
 
 Prepare scoped, contextual, or whole-fragment text replacements.
@@ -157,7 +163,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 ## mdrefit query
 
 ```console
-mdrefit query [OPTIONS] [ARGS]
+mdrefit query [ROOT] [OPTIONS]
 ```
 
 Inspect a live path, saved edit or path within it (e.g. -1/docs).

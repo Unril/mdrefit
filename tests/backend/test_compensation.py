@@ -7,21 +7,21 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from mdrefit.backend import TransactionStatus
+from mdrefit.backend import Backend, TransactionStatus
 from mdrefit.domain.intents import Insert, Move, Remove
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import CommitError, TransactionCode
 from mdrefit.storage import compensation, publication
-from mdrefit.storage.filesystem import (
+from mdrefit.storage.batch import (
     DirectoryAction,
     DirectoryChange,
     FileBatch,
     FileChange,
-    FileSystem,
     FsEntry,
     FsMove,
     WriteDependency,
 )
+from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.workspace import (
     FileIdentity,
     FileRevision,
@@ -41,6 +41,40 @@ from .pub_helpers import moved_referrer_batch as _moved_referrer_batch
 from .pub_helpers import raise_cancelled as _raise_cancelled
 from .pub_helpers import rev as _rev
 from .store_helpers import build_backend, build_store
+
+
+def test_reciprocal_section_swap_compensates_then_round_trips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    a, b = tmp_path / "a.md", tmp_path / "b.md"
+    original = b"# A\n\n## One\n", b"# B\n\n## Two\n"
+    a.write_bytes(original[0])
+    b.write_bytes(original[1])
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Move(
+            source=VfsPath.parse("a.md/# A/## One"),
+            destination=VfsDestination(VfsPath.parse("b.md")),
+        ),
+        Move(
+            source=VfsPath.parse("b.md/# B/## Two"),
+            destination=VfsDestination(VfsPath.parse("a.md")),
+        ),
+    )
+
+    def fail_second() -> OSError:
+        assert b"## One" not in a.read_bytes()
+        return OSError("second write")
+
+    fail_replace_once(monkeypatch, b, fail_second, after_replace=False)
+    with raises_transaction(TransactionCode.WRITE_FAILED):
+        backend.apply(review.edit_id)
+    assert (a.read_bytes(), b.read_bytes()) == original
+    backend.apply(review.edit_id)
+    assert (a.read_bytes(), b.read_bytes()) == (b"# A\n\n## Two\n", b"# B\n\n## One\n")
+    backend.undo(review.edit_id)
+    assert (a.read_bytes(), b.read_bytes()) == original
 
 
 def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(

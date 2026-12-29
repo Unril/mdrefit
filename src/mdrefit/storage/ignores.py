@@ -5,7 +5,7 @@ __lazy_modules__ = ["igittigitt"]
 
 import os
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Mapping
 from functools import cached_property
 from operator import attrgetter
 from pathlib import Path, PurePath, PurePosixPath
@@ -109,27 +109,23 @@ class IgnoreCache:
         }
 
     @cached_property
-    def _ancestor_state(
-        self,
-    ) -> tuple[bool, tuple[tuple[Path, tuple[str, ...]], ...]]:
+    def _ancestor_parser(self) -> IgnoreParser | None:
         """Evaluate and cache repository ancestor ignore rules above the workspace root."""
+        parser = IgnoreParser(fold_case=os.name == "nt")
         if self._root is None:
-            return False, ()
+            return parser
         ancestors: list[Path] = []
         current = self._root
         while current != current.parent and not (current / ".git").exists():
             current = current.parent
             ancestors.append(current)
-        parser = IgnoreParser(fold_case=os.name == "nt")
-        loaded: list[tuple[Path, tuple[str, ...]]] = []
         for parent in reversed(ancestors):
             if parser.match(parent, is_dir=True):
-                return True, ()
+                return None
             lines = _read_ignore_file(parent)
             if lines:
                 _apply_ignore_rules(parser, lines, parent, parent / ".gitignore")
-                loaded.append((parent, lines))
-        return parser.match(self._root, is_dir=True), tuple(loaded)
+        return None if parser.match(self._root, is_dir=True) else parser
 
     @cachedmethod(attrgetter("_dir_rules"))
     def _rules_for_dir(self, directory: PurePosixPath) -> tuple[str, ...]:
@@ -151,49 +147,51 @@ class IgnoreCache:
         raw = self._snapshot_rules.get(path)
         return () if raw is None else _parse_ignore_lines(raw, path)
 
-    def _build_parser(
-        self,
-        ancestors: Iterable[PurePosixPath],
-        *,
-        seed_rules: tuple[tuple[Path, tuple[str, ...]], ...] = (),
-        skip_match_on: PurePosixPath | None = None,
-    ) -> IgnoreParser | None:
-        """Assemble an IgnoreParser over ancestors, returning None if an ancestor is ignored."""
-        parser = IgnoreParser(fold_case=os.name == "nt")
-        for directory, lines in seed_rules:
-            _apply_ignore_rules(parser, lines, directory, directory / ".gitignore")
-        base = self._root if self._root is not None else _SNAPSHOT_ROOT
-        for ancestor in ancestors:
-            directory = base / ancestor
-            if ancestor != skip_match_on and parser.match(directory, is_dir=True):
-                return None
-            lines = self._rules_for_dir(ancestor)
-            if lines:
-                source_path = (
-                    directory / ".gitignore"
-                    if self._root is not None
-                    else ancestor / ".gitignore"
-                )
-                _apply_ignore_rules(parser, lines, directory, source_path)
-        return parser
-
-    @cachedmethod(attrgetter("_parsers"))
     def _parser_for_parent(
         self, parent: PurePosixPath, opt_in: PurePosixPath | None
     ) -> IgnoreParser | None:
-        """Cache by exact case-sensitive PurePosixPath spelling."""
-        ancestors = (*reversed(parent.parents), parent)
-        if opt_in is None:
-            root_ignored, ancestor_rules = self._ancestor_state
-            if root_ignored:
-                return None
-            return self._build_parser(ancestors, seed_rules=ancestor_rules)
-        subtree = (
-            ancestor
-            for ancestor in ancestors
-            if len(ancestor.parts) >= len(opt_in.parts)
-        )
-        return self._build_parser(subtree, skip_match_on=opt_in)
+        """Share compiled rules down each branch until a directory adds its own."""
+        if opt_in is not None and not parent.is_relative_to(opt_in):
+            opt_in = None
+        pending: list[PurePosixPath] = []
+        current = parent
+        while (current, opt_in) not in self._parsers:
+            pending.append(current)
+            if current == opt_in or current == current.parent:
+                parser = (
+                    self._ancestor_parser
+                    if opt_in is None
+                    else IgnoreParser(fold_case=os.name == "nt")
+                )
+                break
+            current = current.parent
+        else:
+            parser = self._parsers[current, opt_in]
+        for ancestor in reversed(pending):
+            if parser is not None:
+                parser = self._inherit_rules(parser, ancestor, opt_in)
+            self._parsers[ancestor, opt_in] = parser
+        return parser
+
+    def _inherit_rules(
+        self,
+        parser: IgnoreParser,
+        ancestor: PurePosixPath,
+        opt_in: PurePosixPath | None,
+    ) -> IgnoreParser | None:
+        """Prune ignored directories before reading their local rules."""
+        base = self._root if self._root is not None else _SNAPSHOT_ROOT
+        directory = base / ancestor
+        if ancestor != opt_in and parser.match(directory, is_dir=True):
+            return None
+        lines = self._rules_for_dir(ancestor)
+        if not lines:
+            return parser
+        child = IgnoreParser(fold_case=os.name == "nt")
+        child.rules.extend(parser.rules)
+        source = directory if self._root is not None else ancestor
+        _apply_ignore_rules(child, lines, directory, source / ".gitignore")
+        return child
 
     @cachedmethod(attrgetter("_ignored"), key=_ignored_key)
     def is_ignored(

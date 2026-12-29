@@ -46,7 +46,7 @@ async def test_missing_workspace_keeps_override_active(tmp_path: Path) -> None:
     assert inspected["workspace"] is None
     assert inspected["source"] == "unresolved"
     assert inspected["override_active"] is True
-    assert inspected["error"]
+    assert str(inspected["error"]).startswith("INVALID_WORKSPACE:")
 
 
 def test_discover_client_roots() -> None:

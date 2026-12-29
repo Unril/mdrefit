@@ -28,6 +28,7 @@ __all__ = [
     "Change",
     "ChangeSet",
     "ConsumedDocument",
+    "CreatedFile",
     "DerivedKind",
     "DraftOutputs",
     "FileChangeStats",
@@ -104,6 +105,18 @@ class FilePreview:
     after: str | None = None
     before_binary_bytes: int | None = None
     after_binary_bytes: int | None = None
+
+    @staticmethod
+    def decode_side(raw: bytes | None) -> tuple[str | None, int | None]:
+        """Preserve BOM and line endings for patches, or report only a binary size."""
+        if raw is None:
+            return None, None
+        if b"\x00" not in raw:
+            try:
+                return raw.decode("utf-8"), None
+            except UnicodeDecodeError:
+                pass
+        return None, len(raw)
 
     @property
     def is_creation(self) -> bool:
@@ -568,6 +581,14 @@ class RemovedFile:
     raw: bytes
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class CreatedFile:
+    """Verify a replayed creation without storing bytes that undo only deletes."""
+
+    path: VfsPath
+    digest: FileDigest
+
+
 class PhysicalAction(StrEnum):
     """Explicitly remove or restore a physical file, document, or directory subtree."""
 
@@ -590,7 +611,7 @@ class PhysicalChange:
     action: PhysicalAction
     path: VfsPath
     is_directory: bool
-    files: tuple[RemovedFile, ...] = ()
+    files: tuple[RemovedFile | CreatedFile, ...] = ()
     directories: tuple[VfsPath, ...] = ()
 
     def inverse(self) -> PhysicalChange:
@@ -599,7 +620,9 @@ class PhysicalChange:
 
     def undo_bytes(self) -> int:
         """Charge the saved file contents, including descendants."""
-        return sum(len(item.raw) for item in self.files)
+        return sum(
+            len(item.raw) for item in self.files if isinstance(item, RemovedFile)
+        )
 
     def paths(self) -> Iterator[VfsPath]:
         """Yield the root once, then descendant directories and files for vacancy checks."""

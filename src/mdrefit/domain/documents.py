@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from itertools import zip_longest
 from operator import itemgetter
-from typing import NamedTuple, Self
+from typing import Literal, NamedTuple, Self
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edits, apply_edits
@@ -15,11 +15,13 @@ from .frontmatter import Frontmatter, FrontmatterFormat
 from .links import LinkScan
 from .markdown import (
     COMMONMARK_DEPTH,
+    HeadingStyle,
     LineIndex,
     LineNumber,
     OpenFence,
     ParsedHeading,
     ParsedSource,
+    heading_style,
 )
 from .paths import VfsPath, VfsPathPart, addressed_headings, heading_key
 from .text import (
@@ -95,16 +97,16 @@ class Heading:
     @classmethod
     def atx(cls, title: str, level: int = 1) -> Heading:
         """Build a validated CommonMark H1-H6 ATX heading with closer for hash-ended titles."""
-        if not title.strip():
+        if not title.strip(" \t"):
             raise ConflictError(Reason.CONSTRAINT, "Heading title must be nonempty")
-        cls._validate_level(title.strip(), level)
+        cls._validate_level(title.strip(" \t"), level)
         source = f"{'#' * level} {title}{_trailing_hash_closer(title)}\n"
         parsed = ParsedSource(source)
         if (
             len(parsed.headings) != 1
             or parsed.headings[0].level != level
             or parsed.heading_text(parsed.headings[0]) != source
-            or parsed.headings[0].title != title.strip()
+            or parsed.headings[0].title != title.strip(" \t")
         ):
             raise ConflictError(Reason.CONSTRAINT, "Invalid synthetic heading")
         return cls(source=source, title=parsed.headings[0].title, level=level)
@@ -134,6 +136,28 @@ class Heading:
             )
         return Heading(source=source, title=heading.title, level=heading.level)
 
+    def regions(self) -> tuple[tuple[int, int], tuple[int, int]]:
+        """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
+        text = self.source
+        stripped = text.rstrip("\n")
+        if self.style == "setext":
+            first_line = self.title.partition("\n")[0]
+            trimmed_line0 = stripped.partition("\n")[0].rstrip(" \t")
+            trimmed_first = first_line.rstrip(" \t")
+            if trimmed_first and trimmed_line0.endswith(trimmed_first):
+                title_start = len(trimmed_line0) - len(trimmed_first)
+            else:
+                title_start = text.find(first_line)
+            last_nl = stripped.rfind("\n")
+            return (title_start, last_nl), (last_nl + 1, len(stripped))
+        marker = re.search(rf"#{{{self.level}}}(?=[ \t]|$)", text)
+        assert marker is not None
+        title_start = text.find(self.title, marker.end())
+        return (title_start, title_start + len(self.title)), (
+            marker.start(),
+            marker.end(),
+        )
+
     def format_replacement(self, replacement: str) -> str:
         """Format a whole-heading replacement, preserving Setext or ATX style for plain titles."""
         text = self.source.removesuffix("\n")
@@ -145,16 +169,47 @@ class Heading:
                 else replacement
             )
         if "\n" in text:
-            if not replacement.strip():
+            if not replacement.strip(" \t"):
                 raise ConflictError(Reason.CONSTRAINT, "Heading title must be nonempty")
             _, _, underline = text.rpartition("\n")
             candidate = f"{replacement}\n{underline}{ending}"
             normalized = self.with_source(candidate)
-            if normalized.title != replacement.strip():
+            if normalized.title != replacement.strip(" \t"):
                 raise ConflictError(Reason.CONSTRAINT, "Invalid synthetic heading")
             return candidate
         built = Heading.atx(replacement, self.level).source
         return built if ending else built.removesuffix("\n")
+
+    @property
+    def style(self) -> Literal["atx", "setext"]:
+        """A Setext underline always occupies its own source line."""
+        return "setext" if "\n" in self.source.removesuffix("\n") else "atx"
+
+    def conform(self, style: HeadingStyle | None) -> Heading:
+        """Convert only when the original inline Markdown survives verbatim."""
+        if self.level > 2 or style in (None, "mixed", self.style) or not self.title:
+            return self
+        ending = "\n" if self.source.endswith("\n") else ""
+        if style == "atx":
+            if "\n" in self.title:
+                return self
+            candidate = f"{'#' * self.level} {self.title}{_trailing_hash_closer(self.title)}{ending}"
+        else:
+            marker = "=" if self.level == 1 else "-"
+            candidate = f"{self.title}\n{marker * max(3, len(self.title))}{ending}"
+        parsed = ParsedSource.from_body(candidate)
+        if len(parsed.headings) != 1:
+            return self
+        heading = parsed.headings[0]
+        if (
+            heading.title != self.title
+            or heading.level != self.level
+            or heading.list_items
+            or parsed.heading_text(heading) != candidate
+            or heading.style != style
+        ):
+            return self
+        return replace(self, source=candidate)
 
     def at_level(self, level: int) -> Heading:
         """Adjust heading depth within CommonMark H1-H6, keeping Setext at levels 1-2."""
@@ -366,21 +421,28 @@ class Section:
         """Copy the subtree hierarchy with fresh sibling lists sharing immutable text."""
         return replace(self, children=self.children.clone())
 
-    def normalize_levels(self, level: int) -> None:
+    def normalize_levels(
+        self, level: int, *, style: HeadingStyle | None = None
+    ) -> None:
         """Shift a whole subtree uniformly, preserving every skipped level."""
         delta = level - self.heading.level
-        pending: list[tuple[Section, int]] = [(self, level)]
         headings: list[tuple[Section, Heading]] = []
-        while pending:
-            node, depth = pending.pop()
-            if node.in_list and node.heading.level != depth:
+        preceding_body = ""
+        for node in self.walk():
+            if node.in_list and delta:
                 raise ConflictError(
                     Reason.CONSTRAINT, "Cannot normalize a heading owned by a list item"
                 )
-            headings.append((node, node.heading.at_level(depth)))
-            pending.extend(
-                (child, child.heading.level + delta) for child in node.children
-            )
+            heading = node.heading.at_level(node.heading.level + delta)
+            # A Setext marker can turn an adjacent paragraph into part of the title.
+            if not node.in_list and not (
+                style == "setext"
+                and preceding_body
+                and missing_blank_separator(preceding_body)
+            ):
+                heading = heading.conform(style)
+            headings.append((node, heading))
+            preceding_body = node.body
         for node, heading in headings:
             node.heading = heading
 
@@ -430,6 +492,15 @@ class Document:
     frontmatter: Frontmatter | None = None
     references: str = ""
     _analysis: LinkScan | None = field(default=None, init=False, repr=False)
+
+    @property
+    def heading_style(self) -> HeadingStyle | None:
+        """Inspect the live receiver before adding incoming headings."""
+        return heading_style(
+            node.heading.style
+            for node in self.children.walk()
+            if node.heading.level <= 2
+        )
 
     def parent(self, section: Section) -> Owner:
         """Find the current parent by identity when an earlier address may have shifted."""
@@ -576,6 +647,18 @@ class Document:
         for old, new in zip(self.children.walk(), parsed.children.walk(), strict=True):
             old.heading = new.heading
             old.body = new.body
+
+    def following_heading(self, owner: Owner) -> Heading | None:
+        """Return the heading directly following this body, including ancestor siblings."""
+        if owner.children:
+            return owner.children[0].heading
+        while isinstance(owner, Section):
+            parent = self.parent(owner)
+            index = parent.children.index(owner) + 1
+            if index < len(parent.children):
+                return parent.children[index].heading
+            owner = parent
+        return None
 
     def last_body(self) -> Owner:
         """Return the owner immediately before the closing definitions."""

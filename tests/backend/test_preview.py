@@ -6,7 +6,7 @@ import subprocess
 from difflib import unified_diff
 from pathlib import Path, PurePosixPath
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import pytest
 
@@ -128,6 +128,39 @@ def test_ops_follow_updates_through_intermediate_names(
     ]
 
 
+def test_directory_round_trip_keeps_direct_edits_and_repair_notes(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_bytes(b"Read [this](../x.md).\n")
+    (tmp_path / "x.md").touch()
+    review = prepare(
+        Backend.for_workspace(tmp_path),
+        move_file(PurePosixPath("docs"), PurePosixPath("temp")),
+        Update(
+            target=VfsPath.parse("temp/guide.md"),
+            scope=UpdateScope.PROSE,
+            old="Read",
+            new="Check",
+        ),
+        move_file(PurePosixPath("temp"), PurePosixPath("docs")),
+        move_file(PurePosixPath("x.md"), PurePosixPath("y.md")),
+        select='.changes[] | select(.path == "docs/guide.md") | [.derived, .operations]',
+    )
+    assert review.items == (
+        [
+            False,
+            [
+                "move: docs/guide.md -> temp/guide.md",
+                "update (1)",
+                "move: temp/guide.md -> docs/guide.md",
+                "repair links (1)",
+            ],
+        ],
+    )
+
+
 def test_merge_ops_describe_the_direction_under_review(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("---\nstatus: new\n---\nSource.\n")
     (tmp_path / "b.md").write_text("---\nstatus: old\n---\nReceiver.\n")
@@ -166,9 +199,9 @@ def test_summary_projection_skips_notes_and_rendering(
         Insert(content="# A\n", destination=VfsDestination(VfsPath.parse("a.md"))),
     )
     with (
-        patch("mdrefit.domain.preview._collect_op_notes", return_value={}) as notes,
+        patch.object(Review, "notes", new_callable=PropertyMock) as notes,
         patch.object(Review, "render") as render,
-        patch("mdrefit.domain.preview._count_file_lines") as count,
+        patch.object(Review, "counts") as count,
     ):
         page = backend.query(edit.edit_id, query=VfsQuery(select=select))
 
@@ -281,9 +314,9 @@ def test_unreadable_review_side_keeps_the_move_available(tmp_path: Path) -> None
         )
     (saved,) = backend.list_records()
     assert saved.edit_id in str(error.value)
-    assert inspect_edit(backend, saved.edit_id, select=".changes[].path").items == (
-        "new.bin",
-    )
+    review = inspect_edit(backend, saved.edit_id, select=".changes[].path")
+    assert review.items == ("new.bin",)
+    assert any("large.bin" in message for message in review.warnings)
     assert source.exists()
 
 
@@ -523,6 +556,21 @@ def test_patch_refuses_a_moved_directory_emptied_by_the_edit() -> None:
     assert "directory" in str(_review(batch).patch_error)
 
 
+def test_parent_of_nested_creation_is_not_an_empty_directory(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(content=VfsPath.parse("empty"), destination=VfsDestination.parse("a")),
+        Insert(content="# New\n", destination=VfsDestination.parse("a/b/c.md")),
+        select=".changes[].path",
+    )
+    assert review.items == ("a/b/c.md",)
+    patch_page = inspect_edit(backend, review.edit_id, patch=True)
+    (row,) = cast(tuple[dict[str, str], ...], patch_page.items)
+    assert row["diff"].startswith("diff --git a/a/b/c.md b/a/b/c.md\n")
+
+
 def test_patch_refuses_empty_directories_even_with_files() -> None:
     batch = FileBatch(
         files=(FileChange(path=PurePosixPath("new/a.md"), before=None, after=b"a"),),
@@ -587,6 +635,20 @@ def _apply_patch(directory: Path, page: EditResult) -> None:
         check=True,
         timeout=30,
     )
+
+
+def test_pure_rename_excerpt_omits_git_header_but_full_patch_keeps_it(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "old.md").write_bytes(b"hello\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        move_file(PurePosixPath("old.md"), PurePosixPath("new.md")),
+        select="[.trimmed, .diff]",
+    )
+    rename = "rename from old.md\nrename to new.md"
+    assert review.items == ([rename, f"diff --git a/old.md b/new.md\n{rename}\n"],)
 
 
 def test_patch_quotes_rename_and_rewrite_paths(tmp_path: Path) -> None:
@@ -908,7 +970,6 @@ def test_edit_operations_query_describes_move_remove_and_patch(tmp_path: Path) -
         Remove(target=VfsPath.parse("b.md")),
         Patch(
             target=VfsPath.parse("moved.md"),
-            scope=UpdateScope.ALL,
             hunks=(PatchHunk(old="old\n", new="new\n"),),
         ),
     )

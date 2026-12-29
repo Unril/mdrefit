@@ -8,6 +8,7 @@ from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from difflib import get_close_matches
 from functools import lru_cache
+from ntpath import isreserved
 
 from ..common import REFERENCES_NAME
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
@@ -27,6 +28,7 @@ __all__ = [
     "has_drive_prefix",
     "heading_key",
     "missing_heading_error",
+    "reserved_disk_part",
     "valid_disk_part",
     "validate_glob",
 ]
@@ -122,6 +124,11 @@ def valid_disk_part(name: str) -> bool:
     ):
         return False
     return "/" not in name and "\\" not in name and not has_drive_prefix(name)
+
+
+def reserved_disk_part(name: str) -> bool:
+    """Keep generated and supplied filenames portable to Windows."""
+    return name.endswith((".", " ")) or isreserved(name)
 
 
 def validate_glob(pattern: str | None) -> str | None:
@@ -226,7 +233,7 @@ class VfsPathPart:
     occurrence: int | None = None
 
     def __post_init__(self) -> None:
-        """Reject empty names, control newlines, NUL characters, and non-positive occurrences."""
+        """Only headings accept a positive occurrence index."""
         if (
             not self.name
             or "\x00" in self.name
@@ -236,7 +243,9 @@ class VfsPathPart:
             raise InputError(
                 InputErrorCode.INVALID_PATH, f"Invalid path part: {self.name!r}"
             )
-        if self.occurrence is not None and self.occurrence < 1:
+        if self.occurrence is not None and (
+            self.occurrence < 1 or self.heading_key is None
+        ):
             raise InputError(
                 InputErrorCode.INVALID_PATH, f"Invalid occurrence: {self.occurrence}"
             )
@@ -280,10 +289,9 @@ class VfsPathPart:
 
     @property
     def is_virtual(self) -> bool:
-        """Report whether this segment selects a heading, metadata block, or indexed sibling."""
+        """Report whether this segment selects a heading, metadata block or references."""
         return (
-            self.occurrence is not None
-            or self.heading_key is not None
+            self.heading_key is not None
             or self.metadata_format is not None
             or self.is_references
         )
@@ -465,11 +473,18 @@ class VfsPath:
             return self
         return self.rebased(root, onto=mapping[root])
 
+    def _after_first_filename(self) -> int:
+        for index, part in enumerate(self.parts):
+            if not part.is_anchor and part.name != "..":
+                return index + 1
+        return len(self.parts)
+
     @property
     def physical_prefix(self) -> VfsPath:
         """Return leading non-virtual segments before any heading or frontmatter part."""
+        start = self._after_first_filename()
         for index, part in enumerate(self.parts):
-            if part.is_virtual:
+            if index >= start and part.is_virtual:
                 return VfsPath(self.parts[:index])
         return self
 
@@ -485,8 +500,10 @@ class VfsPath:
         for length in range(len(self.parts), 0, -1):
             yield VfsPath(self.parts[:length])
 
-    def split_virtual(self, *, start: int = 1) -> tuple[VfsPath, VirtualTail]:
+    def split_virtual(self, *, start: int | None = None) -> tuple[VfsPath, VirtualTail]:
         """Split at the first virtual segment at or after `start`, validating disk parts before it."""
+        if start is None:
+            start = self._after_first_filename()
         for index, part in enumerate(self.parts):
             if index >= start and part.is_virtual:
                 return VfsPath(self.parts[:index]), VirtualTail(self.parts[index:])
@@ -538,6 +555,14 @@ class VfsPath:
         return cls(parts)
 
     @classmethod
+    def parse_operation(cls, text: str, *, read_only: bool = False) -> VfsPath:
+        """Allow explicit workspace paths in edit and query inputs."""
+        normalized = text.removeprefix("./")
+        if normalized == ".":
+            return cls()
+        return cls.parse_read(normalized) if read_only else cls.parse(normalized)
+
+    @classmethod
     def parse_read(cls, text: str) -> VfsPath:
         """Allow an absolute anchor or leading parents before a read address."""
         prefix: list[VfsPathPart] = []
@@ -587,13 +612,18 @@ class VfsDestination:
     @classmethod
     def parse(cls, path: str, *, before: str | None = None) -> VfsDestination:
         """Parse a writable target and an optional sibling name relative to it."""
-        target = VfsPath.parse(path)
+        target = VfsPath.parse_operation(path)
         if before is None:
             return cls(target)
-        anchor = VfsPath.parse(before)
-        if len(anchor.parts) != 1:
+        parts = tuple(address_parts(before))
+        if len(parts) != 1 or parts[0][0] in (".", ".."):
             raise InputError(
                 InputErrorCode.INVALID_PATH,
                 f"before anchor must be a single path segment, got {before!r}",
             )
-        return cls(target, anchor.parts[0])
+        anchor = VfsPathPart(*parts[0])
+        if not anchor.is_virtual and not valid_disk_part(anchor.name):
+            raise InputError(
+                InputErrorCode.INVALID_PATH, f"Invalid sibling: {before!r}"
+            )
+        return cls(target, anchor)

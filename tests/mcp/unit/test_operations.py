@@ -61,23 +61,47 @@ def test_validated_mcp_requests_expand_to_steps_or_typed_errors(
 
 
 def test_operation_paths_normalize_dot_and_dot_slash() -> None:
-    from mdrefit.domain.intents import Insert, Move, Remove
-    from mdrefit.operations import ContentQuery, CopyOp, MoveOp, RemoveOp
+    from mdrefit.domain.intents import Insert, Move, Patch, Remove, Update, UpdateScope
+    from mdrefit.mcp.operations import PatchOp
+    from mdrefit.operations import (
+        ContentQuery,
+        CopyOp,
+        InsertOp,
+        MoveOp,
+        RemoveOp,
+        UpdateOp,
+    )
 
     assert ContentQuery(root=".", select=".title").to_source().root == VfsPath()
     assert ContentQuery(root="./.", select=".title").to_source().root == VfsPath()
     assert ContentQuery(root="./docs/a.md", select=".title").to_source().root == (
         VfsPath.parse("docs/a.md")
     )
-    copy_root = expand_steps([CopyOp(op="copy", paths=["."], destination="out")])
+    copy_root = expand_steps([CopyOp(op="copy", paths=["."], destination="./out")])
     assert isinstance(copy_root[0].operation, Insert)
+    assert copy_root[0].operation.destination.path == VfsPath.parse("out")
     assert copy_root[0].operation.content == VfsPath()
     copy_rel = expand_steps([CopyOp(op="copy", paths=["./a.md"], destination="out.md")])
     assert isinstance(copy_rel[0].operation, Insert)
     assert copy_rel[0].operation.content == VfsPath.parse("a.md")
-    move_rel = expand_steps([MoveOp(op="move", paths=["./a.md"], destination="b.md")])
+    move_rel = expand_steps([MoveOp(op="move", paths=["./a.md"], destination=".")])
     assert isinstance(move_rel[0].operation, Move)
+    assert move_rel[0].operation.destination.path == VfsPath()
     assert move_rel[0].operation.source == VfsPath.parse("a.md")
     rm_rel = expand_steps([RemoveOp(op="remove", paths=["./a.md"])])
     assert isinstance(rm_rel[0].operation, Remove)
     assert rm_rel[0].operation.target == VfsPath.parse("a.md")
+    insert, update, patch = expand_steps(
+        [
+            InsertOp(op="insert", destination="./", content="a"),
+            UpdateOp(
+                op="update", paths=["./a.md"], scope=UpdateScope.PROSE, old="a", new="b"
+            ),
+            PatchOp(op="patch", path="./a.md", patch="@@\n-old\n+new\n"),
+        ]
+    )
+    assert isinstance(insert.operation, Insert)
+    assert insert.operation.destination.path == VfsPath()
+    assert isinstance(update.operation, Update)
+    assert isinstance(patch.operation, Patch)
+    assert update.operation.target == patch.operation.target == VfsPath.parse("a.md")

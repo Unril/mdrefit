@@ -21,27 +21,37 @@ hero:
 
 ## Move a folder and repair its links
 
-[Install mdrefit from Git](/mdrefit/guides/getting-started/#install-mdrefit) and open a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Preview moving the tutorials to `guides/tutorials`, a path that doesn't exist yet.
+[Install mdrefit from Git](/mdrefit/guides/getting-started/#install-mdrefit) and open a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
+
+<!-- examples:move -->
+
+**Before** — Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant.
+
+Preview moving the tutorials and repairing their links.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-The preview lists three moved files and seven other files that need link repairs. Here's an excerpt.
-
-```sh frame="none"
+```text title="stdout"
+docs/concepts/index.md (+1 -1, derived)
+docs/concepts/notes.md (+1 -1, derived)
+docs/index.md (+2 -2, derived)
+docs/operations.md (+1 -1, derived)
+docs/reference/index.md (+1 -1, derived)
+docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
 docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
+docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
+notes/glossary.md (+1 -1, derived)
 README.md (+1 -1, derived)
-Prepared 2e50d8e9 · 10 files · +16 -16
+Prepared MOVE_ID · 10 files · +16 -16
 ```
 
-`derived` means mdrefit repaired a link in a file you didn't move. Your files stay unchanged until you apply the edit. If you lose the ID, run `mdrefit status`.
+**After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
 
-```sh
-$ mdrefit status
-ref  edit_id   status   updated_at            changes
--1   2e50d8e9  pending  2026-12-25 21:43:44Z  +16 -16
-```
+<!-- /examples -->
+
+Use `mdrefit status` to find your preview ID if you lose it.
 
 Enter your full ID in `MOVE_ID` below. It fills in the remaining commands on this page. [Review the entire diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) before applying.
 

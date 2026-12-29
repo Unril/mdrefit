@@ -73,7 +73,7 @@ On publication, storage preserves BOM and line endings (LF by default for new fi
 | `storage/publication_session.py` | `PublicationSession` owns verified writes and renames, file identities and completed actions for one publication attempt |
 | `storage/compensation.py` | `BatchCompensator` reverses verified actions and reports [incomplete restoration](./architecture-contracts.md#operations-and-compensation) |
 | `storage/publication.py` | `BatchPublisher` follows `FileBatch.order` for [guarded disk writes](./architecture-contracts.md#physical-storage-and-guarded-publication) under `defer_sigint()`. Snapshot tests consume the same order. |
-| `storage/filesystem.py` | `Snapshot`, `FileSystem` and its `Workspace` adapter. Each projection has independent ignore rules and shares physical observations. `FileSystem` owns `walk_entries`, `verify_physical_guards` and `verify_fs_relocation`. See [storage](./architecture-contracts.md#physical-storage-and-guarded-publication). |
+| `storage/filesystem.py` | `Snapshot`, `FileSystem` and its `Workspace` adapter. Each projection has independent ignore rules and shares physical observations. The [storage boundary](./architecture-contracts.md#physical-storage-and-guarded-publication) includes `guard_unchanged`, `verify_evidence`, `verify_created_files` and `publish`. |
 
 ### Physical persistence (`src/mdrefit/persistence/`)
 
@@ -87,7 +87,7 @@ On publication, storage preserves BOM and line endings (LF by default for new fi
 
 | Module | Ownership |
 | - | - |
-| `engine.py` | [Immutable transactions](./architecture-contracts.md#logical-changesets-and-immutable-transactions). `plan` returns `NoopResult` when every step skips. Each `ReviewedStep` keeps the step, effects and fingerprint together through commit, verification and undo. |
+| `engine.py` | [Immutable transactions](./architecture-contracts.md#logical-changesets-and-immutable-transactions). `plan` returns `NoopResult` when no net writes remain. Each `ReviewedStep` keeps the step, effects and fingerprint together through commit, verification and undo. |
 | `backend.py` | `EditBackend`, `dispatch_query` (routing live reads directly to `query_vfs` without opening history and saved edits through `Backend.query`), `EditResult`/`ApplyResult`, reference resolution under `WorkspaceLock`, live or projected reads and separate review totals, pending undo, guarded publication, reapplication and error translation ([orchestration](./architecture-contracts.md#orchestration-stores-and-preview)) |
 
 ### Adapter layer

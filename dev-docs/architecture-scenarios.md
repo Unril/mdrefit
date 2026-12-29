@@ -647,6 +647,8 @@ Move `docs/setup.md` first. The second move reads `docs/usage.md` with the first
 
 **Reusing a destination.** Start with `a.md` and `c.md` present and `b.md` vacant. Prepare `move a.md --to b.md + remove b.md + move c.md --to b.md`. The preview shows deletion of `a.md` and a rename from `c.md` to `b.md`. Apply leaves only `b.md` with the contents of `c.md`. Undo restores both originals. The same rule applies to directories, even if they contain children with identical names.
 
+**Sequential moves.** Start with only `a.md` and two vacant names. Moving `a.md` to `b.md` and then `b.md` to `c.md` publishes just the rename to `c.md` and any link repairs. Trying to move `a.md` again in step two fails because the first step already moved it. Moving `b.md` back to `a.md` returns `noop` if every effect cancels. No review is saved.
+
 **Archive and replace.** `move d --to archive + insert d/new.md --content "Start here"` leaves the original tree under `archive` and only `new.md` under `d`. The same ordering supports a new file at a moved file's old name. Undo removes the verified replacement before restoring the archive. A foreign child blocks restoration. With `remove d` as the first step, keep the parent for the new child and restore the old children on undo.
 
 **Reusing an occupied source.** With the same inputs, `move a.md --to b.md + move c.md --to a.md + remove b.md` would rename `c.md` onto the original `a.md`. Preparation rejects the overlap with `CONSTRAINT`. Delete the original in a separate edit before renaming.
@@ -1081,7 +1083,7 @@ e23a = prepare_edit(
 ).edit_id
 apply_edit(e23a)
 
-# Whole-fragment update on a leaf section (omit `old` on body/all/heading; `heading` passes full ATX/Setext heading line; ATX emitted on re-level)
+# Omit old for a whole fragment. A plain heading title keeps its style. Explicit Markdown sets it.
 e23d = prepare_edit(
     [
         {

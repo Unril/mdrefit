@@ -1,8 +1,11 @@
 """Rank functions from complete cProfile dumps."""
 
+import json
 import sys
 from pathlib import Path
 from pstats import SortKey, Stats
+
+from pytest_benchmark.utils import slugify  # pyright: ignore[reportUnknownVariableType]
 
 
 def show_hotspots(profile: Path) -> None:
@@ -14,9 +17,15 @@ def show_hotspots(profile: Path) -> None:
 
 
 def main() -> None:
-    profiles = [Path(arg) for arg in sys.argv[1:]] or sorted(
-        Path("work/tmp/benchmarks").glob("profile-*.prof")
-    )
+    profiles = [Path(arg) for arg in sys.argv[1:]]
+    if not profiles:
+        report = Path("work/tmp/benchmarks/profile.json")
+        if report.is_file():
+            cases = json.loads(report.read_text(encoding="utf-8"))["benchmarks"]
+            profiles = [
+                report.with_name(f"profile-{slugify(case['name'])}.prof")
+                for case in cases
+            ]
     if not profiles:
         raise SystemExit("No profile files found. Run just profile first.")
     for profile in profiles:

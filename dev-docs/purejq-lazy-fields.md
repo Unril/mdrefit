@@ -42,6 +42,8 @@ Times are medians of five alternating runs per path. Small differences for broad
 
 ## Read six books and load three titles
 
+These are standalone experiments with purejq. For the production implementation and its loading rules, see [how mdrefit runs a query today](#how-mdrefit-runs-a-query-today).
+
 **Selection determines when work starts. Caching determines whether it repeats.** These three standalone experiments run `select(.pages > 100) | .title`. The book key stands in for a document address. Looking up a title stands in for parsing metadata or resolving links.
 
 | Case | What triggers a title lookup? | What reaches jq? |

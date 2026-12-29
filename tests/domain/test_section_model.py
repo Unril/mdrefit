@@ -157,6 +157,13 @@ def test_saved_subtree_keeps_nested_definitions_without_a_final_lf() -> None:
     assert Document.parse(source).references == '[a]: <asset.md>\n  "title"'
 
 
+def test_heading_keeps_commonmark_unicode_title_edges() -> None:
+    title = "\xa0Hello\u3000"
+    assert Heading.atx(title).title == title
+    heading = Document.parse("Old\n===\n").children[0].heading
+    assert heading.format_replacement(title) == f"{title}\n===\n"
+
+
 @pytest.mark.parametrize(
     "source", ["Plain text\n", "Preface\n\n# Main\n", "# Main\n\n# More\n"]
 )
@@ -395,6 +402,7 @@ def test_missing_intermediate_heading_suggests_intermediate_segment() -> None:
 @pytest.mark.parametrize(
     ("source", "expected_title", "expected_marker"),
     [
+        ("  \u2028Bar\n===\n", (2, 6), (7, 10)),
         ("1. 1\n   ---\n", (3, 4), (5, 11)),
         ("1. 1\n   2\n   ---\n", (3, 9), (10, 16)),
         ("1. 1  \n   2\n   ---\n", (3, 11), (12, 18)),
@@ -406,7 +414,10 @@ def test_setext_heading_regions_skip_list_marker_matching_title_text(
     expected_title: tuple[int, int],
     expected_marker: tuple[int, int],
 ) -> None:
-    assert ParsedSource(source).heading_regions() == (expected_title, expected_marker)
+    assert Document.parse(source).children[0].heading.regions() == (
+        expected_title,
+        expected_marker,
+    )
 
 
 def test_heading_update_targets_setext_title_not_list_marker() -> None:
@@ -417,7 +428,9 @@ def test_heading_update_targets_setext_title_not_list_marker() -> None:
         old="1",
         new="2",
     )
-    assert replacement_starts(source, op) == [3]
+    assert replacement_starts(
+        source, op, heading=Document.parse(source).children[0].heading
+    ) == [3]
 
 
 @pytest.mark.parametrize(
@@ -905,7 +918,6 @@ def test_transient_file_creation_removal_allows_directory_copy() -> None:
             Step(
                 operation=Patch(
                     target=VfsPath.parse("a.md"),
-                    scope=UpdateScope.ALL,
                     hunks=(PatchHunk(old="ab\n", new="c\n", anchors=("de",)),),
                 )
             ),

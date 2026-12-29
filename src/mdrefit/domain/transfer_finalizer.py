@@ -21,7 +21,7 @@ from .documents import (
 )
 from .draft import VfsDraft
 from .edits import CharOffset, Edit, shift_offset
-from .markdown import COMMONMARK_DEPTH, OpenFence
+from .markdown import COMMONMARK_DEPTH, HeadingStyle, OpenFence
 from .paths import VfsPath, VfsPathPart
 from .text import missing_blank_separator
 
@@ -53,7 +53,13 @@ def section_placement(
 
 
 def fit_section(
-    draft: VfsDraft, parent: Owner, index: int, node: Section, destination: VfsPath
+    draft: VfsDraft,
+    parent: Owner,
+    index: int,
+    node: Section,
+    destination: VfsPath,
+    *,
+    style: HeadingStyle | None = None,
 ) -> None:
     """Keep the original depth when both siblings still parse as direct children."""
     lower = parent.heading.level + 1 if isinstance(parent, Section) else 1
@@ -61,20 +67,23 @@ def fit_section(
         lower = max(lower, parent.children[index].heading.level)
     upper = parent.children[index - 1].heading.level if index else COMMONMARK_DEPTH
     level = min(max(node.heading.level, lower), upper)
-    if level != node.heading.level:
-        previous = node.heading.level
-        _normalize_subtree(draft, node, level)
+    previous = node.heading.level
+    if previous != level or style in ("atx", "setext"):
+        _normalize_subtree(draft, node, level, style=style)
+    if previous != level:
         draft.step.warn(
             f"Shift heading {node.heading.title!r} and its subtree from H{previous} to H{level} in {destination}."
         )
 
 
-def _normalize_subtree(draft: VfsDraft, node: Section, level: int) -> None:
+def _normalize_subtree(
+    draft: VfsDraft, node: Section, level: int, *, style: HeadingStyle | None
+) -> None:
     """Relevel a non-list subtree root and record diffed heading splices for each change."""
     if node.in_list:
         raise ConflictError(Reason.CONSTRAINT, "Cannot normalize a list-owned root")
     headings = [(section, section.heading.source) for section in node.walk()]
-    node.normalize_levels(level)
+    node.normalize_levels(level, style=style)
     for section, before in headings:
         after = section.heading.source
         if after == before:
@@ -196,13 +205,14 @@ class TransferFinalizer:
         node: Section,
         before: PlacedSection | None = None,
         *,
+        style: HeadingStyle | None = None,
         restore_gap: GapEvidence | None = None,
         donor: Owner | None = None,
     ) -> None:
         """Separate, insert and register a moved or merged section with its undo origin."""
         doc = self._draft.documents[file]
         addresses = collect_addresses({file: doc})
-        fit_section(self._draft, parent, index, node, file)
+        fit_section(self._draft, parent, index, node, file, style=style)
         origin = before or GapEvidence.capture(parent, index, addresses)
         self.close_preceding(
             doc,

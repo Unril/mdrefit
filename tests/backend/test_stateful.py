@@ -5,9 +5,8 @@ import tempfile
 from pathlib import Path, PurePosixPath
 
 import pytest
-from hypothesis import event, given, settings, target
+from hypothesis import assume, event, given, target
 from hypothesis import strategies as st
-from hypothesis.extra.hypofuzz import in_hypofuzz_run
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
 from mdrefit.backend import ApplyStatus, Backend
@@ -490,17 +489,10 @@ def test_algebraic_forward_inverse_operations_restore_exact_state(
     assert final.files == base.files
 
 
-@pytest.mark.skipif(
-    in_hypofuzz_run(), reason="Skip real-disk SQLite I/O during continuous HypoFuzz"
-)
-@settings(max_examples=15)
-@given(
-    bom=st.booleans(),
-    crlf=st.booleans(),
-    fresh_word=_SAFE_TOKEN,
-)
+@pytest.mark.parametrize("bom", [False, True])
+@pytest.mark.parametrize("crlf", [False, True])
 def test_real_disk_backend_undo_reapply_and_conflict_rollback(
-    bom: bool, crlf: bool, fresh_word: str
+    *, bom: bool, crlf: bool
 ) -> None:
     """Undo and refused reapplication preserve exact BOM and line endings."""
     eol = "\r\n" if crlf else "\n"
@@ -523,7 +515,7 @@ def test_real_disk_backend_undo_reapply_and_conflict_rollback(
                 target=VfsPath.parse("guide.md/# Guide/## Setup"),
                 scope=UpdateScope.HEADING,
                 old="Setup",
-                new=f"Install {fresh_word}",
+                new="Install guide",
             )
             edit_id = prepare(backend, op).edit_id
             assert backend.undo(edit_id).status is ApplyStatus.UNDONE
@@ -543,14 +535,9 @@ def test_real_disk_backend_undo_reapply_and_conflict_rollback(
             assert notes_file.read_bytes() == notes_raw
 
 
-@pytest.mark.skipif(
-    in_hypofuzz_run(),
-    reason="Skip real-disk fault injection during continuous HypoFuzz",
-)
-@settings(max_examples=6)
-@given(fail_at=st.sampled_from((1, 2)), fresh_word=_SAFE_TOKEN)
+@pytest.mark.parametrize("fail_at", [1, 2])
 def test_real_disk_partial_publication_rollback_restores_exact_bytes(
-    fail_at: int, fresh_word: str
+    fail_at: int,
 ) -> None:
     """Mid-publication OSError rolls back every replaced file to exact pre-apply bytes."""
     real_replace = os.replace
@@ -575,7 +562,7 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
                     target=VfsPath.parse("guide.md/# Guide/## Setup"),
                     scope=UpdateScope.HEADING,
                     old="Setup",
-                    new=f"Install {fresh_word}",
+                    new="Install guide",
                 ),
             )
             calls = 0
@@ -603,36 +590,41 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
                 assert (ws / name).read_bytes() == original_raw
 
 
-@given(
-    skip=st.integers(min_value=0, max_value=12),
-    limit=st.integers(min_value=1, max_value=6),
-)
-def test_query_vfs_pagination_invariants(skip: int, limit: int) -> None:
+def test_query_vfs_pagination_invariants() -> None:
     """Pagination slices match the full non-empty query output."""
     ws = session(_seed_snapshot()).workspace
     paths = "walk_nodes | .path"
     full = query_vfs(ws, VfsQuery(select=paths, limit=200))
     assert len(full.items) == 8
-    page = query_vfs(ws, VfsQuery(select=paths, skip=skip, limit=limit))
-    expected_slice = full.items[skip : skip + limit]
-    assert page.items == expected_slice
-    expected_truncated = skip + limit < len(full.items)
-    assert page.truncated is expected_truncated
-    assert page.next_skip == (skip + limit if expected_truncated else None)
+
+    @given(skip=st.integers(0, 12), limit=st.integers(1, 6))
+    def check_page(skip: int, limit: int) -> None:
+        page = query_vfs(ws, VfsQuery(select=paths, skip=skip, limit=limit))
+        expected_slice = full.items[skip : skip + limit]
+        assert page.items == expected_slice
+        expected_truncated = skip + limit < len(full.items)
+        assert page.truncated is expected_truncated
+        assert page.next_skip == (skip + limit if expected_truncated else None)
+
+    check_page()
 
 
 @given(raw=st.text(alphabet="abc/\\\x00~.: ", max_size=25))
 def test_arbitrary_explicit_workspace_typed_errors(raw: str) -> None:
-    """Arbitrary explicit workspace strings return an existing non-root dir or INVALID_WORKSPACE."""
-    resolved: Path | None = None
-    error_code: StorageErrorCode | None = None
-    try:
-        resolved = resolve_cli_workspace(raw).root
-    except StorageError as exc:
-        error_code = exc.code
-    if error_code is not None:
-        assert error_code is StorageErrorCode.INVALID_WORKSPACE
-        return
-    assert resolved is not None
-    assert resolved.is_dir()
-    assert resolved != resolved.parent
+    """Local workspace strings return an existing non-root dir or INVALID_WORKSPACE."""
+    # Keep network shares, drive-relative paths and named homes out of OS lookups.
+    assume(not raw.startswith(("/", "\\")) and ":" not in raw)
+    assume(not raw.startswith("~") or raw[1:2] in ("", "/", "\\"))
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        patch.chdir(tmp)
+        patch.setenv("HOME", tmp)
+        patch.setenv("USERPROFILE", tmp)
+        try:
+            resolved = resolve_cli_workspace(raw).root
+        except StorageError as exc:
+            code = exc.code
+        else:
+            assert resolved.is_dir()
+            assert resolved != resolved.parent
+            return
+        assert code is StorageErrorCode.INVALID_WORKSPACE

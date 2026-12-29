@@ -11,11 +11,11 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
 from operator import attrgetter
-from typing import NamedTuple, NewType
+from typing import Literal, NamedTuple, NewType
 
 from attrs import field, frozen
 from markdown_it import MarkdownIt
@@ -28,15 +28,26 @@ from .text import Span, line_count, line_offsets
 
 __all__ = [
     "COMMONMARK_DEPTH",
+    "HeadingStyle",
     "Headings",
     "LineIndex",
     "LineNumber",
     "OpenFence",
     "ParsedHeading",
     "ParsedSource",
+    "heading_style",
     "parse_blocks",
     "parse_reference_uses",
 ]
+
+type HeadingStyle = Literal["atx", "setext", "mixed"]
+
+
+def heading_style(styles: Iterable[HeadingStyle]) -> HeadingStyle | None:
+    """Summarize the receiver's H1/H2 marker preference."""
+    distinct = set(styles)
+    return "mixed" if len(distinct) > 1 else next(iter(distinct), None)
+
 
 COMMONMARK_DEPTH = 6
 LineIndex = NewType("LineIndex", int)
@@ -52,6 +63,7 @@ class ParsedHeading:
 
     level: int
     title: str
+    style: Literal["atx", "setext"]
     inline_index: int
     list_items: tuple[int, ...]
     list_item_end: LineIndex | None
@@ -178,6 +190,8 @@ def _visible_title(inline: Token) -> str:
     for child in inline.children or ():
         if child.type in ("softbreak", "hardbreak"):
             parts.append(" ")
+        elif child.type == "image" and child.children:
+            parts.append(_visible_title(child))
         elif child.type in ("text", "code_inline", "image"):
             parts.append(child.content)
     return "".join(parts)
@@ -211,6 +225,7 @@ def _sections_from_tokens(
                 ParsedHeading(
                     level=level,
                     title=inline.content,
+                    style="atx" if token.markup.startswith("#") else "setext",
                     inline_index=index + 1,
                     list_items=tuple(item.start for item in owners),
                     list_item_end=LineIndex(owners[-1].stop) if owners else None,
@@ -340,6 +355,11 @@ class ParsedSource:
         return None
 
     @cached_property
+    def heading_style(self) -> HeadingStyle | None:
+        """Report the source's style at levels with both marker choices."""
+        return heading_style(h.style for h in self.headings if h.level <= 2)
+
+    @cached_property
     def slugs(self) -> tuple[str, ...]:
         """Approximate GitHub anchors from visible heading text with unique numeric suffixes."""
         if not self.inline:
@@ -404,29 +424,6 @@ class ParsedSource:
             self.slice(self.content_end, self.end)
             if self.references_start is not None
             else ""
-        )
-
-    def heading_regions(self) -> tuple[tuple[int, int], tuple[int, int]]:
-        """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
-        text = self.text
-        stripped = text.rstrip("\n")
-        heading = self.headings[0]
-        if "\n" in stripped:
-            first_line = heading.title.splitlines()[0] if heading.title else ""
-            trimmed_line0 = stripped.splitlines()[0].rstrip(" \t")
-            trimmed_first = first_line.rstrip(" \t")
-            if trimmed_first and trimmed_line0.endswith(trimmed_first):
-                title_start = len(trimmed_line0) - len(trimmed_first)
-            else:
-                title_start = text.find(first_line)
-            last_nl = stripped.rfind("\n")
-            return (title_start, last_nl), (last_nl + 1, len(stripped))
-        marker = re.search(rf"#{{{heading.level}}}(?=[ \t]|$)", text)
-        assert marker is not None
-        title_start = text.find(heading.title, marker.end())
-        return (title_start, title_start + len(heading.title)), (
-            marker.start(),
-            marker.end(),
         )
 
     def heading_text(self, heading: ParsedHeading) -> str:

@@ -201,7 +201,12 @@ def _metadata_value(value: object) -> object:
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
         return {str(key): _metadata_value(item) for key, item in mapping.items()}
-    if isinstance(value, (tuple, list, frozenset, set)):
+    if isinstance(value, (frozenset, set)):
+        return sorted(
+            (_metadata_value(item) for item in cast(Iterable[object], value)),
+            key=lambda item: (type(item).__name__, repr(item)),
+        )
+    if isinstance(value, (tuple, list)):
         return [_metadata_value(item) for item in cast(Iterable[object], value)]
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
@@ -307,17 +312,18 @@ class DocumentFields:
     @property
     def parsed(self) -> ParsedSource:
         """An outline needs only blocks. Reuse a full parse if one already exists."""
-        if self._parsed is None:
+        return self._parse(inline=False)
+
+    def _parse(self, *, inline: bool) -> ParsedSource:
+        if self._parsed is None or (inline and not self._parsed.inline):
             start = self.frontmatter.end if self.frontmatter else 0
-            self._parsed = ParsedSource.from_body(self.text[start:], inline=False)
+            self._parsed = ParsedSource.from_body(self.text[start:], inline=inline)
         return self._parsed
 
     @property
     def inline(self) -> ParsedSource:
         """Upgrade once for links and slugs, retaining only one set of tokens."""
-        if not self.parsed.inline:
-            self._parsed = ParsedSource.from_body(self.parsed.text)
-        return self.parsed
+        return self._parse(inline=True)
 
     @cached_property
     def heading_children(self) -> dict[int | None, dict[VfsPathPart, int]]:

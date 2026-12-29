@@ -262,8 +262,7 @@ def test_forward_short_reference_without_listing_history(
 
 
 @pytest.mark.parametrize("action", ["apply", "undo"])
-def test_direct_hex_id_skips_list_records(action: str) -> None:
-    """Passing an explicit 8-hex edit_id bypasses list_records()."""
+def test_direct_hex_id_prints_one_action_summary(action: str) -> None:
     cli = make_cli()
     assert cli.run([action, "0123abcd"]) is ExitCode.SUCCESS
     assert [c[0] for c in cli.calls] == [action]
@@ -273,6 +272,7 @@ def test_direct_hex_id_skips_list_records(action: str) -> None:
         else "Undone 0123abcd · 1 file"
     )
     assert cli.out.getvalue().splitlines() == [expected]
+    assert cli.err.getvalue() == ("warning: undo-warn\n" if action == "undo" else "")
 
 
 @pytest.mark.parametrize("action", ["query", "apply", "undo"])

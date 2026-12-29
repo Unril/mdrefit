@@ -2,15 +2,10 @@
 
 import json
 import re
-import tarfile
 import tomllib
-from configparser import ConfigParser
-from email.parser import BytesParser
 from pathlib import Path
 from typing import Any
-from zipfile import ZipFile
 
-import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,46 +267,3 @@ def test_registry_matches_package_and_stdio_entry_point() -> None:
     assert package["runtimeHint"] == "uvx"
     assert package["transport"] == {"type": "stdio"}
     assert package["packageArguments"] == [{"type": "positional", "value": "mcp"}]
-
-
-def test_built_metadata(pytestconfig: pytest.Config) -> None:
-    directory = pytestconfig.getoption("--dist-dir")
-    if directory is None:
-        pytest.skip("pass --dist-dir to inspect prebuilt artifacts")
-    dist = Path(directory)
-    (wheel,) = dist.glob("*.whl")
-    (sdist,) = dist.glob("*.tar.gz")
-    version = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))["version"]
-    prefix = f"mdrefit-{version}"
-    package = ROOT / "src" / "mdrefit"
-    expected = {
-        path.relative_to(ROOT / "src").as_posix() for path in package.rglob("*.py")
-    }
-    expected.add("mdrefit/py.typed")
-    license_bytes = (ROOT / "LICENSE").read_bytes()
-    assert license_bytes
-    with ZipFile(wheel) as archive:
-        metadata = archive.read(f"{prefix}.dist-info/METADATA")
-        assert expected <= set(archive.namelist())
-        entry_points = ConfigParser()
-        entry_points.read_string(
-            archive.read(f"{prefix}.dist-info/entry_points.txt").decode()
-        )
-        assert entry_points["console_scripts"]["mdrefit"] == "mdrefit.cli:main"
-        assert archive.read(f"{prefix}.dist-info/licenses/LICENSE") == license_bytes
-    with tarfile.open(sdist) as source:
-        info = source.extractfile(f"{prefix}/PKG-INFO")
-        assert info is not None
-        license_member = source.getmember(f"{prefix}/LICENSE")
-        assert license_member.isfile()
-        license_file = source.extractfile(license_member)
-        assert license_file is not None
-        assert license_file.read() == license_bytes
-        for path in expected:
-            assert source.getmember(f"{prefix}/src/{path}").isfile()
-        for raw in (metadata, info.read()):
-            message = BytesParser().parsebytes(raw)
-            assert message["Name"] == "mdrefit"
-            assert message["Version"] == version
-            assert message["License-Expression"] == "MIT"
-            assert b"<!-- mcp-name: io.github.Unril/mdrefit -->" in raw

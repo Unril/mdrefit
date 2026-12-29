@@ -79,20 +79,21 @@ def parse_duration(raw: str) -> timedelta:
             InputErrorCode.INVALID_OPERATION,
             f"Invalid duration {raw!r}. Use <N>s, <N>m, <N>h, or <N>d (e.g. 1d, 12h, 30m, 0s).",
         )
-    amount = int(match.group(1))
-    if amount < 0:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            f"Duration must be non-negative, got {raw!r}.",
-        )
-    unit = match.group(2)
     try:
-        return timedelta(seconds=amount * _DURATION_SECONDS[unit])
-    except OverflowError as exc:
+        duration = timedelta(
+            seconds=int(match.group(1)) * _DURATION_SECONDS[match.group(2)]
+        )
+    except (ValueError, OverflowError) as exc:
         raise InputError(
             InputErrorCode.INVALID_OPERATION,
             f"Duration out of range: {raw!r}.",
         ) from exc
+    if duration < timedelta(0):
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            f"Duration must be non-negative, got {raw!r}.",
+        )
+    return duration
 
 
 def parse_jq_vars(

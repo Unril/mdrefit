@@ -143,9 +143,13 @@ class StagedFile:
             raw = self.revision.raw
             try:
                 write_contents(stream, target, raw, mode)
-            except BaseException:
+            except BaseException as write_error:
                 # Another writer can change the length independently of our descriptor offset.
-                written = os.lseek(stream.fileno(), 0, os.SEEK_CUR)
+                try:
+                    written = os.lseek(stream.fileno(), 0, os.SEEK_CUR)
+                except OSError:
+                    self.created_revision = None
+                    raise write_error from None
                 try:
                     current_info = os.fstat(stream.fileno())
                 except OSError:

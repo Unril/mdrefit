@@ -45,18 +45,15 @@ class QueryRoot:
     @classmethod
     def parse(cls, text: str) -> QueryRoot:
         """A leading ./ forces a live path even when the first segment looks like an ID."""
-        head, _, tail = text.partition("/")
+        head, separator, tail = text.partition("/")
         if EditRef.is_valid(head):
             return cls(
                 ref=EditRef.parse(head),
-                path=VfsPath()
-                if tail == "."
-                else VfsPath.parse_read(tail)
-                if tail
+                path=VfsPath.parse_operation(tail, read_only=True)
+                if separator
                 else None,
             )
-        path = text.removeprefix("./")
-        return cls(path=VfsPath() if path == "." else VfsPath.parse_read(path))
+        return cls(path=VfsPath.parse_operation(text, read_only=True))
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -254,7 +251,9 @@ class GeneratedContent:
         """Generate the complete insertion or replacement against this step's input."""
         if source.select not in self._filters:
             self._filters[source.select] = Selection.compile(source.select)
-        tree = NodeTree(workspace, source.root)
+        tree = NodeTree(
+            workspace, source.root, include_ignored_glob=step.include_ignored_glob
+        )
         (target,) = operation_targets(step.operation, writes_only=True)
         items = tree.select(tree.address(), self._filters[source.select], output=target)
         values = [

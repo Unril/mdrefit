@@ -3,12 +3,56 @@ import pytest
 from mdrefit.domain.changes import TextSlice
 from mdrefit.domain.documents import Fragment
 from mdrefit.domain.edits import CharOffset, Edit, compose, inverse, shift_offset
-from mdrefit.domain.intents import UpdateContext
+from mdrefit.domain.intents import Insert, Update, UpdateContext, UpdateScope
 from mdrefit.domain.markdown import LineIndex, ParsedSource
 from mdrefit.domain.matching import exact_position
-from mdrefit.domain.paths import VfsPath
-from mdrefit.errors import Reason
-from tests.assertions import raises_conflict
+from mdrefit.domain.paths import VfsDestination, VfsPath
+from mdrefit.errors import InputErrorCode, Reason
+from tests.assertions import raises_conflict, raises_input
+
+
+def test_slug_uses_formatted_image_alt_text() -> None:
+    assert ParsedSource("# ![**Hi** [there](url)](img.png)\n").slugs == ("hi-there",)
+
+
+def test_normalized_markdown_payloads() -> None:
+    target = VfsPath.parse("a.md")
+    insert = Insert(destination=VfsDestination.parse("a.md"), content="\ufeffA\r\n")
+    assert insert.content == "A\n"
+    update = Update(
+        target=target,
+        scope=UpdateScope.BODY,
+        old="a\r\n",
+        new="b\r\n",
+        context=UpdateContext(before="c\r\n", after="d\r\n"),
+    )
+    assert update.old == "a\n"
+    assert update.new == "b\n"
+    assert update.context == UpdateContext(before="c\n", after="d\n")
+
+
+@pytest.mark.parametrize(
+    ("path", "scope", "old", "context"),
+    [
+        ("a.md", UpdateScope.BODY, "", UpdateContext()),
+        ("a.md", UpdateScope.BODY, "a\rb", UpdateContext()),
+        ("doc.md/# Guide", UpdateScope.BODY, "", None),
+        ("guide.md/@frontmatter.yaml", UpdateScope.BODY, "", None),
+        ("guide.md", UpdateScope.FILE_LINK, "", None),
+        ("guide.md/# Guide", UpdateScope.PROSE, None, None),
+    ],
+)
+def test_invalid_update_match(
+    path: str, scope: UpdateScope, old: str | None, context: UpdateContext | None
+) -> None:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        Update(
+            target=VfsPath.parse(path),
+            scope=scope,
+            old=old,
+            new="replacement",
+            context=context,
+        )
 
 
 def test_structural_outline_preserves_list_ownership_and_refuses_invented_slugs() -> (

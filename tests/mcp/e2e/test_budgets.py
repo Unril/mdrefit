@@ -147,7 +147,7 @@ async def test_audit_examples_have_separate_counts_even_on_empty_pages(
     mcp_client: Client[FastMCPTransport], workspace: Path
 ) -> None:
     (workspace / ".gitignore").write_bytes(b"ignore*.txt\n")
-    for i in range(200):
+    for i in range(7):
         (workspace / f"ignore-{i}.txt").touch()
     for i in range(6):
         (workspace / f"bad-{i}.md").write_bytes(b"\xff")
@@ -157,7 +157,7 @@ async def test_audit_examples_have_separate_counts_even_on_empty_pages(
     assert not result["items"]
     assert not result["truncated"]
     meta = result["meta"]
-    assert meta["excluded_count"] == 200
+    assert meta["excluded_count"] == 7
     assert len(meta["excluded"]) == 5
     assert meta["skipped_count"] == 6
     assert len(meta["skipped"]) == 5

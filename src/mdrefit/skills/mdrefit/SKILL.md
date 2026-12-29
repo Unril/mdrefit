@@ -19,4 +19,4 @@ Read only the file needed for the task. Use the relative links locally or append
 
 Use the requested interface. Run the CLI from the project root or set `-W PATH` before the command. In MCP, call `workspace` to confirm an uncertain root. Both interfaces share edit IDs when they use the same workspace and state directory.
 
-Query first and reuse the exact `.path`. Preview changes with `prepare` or `prepare_edit`. Check affected paths, warnings and link repairs. A `noop` has no ID. Otherwise keep the full ID for review and retries. For a preview request, return it and stop. Apply only authorized changes.
+Query first and reuse the exact `.path`. Preview changes with `prepare` or `prepare_edit`. Check affected paths, warnings and link repairs. If preparation returns `noop`, stop. It created no edit. Otherwise keep the full ID for review and retries. For a preview request, return it and stop. Apply only authorized changes.

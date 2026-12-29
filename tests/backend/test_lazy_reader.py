@@ -22,12 +22,13 @@ from mdrefit.storage.batch import (
     DirectoryChange,
     FileBatch,
     FileChange,
+    FsEntry,
+    FsMove,
+    PhysicalEvidence,
 )
 from mdrefit.storage.compilation import compile_batch
 from mdrefit.storage.filesystem import (
     FileSystem,
-    FsEntry,
-    PhysicalEvidence,
     Snapshot,
     path_to_vfs,
 )
@@ -934,6 +935,41 @@ def test_ignored_query_root_scopes_live_and_staged_children_across_depths() -> N
         assert not view.list_children(VfsPath.parse("ignored/sub"))
 
 
+def test_ignore_scope_requires_a_physical_subtree() -> None:
+    workspace = FileSystem(Snapshot({PurePosixPath(".gitignore"): b"*.md\n"})).workspace
+    assert not workspace.is_ignored(VfsPath.parse("doc.md/# Setup[2]"))
+    assert workspace.resolve(VfsPath.parse("doc.md/# Setup[2]")) is None
+    assert workspace.list_children(VfsPath.parse("doc.md/# Setup[2]")) == ()
+    assert workspace.is_ignored(
+        VfsPath.parse("other/note.md"), is_dir=False, opt_in=VfsPath.parse("docs")
+    )
+
+
+def test_nested_negation_cannot_mutate_another_directorys_rules() -> None:
+    rules = IgnoreCache(
+        {
+            PurePosixPath(".gitignore"): b"*.md\n",
+            PurePosixPath("allowed/.gitignore"): b"!note.md\n",
+        }
+    )
+    assert not rules.is_ignored(PurePosixPath("allowed/note.md"), is_dir=False)
+    assert rules.is_ignored(PurePosixPath("other/note.md"), is_dir=False)
+    assert rules.is_ignored(PurePosixPath("allowed/sub/other.md"), is_dir=False)
+
+
+def test_listing_io_failure_is_typed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fs = FileSystem(tmp_path)
+
+    def denied(*_args: object) -> set[str]:
+        raise PermissionError("cannot list")
+
+    monkeypatch.setattr("mdrefit.storage.filesystem.directory_names", denied)
+    with raises_storage(StorageErrorCode.IO_ERROR):
+        fs.workspace.list_children(VfsPath())
+
+
 def test_ignored_dir_opt_in_does_not_leak_to_root_listing(tmp_path: Path) -> None:
     """TR-F14: listing an ignored directory explicitly does not un-ignore it on root walks."""
     (tmp_path / ".gitignore").write_text("ignored/\n", encoding="utf-8")
@@ -952,6 +988,32 @@ def test_ignored_dir_opt_in_does_not_leak_to_root_listing(tmp_path: Path) -> Non
         VfsPath.parse(".gitignore"),
         VfsPath.parse("visible.md"),
     ]
+
+
+def test_replacement_inventory_rejects_untracked_link(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    src, dest = PurePosixPath("old"), PurePosixPath("new")
+    (tmp_path / src).mkdir()
+    (tmp_path / dest).mkdir()
+    fs = FileSystem(tmp_path)
+    original = fs.resolve_physical(dest)
+    replacement = fs.resolve_physical(src)
+    assert original is not None
+    assert replacement is not None
+    move = FsMove(
+        source=src, destination=dest, members=(FsEntry(src, original.identity, True),)
+    )
+    sneaky = tmp_path / src / "foreign"
+    sneaky.touch()
+    original_is_symlink = Path.is_symlink
+
+    def is_link(path: Path) -> bool:
+        return path == sneaky or original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", is_link)
+    with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
+        fs.verify_fs_relocation(move, replacements={src: replacement})
 
 
 def test_verify_evidence_rejects_symlink_added_in_relocated_dir(

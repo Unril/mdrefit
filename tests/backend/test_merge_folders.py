@@ -14,10 +14,10 @@ from mdrefit.errors import (
     Reason,
     StorageErrorCode,
 )
+from mdrefit.storage.batch import WriteDependency
 from mdrefit.storage.filesystem import (
     FileSystem,
     Snapshot,
-    WriteDependency,
     path_to_vfs,
 )
 from tests.assertions import raises_conflict, raises_input, raises_storage

@@ -70,7 +70,7 @@ profile *options:
 # Show hotspots from saved profiles. Run just profile first.
 [group('performance')]
 hotspots *profiles:
-    @uv run --locked python tests/benchmarks/hotspots.py {{ args }}
+    @uv run --locked --group test python tests/benchmarks/hotspots.py {{ args }}
 
 # Compare saved JSON reports by median using paths or quoted globs.
 [group('performance')]

@@ -30,7 +30,7 @@ from .matching import (
     context_position,
     exact_position,
     resolve_inverse,
-    scoped_position,
+    scoped_locator,
 )
 from .paths import VfsPath
 from .restore import resolve_owned
@@ -51,6 +51,7 @@ def _verify_reviewed_text_change(old: TextChange, new: TextChange) -> None:
     derived_link = old.derived_kind == DerivedKind.LINK_REPAIR
     relabeled = relabeled_destinations(old.source, new.source) if derived_link else {}
     same_source = old.source == new.source
+    locate = scoped_locator(new.source, new.excluded)
     for edit, live in zip(old.edits, new.edits, strict=True):
         if same_source and edit.start == live.start:
             continue
@@ -60,7 +61,7 @@ def _verify_reviewed_text_change(old: TextChange, new: TextChange) -> None:
         elif old.context is not None:
             matched = context_position(new.source, before)
         else:
-            matched = scoped_position(new.source, before, edit.text, new.excluded)
+            matched = locate(before, edit.text)
         if matched != live.start:
             raise ConflictError(
                 Reason.MODIFIED, "Reviewed contextual occurrence changed"

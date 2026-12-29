@@ -11,9 +11,23 @@ from mdrefit.errors import Reason
 from tests.assertions import raises_conflict
 
 
+def test_extract_after_bom() -> None:
+    source = "---\ntitle: Guide\n---\n"
+    assert Frontmatter.extract("\ufeff" + source + "Body") == (
+        Frontmatter.parse(source),
+        "Body",
+    )
+
+
 @pytest.mark.parametrize(
     ("fmt", "base", "donor", "expected"),
     [
+        (
+            FrontmatterFormat.YAML,
+            "a: old\n",
+            "a: &x#1 |\n  hello\n",
+            "a: &x#1 |\n  hello\n",
+        ),
         (
             FrontmatterFormat.YAML,
             "# No settings yet\n",

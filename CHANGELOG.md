@@ -8,7 +8,7 @@ All notable changes to `mdrefit` are documented in this file. The format follows
 
 - Prepare ordered steps with `+` or an operation array. Inspect the projected workspace and complete diffs with `query`. Append document bodies and merge frontmatter by key.
 
-- Retain undone edits for reapplication across CLI and MCP restarts. Apply and undo preserve creation order. History cleanup covers interrupted edits and skips active writers. **Upgrading to schema 16 clears earlier edit history across all workspaces.**
+- Retain undone edits for reapplication across CLI and MCP restarts. Apply and undo preserve creation order. History cleanup covers interrupted edits and skips active writers. **Upgrading to schema 17 clears earlier edit history across all workspaces.**
 
 - Query one Markdown node or saved edit with built-in jq. Read exact source directly, list files with `walk_fs`, explore document structure with `walk_nodes`, inspect exact backlinks and audit missing targets with `.audit.broken[]`.
 - Lean 5-tool stdio MCP server (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`) supporting `move`, `copy`, `insert`, `remove`, `update` and `patch` operations with compact `$defs`/`$ref` schemas for Claude, Codex, Grok, Pi, and Antigravity.

@@ -21,6 +21,24 @@ from tests.assertions import raises_conflict, raises_input
 from .support import CountingReader, commit, move_file, plan, publish
 
 
+def test_empty_fragment_stays_with_file_when_empty_slug_heading_moves() -> None:
+    index = PurePosixPath("index.md")
+    base = Snapshot(
+        {
+            PurePosixPath("guide.md"): b"# Guide\n\n## ???\n",
+            index: b"[top](guide.md#)\n",
+        }
+    )
+    move = Move(
+        source=VfsPath.parse("guide.md/# Guide/## ???"),
+        destination=VfsDestination.parse("other.md"),
+    )
+    tx, _ = plan(base, (move,))
+    committed, applied = commit(base, tx)
+    assert not committed.summary.warnings
+    assert applied.files[index] == base.files[index]
+
+
 def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots() -> (
     None
 ):
@@ -875,6 +893,23 @@ def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> Non
         publish(base, tx_cand).files[PurePosixPath("index.md")]
         == "See [Cafe](recv.md) and [Ref](recv.md#café).\n".encode()
     )
+
+
+@pytest.mark.parametrize("destination", ["guide.md", "guide.md/# Guide"])
+def test_literal_insert_without_anchor_shift_reads_only_receiver(
+    destination: str,
+) -> None:
+    guide, unrelated = PurePosixPath("guide.md"), PurePosixPath("unrelated.md")
+    base = Snapshot({guide: b"# Guide\n", unrelated: b"[Broken](missing.md)\n"})
+    reader = CountingReader(base)
+    insert = Insert(content="## Added\n", destination=VfsDestination.parse(destination))
+
+    pending, candidate = plan(reader, (insert,))
+
+    assert unrelated not in reader.read
+    assert not candidate.effects.warnings
+    _, live = commit(base, pending)
+    assert live.files[guide].endswith(b"## Added\n")
 
 
 def test_insert_anchor_shift_repairs_links_by_default() -> None:

@@ -29,6 +29,23 @@ for (const page of ["guides/mcp-setup", "concepts/safety-and-transactions"]) {
   });
 }
 
+test("copying an advanced workflow can only reuse IDs from that workflow", () => {
+  const html = read("dist/guides/advanced-workflows/index.html");
+  const sections = html.split(/<h2 id="/);
+  for (const [heading, id] of [
+    ["rename-a-file-and-heading", "RENAME_ID"],
+    ["catch-broken-links-before-applying", "AUDIT_ID"],
+    ["create-and-refresh-a-contents-section", "CONTENTS_ID"],
+  ]) {
+    const section = sections.find((part) => part.startsWith(heading + "\""));
+    assert.ok(section, heading);
+    // Starlight synchronizes every input with the same placeholder across the page.
+    const fields = Array.from(section.matchAll(/placeholder="(\w+_ID)"/g), (match) => match[1]);
+    assert.deepEqual([...new Set(fields)], [id], heading);
+    assert.match(section, new RegExp(`data-code="mdrefit (apply|undo) ${id}"`));
+  }
+});
+
 for (const file of ["llms-full.txt", "llms-small.txt", "_llms-txt/guides.txt"]) {
   test(`${file} preserves guide headings and copyable JSON examples`, () => {
     const markdown = read(`dist/${file}`);
@@ -44,7 +61,11 @@ for (const file of ["llms-full.txt", "llms-small.txt", "_llms-txt/guides.txt"]) 
     );
     assert.ok(examples.some((item) => item.mcpServers?.mdrefit?.command === "uvx"));
     assert.ok(examples.some((item) => item.mcpServers?.mdrefit?.command === "uv"));
-    assert.ok(examples.some((item) => item.kind === "section" && item.resolved_links?.length));
+    assert.ok(
+      examples.some((item) =>
+        item[0]?.target === "../notes/environment.txt" && item[0]?.resolved === "notes/environment.txt"
+      ),
+    );
     assert.ok(examples.some((item) => item.operations?.[0]?.op === "patch"));
   });
 }

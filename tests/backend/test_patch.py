@@ -31,23 +31,21 @@ SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInsta
 
 
 @pytest.mark.parametrize(
-    ("target", "scope", "hunks"),
+    "hunks",
     [
-        (INSTALL, UpdateScope.BODY, ()),
-        (GUIDE_VFS, UpdateScope.HEADING, (PatchHunk("a\n", "b\n"),)),
-        (
-            INSTALL,
-            UpdateScope.BODY,
-            (PatchHunk("", "Last\n", eof=True), PatchHunk("a\n", "b\n")),
-        ),
+        (),
+        (PatchHunk("", "Last\n", eof=True), PatchHunk("a\n", "b\n")),
     ],
-    ids=["empty", "wrong-scope", "after-eof"],
+    ids=["empty", "after-eof"],
 )
-def test_patch_rejects_invalid_construction(
-    target: VfsPath, scope: UpdateScope, hunks: tuple[PatchHunk, ...]
-) -> None:
+def test_patch_rejects_invalid_construction(hunks: tuple[PatchHunk, ...]) -> None:
     with raises_conflict(Reason.CONSTRAINT):
-        Patch(target=target, scope=scope, hunks=hunks)
+        Patch(target=INSTALL, hunks=hunks)
+
+
+def test_patch_refuses_frontmatter() -> None:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        parse_v4a(VfsPath.parse("guide.md/@frontmatter.yaml"), PATCH)
 
 
 @pytest.mark.parametrize(
@@ -118,6 +116,13 @@ def test_document_patch_edits_whole_post_frontmatter_document() -> None:
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
+def test_missing_unified_anchor_suggests_v4a_syntax() -> None:
+    op = parse_v4a(INSTALL, "@@ -1,1 +1,1 @@\n-Run python.\n+Run uv.")
+    with raises_conflict(Reason.MISSING) as caught:
+        plan(Snapshot({GUIDE: SOURCE}), (op,))
+    assert "unified" in str(caught.value)
+
+
 def test_undo_restores_adjacent_deletions_in_source_order() -> None:
     base = Snapshot({GUIDE: b"## Installation\nZulu\nAlpha\nKeep\n"})
     tx, _ = plan(base, (parse_v4a(INSTALL, "@@\n-Zulu\n@@\n-Alpha"),))
@@ -140,6 +145,8 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
         ("A\nB\nA\n", "@@\n-A\n+C\n*** End of File", "A\nB\nC\n"),
         ("A\nB\n", "@@\n A\n+Middle\n B", "A\nMiddle\nB\n"),
         ("A\nB\n", "@@\n-B", "A\n"),
+        ("A\nB", "@@\n-B\n+C\n+\n", "A\nC\n\n"),
+        ("A\nB", "@@\n+\n*** End of File", "A\nB\n\n"),
         ("A\nB", "@@\n+C\n*** End of File", "A\nB\nC"),
         ("A\n", "@@\n+\n A", "\nA\n"),
         (
@@ -161,6 +168,8 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
         "eof-single-match",
         "context-insert-middle",
         "delete-trailing-line",
+        "replace-add-blank-no-lf",
+        "append-blank-no-lf",
         "insert-at-eof-no-lf",
         "insert-blank-line",
         "multi-anchor-sequence",
@@ -386,6 +395,33 @@ def test_revalidation_preserves_the_selected_repeated_anchor_occurrence(
     )
 
 
+@pytest.mark.parametrize(
+    "op",
+    [
+        parse_v4a(GUIDE_VFS, "@@\n+Inserted\n*** End of File"),
+        Update(target=GUIDE_VFS, scope=UpdateScope.BODY, new="Inserted"),
+        Update(target=GUIDE_VFS, scope=UpdateScope.ALL, new="Inserted"),
+    ],
+)
+def test_terminate_frontmatter_before_inserting_body(op: Patch | Update) -> None:
+    source = b"---\na: 1\n---"
+    base = Snapshot({GUIDE: source})
+    tx, _ = plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live.files[GUIDE] == source + b"\nInserted"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_patch_add_blank_after_unterminated_metadata() -> None:
+    source = b"---\na: 1\n---"
+    base = Snapshot({GUIDE: source})
+    op = parse_v4a(GUIDE_VFS, "@@\n+Body\n+\n*** End of File")
+    tx, _ = plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live.files[GUIDE] == source + b"\nBody\n\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
 @pytest.mark.parametrize("end", [b"", b"\n"], ids=["no-eof-lf", "eof-lf"])
 def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
     end: bytes,
@@ -394,6 +430,7 @@ def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
     tx, _ = plan(base, (parse_v4a(INSTALL, "@@\n+Inserted\n*** End of File"),))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nInserted" + end
+    assert committed.steps[0].effects.replacements == 1
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
 

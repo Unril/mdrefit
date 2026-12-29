@@ -15,6 +15,7 @@ from .changes import (
     PlacedSection,
     ReferencePhase,
     Relocation,
+    RemovedFile,
     SubtreeChange,
     TextChange,
     TextSlice,
@@ -128,6 +129,7 @@ def _remove_created_directories(
                 Reason.MODIFIED, f"Created directory changed: {directory}"
             )
         draft.namespace.remove_directory(directory)
+        draft.namespace.cancel_removed_move(directory)
 
 
 def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
@@ -135,6 +137,7 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
     if change.action is PhysicalAction.RESTORE:
         for removed in change.files:
             draft.remove_physical_file(draft.physical_file(removed.path))
+            draft.namespace.cancel_removed_move(removed.path)
         if change.is_directory:
             _remove_created_directories(draft, change.directories)
         draft.step.record_change(change.inverse())
@@ -144,6 +147,10 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
     for directory in change.directories:
         draft.namespace.create_directory(directory)
     for removed in change.files:
+        if not isinstance(removed, RemovedFile):
+            raise ConflictError(
+                Reason.MODIFIED, f"Missing restoration bytes for {removed.path}"
+            )
         draft.restore_physical_file(removed.path, removed.raw)
     draft.step.record_change(change.inverse())
 
@@ -159,6 +166,7 @@ def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
                 Reason.MODIFIED, f"Restored donor changed: {change.path}"
             )
         draft.remove_physical_file(change.path)
+        draft.namespace.cancel_removed_move(change.path)
     draft.step.record_change(change.inverse())
 
 

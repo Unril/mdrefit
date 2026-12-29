@@ -18,7 +18,7 @@ from .links import (
     rebase_spelling,
     target_path,
 )
-from .paths import VfsPath, has_drive_prefix
+from .paths import VfsPath, VfsPathPart, has_drive_prefix
 
 __all__ = [
     "DefinitionTarget",
@@ -73,14 +73,16 @@ class DefinitionTarget:
     trailing_slash: bool = False
 
 
-def _posix_to_vfs(raw: str) -> VfsPath | None:
-    """Convert a normalized relative POSIX path string to VfsPath, or None if escaping/invalid."""
-    if (
-        not is_safe_relative_posix(raw)
-        or has_drive_prefix(raw)
-        or ".." in raw.split("/")
-    ):
+def _posix_to_vfs(raw: str, *, allow_parents: bool = False) -> VfsPath | None:
+    """Keep external donor addresses available to the copy mapping."""
+    if not is_safe_relative_posix(raw) or has_drive_prefix(raw):
         return None
+    if ".." in raw.split("/"):
+        return (
+            VfsPath(tuple(VfsPathPart(name) for name in raw.split("/")))
+            if allow_parents
+            else None
+        )
     return VfsPath.from_posix(raw)
 
 
@@ -92,7 +94,7 @@ def resolve_local_path(
     raw = target_path(link.spelling, posix_parent(origin)) if link.spelling else origin
     if raw is None:
         return None
-    return raw, _posix_to_vfs(raw)
+    return raw, _posix_to_vfs(raw, allow_parents=document.is_external)
 
 
 def _same_dir_rename_spelling(
@@ -161,7 +163,6 @@ class Occurrence:
             parent=origin_parent,
             inline=link.is_inline,
             angle=link.angle,
-            encode=True,
             preserve_valid=same_relative,
         )
         if old_origin_parent == origin_parent:

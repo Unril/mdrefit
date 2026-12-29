@@ -4,9 +4,8 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from mdrefit import engine
+from mdrefit import common, engine
 from mdrefit.backend import ApplyStatus, Backend
-from mdrefit.common import MAX_FILE_BYTES, MAX_UNDO_PAYLOAD_BYTES
 from mdrefit.domain.intents import Insert, Move, Remove, Step
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import Reason, StorageErrorCode, TransactionCode
@@ -16,6 +15,30 @@ from tests.assertions import raises_conflict, raises_storage, raises_transaction
 from .pub_helpers import create_symlink_or_skip
 from .store_helpers import build_backend, build_store
 from .support import commit, move_file, plan, prepare, publish
+
+
+@pytest.mark.parametrize("absolute", [True, False])
+@pytest.mark.parametrize("directory", [True, False])
+def test_external_copy_rebases_only_uncopied_links(
+    tmp_path: Path, *, absolute: bool, directory: bool
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    donor = tmp_path / "donor"
+    donor.mkdir()
+    (donor / "a.md").write_bytes(b"[B](b.md)\n")
+    (donor / "b.md").write_bytes(b"# B\n")
+    source = donor.as_posix() if absolute else "../donor"
+    backend = build_backend(ws, build_store(ws))
+    copy = Insert(
+        content=VfsPath.parse_read(source if directory else source + "/a.md"),
+        destination=VfsDestination(VfsPath.parse("docs" if directory else "docs/a.md")),
+    )
+    pending = prepare(backend, copy)
+    assert not pending.warnings
+    backend.apply(pending.edit_id)
+    expected = b"[B](b.md)\n" if directory else b"[B](../../donor/b.md)\n"
+    assert (ws / "docs/a.md").read_bytes() == expected
 
 
 @pytest.mark.parametrize("kind", ["relative", "absolute", "hardlink", "symlink"])
@@ -51,19 +74,23 @@ def test_copy_reads_external_content_and_undo_leaves_source_alone(
     assert source.read_bytes() == b"# Later\n"
 
 
-def test_external_section_copy_rechecks_the_reviewed_content(tmp_path: Path) -> None:
+@pytest.mark.parametrize("absolute", [True, False])
+def test_external_section_copy_rechecks_the_reviewed_content(
+    tmp_path: Path, *, absolute: bool
+) -> None:
     ws = tmp_path / "workspace"
     ws.mkdir()
     (ws / "guide.md").write_bytes(b"# Guide\n")
     shared = tmp_path / "shared.md"
-    shared.write_bytes(b"# Shared\n## Install\nFirst\n")
+    shared.write_bytes(b"# Shared\n## Install\nSkip\n## Install\nFirst\n")
+    donor = shared.as_posix() if absolute else "../shared.md"
     backend = build_backend(ws, build_store(ws))
     copy = Insert(
-        content=VfsPath.parse_read(f"{shared.as_posix()}/# Shared/## Install"),
+        content=VfsPath.parse_read(f"{donor}/# Shared/## Install[2]"),
         destination=VfsDestination(VfsPath.parse("guide.md")),
     )
     pending = prepare(backend, copy)
-    shared.write_bytes(b"# Shared\n## Install\nSecond\n")
+    shared.write_bytes(b"# Shared\n## Install\nSkip\n## Install\nSecond\n")
     with raises_transaction(TransactionCode.FILE_CHANGED):
         backend.apply(pending.edit_id)
     assert (ws / "guide.md").read_bytes() == b"# Guide\n"
@@ -337,24 +364,38 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
         committed.prepare_undo(drifted)
 
 
-def test_directory_copy_charges_repaired_markdown_and_binary_files_together() -> None:
-    raw = b"x" * MAX_FILE_BYTES
-    files = {
-        PurePosixPath(f"source/{i}.bin"): raw
-        for i in range(MAX_UNDO_PAYLOAD_BYTES // MAX_FILE_BYTES)
-    }
+def test_directory_copy_retains_evidence_instead_of_charging_output_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    raw = b"x" * 2048
     guide = b"# Guide\n\n[Ref](../ref.md)\n"
-    files[PurePosixPath("source/0.bin")] = raw[: -len(guide)]
-    files[PurePosixPath("source/guide.md")] = guide
-    files[PurePosixPath("ref.md")] = b"# Ref\n"
+    files = {
+        PurePosixPath("source/0.bin"): raw,
+        PurePosixPath("source/guide.md"): guide,
+        PurePosixPath("ref.md"): b"# Ref\n",
+    }
     copy = Insert(
         content=VfsPath.parse("source"),
         destination=VfsDestination(VfsPath.parse("nested/target")),
     )
 
-    # The source fits exactly. Repairing the copy adds one more "../".
-    with raises_storage(StorageErrorCode.FILE_TOO_LARGE, match="Physical payload"):
-        plan(Snapshot(files), (copy,))
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 1024)
+    original = Snapshot(files)
+    pending, _ = plan(original, (copy,))
+    committed, live = commit(original, pending)
+    assert live.files[PurePosixPath("nested/target/0.bin")] == raw
+    assert live.files[PurePosixPath("nested/target/guide.md")] == (
+        b"# Guide\n\n[Ref](../../ref.md)\n"
+    )
+    assert publish(live, committed.prepare_undo(live).inverse).files == files
+
+
+def test_literal_insert_is_charged_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 6)
+    dst = VfsDestination.parse("page.md")
+    plan(Snapshot({}), (Insert(content="123456", destination=dst),))
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
+        plan(Snapshot({}), (Insert(content="1234567", destination=dst),))
 
 
 def test_copy_directory_into_existing_document_merges_without_removing_source() -> None:

@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from tests.mcp.helpers import call_error_payload, call_ok
 
@@ -61,9 +61,9 @@ async def test_undo_retains_a_pending_edit_and_ignores_an_unknown_id(
     undone = await call_ok(mcp_client, "undo_edit", {"edit_id": pending_id})
     assert undone == snapshot(
         {
-            "edit_id": pending_id,
+            "edit_id": Is(pending_id),
             "status": "undone",
-            "stats": _ZERO_STATS,
+            "stats": Is(_ZERO_STATS),
             "replacements": None,
             "warnings": [],
         }
@@ -75,7 +75,7 @@ async def test_undo_retains_a_pending_edit_and_ignores_an_unknown_id(
         {
             "edit_id": "01234567",
             "status": "noop",
-            "stats": _ZERO_STATS,
+            "stats": Is(_ZERO_STATS),
             "replacements": None,
             "warnings": [],
         }
@@ -131,7 +131,7 @@ async def test_apply_retry_verifies_the_edit_and_undo_rejects_later_changes(
     applied = await call_ok(mcp_client, "apply_edit", ref)
     assert applied == snapshot(
         {
-            "edit_id": edit_id,
+            "edit_id": Is(edit_id),
             "status": "applied",
             "stats": {"modified": 1, "added": 0, "deleted": 0, "moved": 0},
             "replacements": 1,
@@ -144,9 +144,9 @@ async def test_apply_retry_verifies_the_edit_and_undo_rejects_later_changes(
     verified = await call_ok(mcp_client, "apply_edit", ref)
     assert verified == snapshot(
         {
-            "edit_id": edit_id,
+            "edit_id": Is(edit_id),
             "status": "verified",
-            "stats": _ZERO_STATS,
+            "stats": Is(_ZERO_STATS),
             "replacements": 1,
             "warnings": [],
         }
@@ -160,7 +160,7 @@ async def test_apply_retry_verifies_the_edit_and_undo_rejects_later_changes(
         {
             "error": "TransactionError",
             "code": "UNDO_FILE_CHANGED",
-            "message": "UNDO_FILE_CHANGED: Scoped match set changed",
+            "message": "UNDO_FILE_CHANGED: Scoped occurrence count changed",
             "reason": "modified",
         }
     )

@@ -38,6 +38,8 @@ from ..errors import (
     InputError,
     InputErrorCode,
     MdrefitError,
+    StorageError,
+    StorageErrorCode,
 )
 from ..operations import (
     ContentQuery,
@@ -226,7 +228,10 @@ class PreviewFlagOptions:
     ] = None
     output_format: Annotated[
         QueryFormat | None,
-        Parameter(name=["--format", "-F"], help="Export the whole edit with patch."),
+        Parameter(
+            name=["--format", "-F"],
+            help="Choose the review format. Use patch without --result to export the complete edit.",
+        ),
     ] = None
 
     def merge(self, other: PreviewFlagOptions) -> PreviewFlagOptions:
@@ -962,11 +967,8 @@ def main(
     except MdrefitError as error:
         return active_context().report_error(error)
     except OSError as error:
-        return active_context().report_message_error(
-            str(error),
-            code="IO_ERROR",
-            error_name="OSError",
-            exit_code=ExitCode.FAILURE,
+        return active_context().report_error(
+            StorageError(StorageErrorCode.IO_ERROR, str(error))
         )
     except KeyboardInterrupt:
         active_context().write_diagnostic(

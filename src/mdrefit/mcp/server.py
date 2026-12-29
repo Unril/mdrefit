@@ -96,7 +96,7 @@ def _register_workspace_tool(
     async def workspace(
         ctx: Context,
         path: Annotated[
-            str | None, Field(description="Absolute workspace path")
+            str | None, Field(description="Absolute workspace path or ~/dir")
         ] = None,
         reset: Annotated[bool, Field(description="Clear override")] = False,
     ) -> WorkspaceResponse:

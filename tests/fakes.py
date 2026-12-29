@@ -14,11 +14,11 @@ from mdrefit.backend import (
     PreviewMode,
 )
 from mdrefit.common import EditId, EditRef
-from mdrefit.domain.intents import Step
+from mdrefit.domain.intents import Patch, Step, Update
 from mdrefit.domain.paths import VfsPath
-from mdrefit.errors import MdrefitError
+from mdrefit.errors import InputError, InputErrorCode, MdrefitError
 from mdrefit.persistence.store import TransactionStatus, TransactionSummary
-from mdrefit.query import QueryRoot, VfsQuery
+from mdrefit.query import QueryPage, QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 
 _DIFF_HEADER = (
@@ -38,9 +38,9 @@ def snapshot_workspace(docs: Mapping[str, str | bytes]) -> Workspace:
     return FileSystem(Snapshot(files)).workspace
 
 
-def _preview_item(select: str | None, patch: bool, diff: str) -> object:
-    if select:
-        return diff
+def _review_page(
+    query: VfsQuery, diff: str, warnings: tuple[str, ...]
+) -> tuple[QueryPage[object], tuple[str, ...]]:
     item: dict[str, object] = {
         "path": "docs/guide.md",
         "action": "modify",
@@ -48,9 +48,20 @@ def _preview_item(select: str | None, patch: bool, diff: str) -> object:
         "removed": 1,
         "derived": False,
     }
-    if patch:
+    if query.selection is not None:
+        page = query.paginate(
+            query.selection.run(
+                {
+                    "changes": [{**item, "diff": diff, "trimmed": diff}],
+                    "diff": diff,
+                    "trimmed": diff,
+                }
+            )
+        )
+        return page, (*warnings, "Applying this edit changes 1 file.")
+    if query.patch:
         item["diff"] = diff
-    return item
+    return query.paginate(iter((item,))), warnings
 
 
 class PrepareCall(NamedTuple):
@@ -86,6 +97,7 @@ class FakeBackend:
         self._preview_warnings = preview_warnings
         self._undo_warnings = undo_warnings
         self._summaries = summaries
+        self._applied = False
 
     def _record(self, action: str, payload: object) -> None:
         self._calls.append((action, self._label, payload))
@@ -145,15 +157,26 @@ class FakeBackend:
                 max_noop_examples=max_noop_examples,
             ),
         )
+        query = VfsQuery(
+            select=select,
+            patch=patch,
+            max_lines=max_lines,
+            limit=limit,
+            max_page_bytes=max_page_bytes,
+        )
+        page, warnings = _review_page(query, DEFAULT_DIFF, self._preview_warnings)
         return PreparedEdit(
             edit_id=self._edit_id,
             mode=PreviewMode.PREVIEW,
-            items=(_preview_item(select, patch, DEFAULT_DIFF),),
-            truncated=False,
-            next_skip=None,
-            warnings=self._preview_warnings,
+            items=page.items,
+            truncated=page.truncated,
+            next_skip=page.next_skip,
+            warnings=warnings,
             stats=FileChangeStats(modified=1),
-            replacements=len(steps),
+            replacements=sum(
+                isinstance(step.operation, (Patch, Update)) for step in steps
+            )
+            or None,
             diff_stats="+1 -1",
         )
 
@@ -165,17 +188,36 @@ class FakeBackend:
         query: VfsQuery,
     ) -> EditResult:
         self._record("query", (QueryRoot(ref=ref, path=path), query))
-        return EditResult(
-            edit_id=self._edit_id,
-            mode=PreviewMode.UNDO_PREVIEW,
-            items=(_preview_item(query.select, query.patch, DEFAULT_UNDO_DIFF),),
-            truncated=False,
-            next_skip=None,
-            warnings=self._undo_warnings,
+        if path is not None:
+            if query.patch:
+                raise InputError(
+                    InputErrorCode.INVALID_QUERY,
+                    "Patch export requires a bare edit ID.",
+                )
+            page = query_vfs(
+                snapshot_workspace({path.as_posix(): "new\n"}), query, root=path
+            )
+            return EditResult.from_page(
+                page, self._edit_id, PreviewMode.PREVIEW, self._preview_warnings
+            )
+        undo = self._applied
+        page, warnings = _review_page(
+            query,
+            DEFAULT_UNDO_DIFF if undo else DEFAULT_DIFF,
+            self._undo_warnings if undo else self._preview_warnings,
+        )
+        return EditResult.from_page(
+            page,
+            self._edit_id,
+            PreviewMode.UNDO_PREVIEW if undo else PreviewMode.PREVIEW,
+            warnings,
         )
 
     def apply(self, ref: EditRef) -> ApplyResult:
         self._record("apply", ref)
+        if self._applied:
+            return ApplyResult(edit_id=self._edit_id, status=ApplyStatus.VERIFIED)
+        self._applied = True
         return ApplyResult(
             edit_id=self._edit_id,
             status=ApplyStatus.APPLIED,
@@ -186,9 +228,10 @@ class FakeBackend:
 
     def undo(self, ref: EditRef) -> ApplyResult:
         self._record("undo", ref)
+        self._applied = False
         return ApplyResult(
             edit_id=self._edit_id,
             status=ApplyStatus.UNDONE,
             stats=FileChangeStats(modified=1),
-            warnings=(),
+            warnings=self._undo_warnings,
         )

@@ -7,7 +7,7 @@ from typing import override
 import purejq
 import pytest
 from fastmcp import Client
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from mdrefit.backend import EditBackend, WorkspaceInfo, WorkspaceSource
 from mdrefit.common import EditRef
@@ -23,6 +23,27 @@ from mdrefit.query import QueryRoot, VfsQuery
 from tests.fakes import FakeBackend, PrepareCall, snapshot_workspace
 from tests.mcp.helpers import call_error_payload, call_ok
 from tests.mcp.integration.dependencies import make_deps
+
+
+async def test_workspace_override_lasts_until_server_lifespan_ends() -> None:
+    deps, _ = make_deps({"/ws/a": {}, "/ws/b": {}}, fallback_workspace="/ws/a")
+    server = create_server(deps)
+    async with server.lifespan_context():
+        async with Client(server) as client:
+            selected = await call_ok(
+                client,
+                "workspace",
+                {"path": "/ws/b"},
+                meta={"antigravity.google/conversation_id": "   "},
+            )
+            assert selected["scope"] == "default"
+            assert selected["override_active"]
+        async with Client(server) as next_client:
+            assert await call_ok(next_client, "workspace") == selected
+    async with Client(server) as restarted:
+        reset = await call_ok(restarted, "workspace")
+        assert reset["workspace"] == str(Path("/ws/a"))
+        assert reset["override_active"] is False
 
 
 async def test_workspace_tool_get_set_reset_and_error_isolation() -> None:
@@ -49,7 +70,7 @@ async def test_workspace_tool_get_set_reset_and_error_isolation() -> None:
         updated = await call_ok(client, "workspace", {"path": "/ws/a"})
         assert updated == snapshot(
             {
-                "workspace": str(Path("/ws/a")),
+                "workspace": Is(str(Path("/ws/a"))),
                 "source": "override",
                 "override_active": True,
                 "scope": "default",
@@ -99,9 +120,14 @@ async def test_workspace_conversation_override_applies_independently() -> None:
     async with Client(server) as client:
         active_a = await call_ok(client, "workspace", {"path": "/ws/a"}, meta=meta_a)
         active_b = await call_ok(client, "workspace", {"path": "/ws/b"}, meta=meta_b)
+        default = await call_ok(
+            client, "workspace", meta={"antigravity.google/conversation_id": "  "}
+        )
+        assert default["scope"] == "default"
+        assert not default["override_active"]
         assert active_a == snapshot(
             {
-                "workspace": str(Path("/ws/a")),
+                "workspace": Is(str(Path("/ws/a"))),
                 "source": "override",
                 "override_active": True,
                 "scope": "conv-a",
@@ -110,7 +136,7 @@ async def test_workspace_conversation_override_applies_independently() -> None:
         )
         assert active_b == snapshot(
             {
-                "workspace": str(Path("/ws/b")),
+                "workspace": Is(str(Path("/ws/b"))),
                 "source": "override",
                 "override_active": True,
                 "scope": "conv-b",
@@ -121,7 +147,7 @@ async def test_workspace_conversation_override_applies_independently() -> None:
         assert await call_ok(client, "workspace", meta=meta_b) == active_b
         assert await call_ok(client, "workspace") == snapshot(
             {
-                "workspace": str(Path("/ws/default")),
+                "workspace": Is(str(Path("/ws/default"))),
                 "source": "cwd",
                 "override_active": False,
                 "scope": "default",
@@ -132,7 +158,7 @@ async def test_workspace_conversation_override_applies_independently() -> None:
         reset_a = await call_ok(client, "workspace", {"reset": True}, meta=meta_a)
         assert reset_a == snapshot(
             {
-                "workspace": str(Path("/ws/default")),
+                "workspace": Is(str(Path("/ws/default"))),
                 "source": "cwd",
                 "override_active": False,
                 "scope": "conv-a",
@@ -196,7 +222,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
             {"root": "abcdef01", "workspace": "/ws/b"},
             meta=meta_a,
         )
-        assert repreview["mode"] == "undo_preview"
+        assert repreview["mode"] == "preview"
 
         applied = await call_ok(
             client,

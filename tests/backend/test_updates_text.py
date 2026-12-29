@@ -53,6 +53,40 @@ def test_independent_previews_in_one_body(
     assert live.files == base.files
 
 
+def test_update_after_unterminated_heading_can_undo_join() -> None:
+    base = snapshot("## Installation")
+    op = Update(
+        target=VfsPath.parse("guide.md/## Installation"),
+        scope=UpdateScope.BODY,
+        new="Text",
+    )
+    tx, _ = plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live == snapshot("## Installation\nText")
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_update_before_setext_preserves_heading_and_undo() -> None:
+    base = snapshot("Preamble\n\nNext\n===\n")
+    op = Update(target=VfsPath.parse("guide.md"), scope=UpdateScope.BODY, new="Changed")
+    tx, _ = plan(base, (op,))
+    committed, live = commit(base, tx)
+    assert live.files[PurePosixPath("guide.md")] == b"Changed\n\nNext\n===\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_undo_last_line_after_unrelated_append() -> None:
+    tx, _ = plan(
+        snapshot("## Installation\nold"),
+        (update("old", "new", context=UpdateContext()),),
+    )
+    committed, _ = commit(snapshot("## Installation\nold"), tx)
+    live = snapshot("## Installation\nnew\n\nExtra\n")
+    assert publish(live, committed.prepare_undo(live).inverse) == snapshot(
+        "## Installation\nold\n\nExtra\n"
+    )
+
+
 def test_named_section_beside_untitled_branch_is_editable_and_suggested() -> None:
     tail = "##\n### Nested\nuntitled branch\n"
     base = snapshot("## Installation\nbody\n" + tail)
@@ -556,9 +590,7 @@ def test_empty_introduction_is_a_distinct_body() -> None:
     operation = Update(
         target=VfsPath.parse("guide.md"),
         scope=UpdateScope.BODY,
-        old="",
         new="Intro.\n\n",
-        context=UpdateContext(),
     )
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)

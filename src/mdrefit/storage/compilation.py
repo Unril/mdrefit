@@ -96,8 +96,8 @@ def _vacated_replacements(
     if prior is None:
         return ()
     paths: list[PurePosixPath] = []
-    for move in prior.relocations:
-        for path, entry in prior.replacements(move, path_key=fs.path_key).items():
+    for entries in prior.replacements(path_key=fs.path_key).values():
+        for path, entry in entries.items():
             if isinstance(entry, FsEntry):
                 fs.resolve_physical(path)
             else:
@@ -122,7 +122,11 @@ def _write_dependencies(
     )
     return tuple(
         dict.fromkeys(
-            edge for edge in edges if edge.donor in changed and edge.receiver in changed
+            edge
+            for edge in edges
+            if edge.donor != edge.receiver
+            and edge.donor in changed
+            and edge.receiver in changed
         )
     )
 

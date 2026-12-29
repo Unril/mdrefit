@@ -6,8 +6,12 @@ import os
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+import tarfile
+from configparser import ConfigParser
+from email.parser import BytesParser
+from pathlib import Path, PurePosixPath
 from typing import cast
+from zipfile import ZipFile
 
 import pytest
 
@@ -38,12 +42,12 @@ def artifact_dir(
     tmp_path_factory: pytest.TempPathFactory,
     subprocess_env: dict[str, str],
 ) -> Path:
-    if not pytestconfig.getoption("--installed"):
-        pytest.skip("installed distribution checks require --installed")
-    assert not tmp_path_factory.getbasetemp().resolve().is_relative_to(ROOT)
     prebuilt = cast(str | None, pytestconfig.getoption("--dist-dir"))
     if prebuilt is not None:
         return Path(prebuilt).resolve(strict=True)
+    if not pytestconfig.getoption("--installed"):
+        pytest.skip("building artifacts requires --installed or supply --dist-dir")
+    assert not tmp_path_factory.getbasetemp().resolve().is_relative_to(ROOT)
     uv = shutil.which("uv")
     assert uv, "uv is required to build release artifacts"
     dist = tmp_path_factory.mktemp("distribution")
@@ -57,6 +61,50 @@ def artifact_dir(
     return dist
 
 
+def test_built_metadata(artifact_dir: Path) -> None:
+    (wheel,) = artifact_dir.glob("*.whl")
+    (sdist,) = artifact_dir.glob("*.tar.gz")
+    excluded = {"docs", "dev-docs", ".github", "tests", "work"}
+    version = json.loads((ROOT / "server.json").read_text(encoding="utf-8"))["version"]
+    prefix = f"mdrefit-{version}"
+    package = ROOT / "src" / "mdrefit"
+    expected = {
+        path.relative_to(ROOT / "src").as_posix() for path in package.rglob("*.py")
+    }
+    expected.add("mdrefit/py.typed")
+    license_bytes = (ROOT / "LICENSE").read_bytes()
+    assert license_bytes
+    with ZipFile(wheel) as archive:
+        metadata = archive.read(f"{prefix}.dist-info/METADATA")
+        names = set(archive.namelist())
+        assert expected <= names
+        assert excluded.isdisjoint(PurePosixPath(name).parts[0] for name in names)
+        entry_points = ConfigParser()
+        entry_points.read_string(
+            archive.read(f"{prefix}.dist-info/entry_points.txt").decode()
+        )
+        assert entry_points["console_scripts"]["mdrefit"] == "mdrefit.cli:main"
+        assert archive.read(f"{prefix}.dist-info/licenses/LICENSE") == license_bytes
+    with tarfile.open(sdist) as source:
+        paths = (PurePosixPath(name).relative_to(prefix) for name in source.getnames())
+        assert excluded.isdisjoint(path.parts[0] for path in paths if path.parts)
+        info = source.extractfile(f"{prefix}/PKG-INFO")
+        assert info is not None
+        license_member = source.getmember(f"{prefix}/LICENSE")
+        assert license_member.isfile()
+        license_file = source.extractfile(license_member)
+        assert license_file is not None
+        assert license_file.read() == license_bytes
+        for path in expected:
+            assert source.getmember(f"{prefix}/src/{path}").isfile()
+        for raw in (metadata, info.read()):
+            message = BytesParser().parsebytes(raw)
+            assert message["Name"] == "mdrefit"
+            assert message["Version"] == version
+            assert message["License-Expression"] == "MIT"
+            assert b"<!-- mcp-name: io.github.Unril/mdrefit -->" in raw
+
+
 @pytest.fixture(scope="module", params=["*.whl", "*.tar.gz"], ids=["wheel", "sdist"])
 def installed_executable(
     request: pytest.FixtureRequest,
@@ -64,6 +112,9 @@ def installed_executable(
     tmp_path_factory: pytest.TempPathFactory,
     subprocess_env: dict[str, str],
 ) -> Path:
+    if not request.config.getoption("--installed"):
+        pytest.skip("installing distributions requires --installed")
+    assert not tmp_path_factory.getbasetemp().resolve().is_relative_to(ROOT)
     pattern = cast(str, request.param)
     artifacts = list(artifact_dir.glob(f"mdrefit-{pattern}"))
     assert len(artifacts) == 1, f"Expected one {pattern} artifact, found {artifacts}"

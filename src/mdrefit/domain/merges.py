@@ -25,6 +25,7 @@ from .link_checks import (
     shared_merge_definitions,
     verify_merge_definitions,
 )
+from .markdown import HeadingStyle
 from .paths import VfsDestination, VfsPath
 from .references import AppendedFragment, ReferenceIndex
 from .text import missing_blank_separator
@@ -55,13 +56,11 @@ def _validate_merge_donor(
     donor_path: VfsPath,
     target_file: VfsPath,
 ) -> Document:
-    """Reject aliases and list-owned roots before mutating any donor."""
+    """Reject aliases and list-owned headings before mutating any donor."""
     _check_merge_target_alias(draft, donor_path, target_file)
     donor = draft.bind_owner(donor_path).document
-    if any(section.in_list for section in donor.children):
-        raise ConflictError(
-            Reason.CONSTRAINT, "Cannot merge a list-owned document root"
-        )
+    for section in donor.children:
+        section.check_subtree()
     return donor
 
 
@@ -251,6 +250,7 @@ class DocumentMerger:
         parent: Owner,
         sibling: Section | None,
         *,
+        style: HeadingStyle | None,
         omissions: Edits,
         keep_source: bool,
     ) -> None:
@@ -266,7 +266,7 @@ class DocumentMerger:
         self._append_prose(source, target_file, parent, index, incoming.body)
         for node in incoming.children:
             owner, slot = section_placement(parent, sibling, node.heading.level)
-            self._finalizer.place_transfer(target_file, owner, slot, node)
+            self._finalizer.place_transfer(target_file, owner, slot, node, style=style)
         if incoming.references:
             self._append_references(
                 target_file, incoming.references, source=source, omissions=omissions
@@ -312,6 +312,7 @@ class DocumentMerger:
         sibling = (
             parent.children.select(destination.before) if destination.before else None
         )
+        style = receiver.document.heading_style
         for path, donor in loaded:
             self._merge_one_donor(
                 path,
@@ -319,6 +320,7 @@ class DocumentMerger:
                 donor,
                 parent,
                 sibling,
+                style=style,
                 omissions=omissions[path],
                 keep_source=keep_source,
             )

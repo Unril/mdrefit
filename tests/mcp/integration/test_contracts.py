@@ -1,4 +1,4 @@
-"""MCP integration tests for contracts."""
+"""Validate tool schemas, request errors and public MCP responses."""
 
 import json
 from importlib.metadata import version

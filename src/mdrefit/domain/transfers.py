@@ -2,12 +2,13 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from ntpath import isreserved
 
 from .._compat import freeze
-from ..common import check_undo_budget
+from ..common import check_file_size, check_undo_budget
 from ..errors import ConflictError, Reason
 from .changes import (
+    CreatedFile,
+    FileDigest,
     GapEvidence,
     PhysicalAction,
     PhysicalChange,
@@ -32,7 +33,13 @@ from .intents import (
     ResolvedMove,
 )
 from .merges import DocumentMerger, directory_donors
-from .paths import VfsDestination, VfsPath, VfsPathPart, valid_disk_part
+from .paths import (
+    VfsDestination,
+    VfsPath,
+    VfsPathPart,
+    reserved_disk_part,
+    valid_disk_part,
+)
 from .references import ReferenceIndex, RepairPlan
 from .transfer_finalizer import TransferFinalizer, section_placement
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
@@ -82,6 +89,16 @@ def _insert_metadata(
     draft.write_metadata(target.path, Frontmatter.create(format_name, content).render())
 
 
+def _copy_source(draft: VfsDraft, source: VfsPath) -> VfsPath:
+    """Rebase an external absolute donor so its links share workspace coordinates."""
+    if source.parts and source.parts[0].is_anchor:
+        root = source.physical_prefix
+        relative = draft.view.relative_input(root)
+        if relative is not None and relative.is_external:
+            return source.rebased(root, onto=relative)
+    return source
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Transfer:
     """Resolved endpoints valid only for the current staging attempt."""
@@ -93,13 +110,13 @@ class Transfer:
 
     @classmethod
     def bind(cls, draft: VfsDraft, operation: Insert | Move) -> Transfer:
-        """Resolve move and copy endpoints, preserving the requested source spelling."""
+        """Bind donors and their relative link targets in the same workspace coordinates."""
         if isinstance(operation, Move):
             source = operation.source
             label = "Move source"
         else:
-            source = operation.content
-            assert isinstance(source, VfsPath)
+            assert isinstance(operation.content, VfsPath)
+            source = _copy_source(draft, operation.content)
             label = "Metadata" if source.is_metadata else "Copy source"
         entry = draft.resolve(source, require_heading=True)
         if entry is None:
@@ -207,9 +224,6 @@ def _move_section(
             kind=kind,
             source=before.path,
             destination=VfsDestination(gap.parent, gap.right),
-            original_anchor=(gap.parent.child(gap.right) if gap.right else gap.parent)
-            if kind == MoveKind.MOVE_SECTION
-            else None,
         )
     )
     node.check_subtree()
@@ -225,6 +239,9 @@ def _move_section(
         node,
         before,
         restore_gap=restore_gap,
+        style=draft.documents[receiver].heading_style
+        if source.physical != receiver
+        else None,
         donor=old_parent,
     )
     if (
@@ -245,15 +262,19 @@ class _PhysicalTransfers:
         self._payload_bytes = 0
         self._root = root
         self._documents: list[VfsPath] = []
-        self._files: list[RemovedFile] = []
+        self._files: list[RemovedFile | CreatedFile] = []
         self._directories: list[VfsPath] = []
 
-    def _capture(self, path: VfsPath, raw: bytes) -> None:
-        """Charge each captured file once across removals, copies and full-document inserts."""
+    def _capture_removal(self, path: VfsPath) -> None:
+        """Check the budget as each file is read so a large removal stops early."""
+        raw = self._draft.read_physical_bytes(path)
         self._payload_bytes += len(raw)
         check_undo_budget(self._payload_bytes, "Physical payload")
-
         self._files.append(RemovedFile(path=path, raw=raw))
+
+    def _capture_creation(self, path: VfsPath, raw: bytes) -> None:
+        check_file_size(len(raw))
+        self._files.append(CreatedFile(path=path, digest=FileDigest.of(raw)))
 
     def _inventory(self, action: PhysicalAction) -> PhysicalChange:
         """Order every retained file by path and every directory parent-first."""
@@ -268,9 +289,9 @@ class _PhysicalTransfers:
         )
 
     def copy_raw_file(self, source: VfsPath, dest_path: VfsPath) -> None:
-        """Read raw bytes from source, enforce the undo cap, and write them to dest_path."""
+        """Copy the raw file and retain only its identity for replay."""
         raw = self._draft.read_physical_bytes(source)
-        self._capture(dest_path, raw)
+        self._capture_creation(dest_path, raw)
         self._draft.restore_physical_file(dest_path, raw)
         self._draft.record_format_source(dest_path, source)
 
@@ -278,7 +299,7 @@ class _PhysicalTransfers:
         """Remove a document or opaque file and retain exact bytes for undo."""
         source = self._root
         source.physical_parts()
-        self._capture(source, self._draft.read_physical_bytes(source))
+        self._capture_removal(source)
         self._draft.remove_inventory(self._inventory(PhysicalAction.REMOVE))
 
     def _check_directory_discovered(
@@ -322,8 +343,7 @@ class _PhysicalTransfers:
             if item.kind == VfsEntryKind.DIRECTORY:
                 self._directories.append(item.path)
             else:
-                raw = self._draft.read_physical_bytes(item.path)
-                self._capture(item.path, raw)
+                self._capture_removal(item.path)
         self._draft.remove_inventory(self._inventory(PhysicalAction.REMOVE))
 
     def create_document(self, path: VfsPath, document: Document) -> None:
@@ -337,10 +357,9 @@ class _PhysicalTransfers:
         self._directories.append(path)
 
     def finalize(self) -> None:
-        """Capture repaired documents alongside already charged opaque files."""
+        """Fingerprint the repaired document in its output encoding."""
         for path in self._documents:
-            raw = self._draft.documents[path].render().encode("utf-8")
-            self._capture(path, raw)
+            self._capture_creation(path, self._draft.read_physical_bytes(path))
         self._draft.step.record_change(self._inventory(PhysicalAction.RESTORE))
 
 
@@ -510,7 +529,7 @@ class TransferTracker:
             raise ConflictError(Reason.CONSTRAINT, "Extraction cannot select a sibling")
         if target.kind == VfsEntryKind.DIRECTORY:
             name = f"{slug}.md"
-            if not slug or not valid_disk_part(slug) or isreserved(name):
+            if not slug or not valid_disk_part(slug) or reserved_disk_part(name):
                 raise ConflictError(
                     Reason.CONSTRAINT, "Cannot derive a safe extraction filename"
                 )
@@ -554,7 +573,14 @@ class TransferTracker:
             )
         else:
             node = clone_for_transfer(owner, self._clones)
-            self._finalizer.place_transfer(receiver, parent, slot_index, node)
+            style = (
+                self._draft.documents[receiver].heading_style
+                if bound.physical != receiver
+                else None
+            )
+            self._finalizer.place_transfer(
+                receiver, parent, slot_index, node, style=style
+            )
 
     def transfer(
         self,

@@ -389,7 +389,10 @@ def test_physical_undo_leaves_previously_dangling_links_alone() -> None:
         committed.prepare_undo(extra)
 
 
-def test_physical_undo_restores_exact_spellings_and_refuses_late_link() -> None:
+@pytest.mark.parametrize("heading", [b"", b"#\n"])
+def test_physical_undo_restores_exact_spellings_and_refuses_late_link(
+    heading: bytes,
+) -> None:
     old, new, index = (
         PurePosixPath("docs/a.md"),
         PurePosixPath("moved/a.md"),
@@ -401,7 +404,8 @@ def test_physical_undo_restores_exact_spellings_and_refuses_late_link() -> None:
     committed, live = commit(base, tx)
     assert publish(live, committed.prepare_undo(live).inverse).files[index] == original
     edited = Snapshot(
-        dict(live.files) | {index: live.files[index] + b"[Late](moved/a.md)\n"}
+        dict(live.files)
+        | {index: live.files[index] + heading + b"[Late](moved/a.md)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(edited)

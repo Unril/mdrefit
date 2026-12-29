@@ -139,3 +139,6 @@ def test_cli_edit_operation_model_to_steps_typed(payload: dict[str, object]) -> 
         return
     event(f"accepted:{model.op}")
     assert len(steps) == (1 if model.op == "insert" else len(model.paths))
+    assert all(
+        step.include_ignored_glob == model.include_ignored_glob for step in steps
+    )

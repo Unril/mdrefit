@@ -74,6 +74,7 @@ A path or `ID/path` selects one directory, file, document, section, frontmatter 
 | `links` | `link[]` | E · frontmatter / L · document, section, references | Written links owned directly by this node. No target lookup. Empty on frontmatter. `.links[].target` → `"missing.md#faq"` |
 | `resolved_links` | `link[]` | E · frontmatter / L · document, section, references | Direct links with target resolution and status. Empty on frontmatter. `.resolved_links[].status` → `"broken_file"` |
 | `frontmatter` | `object or null` | L · document, frontmatter | Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key. `.frontmatter.title` → `"Guide"` |
+| `heading_style` | `string or null` | L · document, section | A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX. `.heading_style` → `"atx"` |
 | `title` | `string` | E · section | Heading text without markers. |
 | `level` | `integer` | E · section | Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2. |
 | `occurrence` | `integer` | E · section | One-based position among sibling headings with the same title and level. Omitted for a unique heading. |
@@ -88,6 +89,7 @@ A path or `ID/path` selects one directory, file, document, section, frontmatter 
 - `.content | contains("# FAQ")` → `true`
 - `.frontmatter` → `{"title": "Guide"}`
 - `[walk_nodes | select(has("frontmatter")) | .kind]` → `["document", "frontmatter"]`
+- `[walk_nodes | sections | .heading_style]` → `["atx", "atx", "atx"]`
 - `[walk_nodes | sections | .title]` → `["FAQ", "Tips", "FAQ"]`
 - `[walk_nodes | sections | .level]` → `[1, 2, 1]`
 - `[walk_nodes | sections | .occurrence]` → `[1, null, 2]`
@@ -196,6 +198,8 @@ The same limits apply to the whole edit and to individual `.changes[]` entries. 
 | Long body lines | Show up to 200 characters around the change and mark omissions. | Complete lines |
 | Runs of additions or deletions | For 8 or more consecutive additions or deletions, keep the first and last 3 lines and show the omitted count. | Complete runs |
 | `diff --git` header | Omitted | Included |
+
+A pure rename shows only `rename from` and `rename to` in `.trimmed`. For a complete text patch use `.diff` or `-F patch`. A response limit can reject an oversized item. It never shortens a patch.
 
 **`mdrefit query EDIT_ID -s '.diff' -F raw`**
 

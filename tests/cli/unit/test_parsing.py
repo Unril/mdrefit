@@ -30,6 +30,7 @@ def test_parse_duration_roundtrip_and_invalid(amount: int, unit: str) -> None:
             parse_duration(f"-{amount}{unit}")
 
 
+@example(raw="9" * 5000 + "s")
 @example(raw="9999999999999999999d")
 @example(raw="-1s")
 @example(raw="5w")

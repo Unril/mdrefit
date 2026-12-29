@@ -46,7 +46,7 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 16
+SCHEMA_VERSION: int = 17
 _HISTORY_TARGET_BYTES = 1 << 30
 _PRUNE_BATCH_SIZE = 128
 _MAX_ID_ATTEMPTS: int = 16
@@ -405,16 +405,11 @@ class SqliteTransactionStore:
     def _lock_roots(self, roots: set[str]) -> Generator[set[str]]:
         """Borrow the caller's active lock and probe the others before taking a writer."""
         held: set[str] = set()
-        borrowed = self._held_lock.held_root if self._held_lock else None
-        borrowed_key = (
-            canonical_workspace_key(borrowed) if borrowed is not None else None
-        )
+        borrowed_key = self._held_lock.held_key if self._held_lock else None
         with ExitStack() as stack:
             for root in roots:
-                if canonical_workspace_key(
-                    Path(root)
-                ) == borrowed_key or stack.enter_context(
-                    try_workspace_lock(Path(root))
+                if root == borrowed_key or stack.enter_context(
+                    try_workspace_lock(root)
                 ):
                     held.add(root)
             yield held
@@ -726,6 +721,8 @@ class SqliteTransactionStore:
         now = normalize_utc(self._clock())
         if age == timedelta(0):
             return (now + timedelta(microseconds=1)).isoformat()
+        if age > now - datetime.min.replace(tzinfo=UTC):
+            return None
         return (now - age).isoformat()
 
     def _collect_age(

@@ -13,6 +13,14 @@ from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
 from mdrefit.domain.workspace import VirtualWorkspace
+from mdrefit.errors import (
+    CommitError,
+    ConflictError,
+    MdrefitError,
+    Reason,
+    TransactionCode,
+    TransactionError,
+)
 from mdrefit.query import QueryRoot, VfsQuery
 from tests.cli.helpers import make_cli
 
@@ -21,6 +29,77 @@ def test_invalid_windows_separator_explains_virtual_path_syntax() -> None:
     cli = make_cli()
     assert cli.run(["query", r".\docs\guide.md"]) == ExitCode.INVALID_INPUT
     assert "Use '/' between path segments" in cli.err.getvalue()
+
+
+@pytest.mark.parametrize("fmt", ["raw", "plain", "table"])
+def test_output_error_after_registration_preserves_id_as_one_json_error(
+    fmt: str,
+) -> None:
+    cli = make_cli()
+    assert (
+        cli.run(
+            [
+                "--error-format",
+                "json",
+                "prepare",
+                "remove",
+                "a.md",
+                "--result",
+                "42",
+                "-F",
+                fmt,
+            ]
+        )
+        is ExitCode.INVALID_INPUT
+    )
+    assert not cli.out.getvalue()
+    error = json.loads(cli.err.getvalue())
+    assert error["code"] == "INVALID_QUERY"
+    assert "Prepared edit 0123abcd." in error["message"]
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        (ConflictError(Reason.MISSING, "missing"), ExitCode.CONFLICT),
+        (
+            TransactionError(
+                TransactionCode.FILE_CHANGED, "stale", reason=Reason.MODIFIED
+            ),
+            ExitCode.CONFLICT,
+        ),
+        (
+            CommitError("failed", path="docs/file.md", cleanup_warnings=("busy",)),
+            ExitCode.FAILURE,
+        ),
+    ],
+)
+def test_json_edit_errors_keep_their_public_fields(
+    error: MdrefitError, exit_code: ExitCode
+) -> None:
+    cli = make_cli(error=error)
+    assert cli.run(["--error-format", "json", "apply", "0123abcd"]) is exit_code
+    assert json.loads(cli.err.getvalue()) == error.to_dict()
+    assert not cli.out.getvalue()
+
+
+def test_json_workspace_io_error_uses_storage_schema() -> None:
+    def fail(_root: str | None) -> VirtualWorkspace:
+        raise OSError("unavailable")
+
+    cli = make_cli()
+    assert (
+        main(
+            ["--error-format", "json", "query"],
+            deps=replace(cli.deps, open_workspace=fail),
+        )
+        is ExitCode.FAILURE
+    )
+    assert json.loads(cli.err.getvalue()) == {
+        "error": "StorageError",
+        "code": "IO_ERROR",
+        "message": "IO_ERROR: unavailable",
+    }
 
 
 def test_missing_command() -> None:
@@ -115,11 +194,11 @@ diff --git a/docs/guide.md b/docs/guide.md
 --- a/docs/guide.md
 +++ b/docs/guide.md
 @@ -1 +1 @@
--new
-+old
+-old
++new
 """)
     assert cli.err.getvalue() == snapshot(
-        "\x1b[1;33mwarning: undo-warn\x1b[0m\nUndo preview · Edit ID: 0123abcd\n"
+        "\x1b[1;33mwarning: heads-up\x1b[0m\nApply preview · Edit ID: 0123abcd\n"
     )
     assert cli.calls == [
         (
@@ -233,35 +312,35 @@ def test_default_serve_mcp_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
             ["prepare", "--from-json", "-"],
             "",
             ExitCode.INVALID_INPUT,
-            "json",
+            "json_invalid",
             id="prepare-json-empty-stdin",
         ),
         pytest.param(
             ["prepare", "--from-json", "-"],
             "{bad",
             ExitCode.INVALID_INPUT,
-            "json",
+            "json_invalid",
             id="prepare-json-syntax",
         ),
         pytest.param(
             ["prepare", "--from-json", "-"],
             "[]",
             ExitCode.INVALID_INPUT,
-            "operation",
+            "at least one operation",
             id="prepare-json-empty-array",
         ),
         pytest.param(
             ["prepare", "--from-json", "-"],
             '{"op":"bogus"}',
             ExitCode.INVALID_INPUT,
-            "op",
+            "list_type",
             id="prepare-json-bad-op",
         ),
         pytest.param(
             ["prepare", "move", "--from-json", "-", "--to", "dest"],
             "[123]",
             ExitCode.INVALID_INPUT,
-            "json",
+            "path strings",
             id="move-json-non-string-item",
         ),
         pytest.param(
@@ -336,7 +415,7 @@ def test_default_serve_mcp_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
             ],
             "c",
             ExitCode.INVALID_INPUT,
-            "new",
+            "cannot combine inline --new",
             id="update-new-and-new-file",
         ),
         pytest.param(
@@ -382,7 +461,7 @@ def test_default_serve_mcp_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
             ["query", "docs", "--argjson", "x", "{bad"],
             "",
             ExitCode.INVALID_INPUT,
-            "json",
+            "--argjson",
             id="query-bad-argjson",
         ),
     ],

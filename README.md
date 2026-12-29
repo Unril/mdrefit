@@ -57,25 +57,39 @@ mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
 
 ## Preview, apply, and undo
 
-Move the tutorials to a new folder. In the sample, `guides/tutorials` doesn't exist yet.
+<!-- examples:move -->
+
+**Before** — Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant.
+
+Preview moving the tutorials and repairing their links.
 
 ```sh
 mdrefit prepare move docs/tutorials guides/tutorials
 ```
 
-`prepare` leaves your files unchanged. It lists three moved files and seven others with automatic link repairs (`derived`). Here are two entries and the summary.
-
-```text
+```text title="stdout"
+docs/concepts/index.md (+1 -1, derived)
+docs/concepts/notes.md (+1 -1, derived)
+docs/index.md (+2 -2, derived)
+docs/operations.md (+1 -1, derived)
+docs/reference/index.md (+1 -1, derived)
+docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
 docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
+docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
+notes/glossary.md (+1 -1, derived)
 README.md (+1 -1, derived)
-Prepared 2e50d8e9 · 10 files · +16 -16
+Prepared MOVE_ID · 10 files · +16 -16
 ```
 
-Replace `2e50d8e9` with the ID from your preview. Inspect the proposed file at its new path, then review the full diff.
+**After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
+
+<!-- /examples -->
+
+Replace `MOVE_ID` with the ID from your preview. Inspect the proposed file at its new path, then review the full diff.
 
 ```sh
-mdrefit query 2e50d8e9/guides/tutorials/index.md
-mdrefit query 2e50d8e9 -s '.diff' -F raw
+mdrefit query MOVE_ID/guides/tutorials/index.md
+mdrefit query MOVE_ID -s '.diff' -F raw
 ```
 
 For example, the link in `README.md` follows the move.
@@ -88,19 +102,19 @@ For example, the link in `README.md` follows the move.
 If the changes look right, apply the edit.
 
 ```sh
-mdrefit apply 2e50d8e9
+mdrefit apply MOVE_ID
 ```
 
 After applying, the same diff query shows what **undo** would change.
 
 ```sh
-mdrefit query 2e50d8e9 -s '.diff' -F raw
+mdrefit query MOVE_ID -s '.diff' -F raw
 ```
 
 To reverse the move and its link repairs, use the same ID.
 
 ```sh
-mdrefit undo 2e50d8e9
+mdrefit undo MOVE_ID
 ```
 
 Run `mdrefit status` to find a saved edit. Both CLI and MCP accept the full ID, a unique prefix of 3-7 lowercase hex digits or a position such as `-1` for the newest edit. You can reapply an undone edit after mdrefit rechecks it.
@@ -174,7 +188,8 @@ Start with [Contributing](CONTRIBUTING.md) for setup and checks.
 | Product scope | [User stories and requirements](dev-docs/use-cases.md) and [comparison with other tools](dev-docs/agent-tool-comparison.md) |
 | Design | [Architecture and trade-offs](dev-docs/architecture.md), [contracts](dev-docs/architecture-contracts.md) and [worked scenarios](dev-docs/architecture-scenarios.md) |
 | Interfaces | [CLI and MCP design](dev-docs/cli-mcp-design.md), [generated CLI reference](dev-docs/cli-reference.md) and [query and preview data](dev-docs/query-and-preview.md) |
-| Implementation | [Module layout](dev-docs/module-layout.md) and [benchmarks](dev-docs/performance.md) |
+| Implementation | [Module layout](dev-docs/module-layout.md), [lazy jq fields](dev-docs/purejq-lazy-fields.md) and [benchmarks](dev-docs/performance.md) |
+| Artwork | [Icon and social preview](dev-docs/icon-and-social-preview.md) |
 | Releases | [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md) |
 
 [docs-badge]: https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5

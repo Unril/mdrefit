@@ -1,7 +1,9 @@
 """Tests for path resolution, WorkspaceLock, Windows junctions, and FileTextFormat."""
 
+import os
 import sys
 from asyncio import CancelledError
+from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -19,6 +21,10 @@ from mdrefit.storage import locks
 from mdrefit.storage.locks import WorkspaceLock
 from mdrefit.storage.roots import (
     LOCKS_DIR_NAME,
+    STATE_DIR_ENV,
+    WORKSPACE_ROOT_ENV,
+    canonical_workspace_key,
+    discover_workspace,
     global_state_dir,
     lock_file_path,
 )
@@ -99,6 +105,84 @@ def test_workspace_lock_uses_global_locks_dir_and_detects_contention(
 
     with lock:
         pass
+
+
+@pytest.mark.parametrize("override", ["", "   ", "~missing/state"])
+def test_invalid_state_directory(
+    override: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unavailable_home(_path: Path) -> Path:
+        raise RuntimeError("no home directory")
+
+    monkeypatch.setenv(STATE_DIR_ENV, override)
+    if override.startswith("~"):
+        monkeypatch.setattr(Path, "expanduser", unavailable_home)
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        global_state_dir()
+
+
+def test_alias_name_recovers_disk_spelling_when_folding_differs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mdrefit.storage.workspace import disk_spelling
+
+    (tmp_path / "actual").touch()
+    original = Path.lstat
+
+    def alias_stat(path: Path) -> os.stat_result:
+        return original(tmp_path / "actual" if path == tmp_path / "alias" else path)
+
+    monkeypatch.setattr(Path, "lstat", alias_stat)
+    assert disk_spelling(tmp_path, PurePosixPath("alias")) == PurePosixPath("actual")
+
+
+def test_duplicate_client_roots_select_one_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(WORKSPACE_ROOT_ENV, raising=False)
+    assert (
+        discover_workspace((str(tmp_path), tmp_path.as_uri())).root
+        == tmp_path.resolve()
+    )
+
+
+def test_historical_probe_uses_stored_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path.resolve()
+    key = canonical_workspace_key(root)
+    original = Path.resolve
+
+    def resolve(path: Path, *, strict: bool = False) -> Path:
+        if path == root:
+            pytest.fail("Historical root accessed")
+        return original(path, strict=strict)
+
+    with WorkspaceLock(root):
+        monkeypatch.setattr(Path, "resolve", resolve)
+        with locks.try_workspace_lock(key) as acquired:
+            assert not acquired
+
+
+def test_release_does_not_detach_next_holder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    lock = WorkspaceLock(tmp_path, timeout=0)
+    with ExitStack() as waiter, monkeypatch.context() as patch:
+        release = FileLock.release
+
+        def handoff(active: FileLock) -> None:
+            release(active)
+            patch.undo()
+            waiter.enter_context(lock)
+
+        patch.setattr(FileLock, "release", handoff)
+        with lock:
+            pass
+        with locks.try_workspace_lock(canonical_workspace_key(tmp_path)) as acquired:
+            assert not acquired
+    with locks.try_workspace_lock(canonical_workspace_key(tmp_path)) as acquired:
+        assert acquired
 
 
 def test_workspace_lock_rejects_non_empty_lock_entry(tmp_path: Path) -> None:
@@ -235,7 +319,7 @@ def test_file_text_format_roundtrip(
     [
         (b"a\r\nb\nc", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
         (b"a\rb", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
-        (b"\xff\xfe", StorageErrorCode.DECODE_ERROR),
+        (b"\xff\xfe\r\n\n", StorageErrorCode.DECODE_ERROR),
     ],
     ids=["mixed-crlf-lf", "bare-cr", "invalid-utf8"],
 )

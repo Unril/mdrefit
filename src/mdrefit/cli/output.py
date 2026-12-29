@@ -150,15 +150,18 @@ def _emit_strings(ctx: CliContext, page: QueryPage[object], fmt: QueryFormat) ->
 
 def _emit_summary(ctx: CliContext, page: QueryPage[object]) -> None:
     rows = cast(Sequence[Mapping[str, object]], page.items)
-    if not rows or "action" not in rows[0]:
-        for row in rows:
-            suffix = "/" if row["kind"] == "directory" else ""
-            ctx.write_stdout_text(f"{row['path']}{suffix}\n", raw_uncolored=True)
-        return
-    for row in rows:
+    if not isinstance(page, EditResult) or (rows and "kind" in rows[0]):
         ctx.write_stdout_text(
-            file_summary(row) + "\n", highlighter=summary_highlighter()
+            "".join(
+                f"{row['path']}{'/' if row['kind'] == 'directory' else ''}\n"
+                for row in rows
+            ),
+            raw_uncolored=True,
         )
+        return
+    ctx.write_stdout_text(
+        "".join(file_summary(row) + "\n" for row in rows), raw_uncolored=True
+    )
     footer = (
         edit_summary(page)
         if isinstance(page, PreparedEdit)
@@ -194,37 +197,51 @@ def emit_page(
         else:
             _emit_warnings(ctx, page.warnings)
         return
+    try:
+        _emit_values(ctx, page, fmt)
+    except InputError as error:
+        if isinstance(page, EditResult):
+            label = "Prepared edit" if isinstance(page, PreparedEdit) else "Edit"
+            raise InputError(
+                error.code,
+                f"{label} {page.edit_id}. Inspect it with query {page.edit_id}. {error.detail}",
+            ) from error
+        raise
     if page.meta is not None:
         _emit_query_meta(ctx, page.meta)
-    if fmt == "json":
-        ctx.write_stdout_json(
-            page.to_dict() if isinstance(page, EditResult) else list(page.items)
-        )
-        return
-    if isinstance(page, EditResult):
+    if fmt != "json" and isinstance(page, EditResult):
         _emit_review_diagnostics(ctx, page, text=fmt == "text")
-    _emit_values(ctx, page, fmt)
 
 
 def _emit_values(
     ctx: CliContext, page: QueryPage[object], fmt: QueryFormat | None
 ) -> None:
     if fmt in (None, "text") and page.items and isinstance(page.items[0], str):
-        fmt = "raw"
+        _emit_strings(ctx, page, "raw")
+        return
     if fmt is None:
         fmt = "text" if ctx.stdout_is_tty() else "ndjson"
-    if fmt == "text":
+    if fmt == "json":
+        ctx.write_stdout_json(
+            page.to_dict() if isinstance(page, EditResult) else list(page.items)
+        )
+    elif fmt == "text":
         _emit_summary(ctx, page)
     elif fmt == "patch":
         _export_patch(ctx, page)
     elif fmt == "ndjson":
         ctx.write_stdout_ndjson(page.items)
     elif fmt == "table":
-        table = build_table(page.items)
-        if table is not None:
-            ctx.write_renderable(table)
+        _emit_table(ctx, page.items)
     else:
         _emit_strings(ctx, page, fmt)
+
+
+def _emit_table(ctx: CliContext, rows: Sequence[object]) -> None:
+    """Validate all rows before rendering, suppressing the header for empty results."""
+    table = build_table(rows)
+    if table is not None:
+        ctx.write_renderable(table)
 
 
 def _select_status_rows(

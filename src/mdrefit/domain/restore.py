@@ -59,6 +59,7 @@ def reverse_subtree(
         draft.documents[moved_to].parent(node).children.remove(node)
         if moved_to in created_receivers and not draft.documents[moved_to].render():
             draft.remove_physical_file(moved_to)
+            draft.namespace.cancel_removed_move(moved_to)
     if isinstance(change.before, PlacedSection):
         _restore(draft, change.restore_gap or change.before.gap, change.before, node)
     elif node is not None:

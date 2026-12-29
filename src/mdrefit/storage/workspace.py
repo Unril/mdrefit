@@ -4,12 +4,11 @@ import os
 import stat
 from collections.abc import Sequence
 from dataclasses import dataclass
-from ntpath import isreserved
 from pathlib import Path, PurePath, PurePosixPath
 from typing import NewType
 
 from ..common import check_file_size
-from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix
+from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix, reserved_disk_part
 from ..errors import (
     ConflictError,
     Reason,
@@ -64,7 +63,7 @@ def reject_reserved_component(parts: Sequence[str], raw_path: str) -> None:
     for part in parts:
         if part in ("", "."):
             continue
-        if part.endswith((".", " ")) or isreserved(part):
+        if reserved_disk_part(part):
             raise StorageError(
                 StorageErrorCode.PATH_RESERVED,
                 f"Reserved path component in '{raw_path}'.",
@@ -305,6 +304,14 @@ def _alias_name(parent: Path, name: str, siblings: set[str]) -> str:
             target, (parent / sibling).lstat()
         ):
             return sibling
+    # Filesystem equivalence can differ from Unicode folding. Never guess between hard links.
+    matches = [
+        sibling
+        for sibling in siblings
+        if os.path.samestat(target, (parent / sibling).lstat())
+    ]
+    if len(matches) == 1:
+        return matches[0]
     raise StorageError(
         StorageErrorCode.INVALID_WORKSPACE,
         f"Cannot determine the spelling of '{parent / name}'.",

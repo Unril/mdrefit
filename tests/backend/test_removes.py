@@ -1,12 +1,10 @@
 """Uniform and grouped Remove, directory cleanup, and transaction state-transition tests."""
 
-import os
 from dataclasses import FrozenInstanceError
 from pathlib import PurePosixPath
 
 import pytest
 
-from mdrefit.common import MAX_FILE_BYTES, MAX_UNDO_PAYLOAD_BYTES
 from mdrefit.domain.changes import (
     PhysicalAction,
     PhysicalChange,
@@ -18,14 +16,12 @@ from mdrefit.errors import (
     Reason,
     StorageErrorCode,
 )
-from mdrefit.storage.filesystem import (
+from mdrefit.storage.batch import (
     DirectoryAction,
     DirectoryChange,
     FileBatch,
-    FileSystem,
-    Snapshot,
-    path_to_vfs,
 )
+from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace, path_to_vfs
 from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevision
 from tests.assertions import raises_conflict, raises_storage
 
@@ -151,18 +147,19 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
     assert empty_sub in restored.directories
 
 
-def test_s30_remove_enforces_size_cap_and_rejects_workspace_root() -> None:
-    oversized = Snapshot({PurePosixPath("huge.bin"): b"x" * (MAX_FILE_BYTES + 1)})
+def test_s30_remove_enforces_size_cap_and_rejects_workspace_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("mdrefit.common.MAX_FILE_BYTES", 32)
+    monkeypatch.setattr("mdrefit.common.MAX_UNDO_PAYLOAD_BYTES", 64)
+    oversized = Snapshot({PurePosixPath("huge.bin"): b"x" * 33})
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(oversized, (Remove(target=VfsPath.parse("huge.bin")),))
 
-    chunk = MAX_FILE_BYTES
     cumulative = Snapshot(
-        {
-            PurePosixPath(f"dir/part{i}.bin"): b"x" * chunk
-            for i in range(MAX_UNDO_PAYLOAD_BYTES // chunk + 1)
-        }
+        {PurePosixPath(f"dir/part{i}.bin"): b"x" * 32 for i in range(3)}
     )
+    plan(cumulative, (Remove(target=VfsPath.parse("dir/part0.bin")),))
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(cumulative, (Remove(target=VfsPath.parse("dir")),))
 
@@ -418,11 +415,11 @@ def test_remove_repeated_sibling_heading_undoes_cleanly(
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
-@pytest.mark.skipif(
-    os.name != "nt",
-    reason="Case-insensitive include_ignored_glob check applies only on Windows",
-)
-def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
+@pytest.mark.parametrize("fold_case", [True, False], ids=["nt", "posix"])
+def test_include_ignored_glob_uses_host_casing_in_overlay(
+    monkeypatch: pytest.MonkeyPatch, *, fold_case: bool
+) -> None:
+    monkeypatch.setattr(Workspace, "case_insensitive", fold_case)
     base = Snapshot(
         {
             PurePosixPath(".gitignore"): b"BUILD/\n",
@@ -430,6 +427,14 @@ def test_include_ignored_glob_matches_case_insensitively_in_overlay() -> None:
             PurePosixPath("BUILD/doc.md"): b"# Build\n\n[A](../a.md)\n",
         }
     )
+    if not fold_case:
+        with raises_conflict(Reason.CONSTRAINT):
+            plan(
+                base,
+                (Remove(target=VfsPath.parse("BUILD")),),
+                include_ignored_glob="build/**",
+            )
+        return
     rm_tx, _ = plan(
         base,
         (Remove(target=VfsPath.parse("BUILD")),),

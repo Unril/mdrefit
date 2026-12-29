@@ -117,7 +117,7 @@ Use the following tool calls in order. When a result is truncated, continue with
    { "operations": [{ "op": "move", "paths": ["docs/tutorials"], "destination": "docs/guides" }] }
    ```
 
-3. Use the returned `edit_id` in place of `2e50d8e9`. If every step was already satisfied, the result is `noop` with warnings and no ID. Stop there.
+3. Use the returned `edit_id` in place of `2e50d8e9`. If no net changes remain, the result is `noop` with any warnings and no ID. Stop there.
 4. Call `query` with `{"root":"2e50d8e9","select":".changes[] | {path, diff}"}`. Check the destinations, link repairs and warnings. Read a moved file at `{"root":"2e50d8e9/docs/guides/first-note.md"}`.
 5. Once you approve the changes, apply them in the CLI or have the agent call `apply_edit` with `{"edit_id":"2e50d8e9"}`.
 

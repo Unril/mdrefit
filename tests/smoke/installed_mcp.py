@@ -10,6 +10,7 @@ from fastmcp import Client
 from fastmcp.client.transports import StdioTransport
 from mcp.types import TextResourceContents
 
+from tests.assertions import snapshot_tree
 from tests.mcp.helpers import call_ok
 
 EXPECTED_TOOLS = {
@@ -19,13 +20,6 @@ EXPECTED_TOOLS = {
     "apply_edit",
     "undo_edit",
 }
-
-
-def _markdown_files(root: Path) -> dict[str, bytes]:
-    return {
-        path.relative_to(root).as_posix(): path.read_bytes()
-        for path in sorted(root.rglob("*.md"))
-    }
 
 
 async def _check_discovery_and_reads(
@@ -88,14 +82,14 @@ async def _round_trip(
     edit_id = preview["edit_id"]
     (diff,) = cast(list[str], preview["items"])
     assert isinstance(edit_id, str)
-    assert edit_id
+    assert len(edit_id) == 8
     assert diff_fragment in diff
-    assert _markdown_files(root) == original
+    assert snapshot_tree(root) == original
 
     applied = await call_ok(client, "apply_edit", {"edit_id": edit_id})
     assert applied["edit_id"] == edit_id
     assert applied["status"] == "applied"
-    assert _markdown_files(root) == expected, operation
+    assert snapshot_tree(root) == expected, operation
     if os.name == "posix":
         if "readme.md" in expected:
             assert stat.S_IMODE((root / "readme.md").stat().st_mode) == 0o640
@@ -105,7 +99,8 @@ async def _round_trip(
     undone = await call_ok(client, "undo_edit", {"edit_id": edit_id})
     assert undone["edit_id"] == edit_id
     assert undone["status"] == "undone"
-    assert _markdown_files(root) == original, operation
+    assert snapshot_tree(root) == original, operation
+    assert [path for path in root.rglob("*") if path.is_dir()] == [root / "docs"]
     if os.name == "posix":
         assert stat.S_IMODE((root / "readme.md").stat().st_mode) == 0o640
 

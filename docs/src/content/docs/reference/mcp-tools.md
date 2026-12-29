@@ -16,7 +16,7 @@ Inspect, set, or reset the active workspace root.
 
 | Parameter | Description |
 | - | - |
-| `path` | Optional · `string` or `null` · Default `null` · Absolute workspace path |
+| `path` | Optional · `string` or `null` · Default `null` · Absolute workspace path or ~/dir |
 | `reset` | Optional · `boolean` · Default `false` · Clear override |
 
 ## `query`
@@ -35,6 +35,8 @@ Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same 
 | `limit` | Optional · `integer` (1 to 1000) · Default `100` |
 | `workspace` | Optional · `string` or `null` · Default `null` |
 
+A bare ID such as `2e50d8e9` previews apply for a pending or undone edit (`preview`) and undo for a committed edit (`undo_preview`). Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. These paths read the proposed or already applied result (`preview`).
+
 Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
 
 ## `prepare_edit`
@@ -46,6 +48,12 @@ Plan ordered operations. Select .changes[].diff for diffs or .changes[].trimmed 
 | `operations` | **Required** · nonempty array of [`McpEditOperation`](#mcpeditoperation) |
 | `select` | Optional · `string` or `null` · Default `null` · jq filter on the edit |
 | `workspace` | Optional · `string` or `null` · Default `null` |
+
+For example, rename a file to a vacant path and return file counts. Use the returned `edit_id` as the `query` root to inspect the diff before applying.
+
+```json
+{ "operations": [{ "op": "move", "paths": ["docs/setup.md"], "destination": "docs/install.md" }], "select": ".stats" }
+```
 
 ## `apply_edit`
 
@@ -67,6 +75,8 @@ Reverse a committed edit or mark a pending edit undone. Keep the ID for retries 
 
 ## Schema definitions
 
+mdrefit processes each `paths` array in order on the same draft.
+
 ### `ContentQuery`
 
 Generate Markdown from string results in the current draft.
@@ -84,7 +94,7 @@ Read each source independently and insert its content or query results.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` |
 | `destination` | **Required** · `string` |
 | `before` | Optional · `string` or `null` · Default `null` |
 | `repair_links` | Optional · `boolean` · Default `true` |
@@ -117,7 +127,7 @@ Relocate each writable source in request order.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` |
 | `destination` | **Required** · `string` |
 | `before` | Optional · `string` or `null` · Default `null` |
 | `repair_links` | Optional · `boolean` · Default `true` |
@@ -145,7 +155,7 @@ Remove writable targets in request order.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` |
 | `op` | **Required** · `"remove"` |
 
 ### `UpdateOp`
@@ -158,7 +168,7 @@ Replace matching text or a complete fragment in the selected scope.
 
 | Parameter | Description |
 | - | - |
-| `paths` | **Required** · nonempty array of `string` · Supply at least one path. mdrefit processes them in order. |
+| `paths` | **Required** · nonempty array of `string` |
 | `op` | **Required** · `"update"` |
 | `scope` | **Required** · [`UpdateScope`](#updatescope) |
 | `old` | Optional · `string` or `null` · Default `null` · Required for prose and `file_link`. Omit for a whole fragment. |
@@ -179,13 +189,11 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 | - | - |
 | `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
 | `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
-| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If every step skips, only `status: "noop"` and `warnings` are returned. |
+| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If all steps skip or their effects cancel, only `status: "noop"` and `warnings` are returned. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements` and `warnings` |
 
 **Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
-
-**Direction.** A bare committed ID previews undo (`"undo_preview"`). A path under that ID reads the applied workspace (`"preview"`). Pending and undone IDs preview the forward edit.
 
 **Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
 

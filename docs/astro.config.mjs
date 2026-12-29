@@ -164,7 +164,12 @@ export default defineConfig({
         { slug: "guides/getting-started" },
         {
           label: "Guides",
-          items: [{ slug: "guides/cli-workflows" }, { slug: "guides/querying-with-jq" }, { slug: "guides/mcp-setup" }],
+          items: [
+            { slug: "guides/cli-workflows" },
+            { slug: "guides/querying-with-jq" },
+            { slug: "guides/advanced-workflows" },
+            { slug: "guides/mcp-setup" },
+          ],
         },
         {
           label: "Concepts",

@@ -173,6 +173,30 @@ def test_block_depth_matches_traversal_when_queried_directly(
     assert direct.items == child.items == ([2, 1, 3],)
 
 
+@pytest.mark.parametrize(
+    ("markdown", "style", "headings"),
+    [
+        ("No headings", None, []),
+        ("### Details\n", None, ["atx"]),
+        ("Title\n=====\n\n### Details\n", "setext", ["setext", "atx"]),
+        ("# Title\n\nDetails\n-------\n", "mixed", ["atx", "setext"]),
+        ("# Title\n\n## Details\n", "atx", ["atx", "atx"]),
+    ],
+)
+def test_heading_style_uses_only_levels_with_a_choice(
+    markdown: str, style: str | None, headings: list[str]
+) -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): markdown.encode()}))
+    page = query_vfs(
+        fs.workspace,
+        VfsQuery(
+            select='[has("heading_style"), .heading_style, [walk_nodes | sections | .heading_style]]'
+        ),
+        root=VfsPath.parse("guide.md"),
+    )
+    assert page.items == ([True, style, headings],)
+
+
 def test_direct_sections_keep_descendant_spans_and_following_sibling() -> None:
     first = "Start\n=====\nIntro.\n## Hidden\n### Deep\n[Inside](a.md)\n"
     last = "# Last\n[Outside](b.md)"
@@ -469,6 +493,34 @@ def test_query_defers_and_shares_metadata(block: str, value: str | None) -> None
         decode.assert_called_once()
 
 
+def test_set_metadata_has_stable_order_and_inline_reads_parse_once() -> None:
+    path = VfsPath.parse("guide.md")
+    workspace = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath(
+                    "guide.md"
+                ): b"---\ntags: !!set {z, 1, '1', a}\n---\n[Hi](hi.md)\n"
+            }
+        )
+    ).workspace
+    with patch.object(ParsedSource, "from_body", wraps=ParsedSource.from_body) as parse:
+        page = query_vfs(workspace, VfsQuery(select=".links | length"), root=path)
+        assert page.items == (1,)
+        parse.assert_called_once()
+    assert query_vfs(
+        workspace, VfsQuery(select=".frontmatter.tags"), root=path
+    ).items == ([1, "1", "a", "z"],)
+
+
+@pytest.mark.parametrize("name", ["# Missing.md", "docs/# Missing.md"])
+def test_missing_heading_like_file_keeps_its_name(name: str) -> None:
+    workspace = FileSystem(Snapshot({PurePosixPath("docs/a.md"): b"text"})).workspace
+    with raises_conflict(Reason.MISSING) as failure:
+        query_vfs(workspace, root=VfsPath.parse(name))
+    assert name in str(failure.value)
+
+
 def test_document_without_frontmatter_has_a_null_field() -> None:
     fs = FileSystem(Snapshot({PurePosixPath("guide.md"): b"# Guide\n"})).workspace
     query = VfsQuery(select='walk_fs | documents | [has("frontmatter"), .frontmatter]')
@@ -690,6 +742,21 @@ def test_query_follows_external_links_but_skips_cycles_and_excludes_first(
         "library/loop",
         "other/loop",
     }
+
+
+@pytest.mark.parametrize("inside", [True, False])
+def test_query_rebases_only_the_document_before_an_indexed_heading(
+    tmp_path: Path, *, inside: bool
+) -> None:
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    guide = (ws if inside else tmp_path) / "# Guide.md"
+    guide.write_bytes(b"# A\none\n# A\ntwo\n")
+    workspace = FileSystem(ws).workspace
+    for location in (guide.as_posix(), f"../{guide.relative_to(tmp_path).as_posix()}"):
+        root = VfsPath.parse_read(f"{location}/# A[2]")
+        page = query_vfs(workspace, VfsQuery(select="[.content, .document]"), root=root)
+        assert page.items == (["# A\ntwo\n", location],)
 
 
 def test_query_reads_absolute_and_parent_relative_sections(tmp_path: Path) -> None:

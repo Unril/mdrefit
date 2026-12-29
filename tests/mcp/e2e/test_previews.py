@@ -5,7 +5,7 @@ from pathlib import Path
 from dirty_equals import IsStr
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
-from inline_snapshot import snapshot
+from inline_snapshot import Is, snapshot
 
 from tests.mcp.helpers import call_ok
 
@@ -54,10 +54,10 @@ async def test_skipped_paths_are_reported_once_and_never_replayed(
     newest = await call_ok(mcp_client, "query", {"root": "-1"})
     assert newest == snapshot(
         {
-            "edit_id": mixed["edit_id"],
+            "edit_id": Is(mixed["edit_id"]),
             "mode": "preview",
             "warnings": [],
-            "items": mixed["items"],
+            "items": Is(mixed["items"]),
             "truncated": False,
             "next_skip": None,
             "meta": None,
@@ -119,7 +119,7 @@ async def test_filtered_copy_counts_an_empty_sibling_once(
     )
     assert result == snapshot(
         {
-            "edit_id": preview["edit_id"],
+            "edit_id": Is(preview["edit_id"]),
             "mode": "preview",
             "items": [
                 {
@@ -159,7 +159,7 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
     forward = await call_ok(mcp_client, "query", {"root": "-1", "select": moves})
     assert forward == snapshot(
         {
-            "edit_id": preview["edit_id"],
+            "edit_id": Is(preview["edit_id"]),
             "mode": "preview",
             "items": [
                 {
@@ -195,7 +195,7 @@ async def test_filtered_move_warns_about_hidden_link_repairs_in_both_directions(
     )
     assert inverse == snapshot(
         {
-            "edit_id": preview["edit_id"],
+            "edit_id": Is(preview["edit_id"]),
             "mode": "undo_preview",
             "items": [
                 {

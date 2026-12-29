@@ -6,7 +6,7 @@ Use the [workflow benchmarks](../tests/benchmarks/workflows.py) to measure the s
 
 - `just benchmark` records five timed rounds per case after one warm-up. It displays the median and interquartile range and saves all samples and statistics to `work/tmp/benchmarks/timing.json`.
 - `just profile` repeats the cases with an additional cProfile pass, saving the ranked functions to `work/tmp/benchmarks/profile.json` and complete call graphs as `profile-*.prof` in the same directory.
-- `just hotspots` reads the complete `profile-*.prof` files to show the five highest self-time functions and five highest cumulative-time mdrefit call paths per case. After a focused run, the default command also includes `.prof` files retained from previous runs; pass individual profile paths to inspect a subset.
+- `just hotspots` reads the profiles listed in the latest `profile.json`. It shows the five highest self-time functions and five highest cumulative-time mdrefit call paths per case. Pass individual `.prof` paths to inspect a different selection.
 - `just benchmark -k update` or `just profile -k rename` selects a subset. See `just` for available recipes.
 
 Record the baseline before changing the code. Note the revision or local changes you measured.
@@ -33,7 +33,7 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Titled links | One paragraph with 2,000 protected link titles and one ordinary link |
 | Heading paths and line numbers with jq | 100 or 500 sections, each with a child heading, list and fenced example |
 | Update, preview/apply/undo | One section body in the same 100- or 500-section documents |
-| Copy and move, preview/apply/undo | One subtree between two documents with 300 sections each |
+| Copy or move, measured separately | One subtree between two documents with 300 sections each |
 | Directory rename, preview/apply/undo | 20 or 100 referring documents |
 | Group archive, preview/apply/undo | Five interlinked files and one index pointing to all five |
 | V4A patch, preview/apply/undo | Replace a checklist item and insert a sibling in a guide with 100 preceding sections |
@@ -42,13 +42,13 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 
 Fixture setup is outside the measurement. The timed work depends on the workflow.
 
-- Edit tests reuse one `Backend.for_workspace(root)` on a warmed workspace. They render the full diff, publish real files, check the result and restore the original bytes.
+- Each edit case first verifies the published and restored bytes outside the timed rounds. Each round starts with fresh history and measures full diff preparation, publication and undo on real files.
 - The ignore scan and heading query reuse a `VfsQuery` and construct a fresh `FileSystem` on each iteration. The scan selects `walk_fs | documents | .path`. The heading query returns section paths and line numbers from one document.
 - The paragraph benchmarks scan in-memory strings.
 
 The measurements exclude MCP transport and model latency. Earlier tree and ignore benchmarks traversed different nodes or produced different output. Compare timings only for equivalent workloads.
 
-The baseline measured a version that deleted the transaction after successful undo. Under the [retained history design](./architecture.md#persistence-expiration-and-independent-undo), each new preview adds a record that survives undo until GC. Report the starting history size and any GC during future runs so readers can compare results.
+The historical runs below used different [history policies](./architecture.md#persistence-expiration-and-independent-undo) and timed some checks. The old combined copy and move case has no direct equivalent in the current suite.
 
 ## Windows comparison on 2026-12-26
 

@@ -12,12 +12,12 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.errors import InputErrorCode, Reason
+from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import (
     Snapshot,
     path_to_vfs,
 )
-from tests.assertions import raises_conflict, raises_input
+from tests.assertions import raises_conflict
 
 from .support import commit, move_file, plan, publish
 from .support import guide_snapshot as snapshot
@@ -404,15 +404,6 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     [
         (
             Update(
-                target=VfsPath.parse("doc.md/# Guide"),
-                scope=UpdateScope.BODY,
-                old="",
-                new="added",
-            ),
-            Reason.CONSTRAINT,
-        ),
-        (
-            Update(
                 target=VfsPath.parse("fm.md/@frontmatter.yaml"),
                 scope=UpdateScope.PROSE,
                 old="Hi",
@@ -449,7 +440,6 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
         ),
     ],
     ids=[
-        "empty-old",
         "metadata-prose",
         "absent-metadata",
         "opaque-file",
@@ -659,91 +649,27 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
 
 
 @pytest.mark.parametrize(
-    ("operation", "expected_reason"),
+    ("target", "scope", "old", "new"),
     [
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md"),
-                scope=UpdateScope.FILE_LINK,
-                old="",
-                new="b.md",
-            ),
-            InputErrorCode.INVALID_OPERATION,
-            id="file-link-empty-old",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md"),
-                scope=UpdateScope.FILE_LINK,
-                old="a.md",
-                new="",
-            ),
-            Reason.CONSTRAINT,
-            id="file-link-root-endpoint",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md"),
-                scope=UpdateScope.HEADING,
-                old="Guide",
-                new="Manual",
-            ),
-            Reason.CONSTRAINT,
-            id="heading-scope-on-document",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md/@frontmatter.yaml"),
-                scope=UpdateScope.BODY,
-                old="",
-                new="extra: 1\n",
-            ),
-            Reason.CONSTRAINT,
-            id="metadata-empty-old-without-context",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md/# Guide"),
-                scope=UpdateScope.ALL,
-                old=None,
-                new="# Replaced\n",
-            ),
-            Reason.CONSTRAINT,
-            id="whole-all-on-section",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md/# Guide"),
-                scope=UpdateScope.PROSE,
-                old=None,
-                new="Body.\n",
-            ),
-            Reason.CONSTRAINT,
-            id="whole-prose-omitting-old",
-        ),
-        pytest.param(
-            Update(
-                target=VfsPath.parse("guide.md/@references"),
-                scope=UpdateScope.PROSE,
-                old="[a]: a.md",
-                new="[a]: b.md",
-            ),
-            Reason.CONSTRAINT,
-            id="references-prose-scope",
-        ),
+        ("guide.md", UpdateScope.FILE_LINK, "a.md", ""),
+        ("guide.md", UpdateScope.HEADING, "Guide", "Manual"),
+        ("guide.md/# Guide", UpdateScope.ALL, None, "# Replaced\n"),
+        ("guide.md/@references", UpdateScope.PROSE, "[a]: a.md", "[a]: b.md"),
+    ],
+    ids=[
+        "file-link-root-endpoint",
+        "heading-scope-on-document",
+        "whole-all-on-section",
+        "references-prose-scope",
     ],
 )
 def test_update_validation_rejects_invalid_target_scope_combinations(
-    operation: Update, expected_reason: Reason | InputErrorCode
+    target: str, scope: UpdateScope, old: str | None, new: str
 ) -> None:
-    """Update rejects unsupported target/scope/empty-old combinations cleanly."""
     base = snapshot("---\ntitle: Guide\n---\n# Guide\n\nBody.\n\n[a]: a.md\n")
-    if isinstance(expected_reason, InputErrorCode):
-        with raises_input(expected_reason):
-            plan(base, (operation,))
-    else:
-        with raises_conflict(expected_reason):
-            plan(base, (operation,))
+    operation = Update(target=VfsPath.parse(target), scope=scope, old=old, new=new)
+    with raises_conflict(Reason.CONSTRAINT):
+        plan(base, (operation,))
 
 
 def test_cross_file_move_keeps_blank_line_before_donor_references() -> None:

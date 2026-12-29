@@ -31,6 +31,34 @@ from tests.backend.support import commit, move_file, plan, publish
 from .store_helpers import body_update as _body_update
 
 
+@pytest.mark.parametrize(
+    ("name", "raw", "changed"),
+    [
+        ("asset.bin", b"\x00\xff", b"\x00\xfe"),
+        ("guide.md", b"\xef\xbb\xbf# Title\r\n", b"# Title\n"),
+    ],
+)
+def test_copy_checks_exact_repaired_bytes_without_retaining_a_blob(
+    name: str, raw: bytes, changed: bytes
+) -> None:
+    path = PurePosixPath(name)
+    original = Snapshot({path: raw})
+    copy = Insert(
+        content=VfsPath.parse(name), destination=VfsDestination.parse("new/" + name)
+    )
+    pending, _ = plan(original, (copy,))
+    encoded, blobs = encode_record(pending)
+    assert not blobs
+    restored = decode_record(encoded, blobs)
+    assert isinstance(restored, PendingTransaction)
+    with raises_conflict(Reason.MODIFIED):
+        restored.revalidate(Snapshot({path: changed}))
+    committed, live = commit(original, restored)
+    assert live.files[PurePosixPath("new") / name] == raw
+    assert not encode_record(committed)[1]
+    assert publish(live, committed.prepare_undo(live).inverse).files == original.files
+
+
 def test_saved_move_undo_distinguishes_prior_and_repaired_duplicate_headings() -> None:
     old, new, page = (
         PurePosixPath("old.md"),
@@ -97,6 +125,12 @@ _PENDING_MUTATORS: dict[str, Callable[[dict[str, object]], None]] = {
     "bad-glob": lambda o: _step(o).__setitem__("include_ignored_glob", "../bad"),
     "bad-root-occurrence": lambda o: _first_batch(o).__setitem__(
         "owner", [["# Heading", 2]]
+    ),
+    "external-owner": lambda o: _first_batch(o).__setitem__(
+        "owner", [["..", None], ["other.md", None]]
+    ),
+    "reserved-owner": lambda o: _first_batch(o).__setitem__(
+        "owner", [["NUL.md", None]]
     ),
     "bad-span-bounds": lambda o: _first_batch(o).__setitem__("excluded", [[0, 999999]]),
     "negative-span-start": lambda o: _first_batch(o).__setitem__("excluded", [[-1, 2]]),
@@ -218,7 +252,7 @@ def test_codec_decode_rejects_invalid_blob_index(index: int) -> None:
     rm_json, blobs = _encoded_removal()
     assert blobs == (b"\x01\x02",)
     payload = json.loads(rm_json)
-    _first_record(_first_batch(payload)["files"])["blob_idx"] = index
+    _record(_first_record(_first_batch(payload)["files"])["v"])["blob_idx"] = index
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(payload), blobs)
 
@@ -455,22 +489,3 @@ def test_codec_mutated_real_record_fails_closed(data: st.DataObject) -> None:
     mutated = _mutate_record_dict(data, decoded_dict)
     with raises_storage(StorageErrorCode.STORE_ERROR):
         decode_record(json.dumps(mutated), blobs)
-
-
-def test_codec_roundtrips_frozendict_field() -> None:
-    """Codec encodes and decodes dataclass fields annotated directly as frozendict."""
-    from dataclasses import dataclass
-
-    from mdrefit._compat import freeze
-    from mdrefit.persistence import codec
-
-    @dataclass(frozen=True, slots=True)
-    class _Sample:
-        mapping: frozendict[str, int]
-
-    sample = _Sample(mapping=freeze({"a": 1, "b": 2}))
-    # No persisted TransactionRecord field is annotated directly as frozendict yet.
-    encoded = codec._Encoder().encode_value(sample, _Sample)  # pyright: ignore[reportPrivateUsage]
-    decoded = codec._Decoder([], []).decode_value(encoded, _Sample, "_Sample")  # pyright: ignore[reportPrivateUsage]
-    assert decoded == sample
-    assert isinstance(decoded.mapping, frozendict)

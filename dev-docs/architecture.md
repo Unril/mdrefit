@@ -57,7 +57,7 @@ These are the calls and data that cross layers. The [contracts](./architecture-c
 | Caller -> provider | Request | Result or guarantee |
 | - | - | - |
 | Adapter -> query dispatcher (`dispatch_query`) | `query` with a live path or an edit reference and optional subpath. | Live paths bypass `Backend` and call `query_vfs` directly without history or locks. Edit references delegate to `Backend.query` and return the review ID and direction. |
-| Adapter -> backend | `prepare` with ordered steps and an optional result expression. | A failed step saves nothing. If all steps skip, return `noop`. Otherwise register one review before evaluating the result. If selection fails at runtime, the error names the saved ID for `query`. |
+| Adapter -> backend | `prepare` with ordered steps and an optional result expression. | A failed step saves nothing. If no net change remains, return `noop`. Otherwise register one review before evaluating the result. If selection fails at runtime, the error names the saved ID for `query`. |
 | Adapter -> backend | `apply` or `undo` with one reference. | Full ID when resolved, outcome, file counts, replacements and warnings. |
 | Backend -> query | One live or projected node or edit and an optional selection. | Projected records with pagination and scan metadata. |
 | Adapter -> backend | `list_records` or `sweep_expired` with workspace scope. | History summaries or the number collected. |
@@ -102,7 +102,7 @@ A directory exists while any staged child needs it. Removing a tree and rebuildi
 
 | Stage | Boundary and behavior |
 | - | - |
-| Prepare | Validate each step against one private draft; a failure discards it. Report [skipped steps](./query-and-preview.md#skipped-steps) once and omit them from replay (all skipped returns `noop` with no ID). Keep original locations separately for physical reads and undo, drop canceling net changes and reject an empty net edit. |
+| Prepare | Validate each step in order against one private draft. A failure discards it. Report [skipped steps](./query-and-preview.md#skipped-steps) once and omit them from replay. Keep the original locations for physical reads and undo. If no writes remain, return `noop` without an ID. |
 | Query | Revalidate pending and undone edits over current files, or verify applied effects for a committed edit. Build the review in the requested direction without modifying history or workspace files. See [views and scope](./query-and-preview.md#views-and-scope). |
 | Apply | Reopen the workspace, revalidate every step against live content so independent edits survive, and publish only after checking the net result. Record actual changes and compact physical evidence for verification and reversal. |
 | Undo | Pending reviews change status only. Committed edits validate and publish the inverse of actual effects, retaining the original review for reapplication. Reversal never depends on predicting whether the edit will still apply later. |
@@ -144,7 +144,7 @@ An editor can replace a file during an atomic save. Recheck [surviving text](./a
 
 ### Publication and failure
 
-Hold the workspace lock during each edit pass and release it while the user reviews the preview. Before the first write, mark the record busy in a short SQLite transaction. Stage files beside their destinations, check ownership immediately before each replacement and verify each result. Write receivers before removing donors. When an edit reuses a moved path, archive the original before creating its replacement. Undo verifies and removes that replacement before moving the original back. Save the new record and clear the guard together.
+Hold the workspace lock during each edit pass and release it while the user reviews the preview. Before the first write, mark the record busy in a short SQLite transaction. Stage files beside their destinations, check ownership immediately before each replacement and verify each result. Write receivers before removing donors. Mutual in-place section swaps use the same guarded writes and compensation. When an edit reuses a moved path, archive the original before creating its replacement. Undo verifies and removes that replacement before moving the original back. Save the new record and clear the guard together.
 
 | Outcome | Contract |
 | - | - |
@@ -175,8 +175,8 @@ See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case
 
 ## Risks and limits
 
-- **Bounded reads and undo.** Reads, text rewrites and undoable deletions have a 5 MiB file limit. Unchanged larger files can still be listed and relocated. Each edit has a 20 MiB undo budget. See [what counts toward each limit](./architecture-contracts.md#file-size-and-undo-limits).
-- **Text formats.** Preserve UTF-8 BOMs and existing line endings. Reject undecodable text and mixed line endings when rewriting or consuming a merge donor. Opaque assets can move without interpreting their contents.
+- **Bounded reads and undo.** Reads, text rewrites and undoable deletions have a 5 MiB file limit. Unchanged larger files can still be listed and relocated with a warning on the move. Budget about 20 MiB of retained data per edit. See [what counts toward each limit](./architecture-contracts.md#file-size-and-undo-limits).
+- **Text formats.** Preserve UTF-8 BOMs and existing line endings. Normalize supplied CRLF to LF and reject bare CR. Decoded document reads reject invalid UTF-8, mixed endings and bare CR. Opaque assets can move without interpreting their contents.
 - **Link coverage.** Audit supported local Markdown links, images and reference definitions. Leave remote URLs, paths outside the workspace, raw HTML, wiki links and footnotes untouched. Excluded files can contain undiscovered references.
 
 ### Performance guardrails and hotspot catches

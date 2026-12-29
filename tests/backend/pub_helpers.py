@@ -10,7 +10,7 @@ from typing import Literal
 
 import pytest
 
-from mdrefit.storage.filesystem import FileBatch, FileChange, FsEntry, FsMove
+from mdrefit.storage.batch import FileBatch, FileChange, FsEntry, FsMove
 from mdrefit.storage.workspace import FileIdentity, FileRevision, read_revision
 
 

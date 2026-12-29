@@ -129,8 +129,14 @@ def _split_node_path(
         if not part.is_virtual:
             continue
         prefix = VfsPath(path.parts[: index + 1])
-        if not part.is_physical or workspace.resolve(prefix) is None:
+        if not part.is_physical:
             return VfsPath(path.parts[:index]), path.parts[index:]
+        if workspace.resolve(prefix) is not None:
+            continue
+        parent = workspace.resolve(prefix.parent)
+        start = index if parent and parent.kind == VfsEntryKind.DOCUMENT else index + 1
+        physical, tail = path.split_virtual(start=start)
+        return physical, tail.parts
     return path, ()
 
 
@@ -270,9 +276,11 @@ class NodeTree:
         *,
         no_ignore: bool = False,
         exclude: tuple[str, ...] = (),
+        include_ignored_glob: str | None = None,
     ) -> None:
         self._no_ignore = no_ignore
         self._exclude = exclude
+        self._include_ignored_glob = include_ignored_glob
         self.tracker = ScanTracker(workspace)
         self.root = root
         self.totals: AuditScope | None = None
@@ -280,16 +288,21 @@ class NodeTree:
         self._source: str | None = None
         self._relative: str | None = None
         if root.is_external:
-            physical, _ = _split_node_path(workspace, root)
-            relative = workspace.relative_input(physical)
-            self._source = str(physical)
-            if relative is not None:
-                self._relative = str(relative)
-                if not relative.is_external:
-                    self.root = root.rebased(physical, onto=relative)
-                    self._prefix = VfsPath(
-                        root.parts[: len(root.parts) - len(self.root.parts)]
-                    )
+            # Rebase before resolving heading-like filenames in the projected workspace.
+            stop = next(
+                (i for i, part in enumerate(root.parts) if not part.is_physical),
+                len(root.parts),
+            )
+            prefix = VfsPath(root.parts[:stop])
+            relative = workspace.relative_input(prefix)
+            if relative is not None and not relative.is_external:
+                self.root = root.rebased(prefix, onto=relative)
+                self._prefix = VfsPath(prefix.parts[: stop - len(relative.parts)])
+            physical, _ = _split_node_path(workspace, self.root)
+            self._source = str(self._display(physical))
+            physical_relative = workspace.relative_input(physical)
+            if physical_relative is not None:
+                self._relative = str(physical_relative)
 
     def _display(self, path: VfsPath) -> VfsPath:
         """Restore the caller's workspace prefix only when presenting a node."""
@@ -311,6 +324,7 @@ class NodeTree:
             if self._no_ignore
             else explicit_root(self.tracker.workspace, root),
             include_ignored=self._no_ignore,
+            include_ignored_glob=self._include_ignored_glob,
             exclude_globs=self._exclude,
         )
 
@@ -427,8 +441,10 @@ class NodeTree:
         )
         if index is not None:
             record["slug"] = lambda: row.source.inline.slugs[index]
+            record["heading_style"] = lambda: row.source.parsed.headings[index].style
         elif node.kind == VfsEntryKind.DOCUMENT:
             record.update(
+                heading_style=lambda: row.source.parsed.heading_style,
                 frontmatter=lambda: row.source.metadata,
                 line=1,
                 end_line=lambda: row.source.end_line,

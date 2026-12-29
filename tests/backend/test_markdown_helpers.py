@@ -25,6 +25,7 @@ from .support import CountingReader
         ("out/sub/", "../../docs/notes%20%5B1%5D.md#line1-line2"),
         (".", "docs/notes%20%5B1%5D.md#line1-line2"),
         ("./", "docs/notes%20%5B1%5D.md#line1-line2"),
+        ("./foo:bar.md", "docs/notes%20%5B1%5D.md#line1-line2"),
         ("/", "/docs/notes%20%5B1%5D.md#line1-line2"),
     ],
 )
@@ -53,6 +54,7 @@ def test_link_from_a_document_directory_or_root(origin: str, href: str) -> None:
         "c:out.md",
         "https://example.com",
         "mailto:me",
+        r"docs\\out.md",
     ],
 )
 def test_link_from_rejects_origins_outside_the_workspace(origin: str) -> None:

@@ -46,6 +46,18 @@ def _cli_markdown() -> str:
         "mdrefit prepare STEP [+ STEP ...] [OPTIONS]\n"
         "mdrefit prepare --from-json FILE [OPTIONS]",
     )
+    markdown = markdown.replace(
+        "mdrefit query [OPTIONS] [ARGS]", "mdrefit query [ROOT] [OPTIONS]"
+    )
+    for operation in ("remove", "update"):
+        command = f"mdrefit prepare {operation}"
+        options = "--scope CHOICE [OPTIONS]" if operation == "update" else "[OPTIONS]"
+        markdown = markdown.replace(
+            f"{command} {options} [ARGS...]",
+            f"{command} TARGETS... {options}\n"
+            f"{command} --from-json FILE {options}\n"
+            f"{command} --from-lines FILE {options}",
+        )
     for operation in ("move", "copy"):
         command = f"mdrefit prepare {operation}"
         markdown = markdown.replace(
@@ -128,13 +140,11 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 | - | - |
 | `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
 | `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
-| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If every step skips, only `status: "noop"` and `warnings` are returned. |
+| `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If all steps skip or their effects cancel, only `status: "noop"` and `warnings` are returned. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
 | `undo_edit` | `edit_id`, `status` (`"undone"` or `"noop"`), `stats`, `replacements` and `warnings` |
 
 **Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
-
-**Direction.** A bare committed ID previews undo (`"undo_preview"`). A path under that ID reads the applied workspace (`"preview"`). Pending and undone IDs preview the forward edit.
 
 **Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
 
@@ -181,6 +191,10 @@ def _share_prepare_options(body: str) -> str:
     table = [
         "### Shared step options",
         "",
+        "The position of `--from-json` determines the input. "
+        "`prepare --from-json FILE` reads an array of operations. "
+        "`prepare move --from-json FILE --to DESTINATION` reads paths for one step.",
+        "",
         "| Option | Applies to | Meaning |",
         "| - | - | - |",
     ]
@@ -222,10 +236,14 @@ def render_cli_markdown(markdown: str) -> str:
         links = f"[Guide to `{command}`]({url})"
         if command.startswith("prepare "):
             links += " · [Shared options](#shared-step-options)"
+        elif command in {"prepare", "query"}:
+            links += (
+                " · [Output formats](/mdrefit/reference/query-fields/#output-formats)"
+            )
         extra = ""
         if command == "prepare":
             extra = (
-                "\n\n`--from-json` accepts a nonempty array of operation objects as in "
+                "\n\n`prepare --from-json FILE` accepts operations as in "
                 "[MCP `prepare_edit`](/mdrefit/reference/mcp-tools/#prepare_edit) "
                 "(excluding `patch`), plus optional CLI fields `include_ignored_glob` "
                 "(all operations) and `before_context`, `after_context`, `unique` (`update`)."
@@ -380,52 +398,111 @@ def _jq_sections() -> dict[str, str]:
     return sections
 
 
-def _site_query_reference(sections: dict[str, str]) -> str:
-    """Replace only the marked blocks, leaving guide prose and examples editable."""
-    page = QUERY_DOC_PATH.read_text(encoding="utf-8")
+def _fill_sections(path: Path, label: str, sections: dict[str, str]) -> str:
+    """Replace each generated section once, preserving the surrounding Markdown."""
+    page = path.read_text(encoding="utf-8")
     pending = sections.copy()
 
     def replace(match: re.Match[str]) -> str:
         name = match[1]
-        body = pending.pop(name)
-        return f"<!-- jq:{name} -->\n\n{body}\n\n<!-- /jq -->"
+        if name not in pending:
+            raise ValueError(f"{path}: unknown or repeated {label} block {name}")
+        return f"<!-- {label}:{name} -->\n\n{pending.pop(name)}\n\n<!-- /{label} -->"
 
-    page = re.sub(r"<!-- jq:(\w+) -->.*?<!-- /jq -->", replace, page, flags=re.DOTALL)
+    pattern = rf"<!-- {label}:([\w-]+) -->.*?<!-- /{label} -->"
+    rendered, count = re.subn(pattern, replace, page, flags=re.DOTALL)
     if pending:
-        raise ValueError(f"Missing jq blocks in {QUERY_DOC_PATH}: {', '.join(pending)}")
-    return page
+        raise ValueError(f"Missing {label} blocks in {path}: {', '.join(pending)}")
+    if count != page.count(f"<!-- {label}:") or count != page.count(f"<!-- /{label}"):
+        raise ValueError(f"{path}: unmatched {label} markers")
+    return rendered
+
+
+class WorkflowStep(TypedDict):
+    command: str
+    note: str
+    effect: NotRequired[str]
+    skill: NotRequired[bool]
+    stdout: str
+    stderr: NotRequired[str]
+    exit_code: NotRequired[int]
+    after: NotRequired[str]
+
+
+class Workflow(TypedDict):
+    tags: list[str]
+    before: str
+    steps: list[WorkflowStep]
+
+
+class WorkflowCatalogue(TypedDict):
+    states: dict[str, str]
+    examples: dict[str, Workflow]
+
+
+def _guide_step(step: WorkflowStep, edit_id: str) -> str:
+    """Keep commands copyable separately from the exact output of each stream."""
+    command = step["command"]
+    placeholder = ' placeholder="EDIT_ID"' if "EDIT_ID" in command else ""
+    blocks = [step["note"], f"```sh{placeholder}\n{command}\n```"]
+    for stream, output in (("stdout", step["stdout"]), ("stderr", step.get("stderr"))):
+        if output:
+            fence = "````" if "```" in output else "```"
+            # Keep JSON byte-for-byte identical to the CLI output checked by pytest.
+            json_output = stream == "stdout" and command.endswith("-F json")
+            language = "json" if json_output else "text"
+            prefix = "<!-- dprint-ignore -->\n" if json_output else ""
+            blocks.append(
+                f'{prefix}{fence}{language} title="{stream}"\n{output.removesuffix("\n")}\n{fence}'
+            )
+    if code := step.get("exit_code"):
+        blocks.append(f"Expected exit code **{code}**.")
+    if effect := step.get("effect"):
+        blocks.append(f"**After** — {effect}" if "after" in step else effect)
+    return "\n\n".join(blocks).replace("EDIT_ID", edit_id)
 
 
 def _workflow_guides() -> dict[Path, str]:
-    """Share Atlas commands while keeping each guide's prose and fence options."""
-    examples: dict[str, str] = YAML(typ="safe", pure=True).load(
+    """Route each example to its tagged guide sections in catalogue order."""
+    catalogue: WorkflowCatalogue = YAML(typ="safe", pure=True).load(
         ROOT / "dev-docs/examples.yaml"
     )
-    used: set[str] = set()
-
-    def replace(match: re.Match[str]) -> str:
-        names = match[2].split()
-        used.update(names)
-        commands = "\n".join(examples[name].rstrip() for name in names)
-        return f"{match[1]}{commands}\n```"
+    paths = {
+        "readme": ROOT / "README.md",
+        "home": SITE_DOCS / "index.md",
+        "skill": SKILL_REFS / "workflows.md",
+        "cli": SITE_DOCS / "guides/cli-workflows.md",
+        "query": SITE_DOCS / "guides/querying-with-jq.md",
+        "advanced": SITE_DOCS / "guides/advanced-workflows.md",
+    }
+    groups: dict[str, dict[str, list[str]]] = {name: {} for name in paths}
+    states = catalogue["states"]
+    for name, example in catalogue["examples"].items():
+        tags = example["tags"]
+        if not example["steps"] or not tags or len(set(tags)) != len(tags):
+            raise ValueError(f"{name}: expected steps and distinct destination tags")
+        # Starlight shares a placeholder's value across every block on a page.
+        edit_id = name.upper().replace("-", "_") + "_ID"
+        for tag in tags:
+            guide, section = tag.split("/")
+            blocks = groups[guide].setdefault(section, [])
+            if guide == "skill":
+                blocks.extend(
+                    f"- {step['note']} `{step['command']}`"
+                    for step in example["steps"]
+                    if step.get("skill", True)
+                )
+            else:
+                before = f"**Before** — {states[example['before']]}"
+                if before not in blocks:
+                    blocks.append(before)
+                blocks.extend(_guide_step(step, edit_id) for step in example["steps"])
 
     guides: dict[Path, str] = {}
-    for path in (
-        SITE_DOCS / "guides/cli-workflows.md",
-        SITE_DOCS / "guides/querying-with-jq.md",
-        SKILL_REFS / "workflows.md",
-    ):
-        page = path.read_text(encoding="utf-8")
-        guides[path], count = re.subn(
-            r'^(```sh\b.* examples="([\w -]+)".*\n)(?:(?!```).*\n)*```$',
-            replace,
-            page,
-            flags=re.MULTILINE,
-        )
-        if count != page.count(" examples="):
-            raise ValueError(f"{path}: expected a sh fence with named examples")
-    if unused := examples.keys() - used:
-        raise ValueError(f"Unused workflow examples: {', '.join(sorted(unused))}")
+    for guide, path in paths.items():
+        separator = "\n" if guide == "skill" else "\n\n"
+        sections = {key: separator.join(items) for key, items in groups[guide].items()}
+        guides[path] = _fill_sections(path, "examples", sections)
     return guides
 
 
@@ -515,9 +592,6 @@ def _render_tool_params(schema: dict[str, object]) -> list[str]:
             "**Required**" if param in required else "Optional",
             _format_schema_type(meta),
         ]
-        # _PathsOp.targets enforces this when resolving the draft, after schema validation.
-        if param == "paths":
-            details.append("Supply at least one path. mdrefit processes them in order.")
         if "default" in meta:
             details.append(f"Default `{json.dumps(meta['default'])}`")
         description = meta.get("description")
@@ -632,15 +706,39 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
         if tool["name"] == "query":
             lines.extend(
                 [
+                    "A bare ID such as `2e50d8e9` previews apply for a pending or undone edit (`preview`) "
+                    "and undo for a committed edit (`undo_preview`). "
+                    "Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. "
+                    "These paths read the proposed or already applied result (`preview`).",
+                    "",
                     "Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. "
                     "Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). "
                     "See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.",
                     "",
                 ]
             )
+        elif tool["name"] == "prepare_edit":
+            lines.extend(
+                [
+                    "For example, rename a file to a vacant path and return file counts. "
+                    "Use the returned `edit_id` as the `query` root to inspect the diff before applying.",
+                    "",
+                    "```json",
+                    '{ "operations": [{ "op": "move", "paths": ["docs/setup.md"], "destination": "docs/install.md" }], "select": ".stats" }',
+                    "```",
+                    "",
+                ]
+            )
     defs = _collect_schema_defs(sorted_tools)
     if defs:
-        lines.extend(["## Schema definitions", ""])
+        lines.extend(
+            [
+                "## Schema definitions",
+                "",
+                "mdrefit processes each `paths` array in order on the same draft.",
+                "",
+            ]
+        )
         for def_name, defn in defs.items():
             lines.extend(_render_def_section(def_name, defn))
     lines.append(_MCP_RETURN_SHAPES_MD.rstrip())
@@ -662,7 +760,7 @@ def main() -> None:
     outputs = {
         DEV_CLI_DOC_PATH: render_dev_cli_markdown(cli),
         SKILL_REFS / "jq.md": render_skill_jq_markdown(jq),
-        QUERY_DOC_PATH: _site_query_reference(jq),
+        QUERY_DOC_PATH: _fill_sections(QUERY_DOC_PATH, "jq", jq),
         CLI_DOC_PATH: render_cli_markdown(cli),
         MCP_DOC_PATH: render_mcp_markdown(tools),
         **_workflow_guides(),

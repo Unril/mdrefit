@@ -92,7 +92,6 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
         Step(
             operation=Patch(
                 target=index,
-                scope=UpdateScope.ALL,
                 hunks=(
                     PatchHunk("one\n", "two\n"),
                     PatchHunk("three\n", "four\n"),
@@ -118,7 +117,13 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
     ]
     assert {
         key: preview[key] for key in ("edit_id", "replacements", "warnings")
-    } == snapshot({"edit_id": "abcdef01", "replacements": 7, "warnings": ["warn-1"]})
+    } == snapshot(
+        {
+            "edit_id": "abcdef01",
+            "replacements": 2,
+            "warnings": ["warn-1", "Applying this edit changes 1 file."],
+        }
+    )
 
 
 async def test_edit_tools_forward_unresolved_references_and_query_options() -> None:
@@ -154,3 +159,6 @@ async def test_edit_tools_forward_unresolved_references_and_query_options() -> N
         ("undo", "/ws/a", "abcd"),
     ]
     assert preview["edit_id"] == applied["edit_id"] == undone["edit_id"] == "abcdef01"
+    assert preview["mode"] == "preview"
+    assert preview["items"] == []
+    assert undone["warnings"] == []

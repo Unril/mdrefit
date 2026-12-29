@@ -3,8 +3,8 @@
 from collections.abc import Iterator
 from dataclasses import replace
 
-from ..errors import ConflictError, InputError, InputErrorCode, Reason
-from .changes import ChangeSet, ReplayMode
+from ..errors import ConflictError, Reason
+from .changes import ChangeSet, DerivedKind, ReplayMode
 from .documents import (
     Document,
     Fragment,
@@ -25,22 +25,14 @@ from .text import missing_blank_separator
 __all__ = [
     "apply_update",
     "file_link_endpoints",
+    "join_empty_body",
     "review_update",
 ]
 
 
 def file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
     """Parse and validate non-root workspace-relative endpoints for a FILE_LINK update."""
-    if update.context is not None:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "FILE_LINK does not support contextual matching flags",
-        )
-    if not update.old:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "FILE_LINK requires non-empty old path text",
-        )
+    assert update.old
     old, new = VfsPath.parse(update.old), VfsPath.parse(update.replacement)
     if not old.parts or not new.parts:
         raise ConflictError(
@@ -87,11 +79,13 @@ def _match_update(
         assert isinstance(owner, Document)
         starts = replacement_starts(owner.references, operation)
         return [(owner, Fragment.REFERENCES, starts)] if starts else []
+    heading = owner.heading if isinstance(owner, Section) else None
     matches: list[_Match] = []
     for node, fragment, text in _fragments(owner, operation.scope):
         eligible = replacement_starts(
             text,
             operation,
+            heading=heading,
             excluded=exclusions[node, fragment] if exclusions is not None else (),
         )
         if eligible:
@@ -128,10 +122,6 @@ def _metadata_replacement(interior: str, operation: Update) -> tuple[str, int]:
     """Replace all or part of the frontmatter interior."""
     if operation.old is None:
         return operation.replacement, 1
-    if not operation.old and operation.context is None:
-        raise ConflictError(
-            Reason.CONSTRAINT, "Metadata insertion requires a proven gap"
-        )
     starts = replacement_starts(interior, operation)
     if not starts or (operation.context is not None and len(starts) != 1):
         raise ConflictError(
@@ -156,6 +146,36 @@ def _update_metadata(draft: VfsDraft, operation: Update) -> None:
     draft.step.record_replacements(count if updated.interior != interior else 0)
 
 
+def join_empty_body(draft: VfsDraft, bound: BoundOwner) -> bool:
+    """Keep the missing LF on the preceding heading or metadata block for undo."""
+    owner, fragment = bound.owner.direct_tail()
+    if fragment not in (Fragment.HEADING, Fragment.FRONTMATTER):
+        return False
+    source = fragment.read(owner)
+    if source.endswith("\n"):
+        return False
+    end = CharOffset(len(source))
+    draft.splice(
+        bound.addresses()[owner],
+        fragment,
+        (Edit(start=end, end=end, text="\n"),),
+        owner=owner,
+        replay_mode=ReplayMode.EXACT,
+        derived_kind=DerivedKind.SEPARATOR,
+    )
+    return True
+
+
+def _body_separator(document: Document, owner: Owner, replacement: str) -> str:
+    """Protect the next heading or closing definitions from the replacement body."""
+    if (following := document.following_heading(owner)) is not None:
+        fence = OpenFence.at_end(replacement)
+        if following.style == "setext" and fence is None:
+            return missing_blank_separator(replacement)
+        return heading_separator(replacement, fence)
+    return missing_blank_separator(replacement) if document.references else ""
+
+
 def _whole_fragment_update(
     draft: VfsDraft, bound: BoundOwner, operation: Update
 ) -> None:
@@ -168,23 +188,16 @@ def _whole_fragment_update(
                 "Omitting 'old' with scope='all' requires a document target",
             )
         fragment, current = Fragment.DOCUMENT, owner.markdown()
-    elif operation.scope in (UpdateScope.BODY, UpdateScope.HEADING):
-        ((_, fragment, current),) = _fragments(owner, operation.scope)
     else:
-        raise ConflictError(
-            Reason.CONSTRAINT,
-            "Omitting 'old' is supported only for ALL, BODY, HEADING, or frontmatter",
-        )
+        ((_, fragment, current),) = _fragments(owner, operation.scope)
     replacement = operation.replacement
     if fragment == Fragment.HEADING:
         assert isinstance(owner, Section)
         replacement = owner.heading.format_replacement(replacement)
     elif fragment in (Fragment.BODY, Fragment.PREAMBLE) and replacement:
-        doc = bound.document
-        if owner is not doc.last_body():
-            replacement += heading_separator(replacement, OpenFence.at_end(replacement))
-        elif doc.references:
-            replacement += missing_blank_separator(replacement)
+        replacement += _body_separator(bound.document, owner, replacement)
+    if not current and replacement:
+        join_empty_body(draft, bound)
     draft.splice(
         operation.target,
         fragment,
@@ -223,7 +236,7 @@ def _splice_selected_matches(
             fragment == Fragment.HEADING
             and operation.scope == UpdateScope.HEADING
             and isinstance(owner, Section)
-            and is_heading_level_edit(owner.heading.source, edits)
+            and is_heading_level_edit(owner.heading, edits)
         )
         draft.splice(
             owner_path,
@@ -262,8 +275,6 @@ def _apply_matched_update(
 ) -> None:
     """Locate and splice non-empty scoped or contextual matches from descendants upward."""
     context = operation.context
-    if not operation.old and context is None:
-        raise ConflictError(Reason.CONSTRAINT, "An insertion requires a unique gap")
     owner = bound.owner
     exclusions = _match_scope(bound, operation)
     matches = _match_update(owner, operation, exclusions)

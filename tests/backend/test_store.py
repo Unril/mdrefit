@@ -37,11 +37,8 @@ from mdrefit.persistence.store import (
     SCHEMA_VERSION,
     SqliteTransactionStore,
 )
-from mdrefit.storage.filesystem import (
-    FileBatch,
-    FileSystem,
-    PhysicalEvidence,
-)
+from mdrefit.storage.batch import FileBatch, PhysicalEvidence
+from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.locks import WorkspaceLock
 from mdrefit.storage.roots import state_db_path
 from tests.assertions import raises_input, raises_storage, raises_transaction
@@ -283,6 +280,7 @@ def test_store_sweep_expired_ttl_none_and_zero_timedelta(
         )
         conn.commit()
     assert no_ttl_store.sweep_expired() == 0
+    assert no_ttl_store.sweep_expired(older_than=timedelta.max) == 0
     assert _row_count(db, kept.edit_id) == 1
     assert _row_count(db, busy_res.edit_id) == 1
 

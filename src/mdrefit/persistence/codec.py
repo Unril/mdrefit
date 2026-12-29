@@ -20,10 +20,12 @@ from typing import (
 
 from .._compat import freeze
 from ..domain.changes import FragmentSource, RemovedFile
+from ..domain.intents import Insert, QuerySource
 from ..domain.paths import (
     VfsPath,
     VfsPathPart,
     has_drive_prefix,
+    reserved_disk_part,
     valid_disk_part,
 )
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
@@ -165,29 +167,31 @@ def _validate_vfs_part(raw: object) -> VfsPathPart:
     occ_raw = items[1]
     occ = None if occ_raw is None else _expect_int(occ_raw, "VfsPathPart.occurrence")
     try:
-        part = VfsPathPart(_expect_str(items[0], "VfsPathPart.name"), occ)
+        return VfsPathPart(_expect_str(items[0], "VfsPathPart.name"), occ)
     except InputError as exc:
         raise _corrupt(str(exc)) from exc
-    if part.occurrence is not None and part.heading_key is None:
-        raise _corrupt("occurrence allowed only on heading segments")
-    return part
 
 
-def _validate_vfs_path(raw: object) -> VfsPath:
+def _validate_vfs_path(raw: object, *, read_source: bool = False) -> VfsPath:
+    """Only copy and query inputs can use the more permissive read grammar."""
     parts = tuple(_validate_vfs_part(item) for item in _expect_list(raw, "VfsPath"))
     path = VfsPath(parts)
-    if path.is_external:
+    if read_source:
         try:
-            if VfsPath.parse_read(str(path)) != path:
-                raise _corrupt("invalid read address in VfsPath")
+            parsed = VfsPath.parse_read(str(path))
         except InputError as exc:
             raise _corrupt(str(exc)) from exc
+        if parsed != path:
+            raise _corrupt("invalid read address in VfsPath")
         return path
     if parts and parts[0].occurrence is not None:
         raise _corrupt("root VfsPath segment cannot carry an occurrence")
-    for part in parts:
-        if part.heading_key is None and not valid_disk_part(part.name):
-            raise _corrupt("unsafe physical segment in VfsPath")
+    if any(
+        not valid_disk_part(part.name) or reserved_disk_part(part.name)
+        for index, part in enumerate(parts)
+        if index == 0 or part.heading_key is None
+    ):
+        raise _corrupt("unsafe physical segment in VfsPath")
     return path
 
 
@@ -233,7 +237,7 @@ class _Encoder:
     def _encode_container(self, value: Any, tp: Any, origin: Any) -> object:
         if origin is tuple:
             return self._encode_tuple(value, get_args(tp))
-        if origin in (Mapping, frozendict):
+        if origin is Mapping:
             k_tp, v_tp = get_args(tp)
             return [
                 [self.encode_value(k, k_tp), self.encode_value(v, v_tp)]
@@ -299,13 +303,17 @@ class _Decoder:
         self._sources = sources
         self._blobs = blobs
 
-    def decode_value(self, raw: object, tp: Any, label: str) -> Any:
+    def decode_value(
+        self, raw: object, tp: Any, label: str, *, read_source: bool = False
+    ) -> Any:
         if tp is FragmentSource:
             return _table_entry(self._sources, raw, "source_idx")
         tp = _unwrap_type(tp)
+        if tp is VfsPath:
+            return _validate_vfs_path(raw, read_source=read_source)
         origin = get_origin(tp)
         if _is_union(origin):
-            return self._decode_union(raw, get_args(tp), label)
+            return self._decode_union(raw, get_args(tp), label, read_source=read_source)
         scalar = self._decode_scalar_or_leaf(raw, tp, origin, label)
         if scalar is not _MISSING:
             return scalar
@@ -335,7 +343,7 @@ class _Decoder:
     def _decode_container(self, raw: object, tp: Any, origin: Any, label: str) -> Any:
         if origin is tuple:
             return self._decode_tuple(raw, get_args(tp), label)
-        if origin in (Mapping, frozendict):
+        if origin is Mapping:
             return self._decode_mapping(raw, get_args(tp), label)
         if _is_dc_type(tp):
             return self._decode_dataclass(raw, cast(type[Any], tp), label)
@@ -346,8 +354,6 @@ class _Decoder:
             return _expect_rel_path(raw, label)
         if tp is VfsPathPart:
             return _validate_vfs_part(raw)
-        if tp is VfsPath:
-            return _validate_vfs_path(raw)
         if tp is RemovedFile:
             d = _expect_dict(raw, _REMOVED_FILE_KEYS, "RemovedFile")
             return RemovedFile(
@@ -369,21 +375,25 @@ class _Decoder:
         except ValueError as exc:
             raise _corrupt(f"invalid {label}: {text!r}") from exc
 
-    def _decode_union(self, raw: object, args: tuple[Any, ...], label: str) -> Any:
+    def _decode_union(
+        self, raw: object, args: tuple[Any, ...], label: str, *, read_source: bool
+    ) -> Any:
         non_none, allows_none = _union_members(args)
         if raw is None:
             if allows_none:
                 return None
             raise _corrupt(f"{label} must not be null")
         if len(non_none) == 1:
-            return self.decode_value(raw, non_none[0], label)
+            return self.decode_value(raw, non_none[0], label, read_source=read_source)
         obj = _expect_dict(raw, _TAG_KEYS, label)
         tag = _expect_str(obj["t"], f"{label}.t")
         by_name = {_branch_type(branch).__name__: branch for branch in non_none}
         branch = by_name.get(tag)
         if branch is None:
             raise _corrupt(f"unknown {label} tag: {tag!r}")
-        return self.decode_value(obj["v"], branch, f"{label}.{tag}")
+        return self.decode_value(
+            obj["v"], branch, f"{label}.{tag}", read_source=read_source
+        )
 
     def _decode_tuple(
         self, raw: object, args: tuple[Any, ...], label: str
@@ -421,7 +431,13 @@ class _Decoder:
         expected = frozenset(name for name, _ in field_defs)
         d = _expect_dict(raw, expected, cls.__name__)
         kwargs = {
-            name: self.decode_value(d[name], f_tp, f"{label}.{name}")
+            name: self.decode_value(
+                d[name],
+                f_tp,
+                f"{label}.{name}",
+                read_source=(cls is Insert and name == "content")
+                or (cls is QuerySource and name == "root"),
+            )
             for name, f_tp in field_defs
         }
         try:

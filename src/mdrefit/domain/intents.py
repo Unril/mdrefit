@@ -4,8 +4,9 @@ from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
-from ..errors import ConflictError, Reason
+from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .paths import VfsDestination, VfsPath, validate_glob
+from .text import normalize_input
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
 __all__ = [
@@ -78,17 +79,13 @@ class ResolvedMove:
     source: VfsPath
     destination: VfsDestination
     donors: tuple[VfsPath, ...] = ()
-    # The original bound sibling, or the bound parent if no sibling existed.
-    original_anchor: VfsPath | None = None
 
     def destination_paths(self) -> list[VfsPath]:
-        """Collect virtual paths identifying this move's destination parent, sibling, and anchor."""
+        """Return the reviewed parent and the original sibling, when selected."""
         parent = self.destination.path
         result = [parent]
         if (sibling := self.destination.before) is not None:
             result.append(parent.child(sibling))
-        if self.original_anchor is not None:
-            result.append(self.original_anchor)
         return result
 
 
@@ -150,6 +147,12 @@ class Insert:
     content: str | VfsPath | QuerySource
     destination: VfsDestination
 
+    def __post_init__(self) -> None:
+        if isinstance(self.content, str):
+            object.__setattr__(
+                self, "content", normalize_input(self.content.removeprefix("\ufeff"))
+            )
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Remove:
@@ -167,12 +170,6 @@ class UpdateScope(StrEnum):
     HEADING = "heading"
     FILE_LINK = "file_link"
 
-    @classmethod
-    def for_patch(cls, target: VfsPath) -> UpdateScope:
-        """Address the whole document or only the selected virtual fragment."""
-        _, tail = target.split_virtual()
-        return cls.BODY if tail else cls.ALL
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class UpdateContext:
@@ -180,6 +177,10 @@ class UpdateContext:
 
     before: str = ""
     after: str = ""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "before", normalize_input(self.before))
+        object.__setattr__(self, "after", normalize_input(self.after))
 
     def matches(self, text: str, start: int, end: int) -> bool:
         """Check whether before/after surround the half-open span [start, end]."""
@@ -200,6 +201,46 @@ class Update:
     old: str | None = None
     new: str | QuerySource = ""
     context: UpdateContext | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.new, str):
+            object.__setattr__(self, "new", normalize_input(self.new))
+        if self.old is not None:
+            object.__setattr__(self, "old", normalize_input(self.old))
+        self._validate_selector()
+
+    def _validate_selector(self) -> None:
+        """Distinguish whole-fragment replacements, literal matches and anchored insertions."""
+        context = self.context
+        if self.scope is UpdateScope.FILE_LINK and context is not None:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "Contextual selectors are not supported for scope='file_link'.",
+            )
+        if self.old is None:
+            if self.scope in {UpdateScope.PROSE, UpdateScope.FILE_LINK}:
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    f"old is required for scope={self.scope.value!r}.",
+                )
+            if context is not None:
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    "Contextual selectors cannot be used when old is omitted.",
+                )
+            return
+        if self.old:
+            return
+        if self.scope is UpdateScope.FILE_LINK:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "old cannot be empty for scope='file_link'.",
+            )
+        if context is None or not (context.before or context.after):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "old='' requires non-empty before_context or after_context.",
+            )
 
     @property
     def replacement(self) -> str:
@@ -239,23 +280,21 @@ class PatchHunk:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Patch:
-    """Atomic sequence of V4A patch hunks sharing one target and scope."""
+    """Atomic sequence of V4A patch hunks sharing one target."""
 
     target: VfsPath
-    scope: UpdateScope
     hunks: tuple[PatchHunk, ...]
 
     def __post_init__(self) -> None:
-        """Require a nonempty hunk sequence matching the target's patch scope and EOF ordering."""
+        """Require a nonempty hunk sequence with EOF only at the end."""
         if not self.hunks:
             raise ConflictError(
                 Reason.CONSTRAINT, "A patch requires a nonempty sequence of hunks"
             )
-        expected_scope = UpdateScope.for_patch(self.target)
-        if self.scope != expected_scope:
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                f"Expected patch scope {expected_scope.value!r} for {self.target}",
+        if self.target.is_metadata:
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "Patch the body or @references, not frontmatter",
             )
         for index, hunk in enumerate(self.hunks):
             if hunk.eof and index != len(self.hunks) - 1:

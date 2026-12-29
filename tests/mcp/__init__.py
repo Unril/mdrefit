@@ -1,1 +1,1 @@
-"""Integration-style FastMCP server tests."""
+"""Exercise MCP tools against isolated and live workspaces."""

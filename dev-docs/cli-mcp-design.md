@@ -1,6 +1,6 @@
 # CLI and MCP design
 
-See the [generated CLI reference](./cli-reference.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md).
+Resolve `.` and `./` consistently across operations, including destinations and patch targets. Each endpoint must still have a valid kind. `before` accepts a single sibling such as `## Setup[2]`. See the [generated CLI reference](./cli-reference.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md).
 
 **Prepare once, inspect as often as needed.** CLI and MCP share one history per workspace. Keep the full ID for retries. See [query, jq and output formats](./query-and-preview.md), [tool signatures](#tool-signatures-and-response-types) and [exit codes](#error-formatting-and-exit-codes).
 
@@ -14,7 +14,7 @@ See the [generated CLI reference](./cli-reference.md) and [MCP reference](../doc
 | Publish or verify | `apply EDIT_ID` | `apply_edit(edit_id, workspace)` |
 | Undo | `undo EDIT_ID` | `undo_edit(edit_id, workspace)` |
 | Audit links | `query ROOT -s '.audit.broken[]' --fail-if-any` | `query(root=..., select=".audit.broken[]")` |
-| Inspect history, collect edits or start the server | `status`, `gc`, `mcp` | — |
+| Inspect history, collect edits or start the server | `status`, `gc`, `mcp` | CLI only |
 
 Both adapters support `move`, `copy`, `insert`, `remove` and `update`. The CLI adds [bulk input](#composable-json-pipelines-and-cli-workflows), ignore overrides, contextual matching and patch export. MCP adds `patch` inside `prepare_edit`, keeping the tool count at five.
 
@@ -91,12 +91,10 @@ Calling `workspace()` with no arguments returns `workspace=None, source="unresol
 
 Both CLI `mdrefit query [ROOT]` and MCP `query(...)` expose one read-only surface over the live workspace or a retained edit. Live queries create no state files or locks, and saved-edit queries leave history and timestamps unchanged.
 
-All query, jq and output-format documentation lives in [query-and-preview.md](./query-and-preview.md):
-
-- [Views and scope](./query-and-preview.md#views-and-scope) — root addressing, `./` live disambiguation, exact spelling, ignored roots and external read sources.
-- [Running queries](./query-and-preview.md#running-queries) — CLI query flags, MCP paging (`skip`/`next_skip`, 32 KiB page budget) and `.audit` diagnostics.
-- [Query output formats](./query-and-preview.md#query-output-formats) — `-F`/`--format` modes, TTY/pipe defaults, stdout/stderr separation and examples.
-- [jq catalogue](./jq.yaml) — types, fields, loading rules and functions with examples. The [query guide](./query-and-preview.md#query-record-reference) explains how the records interact.
+- [Views and scope](./query-and-preview.md#views-and-scope) covers root addressing, `./` disambiguation, exact spelling, ignored roots and external read sources.
+- [Running queries](./query-and-preview.md#running-queries) explains CLI flags, MCP paging (`skip`, `next_skip` and the 32 KiB page budget) and `.audit` diagnostics.
+- [Query output formats](./query-and-preview.md#query-output-formats) shows `-F`/`--format` modes, TTY and pipe defaults and which stream receives each result.
+- The [jq catalogue](./jq.yaml) defines types, fields, loading rules and functions with examples. The [query guide](./query-and-preview.md#query-record-reference) explains how the records interact.
 
 ## Preparing and previewing edits
 
@@ -108,9 +106,9 @@ Choose a CLI subcommand or set `op` in each [JSON operation](#operation-types). 
 | - | - | - |
 | `move`, `copy` | `paths`, `destination` | `before`, `repair_links`, `select` for copy |
 | `insert` | `destination`, `content` | `before`, `repair_links` |
-| `remove` | `paths` | — |
+| `remove` | `paths` | None |
 | `update` | `paths`, `scope`, `new` | `old` for matching, `repair_links` for headings |
-| `patch` (MCP only) | `path`, `patch` | — |
+| `patch` (MCP only) | `path`, `patch` | None |
 
 Removal always checks for dangling links. A V4A patch targets a document after frontmatter, a direct section body or `@references`. Use `update` for frontmatter.
 
@@ -126,7 +124,7 @@ Use exact spelling for draft paths. Every write, including a move source, must s
 
 Skip a removal if the target is already absent, a move or copy onto the same file or named block, a section move to its current position or a replacement that leaves the selected text unchanged. Check the source and placement before merging. Missing transfer sources, ambiguous addresses and moves into descendants still fail.
 
-Review the changes that remain. If every step was skipped, preparation succeeds with [`noop` and no edit ID](./query-and-preview.md#skipped-steps). Stop there. Using `apply -1` could publish an older edit.
+Review the changes that remain. If every step was skipped or their effects cancel, preparation succeeds with [`noop` and no edit ID](./query-and-preview.md#skipped-steps). Stop there. Using `apply -1` could publish an older edit.
 
 #### Moves, copies, and merges
 
@@ -524,7 +522,7 @@ The [adapter layer](./module-layout.md#adapter-layer) supplies the CLI workspace
 | Request | Route |
 | - | - |
 | Live `query` | Open the read-only workspace. Run the query without history or locks. |
-| New edit | Validate the request and call `Backend.prepare` once. Return `status="noop"` if every step was skipped. Otherwise render the staged result. |
+| New edit | Validate the request and call `Backend.prepare` once. Return `status="noop"` if no net changes remain. Otherwise render the staged result. |
 | Edit-root `query` | `Backend.query` resolves one reference under lock and passes the verified root to the same query engine. |
 | Apply, undo, status or GC | Use the backend's [transaction store and lock rules](./architecture-contracts.md#orchestration-stores-and-preview). |
 
@@ -556,7 +554,7 @@ Share a [Console](https://rich.readthedocs.io/en/latest/console.html) factory an
 - Defer heavy CLI imports with [`__lazy_modules__`](https://peps.python.org/pep-0810/). Import `mdrefit.mcp` lazily inside `_default_serve_mcp` in `cli/context.py`. Use `create_server()` for each server instance, including schema generation. Cache the console theme in `cli/context.py` and the summary highlighter in `cli/rendering.py`.
 - Run `just docs` to refresh references and `just docs --check` to detect drift. [The generator](../scripts/generate_docs.py) uses [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) for both CLI references and the FastMCP tool list for the MCP reference. Shared step options appear once with their applicable operations. For example, `prepare --from-json` reads operations and `prepare move --from-json` reads paths, so the two entries stay separate.
 - [jq.yaml](./jq.yaml) defines the lookup data for the [skill reference](../src/mdrefit/skills/mdrefit/references/jq.md) and the marked blocks on the [query fields page](../docs/src/content/docs/reference/query-fields.md). [Catalogue tests](../tests/test_query_catalogue.py) check coverage and evaluate examples against the adapter.
-- The generator reads both catalogues with ruamel.yaml. [examples.yaml](./examples.yaml) supplies shared commands for [CLI workflows](../docs/src/content/docs/guides/cli-workflows.md), [querying with jq](../docs/src/content/docs/guides/querying-with-jq.md) and the [skill workflows](../src/mdrefit/skills/mdrefit/references/workflows.md). [Markers in each guide](../CONTRIBUTING.md#checks-before-opening-a-pr) select and order the commands. Only the marked fence contents are generated.
+- The generator reads both catalogues with ruamel.yaml. [Workflow tags](./examples.yaml) route compact recipes to the [skill](../src/mdrefit/skills/mdrefit/references/workflows.md) and worked examples to the [README](../README.md), [home page](../docs/src/content/docs/index.md), [CLI workflows](../docs/src/content/docs/guides/cli-workflows.md), [querying with jq](../docs/src/content/docs/guides/querying-with-jq.md) and [advanced workflows](../docs/src/content/docs/guides/advanced-workflows.md). The [marked sections](../CONTRIBUTING.md#checks-before-opening-a-pr) follow catalogue order. CLI tests replay each workflow on a fresh Project Atlas copy.
 - Inject `CliDependencies` into `main` for [integration tests](../tests/cli/integration/). Use [end-to-end workflows](../tests/cli/e2e/test_workflows.py) and [query examples](../tests/cli/e2e/test_query_examples.py) for real workspaces.
 
 ### MCP implementation notes

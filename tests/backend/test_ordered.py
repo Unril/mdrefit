@@ -312,7 +312,9 @@ def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_identical_replacement_still_requires_a_match_and_cancellation_fails() -> None:
+def test_identical_replacement_still_requires_a_match_and_cancellation_is_noop() -> (
+    None
+):
     base = Snapshot({PurePosixPath("guide.md"): b"## Installation\n\nUse Python.\n"})
     identical = Step(operation=section_update("Python", "Python"))
     assert plan(base, (identical,)) == NoopResult(
@@ -321,14 +323,266 @@ def test_identical_replacement_still_requires_a_match_and_cancellation_fails() -
     absent = Step(operation=section_update("Go", "Go"))
     with raises_conflict(Reason.MISSING):
         plan(base, (identical, absent))
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(
-            base,
-            (
-                Step(operation=section_update("Python", "Rust")),
-                Step(operation=section_update("Rust", "Python")),
+    assert plan(
+        base,
+        (
+            Step(operation=section_update("Python", "Rust")),
+            Step(operation=section_update("Rust", "Python")),
+        ),
+    ) == NoopResult(warnings=())
+
+
+def test_round_trip_move_skips_history_but_each_source_must_exist(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\n")
+    backend = Backend.for_workspace(tmp_path)
+    a, b = PurePosixPath("a.md"), PurePosixPath("b.md")
+    first = Step(operation=move_file(a, b))
+    assert backend.prepare((first, Step(operation=move_file(b, a)))) == NoopResult(
+        warnings=()
+    )
+    with raises_conflict(Reason.MISSING):
+        backend.prepare((first, Step(operation=move_file(a, PurePosixPath("c.md")))))
+    assert not backend.list_records()
+    assert (tmp_path / a).read_bytes() == b"# A\n"
+    assert not (tmp_path / b).exists()
+
+
+@pytest.mark.parametrize("source", ["docs", "docs/a.md", "docs/a.md/# A/## S"])
+def test_undo_created_move_preserves_unrelated_siblings(
+    tmp_path: Path, source: str
+) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.md").write_bytes(b"# A\n\n## S\n")
+    middle = "temp" if source == "docs" else "temp/new.md"
+    operation = move_file(PurePosixPath("temp"), PurePosixPath("final"))
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse(source),
+            destination=VfsDestination(VfsPath.parse(middle)),
+        ),
+        operation,
+    )
+    backend.apply(review.edit_id)
+    if source != "docs":
+        (tmp_path / "final/notes.txt").write_bytes(b"mine")
+    backend.undo(review.edit_id)
+    assert not (tmp_path / "temp").exists()
+    assert (tmp_path / "docs/a.md").read_bytes() == b"# A\n\n## S\n"
+    if source != "docs":
+        assert (tmp_path / "final/notes.txt").read_bytes() == b"mine"
+    else:
+        assert not (tmp_path / "final").exists()
+
+
+def test_undo_refuses_occupied_intermediate_without_touching_either_file(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "source.md").write_bytes(b"# Original\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("source.md"),
+            destination=VfsDestination(VfsPath.parse("temp.md")),
+        ),
+        move_file(PurePosixPath("temp.md"), PurePosixPath("final.md")),
+    )
+    backend.apply(review.edit_id)
+    (tmp_path / "temp.md").write_bytes(b"# Independent\n")
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(review.edit_id)
+    assert (tmp_path / "temp.md").read_bytes() == b"# Independent\n"
+    assert (tmp_path / "final.md").read_bytes() == b"# Original\n"
+
+
+def test_extract_then_merge_back_only_rewrites_donor(tmp_path: Path) -> None:
+    donor = tmp_path / "guide.md"
+    original = b"# Guide\n\n## One\n\n## Two\n"
+    donor.write_bytes(original)
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Move(
+            source=VfsPath.parse("guide.md/# Guide/## One"),
+            destination=VfsDestination(VfsPath.parse("temp.md")),
+        ),
+        move_file(PurePosixPath("temp.md"), PurePosixPath("guide.md")),
+    )
+    backend.apply(review.edit_id)
+    assert donor.read_bytes() == b"# Guide\n\n## Two\n## One\n\n"
+    assert not (tmp_path / "temp.md").exists()
+    backend.undo(review.edit_id)
+    assert donor.read_bytes() == original
+
+
+def test_directory_move_removed_with_implicit_parent_can_undo(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.md").write_bytes(b"# A\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        move_file(PurePosixPath("docs"), PurePosixPath("sub/docs")),
+        Remove(target=VfsPath.parse("sub")),
+    )
+    backend.apply(review.edit_id)
+    assert not (tmp_path / "docs").exists()
+    backend.undo(review.edit_id)
+    assert (tmp_path / "docs/a.md").read_bytes() == b"# A\n"
+    assert not (tmp_path / "sub").exists()
+
+
+@pytest.mark.parametrize(
+    ("moves", "remove", "expected"),
+    [
+        ("ac ba ad", True, {"d": b"B"}),
+        ("ac ba ab", True, {"b": b"B"}),
+        ("ac bd ca ac", False, {"c": b"A", "d": b"B"}),
+        ("ac bd ce", False, {"e": b"A", "d": b"B"}),
+    ],
+)
+def test_vacated_move_chain_round_trip(
+    tmp_path: Path, moves: str, *, remove: bool, expected: dict[str, bytes]
+) -> None:
+    root = tmp_path / "workspace"
+    root.mkdir()
+    initial = {"a.bin": b"A", "b.bin": b"B"}
+    for name, content in initial.items():
+        (root / name).write_bytes(content)
+    backend = Backend.for_workspace(root)
+    steps = [
+        move_file(PurePosixPath(f"{src}.bin"), PurePosixPath(f"{dst}.bin"))
+        for src, dst in moves.split()
+    ]
+    review = prepare(
+        backend, *steps, *((Remove(target=VfsPath.parse("c.bin")),) if remove else ())
+    )
+    backend.apply(review.edit_id)
+    assert snapshot_tree(root) == {
+        f"{name}.bin": content for name, content in expected.items()
+    }
+    backend.undo(review.edit_id)
+    assert snapshot_tree(root) == initial
+
+
+@pytest.mark.parametrize("name", ["file.bin", "guide.md", "folder/item.bin"])
+def test_moving_a_copy_staged_over_a_removal_preserves_undo(
+    tmp_path: Path, name: str
+) -> None:
+    """The replacement at a vacated name has no physical rename source."""
+    for prefix, data in (("a", b"Original\n"), ("b", b"Copied\n")):
+        path = tmp_path / f"{prefix}-{name}"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(data)
+    original = snapshot_tree(tmp_path)
+    root = name.partition("/")[0]
+    removed, donor, final = (f"{prefix}-{root}" for prefix in "abc")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        Remove(target=VfsPath.parse(removed)),
+        Insert(content=VfsPath.parse(donor), destination=VfsDestination.parse(removed)),
+        move_file(PurePosixPath(removed), PurePosixPath(final)),
+    )
+    backend.apply(edit.edit_id)
+    assert not (tmp_path / removed).exists()
+    assert snapshot_tree(tmp_path) == {f"{p}-{name}": b"Copied\n" for p in "bc"}
+    backend.undo(edit.edit_id)
+    assert not (tmp_path / final).exists()
+    assert snapshot_tree(tmp_path) == original
+
+
+@pytest.mark.parametrize("copy_target", ["c", "a"])
+def test_staged_directory_move_does_not_revive_deleted_children(
+    tmp_path: Path, copy_target: str
+) -> None:
+    for folder in ("a", "b"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "a/x.bin").write_bytes(b"A")
+    (tmp_path / "a/y.bin").write_bytes(b"removed")
+    (tmp_path / "b/x.bin").write_bytes(b"B")
+    original = snapshot_tree(tmp_path)
+    backend = Backend.for_workspace(tmp_path)
+    steps: list[Remove | Insert | Move] = [
+        Remove(target=VfsPath.parse("a")),
+        Insert(
+            content=VfsPath.parse("b"), destination=VfsDestination.parse(copy_target)
+        ),
+    ]
+    if copy_target == "a":
+        steps.append(move_file(PurePosixPath("a"), PurePosixPath("c")))
+    steps.append(move_file(PurePosixPath("c"), PurePosixPath("a")))
+    edit = prepare(backend, *steps)
+    backend.apply(edit.edit_id)
+    assert snapshot_tree(tmp_path) == {"a/x.bin": b"B", "b/x.bin": b"B"}
+    backend.undo(edit.edit_id)
+    assert snapshot_tree(tmp_path) == original
+
+
+@pytest.mark.parametrize("replace_source", [False, True])
+def test_undo_restores_removed_move_even_if_a_copy_reused_its_name(
+    tmp_path: Path, *, replace_source: bool
+) -> None:
+    a, b, c = map(PurePosixPath, ("a.bin", "b.bin", "c.bin"))
+    (tmp_path / a).write_bytes(b"A")
+    (tmp_path / b).write_bytes(b"B")
+    backend = Backend.for_workspace(tmp_path)
+    if replace_source:
+        edit = prepare(
+            backend,
+            move_file(a, c),
+            move_file(b, a),
+            Remove(target=VfsPath.parse("a.bin")),
+            Insert(
+                content=VfsPath.parse("c.bin"),
+                destination=VfsDestination.parse("a.bin"),
             ),
         )
+        expected = {"a.bin": b"A", "c.bin": b"A"}
+    else:
+        edit = prepare(
+            backend,
+            move_file(a, c),
+            Remove(target=VfsPath.parse("c.bin")),
+            Insert(
+                content=VfsPath.parse("b.bin"),
+                destination=VfsDestination.parse("a.bin"),
+            ),
+            Insert(
+                content=VfsPath.parse("b.bin"),
+                destination=VfsDestination.parse("c.bin"),
+            ),
+        )
+        expected = {"a.bin": b"B", "b.bin": b"B", "c.bin": b"B"}
+    backend.apply(edit.edit_id)
+    assert snapshot_tree(tmp_path) == expected
+    backend.undo(edit.edit_id)
+    assert snapshot_tree(tmp_path) == {"a.bin": b"A", "b.bin": b"B"}
+
+
+def test_cancelled_removal_follows_donor_after_name_reuse(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_bytes(b"# A\n")
+    (tmp_path / "b.md").write_bytes(b"# B\n")
+    backend = Backend.for_workspace(tmp_path)
+    a, b = PurePosixPath("a.md"), PurePosixPath("b.md")
+    review = prepare(
+        backend,
+        move_file(a, PurePosixPath("temp.md")),
+        move_file(b, a),
+        Remove(target=VfsPath.parse("temp.md")),
+        move_file(a, PurePosixPath("final.md")),
+    )
+    backend.apply(review.edit_id)
+    assert (tmp_path / "final.md").read_bytes() == b"# B\n"
+    assert not (tmp_path / a).exists()
+    assert not (tmp_path / b).exists()
+    backend.undo(review.edit_id)
+    assert (tmp_path / a).read_bytes() == b"# A\n"
+    assert (tmp_path / b).read_bytes() == b"# B\n"
+    assert not (tmp_path / "final.md").exists()
 
 
 def test_anchor_rebinding_keeps_earlier_edits_and_indexes_the_staged_backlink() -> None:

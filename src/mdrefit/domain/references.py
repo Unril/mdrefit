@@ -147,6 +147,13 @@ class Reference:
     section: Section | None
     path_present: bool
 
+    def expected_path(self, mapping: Mapping[VfsPath, VfsPath]) -> str:
+        """Follow relocated targets but preserve paths that were already missing."""
+        target = self.occurrence.target
+        if self.path_present and target is not None:
+            return target.relocated(mapping).as_posix()
+        return self.occurrence.resolved_posix
+
 
 def _snapshot_links(
     documents: ReferenceDocuments,
@@ -276,7 +283,7 @@ def _apply_copy_mapping(
         and (remapped := target.relocated(copy_mapping)) != target
     ):
         resolved = (
-            by_anchor.get((remapped, anchor_slug(fragment))) if fragment else None
+            by_anchor.get((remapped, slug)) if (slug := anchor_slug(fragment)) else None
         )
         return remapped, fragment, resolved
     return target, fragment, section
@@ -308,9 +315,15 @@ class _Expected:
     def verify(
         self, found: Occurrence | None, anchors: Mapping[Section, tuple[VfsPath, str]]
     ) -> None:
-        if found is None or (found.link.raw_token, found.target) != (
-            self.spelling,
-            self.target,
+        # A copied link may still point outside. Workspace scans keep only its POSIX spelling.
+        if (
+            found is None
+            or found.link.raw_token != self.spelling
+            or (
+                found.resolved_posix != self.target.as_posix()
+                if self.target is not None and self.target.is_external
+                else found.target != self.target
+            )
         ):
             raise ConflictError(
                 Reason.CONSTRAINT,
@@ -384,10 +397,10 @@ class _ReferenceTargets:
     ) -> str | None:
         """Check the actual destination when no rewrite is requested."""
         if not _path_present(self.lookup, target, found.link.spelling) or (
-            fragment
+            (slug := anchor_slug(fragment))
             and target is not None
             and target in self.plan.documents
-            and (target, anchor_slug(fragment)) not in self.by_anchor
+            and (target, slug) not in self.by_anchor
         ):
             return f"{UNRESOLVED_REFERENCE_PREFIX}{reference.occurrence.link.signature} in {found.document}"
         return None
@@ -423,8 +436,9 @@ class ReferenceIndex:
         for occurrence in occurrences:
             link = occurrence.link
             section = (
-                anchors.get((occurrence.target, anchor_slug(link.fragment)))
-                if link.fragment and occurrence.target is not None
+                anchors.get((occurrence.target, slug))
+                if occurrence.target is not None
+                and (slug := anchor_slug(link.fragment))
                 else None
             )
             present = _path_present(lookup, occurrence.target, link.spelling)
@@ -629,13 +643,14 @@ class ReferenceIndex:
         addresses = collect_addresses(plan.documents)
         warnings: list[str] = []
         for ref, found in self._project(targets):
-            original = ref.occurrence
-            expected = original.resolved_posix
-            if ref.path_present and original.target is not None:
-                expected = original.target.relocated(plan.path_mapping).as_posix()
-            if found.resolved_posix != expected:
-                key = (addresses[found.owner], found.fragment, found.link.signature)
-                if not prior[key]:
+            if found.resolved_posix != ref.expected_path(plan.path_mapping):
+                address = addresses.get(found.owner)
+                key = (
+                    (address, found.fragment, found.link.signature)
+                    if address is not None
+                    else None
+                )
+                if key is None or not prior[key]:
                     raise ConflictError(
                         Reason.MODIFIED, "Undo requires unreviewed link repairs"
                     )

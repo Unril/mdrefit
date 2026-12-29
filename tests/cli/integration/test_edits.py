@@ -20,6 +20,51 @@ from mdrefit.domain.paths import VfsDestination, VfsPath
 from tests.cli.helpers import make_cli
 
 
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["-F", "raw"], "Select strings"),
+        (["-F", "plain"], "Select strings"),
+        (["-F", "patch", "--max-lines", "2"], "untrimmed"),
+        (["-F", "text", "+", "remove", "y.md", "-F", "json"], "only once"),
+    ],
+)
+def test_invalid_review_flags_fail_before_backend(
+    options: list[str], message: str
+) -> None:
+    cli = make_cli()
+    assert cli.run(["prepare", "remove", "x.md", *options]) is ExitCode.INVALID_INPUT
+    assert message in cli.err.getvalue()
+    assert not cli.calls
+
+
+def test_merged_review_options_reach_one_preparation() -> None:
+    cli = make_cli()
+    assert (
+        cli.run(
+            [
+                "prepare",
+                "remove",
+                "x.md",
+                "--result",
+                ".diff",
+                "+",
+                "remove",
+                "y.md",
+                "--max-lines",
+                "2",
+                "-F",
+                "plain",
+            ]
+        )
+        is ExitCode.SUCCESS
+    )
+    request = cli.prepared_call()
+    assert request.select == ".diff"
+    assert request.max_lines == 2
+    assert cli.out.getvalue().endswith("-old\n+new\n\n")
+
+
 def test_prepare_move_without_link_repair() -> None:
     cli = make_cli()
     assert (
@@ -37,7 +82,7 @@ def test_prepare_move_without_link_repair() -> None:
         == ExitCode.SUCCESS
     ), cli.err.getvalue()
     assert json.loads(cli.out.getvalue())["edit_id"] == "0123abcd"
-    assert cli.prepared_call()[0] == (
+    assert cli.prepared_call().steps == (
         Step(
             operation=Move(
                 source=VfsPath.parse("docs/guide.md"),
@@ -99,7 +144,7 @@ def test_prepare_move_stream_shares_destination() -> None:
         == ExitCode.SUCCESS
     )
     docs = VfsDestination(VfsPath.parse("docs"))
-    assert stream.prepared_call()[0] == (
+    assert stream.prepared_call().steps == (
         Step(operation=Move(source=VfsPath.parse("a.md"), destination=docs)),
         Step(operation=Move(source=VfsPath.parse("b.md"), destination=docs)),
     )
@@ -111,7 +156,7 @@ def test_prepare_copy_from_lines() -> None:
         copy_cli.run(["prepare", "copy", "--from-lines", "-", "--to", "out.md"])
         == ExitCode.SUCCESS
     ), copy_cli.err.getvalue()
-    assert copy_cli.prepared_call()[0] == (
+    assert copy_cli.prepared_call().steps == (
         Step(
             operation=Insert(
                 content=VfsPath.parse("docs/guide.md/# Guide"),
@@ -124,7 +169,7 @@ def test_prepare_copy_from_lines() -> None:
 def test_prepare_remove_preserves_unicode_line_separator_in_ndjson() -> None:
     cli = make_cli(stdin='"a\u2028b.md"\r\n"c.md"\n')
     assert cli.run(["prepare", "remove", "--from-json", "-"]) == ExitCode.SUCCESS
-    assert cli.prepared_call()[0] == (
+    assert cli.prepared_call().steps == (
         Step(operation=Remove(target=VfsPath.parse("a\u2028b.md"))),
         Step(operation=Remove(target=VfsPath.parse("c.md"))),
     )
@@ -133,7 +178,7 @@ def test_prepare_remove_preserves_unicode_line_separator_in_ndjson() -> None:
 def test_prepare_remove_json_array() -> None:
     rm_json = make_cli(stdin='["docs/guide.md", "docs/links.md"]')
     assert rm_json.run(["prepare", "remove", "--from-json", "-"]) == ExitCode.SUCCESS
-    assert rm_json.prepared_call()[0] == (
+    assert rm_json.prepared_call().steps == (
         Step(operation=Remove(target=VfsPath.parse("docs/guide.md"))),
         Step(operation=Remove(target=VfsPath.parse("docs/links.md"))),
     )
@@ -144,7 +189,7 @@ def test_prepare_remove_crlf_keeps_spaces() -> None:
     assert (
         rm_crlf.run(["prepare", "remove", "--from-lines", "-"]) == ExitCode.SUCCESS
     ), rm_crlf.err.getvalue()
-    assert rm_crlf.prepared_call()[0] == (
+    assert rm_crlf.prepared_call().steps == (
         Step(operation=Remove(target=VfsPath.parse(" guide.md"))),
         Step(operation=Remove(target=VfsPath.parse("docs/links.md "))),
         Step(operation=Remove(target=VfsPath.parse("last.md"))),
@@ -159,7 +204,7 @@ def test_prepare_from_json_file(tmp_path: Path) -> None:
     )
     file_cli = make_cli()
     assert file_cli.run(["prepare", "--from-json", str(op_file)]) == ExitCode.SUCCESS
-    assert file_cli.prepared_call()[0] == (
+    assert file_cli.prepared_call().steps == (
         Step(operation=Remove(target=VfsPath.parse("docs/guide.md"))),
     )
 
@@ -216,7 +261,7 @@ def test_chained_edit_retains_path_order_and_step_options() -> None:
         )
         is ExitCode.SUCCESS
     ), cli.err.getvalue()
-    steps = cli.prepared_call()[0]
+    steps = cli.prepared_call().steps
     docs = VfsDestination(VfsPath.parse("docs"))
     assert steps == (
         Step(
@@ -273,7 +318,7 @@ def test_prepare_update_new_file_from_disk_and_stdin(
         ]
     )
     assert status == ExitCode.SUCCESS, cli.err.getvalue()
-    assert cli.prepared_call()[0] == (
+    assert cli.prepared_call().steps == (
         Step(
             operation=Update(
                 target=VfsPath.parse("docs/guide.md"),
@@ -357,7 +402,7 @@ def test_prepare_text_summarizes_the_review() -> None:
     )
     assert cli.out.getvalue() == snapshot("""\
 docs/guide.md (+1 -1)
-Prepared 0123abcd · 1 file · +1 -1 · 1 replacement
+Prepared 0123abcd · 1 file · +1 -1
 """)
 
 
@@ -369,7 +414,7 @@ docs/guide.md (+1 -1)
 Total · 1 file · +1 -1
 """)
     assert cli.err.getvalue() == snapshot(
-        "warning: undo-warn\nUndo preview · Edit ID: 0123abcd\n"
+        "warning: heads-up\nApply preview · Edit ID: 0123abcd\n"
     )
 
 
@@ -464,7 +509,7 @@ def test_unique_alone_creates_empty_context() -> None:
         )
         is ExitCode.SUCCESS
     )
-    assert unique_cli.prepared_call()[0] == (
+    assert unique_cli.prepared_call().steps == (
         Step(
             operation=Update(
                 target=VfsPath.parse("docs/guide.md"),
@@ -544,7 +589,7 @@ def test_piped_empty_text_is_an_explicit_deletion() -> None:
         )
         is ExitCode.SUCCESS
     ), cli.err.getvalue()
-    assert cli.prepared_call()[0] == (
+    assert cli.prepared_call().steps == (
         Step(
             operation=Update(
                 target=VfsPath.parse("docs/guide.md"),
