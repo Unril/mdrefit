@@ -20,8 +20,7 @@ from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot, path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, plan, publish
-from .support import guide_snapshot as snapshot
+from .support import commit, guide_snapshot, move_file, plan, publish
 from .support import section_update as update
 
 
@@ -31,7 +30,7 @@ from .support import section_update as update
 def test_independent_previews_in_one_body(
     apply_order: tuple[int, int], undo_order: tuple[int, int]
 ) -> None:
-    base = snapshot(
+    base = guide_snapshot(
         "## Installation\n\nUse SQLite with Python.\n\n## Configuration\n\nKeep this.\n"
     )
     transactions = (
@@ -54,7 +53,7 @@ def test_independent_previews_in_one_body(
 
 
 def test_update_after_unterminated_heading_can_undo_join() -> None:
-    base = snapshot("## Installation")
+    base = guide_snapshot("## Installation")
     op = Update(
         target=VfsPath.parse("guide.md/## Installation"),
         scope=UpdateScope.BODY,
@@ -62,12 +61,12 @@ def test_update_after_unterminated_heading_can_undo_join() -> None:
     )
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
-    assert live == snapshot("## Installation\nText")
+    assert live == guide_snapshot("## Installation\nText")
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_update_before_setext_preserves_heading_and_undo() -> None:
-    base = snapshot("Preamble\n\nNext\n===\n")
+    base = guide_snapshot("Preamble\n\nNext\n===\n")
     op = Update(target=VfsPath.parse("guide.md"), scope=UpdateScope.BODY, new="Changed")
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
@@ -77,22 +76,22 @@ def test_update_before_setext_preserves_heading_and_undo() -> None:
 
 def test_undo_last_line_after_unrelated_append() -> None:
     tx, _ = plan(
-        snapshot("## Installation\nold"),
+        guide_snapshot("## Installation\nold"),
         (update("old", "new", context=UpdateContext()),),
     )
-    committed, _ = commit(snapshot("## Installation\nold"), tx)
-    live = snapshot("## Installation\nnew\n\nExtra\n")
-    assert publish(live, committed.prepare_undo(live).inverse) == snapshot(
+    committed, _ = commit(guide_snapshot("## Installation\nold"), tx)
+    live = guide_snapshot("## Installation\nnew\n\nExtra\n")
+    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
         "## Installation\nold\n\nExtra\n"
     )
 
 
 def test_named_section_beside_untitled_branch_is_editable_and_suggested() -> None:
     tail = "##\n### Nested\nuntitled branch\n"
-    base = snapshot("## Installation\nbody\n" + tail)
+    base = guide_snapshot("## Installation\nbody\n" + tail)
     tx, _ = plan(base, (update("body", "done"),))
     committed, applied = commit(base, tx)
-    assert applied == snapshot("## Installation\ndone\n" + tail)
+    assert applied == guide_snapshot("## Installation\ndone\n" + tail)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
     with raises_conflict(Reason.MISSING) as missing:
@@ -101,7 +100,7 @@ def test_named_section_beside_untitled_branch_is_editable_and_suggested() -> Non
 
 
 def test_update_requiring_an_unaddressable_owner_refuses_the_whole_change() -> None:
-    base = snapshot("## Installation\nbody\n##\nbody\n")
+    base = guide_snapshot("## Installation\nbody\n##\nbody\n")
     op = Update(
         target=VfsPath.parse("guide.md"),
         scope=UpdateScope.PROSE,
@@ -113,7 +112,7 @@ def test_update_requiring_an_unaddressable_owner_refuses_the_whole_change() -> N
 
 
 def test_contextual_selection_and_gap() -> None:
-    base = snapshot("## Installation\n\nfoo bar foo\n")
+    base = guide_snapshot("## Installation\n\nfoo bar foo\n")
     with raises_conflict(Reason.AMBIGUOUS):
         plan(base, (update("foo", "bar", context=UpdateContext()),))
     tx, tx_cand = plan(
@@ -124,22 +123,22 @@ def test_contextual_selection_and_gap() -> None:
         for warning in tx_cand.effects.warnings
     )
     committed, live = commit(base, tx)
-    assert live.files == snapshot("## Installation\n\nbar bar foo\n").files
+    assert live.files == guide_snapshot("## Installation\n\nbar bar foo\n").files
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
-    base = snapshot("## Installation\n\na blue door\n")
+    base = guide_snapshot("## Installation\n\na blue door\n")
     tx, tx_cand = plan(
         base,
         (update("blue ", "", context=UpdateContext(before="a ", after="door")),),
     )
     committed, live = commit(base, tx)
-    assert live.files == snapshot("## Installation\n\na door\n").files
+    assert live.files == guide_snapshot("## Installation\n\na door\n").files
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(snapshot("## Installation\n\na red door\n"))
+        committed.prepare_undo(guide_snapshot("## Installation\n\na red door\n"))
     assert publish(live, committed.prepare_undo(live).inverse).files == base.files
 
 
 def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
-    base = snapshot(
+    base = guide_snapshot(
         "## Installation\n\nCurrent:\nPython on Linux\nLegacy:\nPython on Mac\n"
     )
     op = update("Python", "Rust", context=UpdateContext(before="Current:\n"))
@@ -147,7 +146,7 @@ def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
     assert b"Rust on Linux" in publish(base, preview).files[PurePosixPath("guide.md")]
 
     # Both original lines still exist, but the label now selects the other one.
-    live = snapshot(
+    live = guide_snapshot(
         "## Installation\n\nLegacy:\nPython on Linux\nCurrent:\nPython on Mac\n"
     )
     with raises_conflict(Reason.MODIFIED):
@@ -155,9 +154,9 @@ def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
 
 
 def test_partial_satisfaction_rejected_and_conflicting_updates() -> None:
-    base = snapshot("## Installation\n\nA A\n")
+    base = guide_snapshot("## Installation\n\nA A\n")
     tx, tx_cand = plan(base, (update("A", "B"),))
-    live = snapshot("## Installation\n\nB A\n")
+    live = guide_snapshot("## Installation\n\nB A\n")
     assert tx_cand.effects.replacements == 2
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(live)
@@ -168,30 +167,32 @@ def test_partial_satisfaction_rejected_and_conflicting_updates() -> None:
 
 def test_retry_verifies_committed_scoped_outcomes() -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "First: A.\n\nSecond: A.\n")
+    base = guide_snapshot(heading + "First: A.\n\nSecond: A.\n")
     tx, _ = plan(base, (update("A", "B"),))
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     with raises_conflict(Reason.MODIFIED):
-        committed.verify_applied(snapshot(heading + "First: B.\n\nSecond: C.\n"))
+        committed.verify_applied(guide_snapshot(heading + "First: B.\n\nSecond: C.\n"))
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 @pytest.mark.parametrize(("left", "right"), [("See", "guide"), ("Read", "manual")])
 def test_scoped_update_requires_both_adjacent_words(left: str, right: str) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "Read blue guide now\n")
+    base = guide_snapshot(heading + "Read blue guide now\n")
     tx, _ = plan(base, (update("blue", "green"),))
     with raises_conflict(Reason.MODIFIED):
-        tx.revalidate(snapshot(heading + f"{left} blue {right} now\n"))
+        tx.revalidate(guide_snapshot(heading + f"{left} blue {right} now\n"))
 
-    distant = snapshot(heading + "Read blue guide tomorrow\n")
+    distant = guide_snapshot(heading + "Read blue guide tomorrow\n")
     committed, applied = commit(distant, tx)
-    assert applied == snapshot(heading + "Read green guide tomorrow\n")
+    assert applied == guide_snapshot(heading + "Read green guide tomorrow\n")
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(snapshot(heading + f"{left} green {right} tomorrow\n"))
-    later = snapshot(heading + "Read green guide later\n")
-    assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
+        committed.prepare_undo(
+            guide_snapshot(heading + f"{left} green {right} tomorrow\n")
+        )
+    later = guide_snapshot(heading + "Read green guide later\n")
+    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
         heading + "Read blue guide later\n"
     )
 
@@ -221,16 +222,16 @@ def test_retry_and_undo_refuse_ambiguous_drift(
     expected_reason: Reason,
 ) -> None:
     heading = "## Installation\n\n"
-    preapply = snapshot(heading + base_body)
+    preapply = guide_snapshot(heading + base_body)
     tx, tx_cand = plan(preapply, (update("A", "B"),))
     if warning_substr is not None:
         assert any(warning_substr in w for w in tx_cand.effects.warnings)
     committed, applied = commit(preapply, tx)
-    assert applied == snapshot(heading + "B\nB\nTail\n")
+    assert applied == guide_snapshot(heading + "B\nB\nTail\n")
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == preapply
 
-    drift = snapshot(heading + drift_body)
+    drift = guide_snapshot(heading + drift_body)
     with raises_conflict(expected_reason):
         committed.verify_applied(drift)
     with raises_conflict(expected_reason):
@@ -240,18 +241,18 @@ def test_retry_and_undo_refuse_ambiguous_drift(
 @pytest.mark.parametrize("other", ["Other:\n", "Other:\nB\n"], ids=["removed", "kept"])
 def test_explicit_context_distinguishes_owned_line_after_drift(other: str) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "Owned:\nA\nOther:\nB\n")
+    base = guide_snapshot(heading + "Owned:\nA\nOther:\nB\n")
     tx, _ = plan(base, (update("A", "B", context=UpdateContext(before="Owned:\n")),))
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
-    drift = snapshot(heading + f"Note.\n\nOwned:\nB\n{other}")
+    drift = guide_snapshot(heading + f"Note.\n\nOwned:\nB\n{other}")
     committed.verify_applied(drift)
-    assert publish(drift, committed.prepare_undo(drift).inverse) == snapshot(
+    assert publish(drift, committed.prepare_undo(drift).inverse) == guide_snapshot(
         heading + f"Note.\n\nOwned:\nA\n{other}"
     )
-    unrelated = snapshot(heading + "Owned:\nOther:\nB\n")
+    unrelated = guide_snapshot(heading + "Owned:\nOther:\nB\n")
     with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(unrelated)
     with raises_conflict(Reason.AMBIGUOUS):
@@ -271,16 +272,16 @@ def test_exact_evidence_rejects_overlapping_candidates(
     phase: str, base_body: str, committed_body: str, drift_body: str
 ) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + base_body)
+    base = guide_snapshot(heading + base_body)
     tx, _ = plan(base, (update("A\nX", "B\nB", context=UpdateContext()),))
     committed, applied = commit(base, tx)
-    assert applied == snapshot(heading + committed_body)
+    assert applied == guide_snapshot(heading + committed_body)
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
     verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
     with raises_conflict(Reason.AMBIGUOUS):
-        verify(snapshot(heading + drift_body))
+        verify(guide_snapshot(heading + drift_body))
 
 
 @pytest.mark.parametrize(
@@ -292,42 +293,44 @@ def test_explicit_context_distinguishes_overlapping_candidates(
     context: UpdateContext,
 ) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "B\nA\nX\nTail\n")
+    base = guide_snapshot(heading + "B\nA\nX\nTail\n")
     tx, _ = plan(base, (update("A\nX", "B\nB", context=context),))
     committed = commit(base, tx)[0]
 
-    drift = snapshot(heading + "Note.\n\nB\nB\nB\nTail\n")
+    drift = guide_snapshot(heading + "Note.\n\nB\nB\nB\nTail\n")
     committed.verify_applied(drift)
-    assert publish(drift, committed.prepare_undo(drift).inverse) == snapshot(
+    assert publish(drift, committed.prepare_undo(drift).inverse) == guide_snapshot(
         heading + "Note.\n\nB\nA\nX\nTail\n"
     )
 
 
 def test_scoped_substitution_keeps_nonoverlapping_spans() -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "A A A\n")
+    base = guide_snapshot(heading + "A A A\n")
     tx, _ = plan(base, (update("A A", "B"),))
-    assert publish(base, tx.revalidate(base).candidate) == snapshot(heading + "B A\n")
+    assert publish(base, tx.revalidate(base).candidate) == guide_snapshot(
+        heading + "B A\n"
+    )
 
 
 def test_completely_satisfied_scoped_substitution_rejects_pending_apply() -> None:
     heading = "## Installation\n\n"
-    tx, _ = plan(snapshot(heading + "A A\n"), (update("A", "B"),))
-    live = snapshot(heading + "B B\n")
+    tx, _ = plan(guide_snapshot(heading + "A A\n"), (update("A", "B"),))
+    live = guide_snapshot(heading + "B B\n")
     with raises_conflict(Reason.MISSING):
         tx.revalidate(live)
 
 
 def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "Café uses Go, then Go and `BETA`.\n")
+    base = guide_snapshot(heading + "Café uses Go, then Go and `BETA`.\n")
     tx, tx_cand = plan(base, (update("Go", "BETA", scope=UpdateScope.PROSE),))
     (change,) = tx_cand.effects.write_set
     assert isinstance(change, TextChange)
     _, (edit, after) = change.after_slices()
     assert edit.start == len("\nCafé uses Go, then ")
     assert after.start == len("\nCafé uses BETA, then ")
-    preapply = snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")
+    preapply = guide_snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(preapply)
     committed, applied = commit(base, tx)
@@ -336,14 +339,16 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
 
 
 def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
-    base = snapshot("## Installation\n\nSQLite\n\n### Advanced\n\nSQLite\n")
+    base = guide_snapshot("## Installation\n\nSQLite\n\n### Advanced\n\nSQLite\n")
     tx, tx_cand = plan(base, (update("SQLite", "PostgreSQL"),))
     committed, applied = commit(base, tx)
     assert (
         applied.files
-        == snapshot("## Installation\n\nPostgreSQL\n\n### Advanced\n\nSQLite\n").files
+        == guide_snapshot(
+            "## Installation\n\nPostgreSQL\n\n### Advanced\n\nSQLite\n"
+        ).files
     )
-    live = snapshot(
+    live = guide_snapshot(
         "## Installation\n\nOur PostgreSQL-inspired design.\n\n### Advanced\n\nSQLite\n"
     )
     with raises_conflict(Reason.MODIFIED):
@@ -354,34 +359,38 @@ def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
     )
     assert (
         publish(base, tx_cand).files
-        == snapshot("## Installation\n\nnew SQLite\n\n### Advanced\n\nSQLite\n").files
+        == guide_snapshot(
+            "## Installation\n\nnew SQLite\n\n### Advanced\n\nSQLite\n"
+        ).files
     )
 
 
 def test_ambiguous_partial_satisfaction_refused() -> None:
-    base = snapshot("## Installation\n\naa\n")
+    base = guide_snapshot("## Installation\n\naa\n")
     tx, _ = plan(base, (update("a", "aa"),))
     with raises_conflict(Reason.MODIFIED):
-        tx.revalidate(snapshot("## Installation\n\naaa\n"))
+        tx.revalidate(guide_snapshot("## Installation\n\naaa\n"))
 
 
 def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
-    base = snapshot("## Installation\n\nSQLite\n")
+    base = guide_snapshot("## Installation\n\nSQLite\n")
     tx, _ = plan(base, (update("SQLite", "PostgreSQL", scope=UpdateScope.PROSE),))
     with raises_conflict(Reason.AMBIGUOUS):
         tx.revalidate(
-            snapshot("## Installation\n\nSQLite\n\n## Installation\n\nOther.\n")
+            guide_snapshot("## Installation\n\nSQLite\n\n## Installation\n\nOther.\n")
         )
     with raises_conflict(Reason.MISSING):
-        tx.revalidate(snapshot("## Installation\n\n```\nSQLite\n```\n"))
+        tx.revalidate(guide_snapshot("## Installation\n\n```\nSQLite\n```\n"))
     committed = commit(base, tx)[0]
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(snapshot("## Installation\n\n```\nPostgreSQL\n```\n"))
+        committed.prepare_undo(
+            guide_snapshot("## Installation\n\n```\nPostgreSQL\n```\n")
+        )
 
 
 def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
     path = PurePosixPath("guide.md")
-    base = snapshot("## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nTail.\n")
+    base = guide_snapshot("## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nTail.\n")
     op = Update(
         target=path_to_vfs(path),
         scope=UpdateScope.ALL,
@@ -389,7 +398,7 @@ def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
         new="Changed first.\n\n## Usage\n\nChanged second.",
     )
     tx, _ = plan(base, (op,))
-    live_in = snapshot(
+    live_in = guide_snapshot(
         "## Installation\n\nFirst.\n\n## Usage\n\nSecond.\n\nUnrelated tail.\n"
     )
     committed, live = commit(live_in, tx)
@@ -400,7 +409,7 @@ def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
 
 
 def test_retry_verifies_effect_and_undo_lifecycle() -> None:
-    base = snapshot(
+    base = guide_snapshot(
         "## Installation\n\na blue door\n\n## Configuration\n\nKeep this.\n"
     )
     tx, _ = plan(
@@ -408,7 +417,7 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
         (update("blue ", "", context=UpdateContext(before="a ", after="door")),),
     )
     committed, live = commit(base, tx)
-    changed = snapshot(
+    changed = guide_snapshot(
         "## Installation\n\na red door\n\n## Configuration\n\nKeep this.\n"
     )
     with raises_conflict(Reason.AMBIGUOUS):
@@ -423,28 +432,28 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
 def test_contextual_update_refuses_an_independently_satisfied_replacement(
     new: str,
 ) -> None:
-    base = snapshot("## Installation\n\nUse Python here.\n")
+    base = guide_snapshot("## Installation\n\nUse Python here.\n")
     tx, _ = plan(base, (update("Python", new, context=UpdateContext()),))
     with raises_conflict(Reason.MISSING):
-        tx.revalidate(snapshot(f"## Installation\n\nUse {new} here.\n"))
+        tx.revalidate(guide_snapshot(f"## Installation\n\nUse {new} here.\n"))
 
 
 @pytest.mark.parametrize("new", ["Rust", ""])
 def test_prose_ignores_code_drift_through_apply_retry_and_undo(new: str) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "Use Python here.\n")
+    base = guide_snapshot(heading + "Use Python here.\n")
     tx, tx_cand = plan(base, (update("Python", new, scope=UpdateScope.PROSE),))
-    assert publish(base, tx_cand) == snapshot(heading + f"Use {new} here.\n")
+    assert publish(base, tx_cand) == guide_snapshot(heading + f"Use {new} here.\n")
 
     code = "\n`Python Rust`\n\n~~~text\nPython Rust\n~~~\n"
-    drifted = snapshot(heading + "Note.\n\nUse Python here.\n" + code)
+    drifted = guide_snapshot(heading + "Note.\n\nUse Python here.\n" + code)
     committed, live = commit(drifted, tx)
-    assert live == snapshot(heading + f"Note.\n\nUse {new} here.\n" + code)
+    assert live == guide_snapshot(heading + f"Note.\n\nUse {new} here.\n" + code)
 
     later_code = "\n`Python Rust`\n"
-    later = snapshot(heading + f"Note.\n\nUse {new} here.\n" + code + later_code)
+    later = guide_snapshot(heading + f"Note.\n\nUse {new} here.\n" + code + later_code)
     committed.verify_applied(later)
-    assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
+    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
         heading + "Note.\n\nUse Python here.\n" + code + later_code
     )
 
@@ -457,7 +466,7 @@ def test_prose_batches_separate_bodies_without_parsing_partial_replacements() ->
         )
 
     original, expected = page("Python"), page("`Rust`")
-    base = snapshot(original)
+    base = guide_snapshot(original)
     op = Update(
         target=VfsPath.parse("guide.md"),
         scope=UpdateScope.PROSE,
@@ -468,15 +477,15 @@ def test_prose_batches_separate_bodies_without_parsing_partial_replacements() ->
         tx, preview = plan(base, (op,))
     assert preview.effects.replacements == 4
     committed, applied = commit(base, tx)
-    assert applied == snapshot(expected)
+    assert applied == guide_snapshot(expected)
     assert [call.args[0] for call in parse.call_args_list] == [original, expected]
 
     note = "\nIndependent note with `Rust`.\n"
-    live = snapshot(expected + note)
+    live = guide_snapshot(expected + note)
     committed.verify_applied(live)
     with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
         restored = publish(live, committed.prepare_undo(live).inverse)
-    assert restored == snapshot(original + note)
+    assert restored == guide_snapshot(original + note)
     assert [call.args[0] for call in parse.call_args_list] == [
         expected + note,
         original + note,
@@ -492,10 +501,10 @@ def test_prose_batches_separate_bodies_without_parsing_partial_replacements() ->
 )
 def test_prose_exclusion_boundaries(old: str, new: str, expected: str) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "a`a`<b>a a<b\n")
+    base = guide_snapshot(heading + "a`a`<b>a a<b\n")
     tx, _ = plan(base, (update(old, new, scope=UpdateScope.PROSE),))
     committed, applied = commit(base, tx)
-    assert applied == snapshot(heading + expected + "\n")
+    assert applied == guide_snapshot(heading + expected + "\n")
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
@@ -519,15 +528,15 @@ def test_prose_protects_definitions_and_titles_but_edits_visible_labels(
 ) -> None:
     definitions = '[Secret]: a.md "Secret"\n[empty]: <> "Secret"\n\n'
     heading = "## Installation\n\n"
-    base = snapshot(heading + definitions + before + "\n")
+    base = guide_snapshot(heading + definitions + before + "\n")
     tx, _ = plan(base, (update("Secret", "public", scope=UpdateScope.PROSE),))
     committed, applied = commit(base, tx)
-    assert applied == snapshot(heading + definitions + after + "\n")
+    assert applied == guide_snapshot(heading + definitions + after + "\n")
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
 def test_prose_undo_and_retry_report_missing_document() -> None:
-    base = snapshot("## Installation\n\nUse Python.\n")
+    base = guide_snapshot("## Installation\n\nUse Python.\n")
     tx, _ = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
     committed, _ = commit(base, tx)
     for check in (committed.prepare_undo, committed.verify_applied):
@@ -536,16 +545,16 @@ def test_prose_undo_and_retry_report_missing_document() -> None:
 
 
 def test_prose_retry_rejects_when_replacement_is_only_in_code() -> None:
-    base = snapshot("## Installation\n\nPython\n")
+    base = guide_snapshot("## Installation\n\nPython\n")
     tx, _ = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
     committed = commit(base, tx)[0]
     with raises_conflict(Reason.MODIFIED):
-        committed.verify_applied(snapshot("## Installation\n\n`Rust`\n"))
+        committed.verify_applied(guide_snapshot("## Installation\n\n`Rust`\n"))
 
 
 def test_section_thematic_breaks_do_not_create_frontmatter() -> None:
-    base = snapshot("## Installation\n---\n\nFirst Python paragraph.\n\n---\n")
-    expected = snapshot("## Installation\n---\n\nFirst Rust paragraph.\n\n---\n")
+    base = guide_snapshot("## Installation\n---\n\nFirst Python paragraph.\n\n---\n")
+    expected = guide_snapshot("## Installation\n---\n\nFirst Rust paragraph.\n\n---\n")
     tx, tx_cand = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
     assert publish(base, tx_cand) == expected
     committed = commit(base, tx)[0]
@@ -575,8 +584,8 @@ def test_document_update_leaves_metadata_outside_markdown_scopes(
         changed = "\r\nCafé uses Rust and `Python`.\r\n" + section.replace(
             "Python", "Rust"
         )
-    base = snapshot(metadata + intro + section)
-    expected = snapshot(metadata + changed)
+    base = guide_snapshot(metadata + intro + section)
+    expected = guide_snapshot(metadata + changed)
     op = Update(target=VfsPath.parse("guide.md"), scope=scope, old="Python", new="Rust")
     tx, tx_cand = plan(base, (op,))
     assert publish(base, tx_cand) == expected
@@ -586,7 +595,7 @@ def test_document_update_leaves_metadata_outside_markdown_scopes(
 
 
 def test_empty_introduction_is_a_distinct_body() -> None:
-    base = snapshot("---\n# Metadata comment\n...\n# Visible\n\nBody.\n")
+    base = guide_snapshot("---\n# Metadata comment\n...\n# Visible\n\nBody.\n")
     operation = Update(
         target=VfsPath.parse("guide.md"),
         scope=UpdateScope.BODY,
@@ -594,44 +603,46 @@ def test_empty_introduction_is_a_distinct_body() -> None:
     )
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
-    assert live == snapshot(
+    assert live == guide_snapshot(
         "---\n# Metadata comment\n...\nIntro.\n\n# Visible\n\nBody.\n"
     )
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 def test_contextual_eof_insert_preserves_crlf_and_shifted_undo_coordinates() -> None:
-    base = snapshot("## Installation\r\n\r\nCafé")
+    base = guide_snapshot("## Installation\r\n\r\nCafé")
     op = update("", " ☕", context=UpdateContext(before="Café"))
     tx, tx_cand = plan(base, (op,))
-    assert publish(base, tx_cand) == snapshot("## Installation\r\n\r\nCafé ☕")
+    assert publish(base, tx_cand) == guide_snapshot("## Installation\r\n\r\nCafé ☕")
 
-    live = snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé")
+    live = guide_snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé")
     committed, applied = commit(live, tx)
-    assert applied == snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕")
-    later = snapshot("## Installation\r\n\r\nA longer intro.\r\n\r\nCafé ☕")
+    assert applied == guide_snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕")
+    later = guide_snapshot("## Installation\r\n\r\nA longer intro.\r\n\r\nCafé ☕")
     committed.verify_applied(later)
-    assert publish(later, committed.prepare_undo(later).inverse) == snapshot(
+    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
         "## Installation\r\n\r\nA longer intro.\r\n\r\nCafé"
     )
 
 
 def test_prose_undo_uses_exact_owned_code_postimage_after_shift() -> None:
-    base = snapshot("## Installation\n\nUse Python.\n")
+    base = guide_snapshot("## Installation\n\nUse Python.\n")
     tx, tx_cand = plan(base, (update("Python", "`Rust`", scope=UpdateScope.PROSE),))
-    expected = snapshot("## Installation\n\nUse `Rust`.\n")
+    expected = guide_snapshot("## Installation\n\nUse `Rust`.\n")
     assert publish(base, tx_cand) == expected
     committed, applied = commit(base, tx)
     assert applied == expected
     committed.verify_applied(expected)
     assert publish(expected, committed.prepare_undo(expected).inverse) == base
 
-    shifted = snapshot("## Installation\n\nNote.\n\nUse `Rust`.\n\nUnowned `Rust`.\n")
+    shifted = guide_snapshot(
+        "## Installation\n\nNote.\n\nUse `Rust`.\n\nUnowned `Rust`.\n"
+    )
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == snapshot(
+    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
         "## Installation\n\nNote.\n\nUse Python.\n\nUnowned `Rust`.\n"
     )
-    now_fenced = snapshot("## Installation\n\n```text\nUse `Rust`.\n```\n")
+    now_fenced = guide_snapshot("## Installation\n\n```text\nUse `Rust`.\n```\n")
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(now_fenced)
     with raises_conflict(Reason.MODIFIED):
@@ -647,20 +658,24 @@ _GUIDE_PROSE_UPDATE = Update(
 
 
 def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
-    base = snapshot("## Installation\n\nUse Python.\n\n### Child\n\nRust.\n")
+    base = guide_snapshot("## Installation\n\nUse Python.\n\n### Child\n\nRust.\n")
     tx, tx_cand = plan(base, (_GUIDE_PROSE_UPDATE,))
     assert any(
         "1 existing destination occurrence" in warning
         for warning in tx_cand.effects.warnings
     )
     committed, live = commit(base, tx)
-    assert live == snapshot("## Installation\n\nUse Rust.\n\n### Child\n\nRust.\n")
-    shifted = snapshot("## Installation\n\nNote.\n\nUse Rust.\n\n### Child\n\nRust.\n")
+    assert live == guide_snapshot(
+        "## Installation\n\nUse Rust.\n\n### Child\n\nRust.\n"
+    )
+    shifted = guide_snapshot(
+        "## Installation\n\nNote.\n\nUse Rust.\n\n### Child\n\nRust.\n"
+    )
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == snapshot(
+    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
         "## Installation\n\nNote.\n\nUse Python.\n\n### Child\n\nRust.\n"
     )
-    rewritten = snapshot(
+    rewritten = guide_snapshot(
         "## Installation\n\nA Rust-inspired tool.\n\n### Child\n\nRust.\n"
     )
     with raises_conflict(Reason.MODIFIED):
@@ -675,18 +690,20 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
 ) -> None:
     heading = "## Installation\n\n"
     other = "\n## Other\n\n"
-    reviewed = snapshot(heading + "Use Python.\n" + other + "Other.\n")
+    reviewed = guide_snapshot(heading + "Use Python.\n" + other + "Other.\n")
     tx, _ = plan(reviewed, (_GUIDE_PROSE_UPDATE,))
     committed, applied = commit(reviewed, tx)
-    assert applied == snapshot(heading + "Use Rust.\n" + other + "Other.\n")
+    assert applied == guide_snapshot(heading + "Use Rust.\n" + other + "Other.\n")
 
     # An independent destination is not owned, but exact undo of the actual write is safe.
-    live = snapshot(heading + "Note.\n\nUse Rust.\n" + other + "Use Rust.\n")
+    live = guide_snapshot(heading + "Note.\n\nUse Rust.\n" + other + "Use Rust.\n")
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == snapshot(
+    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
         heading + "Note.\n\nUse Python.\n" + other + "Use Rust.\n"
     )
-    rewritten = snapshot(heading + "A Rust-inspired tool.\n" + other + "Use Rust.\n")
+    rewritten = guide_snapshot(
+        heading + "A Rust-inspired tool.\n" + other + "Use Rust.\n"
+    )
     verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
     with raises_conflict(Reason.MODIFIED):
         verify(rewritten)
@@ -700,9 +717,11 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
 def test_cross_fragment_collision_supplied_before_apply_rejects(
     first: str, second: str
 ) -> None:
-    reviewed = snapshot("## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n")
+    reviewed = guide_snapshot(
+        "## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n"
+    )
     tx, _ = plan(reviewed, (_GUIDE_PROSE_UPDATE,))
-    preapply = snapshot(
+    preapply = guide_snapshot(
         f"## Installation\n\nUse {first}.\n\n## Other\n\nUse {second}.\n"
     )
     with raises_conflict(Reason.MODIFIED):
@@ -711,23 +730,23 @@ def test_cross_fragment_collision_supplied_before_apply_rejects(
 
 def test_apply_allows_unreviewed_new_value_in_other_fragment() -> None:
     intro = "## Use Python\n\nUse Python.\n\n## Other\n\n"
-    base = snapshot(intro + "Other.\n")
+    base = guide_snapshot(intro + "Other.\n")
     tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
-    other_live = snapshot(intro + "Rust.\n")
-    assert publish(other_live, tx.revalidate(other_live).candidate) == snapshot(
+    other_live = guide_snapshot(intro + "Rust.\n")
+    assert publish(other_live, tx.revalidate(other_live).candidate) == guide_snapshot(
         "## Use Python\n\nUse Rust.\n\n## Other\n\nRust.\n"
     )
 
 
 def test_apply_allows_collision_moving_between_fragments_when_counts_match() -> None:
-    base = snapshot(
+    base = guide_snapshot(
         "## Installation\n\nUse Python.\n\n## Known\n\nRust.\n\n## Other\n\nOther.\n"
     )
     tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
-    moved = snapshot(
+    moved = guide_snapshot(
         "## Installation\n\nUse Python.\n\n## Known\n\nOther.\n\n## Other\n\nRust.\n"
     )
-    assert publish(moved, tx.revalidate(moved).candidate) == snapshot(
+    assert publish(moved, tx.revalidate(moved).candidate) == guide_snapshot(
         "## Installation\n\nUse Rust.\n\n## Known\n\nOther.\n\n## Other\n\nRust.\n"
     )
 
@@ -739,7 +758,7 @@ def test_scoped_unique_value_ignores_unselected_destinations(
     select_document: bool,
 ) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + "Use Python.\n")
+    base = guide_snapshot(heading + "Use Python.\n")
     target = (
         VfsPath.parse("guide.md")
         if select_document
@@ -756,7 +775,7 @@ def test_scoped_unique_value_ignores_unselected_destinations(
     trailing = "\n## Other\n\n" + (
         "`Rust`\n\n~~~\nRust\n~~~\n" if select_document else "Rust.\n"
     )
-    live = snapshot(heading + "A Rust-inspired tool.\n" + trailing)
+    live = guide_snapshot(heading + "A Rust-inspired tool.\n" + trailing)
     for check in (committed.verify_applied, committed.prepare_undo):
         with raises_conflict(Reason.MODIFIED):
             check(live)
@@ -765,14 +784,14 @@ def test_scoped_unique_value_ignores_unselected_destinations(
 def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned() -> (
     None
 ):
-    base = snapshot("## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n")
+    base = guide_snapshot("## Installation\n\nUse Python.\n\n## Other\n\nUse Python.\n")
     tx, _ = plan(base, (_GUIDE_PROSE_UPDATE,))
     committed, applied = commit(base, tx)
-    assert applied == snapshot(
+    assert applied == guide_snapshot(
         "## Installation\n\nUse Rust.\n\n## Other\n\nUse Rust.\n"
     )
 
-    live = snapshot(
+    live = guide_snapshot(
         "## Installation\n\nA Rust-inspired tool.\n\n## Other\n\nUse Rust.\n"
     )
     for check in (committed.verify_applied, committed.prepare_undo):
@@ -781,7 +800,7 @@ def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned(
 
 
 def test_subtree_update_tracks_renamed_ancestors_and_descendants() -> None:
-    base = snapshot(
+    base = guide_snapshot(
         "## Old\n\nOld body.\n\n### Old child\n\nOld text.\n\n## Other\n\nOld.\n"
     )
     tx, preview = plan(
@@ -789,7 +808,7 @@ def test_subtree_update_tracks_renamed_ancestors_and_descendants() -> None:
     )
     assert preview.effects.replacements == 4
     committed, applied = commit(base, tx)
-    assert applied == snapshot(
+    assert applied == guide_snapshot(
         "## New\n\nNew body.\n\n### New child\n\nNew text.\n\n## Other\n\nOld.\n"
     )
     committed.verify_applied(applied)
@@ -798,18 +817,18 @@ def test_subtree_update_tracks_renamed_ancestors_and_descendants() -> None:
 
 def test_scoped_postimage_follows_the_renamed_selection() -> None:
     suffix = "\nBody.\n\n## Other\n\nOther.\n"
-    base = snapshot("## Python\n" + suffix)
+    base = guide_snapshot("## Python\n" + suffix)
     tx, _ = plan(
         base,
         (update("Python", "Rust", title="Python", scope=UpdateScope.ALL),),
     )
     committed, applied = commit(base, tx)
-    assert applied == snapshot("## Rust\n" + suffix)
+    assert applied == guide_snapshot("## Rust\n" + suffix)
 
     drift = "\nBody.\n\n## Other\n\nRust.\n"
-    live = snapshot("## Rust\n" + drift)
+    live = guide_snapshot("## Rust\n" + drift)
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == snapshot(
+    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
         "## Python\n" + drift
     )
 
@@ -827,16 +846,16 @@ def test_overlapping_substitution_does_not_reverse_a_new_word(
     old: str, new: str, original: str, committed_text: str, unowned: str
 ) -> None:
     heading = "## Installation\n\n"
-    base = snapshot(heading + original + "\n")
+    base = guide_snapshot(heading + original + "\n")
     tx, _ = plan(base, (update(old, new),))
     committed, applied = commit(base, tx)
-    assert applied == snapshot(heading + committed_text + "\n")
-    shifted = snapshot(heading + "Note.\n\n" + committed_text + "\n")
+    assert applied == guide_snapshot(heading + committed_text + "\n")
+    shifted = guide_snapshot(heading + "Note.\n\n" + committed_text + "\n")
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == snapshot(
+    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
         heading + "Note.\n\n" + original + "\n"
     )
-    rewritten = snapshot(heading + unowned + "\n")
+    rewritten = guide_snapshot(heading + unowned + "\n")
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(rewritten)
     with raises_conflict(Reason.MODIFIED):
@@ -857,21 +876,21 @@ def test_deleted_line_retry_and_undo_require_both_gap_boundaries(
     before: str, after: str, drifted: str, context: UpdateContext
 ) -> None:
     heading = "## Installation\n"
-    base = snapshot(heading + before + "Delete\n" + after)
+    base = guide_snapshot(heading + before + "Delete\n" + after)
     tx, _ = plan(base, (update("Delete\n", "", context=context),))
     committed, live = commit(base, tx)
-    assert live == snapshot(heading + before + after)
+    assert live == guide_snapshot(heading + before + after)
     committed.verify_applied(live)
     assert publish(live, committed.prepare_undo(live).inverse) == base
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.verify_applied(snapshot(heading + drifted))
+        committed.verify_applied(guide_snapshot(heading + drifted))
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(snapshot(heading + drifted))
+        committed.prepare_undo(guide_snapshot(heading + drifted))
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.HEADING, UpdateScope.ALL])
 def test_heading_update_refuses_to_move_text_into_body(scope: UpdateScope) -> None:
-    base = snapshot("## Setup\n\nOriginal body.\n")
+    base = guide_snapshot("## Setup\n\nOriginal body.\n")
     with raises_conflict(Reason.CONSTRAINT):
         plan(
             base,
@@ -880,7 +899,7 @@ def test_heading_update_refuses_to_move_text_into_body(scope: UpdateScope) -> No
 
 
 def test_later_source_must_resolve_after_rename() -> None:
-    base = snapshot("## Installation\n\nOld.\n")
+    base = guide_snapshot("## Installation\n\nOld.\n")
     with raises_conflict(Reason.MISSING):
         plan(
             base,
@@ -892,7 +911,7 @@ def test_later_source_must_resolve_after_rename() -> None:
 
 
 def test_physical_move_refuses_heading_anchor() -> None:
-    base = snapshot("## Installation\n\nOld.\n")
+    base = guide_snapshot("## Installation\n\nOld.\n")
     anchored = Move(
         source=VfsPath.parse("guide.md"),
         destination=VfsDestination(
@@ -904,10 +923,10 @@ def test_physical_move_refuses_heading_anchor() -> None:
 
 
 def test_multiline_explicit_context_remains_required() -> None:
-    base = snapshot("## Installation\n\nPrevious line.\nOld.\n")
+    base = guide_snapshot("## Installation\n\nPrevious line.\nOld.\n")
     tx, _ = plan(
         base,
         (update("Old.", "New.", context=UpdateContext(before="Previous line.\n")),),
     )
     with raises_conflict(Reason.MISSING):
-        tx.revalidate(snapshot("## Installation\n\nChanged line.\nOld.\n"))
+        tx.revalidate(guide_snapshot("## Installation\n\nChanged line.\nOld.\n"))

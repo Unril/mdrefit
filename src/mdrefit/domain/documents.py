@@ -694,24 +694,22 @@ class Document:
             raise ConflictError(Reason.MISSING, "Section missing from document")
         return parsed.headings[index]
 
-    def section_offset(self, section: Section) -> CharOffset:
-        """Return the heading's character offset within `markdown()`, raising if absent."""
-        for owner, fragment, _, offset in self.fragment_offsets():
-            if owner is section and fragment == Fragment.HEADING:
-                return offset
-        raise ConflictError(Reason.MISSING, "Section missing from document")
+    def has_content_after(self, owner: Owner) -> bool:
+        """Include later headings at any depth and closing definitions."""
+        return bool(self.references) or self.last_body() is not owner
 
-    def insertion_offset(self, parent: Owner, index: int) -> CharOffset:
-        """Return the `markdown()` offset where a child at `index` would be inserted."""
-        if index < len(parent.children):
-            return self.section_offset(parent.children[index])
-        if isinstance(parent, Section):
-            span = sum(len(s.heading.source) + len(s.body) for s in parent.walk())
-            return CharOffset(self.section_offset(parent) + span)
-        return CharOffset(
-            len(self.body)
-            + sum(len(s.heading.source) + len(s.body) for s in self.children.walk())
-        )
+    def open_fence_after(self, owner: Owner) -> OpenFence | None:
+        """Check the body before an insertion, preserving document-relative diagnostics."""
+        if isinstance(owner, Document):
+            return OpenFence.at_end(owner.body)
+        # A heading starts a fresh block. Only list indentation or an open
+        # fence needing a line number requires the preceding Markdown.
+        if not owner.in_list and OpenFence.at_end(owner.body) is None:
+            return None
+        for node, fragment, text, offset in self.fragment_offsets():
+            if node is owner and fragment == Fragment.BODY:
+                return self.open_fence(CharOffset(offset + len(text)))
+        raise ConflictError(Reason.MISSING, "Section missing from document")
 
     def check_body_edits(self, section: Section, edits: Edits, result: str) -> None:
         """Reject body edits on list-owned sections that alter list ownership or cross item bounds."""

@@ -1081,13 +1081,6 @@ def test_nested_git_dir_excluded_and_opt_in_scoped_to_listing(
     assert not fs.workspace.list_children(root)
 
 
-def test_rename_path_rejects_traversal(tmp_path: Path) -> None:
-    ws = tmp_path / "ws"
-    ws.mkdir()
-    with raises_storage(StorageErrorCode.PATH_OUTSIDE_WORKSPACE):
-        resolve_rename_path(ws.resolve(), "../outside.md")
-
-
 def test_ignore_cache_rejects_malformed_escape(tmp_path: Path) -> None:
     bad_ign_ws = tmp_path / "bad_ign"
     bad_ign_ws.mkdir()

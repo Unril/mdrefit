@@ -19,8 +19,7 @@ from mdrefit.storage.filesystem import (
 )
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, plan, publish
-from .support import guide_snapshot as snapshot
+from .support import commit, guide_snapshot, move_file, plan, publish
 
 
 def test_body_update_with_unclosed_fence_reports_fence_error() -> None:
@@ -42,7 +41,7 @@ def test_body_update_with_unclosed_fence_reports_fence_error() -> None:
 
 def test_all_scope_updates_heading_and_its_body() -> None:
     path = PurePosixPath("guide.md")
-    base = snapshot("# SQLite\n\nSQLite\n")
+    base = guide_snapshot("# SQLite\n\nSQLite\n")
     operation = Update(
         target=path_to_vfs(path),
         scope=UpdateScope.ALL,
@@ -596,7 +595,7 @@ def test_insert_metadata_into_doc_with_frontmatter_is_occupied() -> None:
 
 
 def test_move_suggests_a_missing_parent_without_making_the_source_optional() -> None:
-    base = snapshot("# Guide\n\n## Installation\n\nSteps.\n")
+    base = guide_snapshot("# Guide\n\n## Installation\n\nSteps.\n")
     move = Move(
         source=VfsPath.parse("guide.md/## Installation"),
         destination=VfsDestination(VfsPath.parse("install.md")),
@@ -666,7 +665,7 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
 def test_update_validation_rejects_invalid_target_scope_combinations(
     target: str, scope: UpdateScope, old: str | None, new: str
 ) -> None:
-    base = snapshot("---\ntitle: Guide\n---\n# Guide\n\nBody.\n\n[a]: a.md\n")
+    base = guide_snapshot("---\ntitle: Guide\n---\n# Guide\n\nBody.\n\n[a]: a.md\n")
     operation = Update(target=VfsPath.parse(target), scope=scope, old=old, new=new)
     with raises_conflict(Reason.CONSTRAINT):
         plan(base, (operation,))

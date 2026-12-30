@@ -1,59 +1,27 @@
 """Use Atlas query results as inputs to edits."""
 
 import json
-import shlex
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from inline_snapshot import snapshot
 from ruamel.yaml import YAML
 
-from tests.assertions import snapshot_tree
+from tests.cli.examples import CATALOGUE, replay
 from tests.cli.helpers import DiskCli
 
 if TYPE_CHECKING:
     from scripts.generate_docs import WorkflowCatalogue
 
-_WORKFLOWS: WorkflowCatalogue = YAML(typ="safe", pure=True).load(
-    Path(__file__).resolve().parents[3] / "dev-docs/examples.yaml"
-)
+_WORKFLOWS: WorkflowCatalogue = YAML(typ="safe", pure=True).load(CATALOGUE)
 
 
 @pytest.mark.parametrize("name", _WORKFLOWS["examples"])
 def test_documented_workflow(name: str, atlas_cli: DiskCli) -> None:
     """Run each workflow on its own copy, carrying the real ID between steps."""
-    original = snapshot_tree(atlas_cli.root)
-    files = original
-    edit_id = ""
-    state = None
-    for step in _WORKFLOWS["examples"][name]["steps"]:
-        command = step["command"].replace("\\\n", "").replace("EDIT_ID", edit_id)
-        executable, action, *args = shlex.split(command)
-        assert executable == "mdrefit", name
-        assert action in {"query", "prepare", "apply", "undo"}, name
-        code, stdout, stderr = atlas_cli.run(action, *args)
-        assert code.value == step.get("exit_code", 0), (command, stderr)
-
-        state = step.get("after", state)
-        history = atlas_cli.json("status")
-        if state is None:
-            assert history == []
-        else:
-            (row,) = history
-            edit_id = edit_id or row["edit_id"]
-            assert row["edit_id"] == edit_id
-            assert row["status"] == state
-        assert stdout == step["stdout"].replace("EDIT_ID", edit_id), command
-        assert stderr == step.get("stderr", "").replace("EDIT_ID", edit_id), command
-        previous_files = files
-        files = snapshot_tree(atlas_cli.root)
-        if "after" not in step:
-            assert files == previous_files, command
-        elif state == "committed":
-            assert files != original, command
-        else:
-            assert files == original, command
+    for step, stdout, stderr in replay(name, _WORKFLOWS["examples"][name], atlas_cli):
+        assert stdout == step["stdout"], step["command"]
+        assert stderr == step.get("stderr", ""), step["command"]
 
 
 def test_direct_links_count_each_occurrence_once(atlas_cli: DiskCli) -> None:

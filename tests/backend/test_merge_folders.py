@@ -5,7 +5,7 @@ from typing import NamedTuple
 
 import pytest
 
-from mdrefit.domain.changes import ConsumedDocument
+from mdrefit.domain.changes import ConsumedDocument, GapEvidence, SubtreeChange
 from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Insert, Move, MoveKind, ResolvedMove
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
@@ -249,6 +249,25 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor(
         ),
     )
     tx, tx_cand = plan(base, (move,), repair_links=True)
+    # The first donor becomes H2 and renumbers the original anchor before
+    # the second donor is placed. Each gap records its own point in time.
+    parent = VfsPath.parse("handbook.md/# Handbook")
+    assert [
+        change.before
+        for change in tx_cand.effects.write_set
+        if isinstance(change, SubtreeChange)
+    ] == [
+        GapEvidence(
+            parent=parent,
+            left=VfsPathPart.heading("Intro", 2),
+            right=VfsPathPart.heading("Examples", 2),
+        ),
+        GapEvidence(
+            parent=parent,
+            left=VfsPathPart.heading("Examples", 2, occurrence=1),
+            right=VfsPathPart.heading("Examples", 2, occurrence=2),
+        ),
+    ]
     assert tx_cand.effects.resolved_moves == (
         ResolvedMove(
             kind=MoveKind.MERGE_DIRECTORY,

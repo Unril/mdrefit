@@ -31,13 +31,14 @@ Report skipped paths from CLI stderr or MCP `meta` even when no broken links wer
 
 ## Rename a file and heading together
 
-Check that `docs/install.md` is vacant. The second step uses the file’s new path. [Review the full diff](#review-apply-or-undo) before applying.
+Check that `docs/install.md` is vacant. The second step uses the file’s new path.
 
 <!-- examples:rename -->
 
 - Rename the file, then the heading at its new path. `mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation`
 - Check the repaired targets in the proposed document’s backlinks. `mdrefit query EDIT_ID/docs/install.md -s 'walk_nodes | sections | select(.title == "Installation") | .backlinks[].target' -F plain`
-- Check the rename, heading and both link destinations. If the labels stayed the same and you have approval, apply the edit. `mdrefit apply EDIT_ID`
+- Review the full diff before applying. Look for both link repairs and the heading change. `mdrefit query EDIT_ID -s '.diff' -F raw`
+- If the labels stayed the same and you have approval, apply the edit. `mdrefit apply EDIT_ID`
 - Undo the same ID to restore the file, heading and links. `mdrefit undo EDIT_ID`
 
 <!-- /examples -->
@@ -93,10 +94,9 @@ The query reads the draft at that step. Strings join with LF. No results produce
 
 ## Review, apply or undo
 
-Before applying the rename, review every affected path, read the proposed file and audit the draft.
+After reviewing the diff, read the proposed file and audit the draft before applying the rename.
 
 ```sh
-mdrefit query EDIT_ID -s '.diff' -F raw
 mdrefit query EDIT_ID/docs/install.md
 mdrefit query EDIT_ID/. -s '.audit.broken[]'
 ```

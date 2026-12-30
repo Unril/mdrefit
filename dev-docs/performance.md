@@ -34,6 +34,7 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 | Heading paths and line numbers with jq | 100 or 500 sections, each with a child heading, list and fenced example |
 | Update, preview/apply/undo | One section body in the same 100- or 500-section documents |
 | Copy or move, measured separately | One subtree between two documents with 300 sections each |
+| Document merge, preview/apply/undo | One donor with 20 or 100 top-level sections, each with a nested heading, list and fenced example, appended under an existing H1 |
 | Directory rename, preview/apply/undo | 20 or 100 referring documents |
 | Group archive, preview/apply/undo | Five interlinked files and one index pointing to all five |
 | V4A patch, preview/apply/undo | Replace a checklist item and insert a sibling in a guide with 100 preceding sections |

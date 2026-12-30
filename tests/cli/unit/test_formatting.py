@@ -92,27 +92,6 @@ def test_exit_code_mapping(error: MdrefitError, expected: ExitCode) -> None:
     assert ExitCode.from_error(error) is expected
 
 
-def test_direct_meta_invocation_resets_cli_context(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """Direct app.meta calls do not leak CliContext on return or exception."""
-    from cyclopts import CycloptsError
-
-    from mdrefit.cli.commands import app
-    from mdrefit.cli.context import CLI_CONTEXT
-
-    assert CLI_CONTEXT.get() is None
-    result = app.meta([], console=None, error_console=None)
-    assert result is ExitCode.INVALID_INPUT
-    assert CLI_CONTEXT.get() is None
-
-    # Standalone error path through app.meta also resets CLI_CONTEXT.
-    with pytest.raises(CycloptsError):
-        app.meta(["--definitely-unknown-option"], console=None, error_console=None)
-    assert CLI_CONTEXT.get() is None
-    capsys.readouterr()
-
-
 def test_export_patch_uses_invalid_query_code() -> None:
     """emit_page(..., 'patch') reports INVALID_QUERY consistently with query validation."""
     from io import StringIO

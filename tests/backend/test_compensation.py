@@ -29,10 +29,11 @@ from mdrefit.storage.workspace import (
 from tests.assertions import raises_transaction
 from tests.backend.support import move_file, plan, prepare
 
-from .pub_helpers import dir_entry as _dir_entry
 from .pub_helpers import (
+    dir_entry,
     disable_hard_links,
     fail_replace_once,
+    fail_revision_assembly,
     replacement_batch,
     tamper_after_replace_once,
 )
@@ -97,7 +98,7 @@ def test_s15_write_dependency_publishes_receiver_before_donor_and_recovers(
             donor_rel: donor_before,
             receiver_rel: None,
             PurePosixPath("tutorials"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -245,7 +246,7 @@ def test_pre_write_cancellation_propagates_without_touching_disk(
         guards={
             dest_rel: None,
             PurePosixPath("new"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -435,7 +436,7 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
         source=PurePosixPath("docs"),
         destination=PurePosixPath("learning"),
         members=(
-            _dir_entry(root, PurePosixPath("docs")),
+            dir_entry(root, PurePosixPath("docs")),
             _file_entry(root, PurePosixPath("docs/a.md")),
             _file_entry(root, PurePosixPath("docs/b.md")),
             _file_entry(root, PurePosixPath("docs/asset.png")),
@@ -467,9 +468,9 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
             PurePosixPath("docs/asset.png"): _file_entry(
                 root, PurePosixPath("docs/asset.png")
             ),
-            PurePosixPath("docs"): _dir_entry(root, PurePosixPath("docs")),
+            PurePosixPath("docs"): dir_entry(root, PurePosixPath("docs")),
             PurePosixPath("learning"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -502,12 +503,7 @@ def test_rollback_restores_moved_tree_after_member_changes(
     backend = build_backend(tmp_path, build_store(tmp_path))
     edit = prepare(backend, move_file(PurePosixPath("d"), PurePosixPath("e")), change)
 
-    def fail_assembly(_publisher: publication.BatchPublisher) -> None:
-        raise OSError("revision assembly failed")
-
-    monkeypatch.setattr(
-        publication.BatchPublisher, "_assemble_revisions", fail_assembly
-    )
+    fail_revision_assembly(monkeypatch)
     with pytest.raises(CommitError) as failed:
         backend.apply(edit.edit_id)
 
@@ -624,7 +620,7 @@ def test_grouped_relocations_compensate_when_second_rename_fails(
             PurePosixPath("learning"): None,
             PurePosixPath("learning/a.md"): None,
             PurePosixPath("learning/b.md"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     real_rename = os.rename
@@ -763,7 +759,7 @@ def _s01_transfer_fixture(
             index_rel: _rev(root, index_rel),
             receiver_rel: None,
             PurePosixPath("tutorials"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     return guide_rel, index_rel, receiver_rel, guide_raw, index_raw, batch
@@ -870,7 +866,7 @@ def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
             a_rel: _rev(root, a_rel),
             b_rel: _file_entry(root, b_rel),
             PurePosixPath("moved.md"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     real_rename = os.rename
@@ -996,7 +992,7 @@ def test_rollback_verification_rejects_restored_directory_replaced_by_file(
                 True,
             ),
             rel_blocker: None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     real_link = os.link

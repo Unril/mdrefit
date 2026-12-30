@@ -448,10 +448,13 @@ def _guide_step(step: WorkflowStep, edit_id: str) -> str:
     for stream, output in (("stdout", step["stdout"]), ("stderr", step.get("stderr"))):
         if output:
             fence = "````" if "```" in output else "```"
-            # Keep JSON byte-for-byte identical to the CLI output checked by pytest.
-            json_output = stream == "stdout" and command.endswith("-F json")
-            language = "json" if json_output else "text"
-            prefix = "<!-- dprint-ignore -->\n" if json_output else ""
+            language = "text"
+            if output.startswith("diff --git "):
+                language = "diff"
+            elif stream == "stdout" and command.endswith("-F json"):
+                language = "json"
+            # Keep the CLI's JSON spacing and any final blank line in a diff hunk.
+            prefix = "<!-- dprint-ignore -->\n" if language != "text" else ""
             blocks.append(
                 f'{prefix}{fence}{language} title="{stream}"\n{output.removesuffix("\n")}\n{fence}'
             )

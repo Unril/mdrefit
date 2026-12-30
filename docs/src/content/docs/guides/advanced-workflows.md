@@ -59,13 +59,60 @@ docs/install.md#installation
 Apply preview · Edit ID: RENAME_ID
 ```
 
-**Review the full diff before applying.** Check every change against the preview.
+Review the full diff before applying. Look for both link repairs and the heading change.
 
 ```sh placeholder="RENAME_ID"
 mdrefit query RENAME_ID -s '.diff' -F raw
 ```
 
-Check the rename, heading and both link destinations. If the labels stayed the same and you have approval, apply the edit.
+<!-- dprint-ignore -->
+```diff title="stdout"
+diff --git a/docs/guide.md b/docs/guide.md
+--- a/docs/guide.md
++++ b/docs/guide.md
+@@ -4,7 +4,7 @@
+
+ ## First steps
+
+-Complete [Setup](setup.md#install).
++Complete [Setup](install.md#installation).
+
+ ## Next steps
+
+diff --git a/docs/setup.md b/docs/install.md
+rename from docs/setup.md
+rename to docs/install.md
+--- a/docs/setup.md
++++ b/docs/install.md
+@@ -25,7 +25,7 @@
+
+ > The examples describe a local workspace; no shared service is required.
+
+-## Install
++## Installation
+
+ Run the installation command from the repository root.
+
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+
+ Project Atlas keeps a small collection of connected notes.
+
+-Start with [Setup](docs/setup.md#install), then read the [guide](docs/guide.md).
++Start with [Setup](docs/install.md#installation), then read the [guide](docs/guide.md).
+
+ See the [index][index] for the full collection.
+
+```
+
+```text title="stderr"
+warning: Applying this edit changes 3 files.
+Apply preview · Edit ID: RENAME_ID
+```
+
+If the labels stayed the same and you have approval, apply the edit.
 
 ```sh placeholder="RENAME_ID"
 mdrefit apply RENAME_ID
@@ -207,13 +254,35 @@ mdrefit query 'CONTENTS_ID/docs/setup.md/# Setup/## Contents'
 Apply preview · Edit ID: CONTENTS_ID
 ```
 
-**Review the full diff before applying.** Check every change against the preview.
+Review the full diff before applying. Only the new heading and two links should be added.
 
 ```sh placeholder="CONTENTS_ID"
 mdrefit query CONTENTS_ID -s '.diff' -F raw
 ```
 
-Apply only if the diff adds those three lines before Requirements and leaves the rest of the file unchanged.
+<!-- dprint-ignore -->
+```diff title="stdout"
+diff --git a/docs/setup.md b/docs/setup.md
+--- a/docs/setup.md
++++ b/docs/setup.md
+@@ -2,6 +2,9 @@
+
+ Prepare Project Atlas for local work.
+
++## Contents
++- [Requirements](#requirements)
++- [Install](#install)
+ ## Requirements
+
+ - Python 3.15 or later
+```
+
+```text title="stderr"
+warning: Applying this edit changes 1 file.
+Apply preview · Edit ID: CONTENTS_ID
+```
+
+Check that the insertion comes before Requirements, then apply the edit.
 
 ```sh placeholder="CONTENTS_ID"
 mdrefit apply CONTENTS_ID

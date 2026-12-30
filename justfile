@@ -155,6 +155,12 @@ workflows:
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}
 
+# Replay Atlas on fresh copies, update expected CLI output and regenerate docs.
+[group('documentation')]
+update-examples:
+    @uv run --locked --group test python -m scripts.update_examples
+    @just docs
+
 # Update only the site's npm dependencies within their declared version ranges.
 [group('documentation')]
 docs-update:

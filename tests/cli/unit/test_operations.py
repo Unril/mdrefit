@@ -22,18 +22,24 @@ _CLI_OP_ADAPTER: TypeAdapter[CliEditOperation] = TypeAdapter(CliEditOperation)
 
 
 @pytest.mark.parametrize(
-    "payload",
+    ("payload", "field", "error"),
     [
-        {"op": "move", "source": "a.md", "destination": "b.md"},
-        {"op": "move", "items": [{"source": "a.md", "destination": "b.md"}]},
-        {"op": "copy", "paths": "a.md", "destination": "b.md"},
-        {"op": "remove", "target": ["a.md"]},
-        {"op": "update", "target": "a.md", "scope": "body", "new": "x"},
+        (
+            {"op": "move", "paths": ["a.md"], "destination": "b.md", "typo": 1},
+            "typo",
+            "extra_forbidden",
+        ),
+        ({"op": "copy", "paths": "a.md", "destination": "b.md"}, "paths", "list_type"),
     ],
 )
-def test_cli_rejects_retired_selection_forms(payload: dict[str, object]) -> None:
-    with pytest.raises(ValidationError, match=r"paths|Extra inputs|valid list"):
+def test_cli_operation_rejects_extra_fields_and_scalar_paths(
+    payload: dict[str, object], field: str, error: str
+) -> None:
+    with pytest.raises(ValidationError) as caught:
         _CLI_OP_ADAPTER.validate_python(payload)
+    (issue,) = caught.value.errors()
+    assert issue["loc"] == (payload["op"], field)
+    assert issue["type"] == error
 
 
 def test_expand_steps_rejects_nested_anchor() -> None:

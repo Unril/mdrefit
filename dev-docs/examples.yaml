@@ -1,10 +1,12 @@
-# Run just docs. Each example starts on a fresh Project Atlas copy.
+# Run just docs. Use just update-examples to refresh CLI output after a change.
+# Each example starts on a fresh Project Atlas copy.
 # Tags select page/slot destinations. Steps run in order with the same edit.
 # EDIT_ID stands for the returned ID. Each page uses the example name as the
 # field prefix, e.g. RENAME_ID. The skill omits output and skill: false steps.
 # note introduces a command. effect explains the result. after records a history
 # transition. Omitted stderr is empty. Exit status defaults to 0.
-# Use | for output ending in LF and |- for output without a final newline.
+# Use | for one final LF, |- for none and |+ to keep trailing blank lines.
+# Blank diff context lines omit their single space in the displayed output.
 states:
   setup: "`docs/setup.md` has a Setup heading with two subsections, Requirements and Install."
   links: "Both `docs/guide.md` and `README.md` link to the Install heading in `docs/setup.md`."
@@ -232,18 +234,57 @@ examples:
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check the repaired targets in the proposed document’s backlinks.
-        effect: &review_diff |-
-          **Review the full diff before applying.** Check every change against the preview.
-
-          ```sh placeholder="EDIT_ID"
+      - command: &review_diff |-
           mdrefit query EDIT_ID -s '.diff' -F raw
-          ```
+        stdout: |+
+          diff --git a/docs/guide.md b/docs/guide.md
+          --- a/docs/guide.md
+          +++ b/docs/guide.md
+          @@ -4,7 +4,7 @@
+
+           ## First steps
+
+          -Complete [Setup](setup.md#install).
+          +Complete [Setup](install.md#installation).
+
+           ## Next steps
+
+          diff --git a/docs/setup.md b/docs/install.md
+          rename from docs/setup.md
+          rename to docs/install.md
+          --- a/docs/setup.md
+          +++ b/docs/install.md
+          @@ -25,7 +25,7 @@
+
+           > The examples describe a local workspace; no shared service is required.
+
+          -## Install
+          +## Installation
+
+           Run the installation command from the repository root.
+
+          diff --git a/README.md b/README.md
+          --- a/README.md
+          +++ b/README.md
+          @@ -2,7 +2,7 @@
+
+           Project Atlas keeps a small collection of connected notes.
+
+          -Start with [Setup](docs/setup.md#install), then read the [guide](docs/guide.md).
+          +Start with [Setup](docs/install.md#installation), then read the [guide](docs/guide.md).
+
+           See the [index][index] for the full collection.
+
+        stderr: |
+          warning: Applying this edit changes 3 files.
+          Apply preview · Edit ID: EDIT_ID
+        note: Review the full diff before applying. Look for both link repairs and the heading change.
       - command: |-
           mdrefit apply EDIT_ID
         stdout: |
           Applied EDIT_ID · 3 files · 1 replacement
         after: committed
-        note: Check the rename, heading and both link destinations. If the labels stayed the same and you have approval, apply the edit.
+        note: If the labels stayed the same and you have approval, apply the edit.
         effect: The file is now `docs/install.md` on disk. Both referring files link to the new heading.
       - command: |-
           mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks[].document' -F plain
@@ -324,14 +365,33 @@ examples:
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check that the list contains exactly two local links.
-        effect: *review_diff
+        skill: false
+      - command: *review_diff
+        stdout: |
+          diff --git a/docs/setup.md b/docs/setup.md
+          --- a/docs/setup.md
+          +++ b/docs/setup.md
+          @@ -2,6 +2,9 @@
+
+           Prepare Project Atlas for local work.
+
+          +## Contents
+          +- [Requirements](#requirements)
+          +- [Install](#install)
+           ## Requirements
+
+           - Python 3.15 or later
+        stderr: |
+          warning: Applying this edit changes 1 file.
+          Apply preview · Edit ID: EDIT_ID
+        note: Review the full diff before applying. Only the new heading and two links should be added.
         skill: false
       - command: |-
           mdrefit apply EDIT_ID
         stdout: |
           Applied EDIT_ID · 1 file · 1 replacement
         after: committed
-        note: Apply only if the diff adds those three lines before Requirements and leaves the rest of the file unchanged.
+        note: Check that the insertion comes before Requirements, then apply the edit.
         effect: The Contents section is now on disk.
         skill: false
       - command: |-

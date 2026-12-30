@@ -53,6 +53,23 @@ def test_merge_conforms_safe_headings_and_undo(
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
+def test_merge_reuses_titles_under_different_parents_and_renumbers_siblings() -> None:
+    source, target = PurePosixPath("source.md"), PurePosixPath("target.md")
+    receiver = b"# Guide\n\n## Setup\n\n### Notes\n\nOriginal.\n\n"
+    donor = (
+        b"### Notes\n\nMore.\n\n"
+        b"## Usage\n\n### Notes\n\nExample.\n\n"
+        b"## Setup\n\n### Notes\n\nAppendix.\n\n"
+        b"## Index\n"
+    )
+    base = Snapshot({source: donor, target: receiver})
+    tx, _ = plan(base, (move_file(source, target),))
+    committed, applied = commit(base, tx)
+    assert applied.files == {target: receiver + donor}
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
 def test_eof_terminated_frontmatter_merge_onto_nonempty_body_and_undo() -> None:
     """Merging EOF-terminated frontmatter onto a nonempty body appends LF and round-trips."""
     base = Snapshot(
@@ -306,6 +323,56 @@ def test_document_merge_refuses_unsafe_endpoints(
         destination=VfsDestination(VfsPath.parse(destination)),
     )
     with raises_conflict(Reason.CONSTRAINT):
+        plan(base, (move,))
+
+
+@pytest.mark.parametrize(
+    ("receiver", "donor", "destination", "line"),
+    [
+        pytest.param(
+            b"# Guide\n\n",
+            b"## One\n\n> ~~~py\n> code\n## Two\n",
+            "guide.md",
+            5,
+            id="between-donor-sections",
+        ),
+        pytest.param(
+            b"# Guide\n\n10. ## Note\n\n    ~~~\n    code\n",
+            b"# Next\n",
+            "guide.md",
+            5,
+            id="list-indentation-in-receiver",
+        ),
+        pytest.param(
+            b"# Guide\n\n## Last\n\n# Later\n",
+            b"### Topic\n\n~~~\ncode\n",
+            "guide.md/# Guide/## Last",
+            3,
+            id="before-ancestor-sibling",
+        ),
+        pytest.param(
+            b"# Guide\n\n[doc]: other.md\n",
+            b"## Topic\n\n~~~\ncode\n",
+            "guide.md/# Guide",
+            3,
+            id="before-closing-definitions",
+        ),
+    ],
+)
+def test_merge_refuses_open_fence_before_following_content(
+    receiver: bytes, donor: bytes, destination: str, line: int
+) -> None:
+    """Report the fence in the growing receiver or the incoming section being checked."""
+    base = Snapshot(
+        {PurePosixPath("notes.md"): donor, PurePosixPath("guide.md"): receiver}
+    )
+    move = Move(
+        source=VfsPath.parse("notes.md"),
+        destination=VfsDestination.parse(destination),
+    )
+    with raises_conflict(
+        Reason.CONSTRAINT, match=rf"unclosed code fence \(line {line}\)"
+    ):
         plan(base, (move,))
 
 

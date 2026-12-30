@@ -43,9 +43,8 @@ from tests.assertions import (
     snapshot_tree,
 )
 
-from .pub_helpers import dir_entry as _dir_entry
+from .pub_helpers import dir_entry, fail_replace_once, replacement_batch
 from .pub_helpers import disable_hard_links as _disable_hard_links
-from .pub_helpers import fail_replace_once, replacement_batch
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import rev as _rev
 
@@ -155,7 +154,7 @@ def test_publish_preserves_bom_crlf_and_creates_tracked_parents(tmp_path: Path) 
             new_rel: None,
             PurePosixPath("nested/deep"): None,
             PurePosixPath("nested"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
 
@@ -206,7 +205,7 @@ def test_publish_creation_falls_back_to_exclusive_open_without_fsync(
 
     batch = FileBatch(
         files=(FileChange(path=dest_rel, before=None, after=b"# Fresh\n"),),
-        guards={dest_rel: None, PurePosixPath(): _dir_entry(root, PurePosixPath())},
+        guards={dest_rel: None, PurePosixPath(): dir_entry(root, PurePosixPath())},
     )
     FileSystem(root).publish(batch)
     assert (root / dest_rel).read_bytes() == b"# Fresh\n"
@@ -271,7 +270,7 @@ def test_failed_creation_removes_only_the_owned_file(
     target = root / rel
     batch = FileBatch(
         files=(FileChange(path=rel, before=None, after=b"created"),),
-        guards={rel: None, PurePosixPath(): _dir_entry(root, PurePosixPath())},
+        guards={rel: None, PurePosixPath(): dir_entry(root, PurePosixPath())},
     )
 
     def fail_verification(*_args: object) -> None:
@@ -371,7 +370,7 @@ def test_partial_parent_creation_rolls_back(
             dest_rel: None,
             PurePosixPath("new/nested"): None,
             PurePosixPath("new"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     with pytest.raises(CommitError) as exc_info:
@@ -439,7 +438,7 @@ def test_rollback_restores_create_replace_and_delete(
         (root / name).write_bytes(f"old-{name}\n".encode())
     guards: dict[PurePosixPath, FileRevision | FsEntry | None] = {
         PurePosixPath("created.md"): None,
-        PurePosixPath(): _dir_entry(root, PurePosixPath()),
+        PurePosixPath(): dir_entry(root, PurePosixPath()),
         PurePosixPath("replaced.md"): _rev(root, PurePosixPath("replaced.md")),
         PurePosixPath("deleted.md"): _rev(root, PurePosixPath("deleted.md")),
         PurePosixPath("failed.md"): _rev(root, PurePosixPath("failed.md")),
@@ -501,7 +500,7 @@ def test_case_only_rename_publishes_and_verifies_result(tmp_path: Path) -> None:
     batch = FileBatch(
         files=(),
         relocations=(move,),
-        guards={src_rel: entry, PurePosixPath(): _dir_entry(root, PurePosixPath())},
+        guards={src_rel: entry, PurePosixPath(): dir_entry(root, PurePosixPath())},
     )
 
     result = FileSystem(root).publish(batch)
@@ -530,11 +529,11 @@ def test_explicit_directory_create_remove_and_compensation(
             PurePosixPath("dir"): None,
             PurePosixPath("dir/sub"): None,
             PurePosixPath("dir/sub/a.md"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     created_res = FileSystem(root).publish(create_batch)
-    assert created_res.revisions[PurePosixPath("dir/sub")] == _dir_entry(
+    assert created_res.revisions[PurePosixPath("dir/sub")] == dir_entry(
         root, PurePosixPath("dir/sub")
     )
     assert (root / "dir/sub/a.md").read_bytes() == b"hello\n"
@@ -559,8 +558,8 @@ def test_explicit_directory_create_remove_and_compensation(
                 PurePosixPath("dir/sub/a.md"): _rev(
                     root, PurePosixPath("dir/sub/a.md")
                 ),
-                PurePosixPath("dir/sub"): _dir_entry(root, PurePosixPath("dir/sub")),
-                PurePosixPath("dir"): _dir_entry(root, PurePosixPath("dir")),
+                PurePosixPath("dir/sub"): dir_entry(root, PurePosixPath("dir/sub")),
+                PurePosixPath("dir"): dir_entry(root, PurePosixPath("dir")),
             },
         )
 
@@ -647,7 +646,7 @@ def test_toctou_guards_reject_pre_write_drift(
     guards: dict[PurePosixPath, FileRevision | FsEntry | None] = {
         PurePosixPath("doc.md"): _rev(root, PurePosixPath("doc.md")),
         PurePosixPath("absent.md"): None,
-        PurePosixPath("sub"): _dir_entry(root, PurePosixPath("sub")),
+        PurePosixPath("sub"): dir_entry(root, PurePosixPath("sub")),
     }
     if drift == "modified":
         doc.write_bytes(b"external\n")
@@ -687,7 +686,7 @@ def test_exclusive_fallback_collision_reports_file_changed_and_preserves_foreign
         files=(FileChange(path=PurePosixPath("new.md"), before=None, after=b"ours\n"),),
         guards={
             PurePosixPath("new.md"): None,
-            PurePosixPath(): _dir_entry(root, PurePosixPath()),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
         },
     )
     with raises_transaction(TransactionCode.FILE_CHANGED):

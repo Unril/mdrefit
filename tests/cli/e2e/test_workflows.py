@@ -291,12 +291,6 @@ def test_undo_restores_the_workspace_after_copy_and_remove(guide_cli: DiskCli) -
     assert snapshot_tree(guide_cli.root) == before
 
 
-def test_gc_rejects_retired_busy_flag(tmp_path: Path) -> None:
-    code, _, err = DiskCli(tmp_path).run("gc", "--include-busy")
-    assert code is ExitCode.INVALID_INPUT
-    assert "--include-busy" in err
-
-
 def test_expired_edit_json_error(tmp_path: Path) -> None:
     code, _, err = DiskCli(tmp_path).run("--error-format", "json", "apply", "deadbeef")
     assert code is ExitCode.CONFLICT

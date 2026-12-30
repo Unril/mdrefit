@@ -5,6 +5,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+from ruamel.yaml import YAML
+
+from mdrefit.cli import ExitCode
+from tests.cli.helpers import DiskCli
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
 
 def test_global_options_are_identified_by_name_when_help_changes() -> None:
     body = """**Parameters**:
@@ -18,9 +26,7 @@ def test_global_options_are_identified_by_name_when_help_changes() -> None:
 - `--foo, -f STR`: Old global description.
 - `--foobar STR`: Local description.
 """
-    generator = runpy.run_path(
-        str(Path(__file__).resolve().parents[1] / "scripts/generate_docs.py")
-    )
+    generator = runpy.run_path(str(_SCRIPTS / "generate_docs.py"))
     result = generator["_strip_repeated_global_options"](body)
     assert result.count("--foo,") == 1
     assert "New global description" in result
@@ -35,6 +41,88 @@ def test_generated_docs_are_current() -> None:
         check=True,
         timeout=60,
     )
+
+
+def test_refresh_records_streams_without_storing_a_real_edit_id(tmp_path: Path) -> None:
+    catalogue = tmp_path / "examples.yaml"
+    catalogue.write_text(
+        """\
+# Keep the setup instructions.
+examples:
+  move:
+    steps:
+      - command: mdrefit prepare move docs/setup.md docs/install.md
+        note: Leave the file on disk.
+        stdout: stale
+        stderr: obsolete
+        after: pending
+      - command: mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path' -F plain
+        stdout: stale
+""",
+        encoding="utf-8",
+    )
+    runpy.run_path(str(_SCRIPTS / "update_examples.py"))["refresh"](catalogue)
+    text = catalogue.read_text(encoding="utf-8")
+    assert text.startswith("# Keep the setup instructions.")
+    move, query = YAML(typ="safe", pure=True).load(text)["examples"]["move"]["steps"]
+    assert move["note"] == "Leave the file on disk."
+    assert move["after"] == "pending"
+    assert "Prepared EDIT_ID" in move["stdout"]
+    assert "stderr" not in move
+    assert query["stdout"] == "docs/guide.md\nREADME.md\n"
+    assert query["stderr"].endswith("Apply preview · Edit ID: EDIT_ID\n")
+
+
+@pytest.mark.parametrize("output", ["Prepared wrong-id", "Prepared"])
+def test_refresh_requires_the_stored_edit_id_in_prepare_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, output: str
+) -> None:
+    run = DiskCli.run
+
+    def misreport(
+        self: DiskCli, *args: str, stdin: str = ""
+    ) -> tuple[ExitCode, str, str]:
+        result = run(self, *args, stdin=stdin)
+        return (result[0], output, "") if args[0] == "prepare" else result
+
+    monkeypatch.setattr(DiskCli, "run", misreport)
+    catalogue = tmp_path / "examples.yaml"
+    original = """\
+examples:
+  move:
+    steps:
+      - command: mdrefit prepare move docs/setup.md docs/install.md
+        stdout: stale
+        after: pending
+"""
+    catalogue.write_text(original, encoding="utf-8")
+    update = runpy.run_path(str(_SCRIPTS / "update_examples.py"))
+    with pytest.raises(AssertionError, match="mdrefit prepare"):
+        update["refresh"](catalogue)
+    assert catalogue.read_text(encoding="utf-8") == original
+
+
+def test_refresh_rejects_an_incomplete_rename_without_updating_earlier_steps(
+    tmp_path: Path,
+) -> None:
+    # This move succeeds, but skips the documented heading change and anchor repairs.
+    catalogue = tmp_path / "examples.yaml"
+    original = """\
+examples:
+  rename:
+    steps:
+      - command: mdrefit prepare move docs/setup.md docs/install.md
+        stdout: stale
+        after: pending
+      - command: mdrefit apply EDIT_ID
+        stdout: stale
+        after: committed
+"""
+    catalogue.write_text(original, encoding="utf-8")
+    update = runpy.run_path(str(_SCRIPTS / "update_examples.py"))
+    with pytest.raises(AssertionError, match="mdrefit apply"):
+        update["refresh"](catalogue)
+    assert catalogue.read_text(encoding="utf-8") == original
 
 
 def test_workflow_guides_show_results_at_the_right_level_of_detail() -> None:
@@ -57,8 +145,9 @@ def test_workflow_guides_show_results_at_the_right_level_of_detail() -> None:
     assert "Undone AUDIT_ID · 0 files" not in cli
     assert "Noop RENAME_ID · 0 files" in advanced
     for edit_id in ("RENAME_ID", "CONTENTS_ID"):
-        review = f"mdrefit query {edit_id} -s '.diff' -F raw"
-        assert advanced.index(review) < advanced.index(f"mdrefit apply {edit_id}")
+        review = advanced.index(f"mdrefit query {edit_id} -s '.diff' -F raw")
+        apply = advanced.index(f"mdrefit apply {edit_id}")
+        assert '```diff title="stdout"\ndiff --git ' in advanced[review:apply]
     assert skill.count("mdrefit undo EDIT_ID") == 1
     assert 'select(.level == 2 and .title != "Contents")' in skill
     assert "mdrefit prepare update 'docs/setup.md/# Setup/## Contents'" in skill

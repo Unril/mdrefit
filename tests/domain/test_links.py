@@ -12,7 +12,6 @@ from mdrefit.domain.links import (
     LinkKind,
     rebase_spelling,
     relabeled_destinations,
-    scan_links,
     target_path,
 )
 from mdrefit.domain.markdown import ParsedSource
@@ -21,6 +20,7 @@ from mdrefit.domain.references import ReferenceIndex, RepairPlan
 from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
 from tests.assertions import raises_conflict
+from tests.domain.support import scan_links
 
 
 @pytest.mark.parametrize(

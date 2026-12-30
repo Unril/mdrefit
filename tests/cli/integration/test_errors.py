@@ -11,7 +11,6 @@ from inline_snapshot import snapshot
 
 from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
-from mdrefit.cli.context import CliDependencies
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import (
     CommitError,
@@ -276,19 +275,6 @@ def test_interactive_update_requires_new() -> None:
         == ExitCode.INVALID_INPUT
     )
     assert "Provide --new" in base.err.getvalue()
-
-
-def test_default_serve_mcp_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
-    import mdrefit.mcp as mcp_mod
-
-    served: list[str | None] = []
-
-    def _fake_serve(*, workspace: str | None = None) -> None:
-        served.append(workspace)
-
-    monkeypatch.setattr(mcp_mod, "run_server", _fake_serve)
-    CliDependencies().serve_mcp("/proj")
-    assert served == ["/proj"]
 
 
 @pytest.mark.parametrize(

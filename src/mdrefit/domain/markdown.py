@@ -136,6 +136,8 @@ class OpenFence(NamedTuple):
     @classmethod
     def at_end(cls, text: str) -> OpenFence | None:
         """Parse a detached fragment when no document outline is available."""
+        if "```" not in text and "~~~" not in text:
+            return None
         return _terminal_open_fence(
             parse_blocks(text, inline=False, frontmatter=False), text
         )

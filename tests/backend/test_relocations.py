@@ -12,7 +12,6 @@ from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.workspace import LinkPolicy, VfsEntry
 from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.query import VfsQuery
-from mdrefit.storage import publication
 from mdrefit.storage.batch import (
     BatchSpec,
     DirectoryAction,
@@ -30,6 +29,7 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
+from .pub_helpers import fail_revision_assembly
 from .store_helpers import write_text
 from .support import CountingReader, commit, move_file, plan, prepare, publish
 
@@ -416,11 +416,8 @@ def test_replacement_rollback_restores_exact_spelling_and_allows_retry(
         backend.apply(edit.edit_id)
     before = snapshot_tree(root)
 
-    def fail_assembly(_publisher: publication.BatchPublisher) -> None:
-        raise OSError("assembly failed")
-
     with monkeypatch.context() as patch:
-        patch.setattr(publication.BatchPublisher, "_assemble_revisions", fail_assembly)
+        fail_revision_assembly(patch)
         with pytest.raises(CommitError, match="verified rollback"):
             (backend.undo if undo else backend.apply)(edit.edit_id)
     assert snapshot_tree(root) == before
@@ -477,11 +474,8 @@ def test_retry_undo_after_recreating_an_archive_member(
     backend.apply(edit.edit_id)
     applied = snapshot_tree(root)
 
-    def fail_assembly(_publisher: publication.BatchPublisher) -> None:
-        raise OSError("assembly failed")
-
     with monkeypatch.context() as patch:
-        patch.setattr(publication.BatchPublisher, "_assemble_revisions", fail_assembly)
+        fail_revision_assembly(patch)
         with pytest.raises(CommitError, match="verified rollback"):
             backend.undo(edit.edit_id)
     assert snapshot_tree(root) == applied

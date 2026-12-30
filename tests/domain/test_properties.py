@@ -9,7 +9,6 @@ from hypothesis import strategies as st
 from mdrefit.domain.documents import Document
 from mdrefit.domain.edits import CharOffset
 from mdrefit.domain.frontmatter import Frontmatter, FrontmatterFormat
-from mdrefit.domain.links import scan_links
 from mdrefit.domain.paths import (
     VfsPath,
     VfsPathPart,
@@ -29,6 +28,7 @@ from mdrefit.domain.text import (
 )
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.errors import InputError, InputErrorCode
+from tests.domain.support import scan_links
 from tests.op_strategies import PLAIN_WORD
 
 _SPAN_ITEM = st.tuples(

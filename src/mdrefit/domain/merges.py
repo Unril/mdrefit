@@ -1,5 +1,6 @@
 """Plan validated document and directory merges while preserving shared reference definitions."""
 
+from collections.abc import Mapping
 from dataclasses import replace
 from operator import attrgetter
 
@@ -13,8 +14,9 @@ from .documents import (
     Section,
     clone_for_transfer,
     collect_addresses,
+    paths,
 )
-from .draft import VfsDraft
+from .draft import BoundOwner, VfsDraft
 from .edits import CharOffset, Edit, Edits, compose
 from .frontmatter import Frontmatter
 from .intents import MoveKind, ResolvedMove
@@ -26,7 +28,7 @@ from .link_checks import (
     verify_merge_definitions,
 )
 from .markdown import HeadingStyle
-from .paths import VfsDestination, VfsPath
+from .paths import VfsDestination, VfsPath, VfsPathPart
 from .references import AppendedFragment, ReferenceIndex
 from .text import missing_blank_separator
 from .transfer_finalizer import TransferFinalizer, section_placement
@@ -110,6 +112,43 @@ def _merge_warning(
     return f"{placement} and {action} {originals} on apply."
 
 
+class _MergeReceiver:
+    """Keep live addresses across the insertions of a single document or folder merge."""
+
+    def __init__(self, bound: BoundOwner, before: VfsPathPart | None) -> None:
+        self.file = bound.physical
+        self.parent = bound.owner
+        self.sibling = self.parent.children.select(before) if before else None
+        self.style: HeadingStyle | None = bound.document.heading_style
+        self.addresses = bound.addresses()
+        self._sibling_keys: dict[Owner, set[tuple[str, int]]] = {}
+
+    def place(self, node: Section, finalizer: TransferFinalizer) -> None:
+        """Capture the original gap before indexing the section at its fitted level."""
+        parent, index = section_placement(self.parent, self.sibling, node.heading.level)
+        if parent not in self._sibling_keys:
+            self._sibling_keys[parent] = {
+                child.heading_key for child in parent.children
+            }
+        finalizer.place_transfer(
+            self.file, parent, index, node, style=self.style, addresses=self.addresses
+        )
+        self._record_insertion(parent, node)
+
+    def _record_insertion(self, parent: Owner, node: Section) -> None:
+        """A duplicate can renumber existing siblings and all their descendants."""
+        key = node.heading_key
+        if not key[0]:
+            return  # Untitled branches have no virtual addresses.
+        siblings = self._sibling_keys[parent]
+        path = self.addresses[parent]
+        if key in siblings:
+            self.addresses.update(paths(parent, path))
+        else:
+            siblings.add(key)
+            self.addresses.update(paths(node, path.child(VfsPathPart.heading(*key))))
+
+
 class DocumentMerger:
     """Validate and execute document and directory merges, metadata and definition checks."""
 
@@ -148,25 +187,26 @@ class DocumentMerger:
             )
 
     def _append_prose(
-        self, source: VfsPath, target: VfsPath, parent: Owner, index: int, prose: str
+        self, source: VfsPath, receiver: _MergeReceiver, prose: str
     ) -> None:
         """Append pre-heading text to the preceding body at the actual Markdown boundary."""
         if not prose:
             return
         draft = self._draft
-        doc = draft.documents[target]
-        addresses = collect_addresses({target: doc})
+        doc = draft.documents[receiver.file]
+        parent, sibling = receiver.parent, receiver.sibling
+        index = parent.children.index(sibling) if sibling else len(parent.children)
         previous = self._finalizer.close_preceding(
             doc,
             parent,
             index,
-            addresses,
+            receiver.addresses,
             blank_before=not prose.startswith("\n"),
         )
         fragment = (
             Fragment.PREAMBLE if isinstance(previous, Document) else Fragment.BODY
         )
-        path = addresses[previous]
+        path = receiver.addresses[previous]
         end = CharOffset(len(fragment.read(previous)))
         self.appends[source, Fragment.PREAMBLE] = AppendedFragment(
             owner=previous, fragment=fragment, offset=end
@@ -178,7 +218,13 @@ class DocumentMerger:
         )
 
     def _append_references(
-        self, target: VfsPath, text: str, *, source: VfsPath | None, omissions: Edits
+        self,
+        target: VfsPath,
+        text: str,
+        *,
+        source: VfsPath | None,
+        omissions: Edits,
+        addresses: Mapping[Owner, VfsPath] | None = None,
     ) -> None:
         """Keep incoming definitions after the receiver's final section and existing labels."""
         receiver = self._draft.documents[target]
@@ -187,11 +233,13 @@ class DocumentMerger:
             return
         current = receiver.references
         if not current:
+            if addresses is None:
+                addresses = collect_addresses({target: receiver})
             self._finalizer.close_preceding(
                 receiver,
                 receiver,
                 len(receiver.children),
-                collect_addresses({target: receiver}),
+                addresses,
                 blank_before=True,
             )
         separator = "\n" if current and not current.endswith("\n") else ""
@@ -245,12 +293,9 @@ class DocumentMerger:
     def _merge_one_donor(
         self,
         source: VfsPath,
-        target_file: VfsPath,
         donor: Document,
-        parent: Owner,
-        sibling: Section | None,
+        receiver: _MergeReceiver,
         *,
-        style: HeadingStyle | None,
         omissions: Edits,
         keep_source: bool,
     ) -> None:
@@ -261,25 +306,29 @@ class DocumentMerger:
             clone_for_transfer(donor, self._clone_sources) if keep_source else donor
         )
         if incoming.frontmatter is not None:
-            self.merge_frontmatter(target_file, incoming.frontmatter)
-        index = parent.children.index(sibling) if sibling else len(parent.children)
-        self._append_prose(source, target_file, parent, index, incoming.body)
+            self.merge_frontmatter(receiver.file, incoming.frontmatter)
+        self._append_prose(source, receiver, incoming.body)
         for node in incoming.children:
-            owner, slot = section_placement(parent, sibling, node.heading.level)
-            self._finalizer.place_transfer(target_file, owner, slot, node, style=style)
+            receiver.place(node, self._finalizer)
         if incoming.references:
             self._append_references(
-                target_file, incoming.references, source=source, omissions=omissions
+                receiver.file,
+                incoming.references,
+                source=source,
+                omissions=omissions,
+                addresses=receiver.addresses,
             )
         if text is not None:
             self._draft.remove_physical_file(source)
-            self.merged[source] = MergedDocument(file=target_file, parent=parent)
+            self.merged[source] = MergedDocument(
+                file=receiver.file, parent=receiver.parent
+            )
             self._draft.step.record_change(
                 ConsumedDocument(
                     action=PhysicalAction.REMOVE,
                     path=source,
                     text=text,
-                    receiver=target_file,
+                    receiver=receiver.file,
                 )
             )
 
@@ -309,18 +358,12 @@ class DocumentMerger:
         )
         if shared:
             self._shared_definitions[target_file] = shared
-        sibling = (
-            parent.children.select(destination.before) if destination.before else None
-        )
-        style = receiver.document.heading_style
+        target = _MergeReceiver(receiver, destination.before)
         for path, donor in loaded:
             self._merge_one_donor(
                 path,
-                target_file,
                 donor,
-                parent,
-                sibling,
-                style=style,
+                target,
                 omissions=omissions[path],
                 keep_source=keep_source,
             )

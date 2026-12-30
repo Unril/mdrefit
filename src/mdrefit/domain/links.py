@@ -28,7 +28,6 @@ from more_itertools import rlocate
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edits
-from .frontmatter import Frontmatter
 from .markdown import LineNumber, ParsedSource
 from .paths import has_drive_prefix
 from .text import Span, contains_offset, is_escaped, merge_overlapping_spans
@@ -45,7 +44,6 @@ __all__ = [
     "posix_parent",
     "rebase_spelling",
     "relabeled_destinations",
-    "scan_links",
     "target_path",
 ]
 
@@ -670,17 +668,3 @@ def rebase_spelling(
             f"Cannot represent rewritten link target {relative!r} in supported Markdown syntax.",
         )
     return relative, use_angle
-
-
-def scan_links(text: str) -> tuple[Link, ...]:
-    """Scan a standalone Markdown source, including YAML/TOML frontmatter boundaries."""
-    frontmatter, body = Frontmatter.extract(text)
-    links = LinkScan(ParsedSource.from_body(body)).links
-    if frontmatter is None:
-        return links
-    char_shift = len(frontmatter.render())
-    line_shift = frontmatter.line_count
-    return tuple(
-        replace(link.shifted(char_shift), line=LineNumber(link.line + line_shift))
-        for link in links
-    )

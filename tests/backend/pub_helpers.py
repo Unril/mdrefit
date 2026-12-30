@@ -10,8 +10,18 @@ from typing import Literal
 
 import pytest
 
+from mdrefit.storage import publication
 from mdrefit.storage.batch import FileBatch, FileChange, FsEntry, FsMove
 from mdrefit.storage.workspace import FileIdentity, FileRevision, read_revision
+
+
+def fail_revision_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force rollback after the batch writes, while collecting the resulting revisions."""
+
+    def fail(_publisher: publication.BatchPublisher) -> None:
+        raise OSError("revision assembly failed")
+
+    monkeypatch.setattr(publication.BatchPublisher, "_assemble_revisions", fail)
 
 
 def disable_hard_links(

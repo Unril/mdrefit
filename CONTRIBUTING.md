@@ -46,9 +46,13 @@ just check-all
 - **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
 - **Project Atlas workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. For example, `skill/read` gives the skill a short recipe and `query/start` shows the same commands with output. Use `cli/…` for everyday edits, `advanced/…` for walkthroughs and `readme/…` or `home/…` for the introductions. Keep shell pipelines and one-off illustrations in Markdown.
 
-Each workflow starts on a fresh copy of Atlas. Reference a shared starting state in `before`, then list the steps in order. Use `note` for the action and an optional `effect` to explain the result. Add `skill: false` to omit a step from the short recipe. Record the exact `command` and `stdout`, plus `stderr` when present, `exit_code` for nonzero exits and `after` when edit history changes. CLI tests replay the steps together.
+Each workflow starts on a fresh copy of Atlas. Reference a shared starting state in `before`, then list the steps in order. Give every command its own step, including diff reviews. Use `note` for the action and an optional `effect` to explain the result. Add `skill: false` to omit a step from the short recipe. Record `command` and `stdout`, plus `stderr` when present, `exit_code` for nonzero exits and `after` when edit history changes.
 
 Write `EDIT_ID` wherever a step uses the full ID from `prepare`. Each workflow gets its own placeholder on the site, such as `RENAME_ID` for `rename`. Starlight shares a field’s value across all matching blocks on a page.
+
+After an intentional CLI output change, run `just update-examples`. It replays the workflows, refreshes `stdout` and `stderr`, then regenerates the guides and skill. Review the diff before committing. Normal tests only read the catalogue.
+
+The refresh still checks exit codes, history and file contents. For a new workflow that applies an edit, describe its expected changes in [the Atlas checks](tests/cli/examples.py). Both tests and refresh compare the entire saved workspace with that expectation. Undo must restore the original files.
 
 To add a new slot such as `query/start`, place `<!-- examples:start -->` and `<!-- /examples -->` on separate lines in the jq guide, outside code fences. The generator fills that slot in catalogue order. Edit generated examples in YAML.
 

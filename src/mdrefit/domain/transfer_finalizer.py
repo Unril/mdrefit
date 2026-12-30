@@ -163,15 +163,14 @@ class TransferFinalizer:
         incoming: Section | None = None,
     ) -> Owner:
         """Close the preceding fragment and retain each separately owned separator."""
-        boundary = doc.insertion_offset(parent, index)
-        fence = doc.open_fence(boundary)
-        if incoming is not None and boundary < len(doc.markdown()):
-            incoming.separate_from_next()
         previous, fragment = (
             parent.children[index - 1].tail_fragment()
             if index
             else parent.direct_tail()
         )
+        fence = doc.open_fence_after(previous)
+        if incoming is not None and doc.has_content_after(previous):
+            incoming.separate_from_next()
         draft = self._draft
         path = addresses[previous]
         text = fragment.read(previous)
@@ -208,10 +207,12 @@ class TransferFinalizer:
         style: HeadingStyle | None = None,
         restore_gap: GapEvidence | None = None,
         donor: Owner | None = None,
+        addresses: Mapping[Owner, VfsPath] | None = None,
     ) -> None:
         """Separate, insert and register a moved or merged section with its undo origin."""
         doc = self._draft.documents[file]
-        addresses = collect_addresses({file: doc})
+        if addresses is None:
+            addresses = collect_addresses({file: doc})
         fit_section(self._draft, parent, index, node, file, style=style)
         origin = before or GapEvidence.capture(parent, index, addresses)
         self.close_preceding(
@@ -242,10 +243,7 @@ class TransferFinalizer:
             text = fragment.read(owner)
             if not text.endswith("\n\n"):
                 continue
-            if doc.references:
-                continue
-            offset = doc.insertion_offset(parent, len(parent.children))
-            if offset < len(doc.markdown()) or doc.open_fence(offset) is not None:
+            if doc.has_content_after(owner) or doc.open_fence_after(owner) is not None:
                 continue
             end = CharOffset(len(text))
             start = CharOffset(len(text.rstrip("\n")) + 1)

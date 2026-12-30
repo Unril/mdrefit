@@ -11,16 +11,16 @@ from pytest_benchmark.fixture import BenchmarkFixture
 from mdrefit.backend import Backend
 from mdrefit.domain.intents import Insert, Move, Operation, Update, UpdateScope
 from mdrefit.domain.link_checks import resolve_local_path
-from mdrefit.domain.links import scan_links
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem
 from tests.assertions import snapshot_tree
 from tests.backend.support import prepare
+from tests.domain.support import scan_links
 
 
-def _document(prefix: str, sections: int) -> bytes:
+def _sections(prefix: str, sections: int) -> bytes:
     """Build deterministic sections with lists, fenced examples, and nested headings."""
     blocks = [
         f"## {prefix} {i}\n\n"
@@ -30,7 +30,11 @@ def _document(prefix: str, sections: int) -> bytes:
         f"### Details\n\nDetails for {prefix} {i}.\n"
         for i in range(sections)
     ]
-    return ("# Guide\n\n" + "\n".join(blocks)).encode()
+    return "\n".join(blocks).encode()
+
+
+def _document(prefix: str, sections: int) -> bytes:
+    return b"# Guide\n\n" + _sections(prefix, sections)
 
 
 def _measure[T](benchmark: BenchmarkFixture, workflow: Callable[[], T]) -> T:
@@ -232,6 +236,25 @@ def test_transfer_round_trip(
             "source.md": src_original.replace(section, b"") if move else src_original,
             "destination.md": dst_original[:offset] + section + dst_original[offset:],
         },
+    )
+
+
+@pytest.mark.parametrize("sections", [20, 100])
+def test_document_merge_round_trip(
+    benchmark: BenchmarkFixture, tmp_path: Path, sections: int
+) -> None:
+    """Keep the donor headings at the top level so each one needs placement."""
+    donor = _sections("Topic", sections)
+    receiver = b"# Handbook\n\nOverview.\n\n"
+    _round_trip(
+        benchmark,
+        tmp_path,
+        Move(
+            source=VfsPath.parse("topics.md"),
+            destination=VfsDestination.parse("handbook.md"),
+        ),
+        initial={"topics.md": donor, "handbook.md": receiver},
+        applied={"handbook.md": receiver + donor},
     )
 
 

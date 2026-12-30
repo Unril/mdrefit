@@ -55,7 +55,7 @@ from tests.backend.support import inspect_edit, prepare
 
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
-from .store_helpers import build_backend as _make_backend
+from .store_helpers import build_backend
 from .store_helpers import build_store as _make_store
 from .store_helpers import write_text as _write_text
 from .support import move_file
@@ -70,7 +70,7 @@ def test_malformed_ids_raise_invalid_operation(tmp_path: Path, bad_id: str) -> N
     """Malformed edit IDs raise INVALID_OPERATION across apply, undo, and query."""
     ws_a = tmp_path / "a"
     _write_text(ws_a / "doc.md", "# Guide\n\nalpha\n")
-    backend_a = _make_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
+    backend_a = build_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
     with raises_input(InputErrorCode.INVALID_OPERATION):
         backend_a.apply(EditId(bad_id))
     with raises_input(InputErrorCode.INVALID_OPERATION):
@@ -86,8 +86,8 @@ def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> 
     ws_b = tmp_path / "b"
     _write_text(ws_a / "doc.md", "# Guide\n\nalpha\n")
     _write_text(ws_b / "doc.md", "# Guide\n\nalpha\n")
-    backend_a = _make_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
-    backend_b = _make_backend(ws_b, _make_store(ws_b))
+    backend_a = build_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
+    backend_b = build_backend(ws_b, _make_store(ws_b))
     created = prepare(backend_a, _body_update())
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
         if method == "query":
@@ -100,7 +100,7 @@ def test_wrong_workspace_id_raises_edit_expired(tmp_path: Path, method: str) -> 
 def test_invalid_reference_cannot_undo_the_only_edit(tmp_path: Path, text: str) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
-    backend = _make_backend(ws, _make_store(ws, ids=["abc11111"]))
+    backend = build_backend(ws, _make_store(ws, ids=["abc11111"]))
     edit = prepare(backend, _body_update())
     with raises_input(InputErrorCode.INVALID_OPERATION):
         backend.undo(EditRef(text))
@@ -123,7 +123,7 @@ def test_short_reference_is_resolved_inside_the_workspace_lock(
     ws = tmp_path / "ws"
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(ws, ids=["abc11111", "abc22222"])
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     first = prepare(backend, _body_update())
     second = prepare(backend, _body_update())
 
@@ -159,7 +159,7 @@ def test_short_reference_is_resolved_inside_the_workspace_lock(
 @pytest.mark.parametrize("ref", ["-1", "-5", "fff"])
 @pytest.mark.parametrize("action", ["query", "apply", "undo"])
 def test_missing_short_reference_expires(tmp_path: Path, ref: str, action: str) -> None:
-    backend = _make_backend(tmp_path, _make_store(tmp_path, ids=["abc11111"]))
+    backend = build_backend(tmp_path, _make_store(tmp_path, ids=["abc11111"]))
     if ref != "-1":
         _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
         prepare(backend, _body_update())
@@ -179,7 +179,7 @@ def test_preflight_io_failure_allows_retry(
 ) -> None:
     doc = tmp_path / "doc.md"
     _write_text(doc, "# Guide\n\nalpha\n")
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit_id = prepare(backend, _body_update()).edit_id
     if undo:
         backend.apply(edit_id)
@@ -202,7 +202,7 @@ def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
     doc = tmp_path / "doc.md"
     _write_text(doc, "# Guide\n\nalpha\n")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     edit_id = prepare(backend, _body_update()).edit_id
     db = store.db_path
     with closing(sqlite3.connect(db)) as conn:
@@ -216,7 +216,7 @@ def test_sqlite_failure_after_publication_blocks_replay(tmp_path: Path) -> None:
         backend.apply(edit_id)
     assert doc.read_bytes() == b"# Guide\n\nbeta\n"
     assert not (tmp_path / ".mdrefit").exists()
-    reopened = _make_backend(tmp_path, _make_store(tmp_path))
+    reopened = build_backend(tmp_path, _make_store(tmp_path))
     (row,) = reopened.list_records()
     assert row.edit_id == edit_id
     assert row.busy
@@ -231,7 +231,7 @@ def test_reoccupied_directory_after_removal_blocks_replay(
 ) -> None:
     directory = tmp_path / "archive"
     directory.mkdir()
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit_id = prepare(backend, Remove(target=VfsPath.parse("archive"))).edit_id
     rmdir = Path.rmdir
 
@@ -263,7 +263,7 @@ def test_unverified_directory_creation_during_undo_blocks_replay(
     directory.mkdir()
     if target == "archive/doc.md":
         (directory / "doc.md").write_bytes(b"restore")
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit_id = prepare(backend, Remove(target=VfsPath.parse(target))).edit_id
     backend.apply(edit_id)
     if target == "archive/doc.md":
@@ -292,7 +292,7 @@ def test_created_directory_replaced_by_file_requires_inspection(
 ) -> None:
     directory = tmp_path / "archive"
     directory.mkdir()
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit_id = prepare(backend, Remove(target=VfsPath.parse("archive"))).edit_id
     backend.apply(edit_id)
     mkdir = Path.mkdir
@@ -316,7 +316,7 @@ def test_uncertain_publication_paths_survive_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit_id = prepare(backend, _body_update()).edit_id
 
     def uncertain_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
@@ -331,7 +331,7 @@ def test_uncertain_publication_paths_survive_retry(
         with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
             backend.apply(edit_id)
     assert failed.value.uncertain_paths == ("doc.md",)
-    reopened = _make_backend(tmp_path, _make_store(tmp_path))
+    reopened = build_backend(tmp_path, _make_store(tmp_path))
     (row,) = reopened.list_records()
     assert row.busy
     assert row.uncertain_paths == ("doc.md",)
@@ -344,7 +344,7 @@ def test_saved_review_counts_files_only_when_selected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
-    backend = _make_backend(tmp_path, _make_store(tmp_path))
+    backend = build_backend(tmp_path, _make_store(tmp_path))
     edit = prepare(backend, _body_update())
     counts = FileBatch.file_change_counts
     calls = 0
@@ -372,7 +372,7 @@ def test_oversized_review_can_be_requeried_without_preparing_again(
 ) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     steps = (Step(operation=_body_update()),)
     with raises_input(InputErrorCode.INVALID_QUERY) as failure:
         backend.prepare(steps, max_page_bytes=8)
@@ -481,7 +481,7 @@ def test_status_distinguishes_interruption_from_active_publication(
 ) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     edit = prepare(backend, _body_update())
     saw_active = False
     with (
@@ -518,7 +518,7 @@ def test_collection_during_undo_never_writes(
     doc = ws / "doc.md"
     _write_text(doc, "# Guide\n\nalpha\n")
     store = _make_store(ws)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     edit = prepare(backend, _body_update())
     backend.apply(edit.edit_id)
     publication = store.publication
@@ -528,7 +528,7 @@ def test_collection_during_undo_never_writes(
         if reclaimed:
             other = tmp_path / "other"
             _write_text(other / "doc.md", "# Guide\n\nalpha\n")
-            foreign = _make_backend(other, _make_store(other, ids=[str(edit_id)]))
+            foreign = build_backend(other, _make_store(other, ids=[str(edit_id)]))
             assert prepare(foreign, _body_update()).edit_id == edit_id
 
     if before_load:
@@ -579,7 +579,7 @@ def test_query_never_resets_updated_at_and_renders_undo_preview(
     _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
     now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
     store = _make_store(ws, clock=lambda: now[0])
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
 
     res = prepare(backend, _body_update())
     created_updated = backend.list_records()[0].updated_at
@@ -609,7 +609,7 @@ def test_s11_overlapping_edits_atomic_save_and_verified_retry(
     ws = tmp_path / "ws"
     doc = ws / "guide.md"
     _write_text(doc, "# Guide\n\n## Installation\n\nUse SQLite with Python.\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     install = VfsPath.parse("guide.md/# Guide/## Installation")
     a = prepare(
         backend,
@@ -663,7 +663,7 @@ def test_stale_second_hunk_leaves_patch_pending_and_first_hunk_unwritten(
     _write_text(
         guide, "# Guide\n\n## Installation\n\nInstall using pip.\nRun python app.py.\n"
     )
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     patch = "@@\n-Install using pip.\n+Install using uv.\n@@\n-Run python app.py.\n+Run uv run app.py.\n"
     target = VfsPath.parse("guide.md/# Guide/## Installation")
     edit = prepare(backend, parse_v4a(target, patch))
@@ -686,7 +686,7 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
     binary_path.parent.mkdir(parents=True, exist_ok=True)
     binary_path.write_bytes(binary)
     store = _make_store(ws)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
 
     patch = parse_v4a(
         VfsPath.parse("guide.md/# Guide/## Install"), "@@\n-Old.\n+New.\n"
@@ -737,7 +737,7 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
     _write_text(ws / "index.md", "See [Setup](guide.md#setup).\n")
     _write_text(ws / "notes" / "a.md", "# A\n\nBody A.\n")
     _write_text(ws / "# notes" / "x.md", "# X\n\nBody X.\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
 
     ext = prepare(
         backend,
@@ -787,7 +787,7 @@ def test_undo_reports_cleanup_failure_after_restoring_file(
 ) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "guide.md", "# Guide\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     edit = prepare(
         backend,
         Move(
@@ -816,16 +816,16 @@ def test_remove_ignored_child_requires_explicit_opt_in_across_sessions(
     child = ws / "archive" / "notes.tmp"
     _write_text(ws / ".gitignore", "*.tmp\n")
     _write_text(child, "keep me\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     remove = Remove(target=VfsPath.parse("archive"))
     with raises_conflict(Reason.CONSTRAINT):
         prepare(backend, remove)
     assert child.read_bytes() == b"keep me\n"
 
     edit = prepare(backend, remove, include_ignored_glob="archive/*.tmp")
-    _make_backend(ws, _make_store(ws)).apply(edit.edit_id)
+    build_backend(ws, _make_store(ws)).apply(edit.edit_id)
     assert not child.parent.exists()
-    _make_backend(ws, _make_store(ws)).undo(edit.edit_id)
+    build_backend(ws, _make_store(ws)).undo(edit.edit_id)
     assert child.read_bytes() == b"keep me\n"
 
 
@@ -837,7 +837,7 @@ def test_split_repairs_mutual_links_and_undo_rejects_an_edited_receiver(
     _write_text(
         guide, "# Guide\n\nIntro.\n\n## One\n\n[Two](#two)\n\n## Two\n\n[One](#one)\n"
     )
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     moves = (
         Move(
             source=VfsPath.parse(f"guide.md/# Guide/## {title}"),
@@ -864,7 +864,7 @@ def test_case_only_rename_preserves_bytes_and_spelling_through_undo(
 ) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "guide.md", "# Guide\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     move = move_file(PurePosixPath("guide.md"), PurePosixPath("GUIDE.md"))
     remove = Remove(target=move.destination.path)
     assert isinstance(
@@ -884,7 +884,7 @@ def test_copy_to_another_spelling_requires_a_distinct_destination(
 ) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "guide.md", "# Original\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     copy = Insert(
         content=VfsPath.parse("guide.md"),
         destination=VfsDestination(VfsPath.parse("GUIDE.md")),
@@ -906,7 +906,7 @@ def test_directory_move_rejects_unreviewed_links_on_apply_and_undo(
 ) -> None:
     ws = tmp_path / "ws"
     _write_text(ws / "docs/tutorials/guide.md", "# Guide\n")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     move = move_file(PurePosixPath("docs/tutorials"), PurePosixPath("learning"))
     pending = prepare(backend, move)
     index = ws / "index.md"
@@ -941,7 +941,7 @@ def test_folder_merge_undo_rejects_later_insert_in_appended_section(
     _write_text(ws / "notes/b.md", "# B\n")
     handbook = ws / "handbook.md"
     _write_text(handbook, "")
-    backend = _make_backend(ws, _make_store(ws))
+    backend = build_backend(ws, _make_store(ws))
     merge = prepare(
         backend, move_file(PurePosixPath("notes"), PurePosixPath("handbook.md"))
     )

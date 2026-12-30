@@ -46,7 +46,7 @@ from tests.backend.support import inspect_edit, prepare
 
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
-from .store_helpers import build_backend as _make_backend
+from .store_helpers import build_backend
 from .store_helpers import build_store as _make_store
 from .store_helpers import row_count as _row_count
 from .store_helpers import write_text as _write_text
@@ -82,7 +82,7 @@ def test_id_collision_retry_exhaustion_and_retained_undo(ws: Path) -> None:
         ws,
         id_generator=next_id,
     )
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
 
     first = prepare(backend, op)
     assert attempts == 1
@@ -124,7 +124,7 @@ def test_schema_version_reset_and_fail_closed_when_busy(
     """Reset requires an available or borrowed lock for every flagged root."""
     db = tmp_path / "state.db"
     store = _make_store(ws, db_path=db)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     first = prepare(backend, _body_update())
 
     with closing(sqlite3.connect(db)) as conn:
@@ -136,7 +136,7 @@ def test_schema_version_reset_and_fail_closed_when_busy(
     assert any("mismatch" in rec.message for rec in caplog.records)
 
     # A live writer blocks reset. Its stale flag alone does not.
-    second = prepare(_make_backend(ws, reopened), _body_update())
+    second = prepare(build_backend(ws, reopened), _body_update())
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "UPDATE transactions SET busy = 1 WHERE edit_id = ?", (str(second.edit_id),)
@@ -157,7 +157,7 @@ def test_schema_version_reset_and_fail_closed_when_busy(
 def test_corrupt_jsonb_payload_raises_store_error(ws: Path) -> None:
     """Tampered or unknown-field JSONB rows fail closed with StorageError(STORE_ERROR)."""
     store = _make_store(ws)
-    res = prepare(_make_backend(ws, store), _body_update())
+    res = prepare(build_backend(ws, store), _body_update())
     with closing(sqlite3.connect(store.db_path)) as conn:
         raw = json.loads(
             conn.execute(
@@ -183,7 +183,7 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
     _write_text(other / "doc.md", "# Guide\n\nalpha\n")
     now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
     store = _make_store(ws, clock=lambda: now[0])
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     old = prepare(backend, _body_update())
 
     now[0] += timedelta(days=2)
@@ -192,7 +192,7 @@ def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> Non
     assert _row_count(store.db_path, old.edit_id) == 1
 
     # Registration sweeps the active workspace only under normal size conditions.
-    other_backend = _make_backend(other, _make_store(other, clock=lambda: now[0]))
+    other_backend = build_backend(other, _make_store(other, clock=lambda: now[0]))
     other_edit = prepare(other_backend, _body_update())
     fresh = prepare(backend, _body_update())
     assert _row_count(store.db_path, old.edit_id) == 0
@@ -223,7 +223,7 @@ def test_verified_rollback_clears_busy_before_publication(
     ws: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     raw_store = _make_store(ws)
-    first = prepare(_make_backend(ws, raw_store), _body_update())
+    first = prepare(build_backend(ws, raw_store), _body_update())
 
     def fail_publish(_self: FileSystem, _batch: FileBatch) -> PhysicalEvidence:
         raise CommitError("rolled back cleanly")
@@ -231,13 +231,13 @@ def test_verified_rollback_clears_busy_before_publication(
     with monkeypatch.context() as mp:
         mp.setattr(FileSystem, "publish", fail_publish)
         with pytest.raises(CommitError, match="rolled back cleanly"):
-            _make_backend(ws, raw_store).apply(first.edit_id)
+            build_backend(ws, raw_store).apply(first.edit_id)
     assert raw_store.list_records()[0].busy is False
 
 
 def test_unexpected_completion_failure_retains_busy_after_publication(ws: Path) -> None:
     store = _make_store(ws)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     pending = prepare(backend, _body_update())
 
     with (
@@ -262,7 +262,7 @@ def test_store_sweep_expired_ttl_none_and_zero_timedelta(
     now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
     db = tmp_path / "state" / "no_ttl.db"
     no_ttl_store = _make_store(ws, db_path=db, clock=lambda: now[0], ttl=None)
-    be = _make_backend(ws, no_ttl_store)
+    be = build_backend(ws, no_ttl_store)
     kept = prepare(be, _body_update())
     busy_res = prepare(
         be,
@@ -327,7 +327,7 @@ def test_store_publication_wraps_sqlite_error_on_undo(ws: Path, tmp_path: Path) 
     """sqlite3.Error raised during guard.complete_undo() is wrapped as StorageError(STORE_ERROR)."""
     drop_db = tmp_path / "state" / "drop.db"
     drop_store = _make_store(ws, db_path=drop_db)
-    dropped = prepare(_make_backend(ws, drop_store), _body_update())
+    dropped = prepare(build_backend(ws, drop_store), _body_update())
     _, pending = drop_store.require(dropped.edit_id)
     assert isinstance(pending, PendingTransaction)
     with drop_store.publication(dropped.edit_id) as guard:
@@ -345,7 +345,7 @@ def test_failed_pre_publish_apply_preserves_updated_at(
     db = tmp_path / "state" / "ttl.db"
     now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
     store = SqliteTransactionStore(ws, db_path=db, clock=lambda: now)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     prepared = prepare(backend, _body_update())
     before_row = store.list_records(workspace_root=store.workspace_root)[0]
 
@@ -375,7 +375,7 @@ def test_store_register_fails_immediately_on_non_pk_integrity_error(
         return EditId(f"{calls:08x}")
 
     store = SqliteTransactionStore(ws, db_path=db, id_generator=counting_id)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     first = prepare(backend, _body_update())
     monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 1)
     with closing(sqlite3.connect(db)) as conn:
@@ -393,7 +393,7 @@ def test_store_register_fails_immediately_on_non_pk_integrity_error(
 def test_commit_refreshes_status_totals_across_restart(tmp_path: Path) -> None:
     _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     review = prepare(backend, _body_update())
     _, pending = store.require(review.edit_id)
     assert isinstance(pending, PendingTransaction)
@@ -421,7 +421,7 @@ def test_invalid_blob_row_blocks_apply(
     asset = tmp_path / "asset.bin"
     asset.write_bytes(b"\x00")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     pending = prepare(backend, Remove(target=VfsPath.parse("asset.bin")))
     with closing(sqlite3.connect(store.db_path)) as conn:
         conn.execute(
@@ -438,7 +438,7 @@ def test_query_keeps_status_when_gc_collects_a_loaded_edit(tmp_path: Path) -> No
     """A query already in progress sees its snapshot. The next one sees expiration."""
     (tmp_path / "doc.md").write_text("# Guide\nalpha\n", encoding="utf-8")
     store = _make_store(tmp_path)
-    backend = _make_backend(tmp_path, store)
+    backend = build_backend(tmp_path, store)
     edit_id = prepare(backend, _body_update()).edit_id
     backend.undo(edit_id)
     require = store.require
@@ -462,7 +462,7 @@ def test_payload_blobs_retained_on_pending_undo_until_gc(tmp_path: Path) -> None
     blob_path.write_bytes(b"\x00\x01\x02binary")
     db = tmp_path / "state" / "blobs.db"
     store = SqliteTransactionStore(ws, db_path=db)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
 
     pending = prepare(backend, Remove(target=VfsPath.parse("asset.bin")))
     _, original = store.require(pending.edit_id)
@@ -484,7 +484,7 @@ def test_store_ttl_none_compact_and_absent_publication_errors(
     db = tmp_path / "state" / "edges.db"
     now = datetime(2026, 12, 25, 12, 0, tzinfo=UTC)
     store = SqliteTransactionStore(ws, db_path=db, clock=lambda: now, ttl=None)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     prepared = prepare(backend, _body_update())
 
     now = now + timedelta(days=365)
@@ -519,7 +519,7 @@ def test_store_ttl_none_compact_and_absent_publication_errors(
     ttl_store = SqliteTransactionStore(
         ws, db_path=db, clock=lambda: now, ttl=timedelta(hours=1)
     )
-    ttl_backend = _make_backend(ws, ttl_store)
+    ttl_backend = build_backend(ws, ttl_store)
     exp_tx = prepare(ttl_backend, _body_update())
     now = now + timedelta(hours=2)
     with ttl_store.publication(exp_tx.edit_id):
@@ -532,7 +532,7 @@ def test_store_guard_rejects_double_finish(ws: Path, tmp_path: Path) -> None:
     """Calling complete_undo / complete_commit twice on the same guard raises RuntimeError."""
     db = tmp_path / "state" / "guard.db"
     store = SqliteTransactionStore(ws, db_path=db)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     fresh_tx = prepare(backend, _body_update())
     _, fresh_rec = store.require(fresh_tx.edit_id)
     assert isinstance(fresh_rec, PendingTransaction)
@@ -568,7 +568,7 @@ def test_store_list_records_rejects_corrupt_metadata_columns(
     """Malformed history metadata produces a typed store error."""
     db = tmp_path / "state" / "corrupt_meta.db"
     store = SqliteTransactionStore(ws, db_path=db)
-    corrupt_tx = prepare(_make_backend(ws, store), _body_update())
+    corrupt_tx = prepare(build_backend(ws, store), _body_update())
     with closing(sqlite3.connect(db)) as conn:
         conn.execute(
             "UPDATE transactions SET status = ?, updated_at = coalesce(?, updated_at), "
@@ -590,7 +590,7 @@ def test_store_lost_row_on_finish_commit_and_undo(ws: Path, tmp_path: Path) -> N
     """Deleting a transaction row mid-publication raises STORE_ERROR on commit or undo."""
     db = tmp_path / "state" / "lost.db"
     store = SqliteTransactionStore(ws, db_path=db)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     prepared = prepare(backend, _body_update())
     _, record = store.require(prepared.edit_id)
     assert isinstance(record, PendingTransaction)
@@ -624,7 +624,7 @@ def test_store_diff_stats_and_list_records_ttl_and_rowid_order(
     store = _make_store(
         ws, ids=["00000002", "ffffffff", "00000001"], clock=lambda: now[0]
     )
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
 
     # First edit at same timestamp (truncated preview must NOT leak "\nPreview truncated." into diff_stats).
     first = prepare(
@@ -671,7 +671,7 @@ def test_backend_undo_translates_toctou_file_changed_to_undo_file_changed(
 ) -> None:
     """R03: pre-write FILE_CHANGED during undo publication translates to UNDO_FILE_CHANGED."""
     store = _make_store(ws)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     prepared = prepare(backend, _body_update())
     backend.apply(prepared.edit_id)
 
@@ -702,7 +702,7 @@ def test_transactions_readable_view_formats_jsonb_and_timestamps(
 ) -> None:
     """`transactions_readable` exposes pretty-printed JSONB payload and readable local timestamps."""
     store = _make_store(ws, db_path=tmp_path / "state.db")
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     prepared = prepare(backend, _body_update())
     with closing(sqlite3.connect(store.db_path)) as conn:
         row = conn.execute(
@@ -727,7 +727,7 @@ def test_transactions_readable_orders_by_raw_utc_timestamp(
 ) -> None:
     """`transactions_readable` orders by transactions.created_at rather than the truncated local alias."""
     store = _make_store(ws, db_path=tmp_path / "state.db")
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     first = prepare(backend, _body_update())
     second = prepare(backend, _body_update())
     # Put an earlier sub-second timestamp on the higher rowid so ordering by
@@ -756,10 +756,10 @@ def test_global_pressure_prunes_old_before_recent_and_skips_active_writers(
     now = datetime(2026, 12, 1, tzinfo=UTC)
     store = _make_store(ws, clock=lambda: now)
     other_store = _make_store(other, clock=lambda: now)
-    other_backend = _make_backend(other, other_store)
+    other_backend = build_backend(other, other_store)
     old = prepare(other_backend, _body_update())
     now += timedelta(days=2)
-    recent = prepare(_make_backend(ws, store), _body_update())
+    recent = prepare(build_backend(ws, store), _body_update())
     with closing(sqlite3.connect(store.db_path)) as conn:
         conn.execute(
             "UPDATE transactions SET busy = 1 WHERE edit_id = ?", (old.edit_id,)
@@ -767,7 +767,7 @@ def test_global_pressure_prunes_old_before_recent_and_skips_active_writers(
         conn.commit()
     monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 1)
     with WorkspaceLock(other):
-        registered = prepare(_make_backend(ws, store), _body_update())
+        registered = prepare(build_backend(ws, store), _body_update())
         assert registered.warnings
         assert _row_count(store.db_path, recent.edit_id) == 0
         assert _row_count(store.db_path, old.edit_id) == 1
@@ -789,10 +789,10 @@ def test_old_global_history_satisfies_pressure_without_recent_eviction(
     store = _make_store(ws, clock=lambda: now)
     other_store = _make_store(other, clock=lambda: now)
     old = prepare(
-        _make_backend(other, other_store), Remove(target=VfsPath.parse("asset.bin"))
+        build_backend(other, other_store), Remove(target=VfsPath.parse("asset.bin"))
     )
     now += timedelta(days=2)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     fresh = prepare(backend, _body_update())
     assert _row_count(store.db_path, old.edit_id) == 1
     monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 50_000)
@@ -808,7 +808,7 @@ def test_registration_borrows_lock_to_collect_incomplete_history(
     now = datetime(2026, 12, 1, tzinfo=UTC)
     lock = WorkspaceLock(ws)
     store = SqliteTransactionStore(ws, clock=lambda: now, held_lock=lock)
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     preview = prepare(backend, _body_update())
     _, pending = store.require(preview.edit_id)
     assert isinstance(pending, PendingTransaction)
@@ -835,9 +835,9 @@ def test_size_collection_counts_binary_and_ignores_free_pages(
         _write_text(root / "doc.md", "# Guide\n\nalpha\n")
     (other / "asset.bin").write_bytes(b"\x00" * 100_000)
     store = _make_store(ws)
-    other_backend = _make_backend(other, _make_store(other))
+    other_backend = build_backend(other, _make_store(other))
     old = prepare(other_backend, Remove(target=VfsPath.parse("asset.bin")))
-    backend = _make_backend(ws, store)
+    backend = build_backend(ws, store)
     monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 50_000)
     fresh = prepare(backend, _body_update())
     assert fresh.warnings

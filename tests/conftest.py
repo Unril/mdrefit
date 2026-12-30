@@ -10,6 +10,7 @@ from hypothesis import HealthCheck, Verbosity, settings
 pytest.register_assert_rewrite(
     "tests.assertions",
     "tests.backend.support",
+    "tests.cli.examples",
     "tests.cli.helpers",
     "tests.mcp.helpers",
     "tests.smoke.installed_mcp",
