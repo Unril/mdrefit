@@ -25,10 +25,20 @@ After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run thes
 
 <!-- examples:queries -->
 
+**Print a document’s heading tree.**
+
+```sh
+$ mdrefit query docs/setup.md -s tree -F plain
+setup.md
+└── Setup
+    ├── Requirements
+    └── Install
+```
+
 **List a document’s headings as section paths.**
 
 ```sh
-$ mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+$ mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
 docs/setup.md/# Setup
 docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
@@ -50,7 +60,7 @@ uv sync
 **Find the pages that link directly to the Install heading.**
 
 ```sh
-$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
 docs/guide.md
 README.md
 ```
@@ -65,7 +75,7 @@ reviewed
 **Check local links and heading anchors across the whole workspace.**
 
 ```sh
-$ mdrefit query -s '.audit.broken[]' --fail-if-any
+$ mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
 meta: scanned=20 excluded=0 skipped=0 total=0
 ```
 
@@ -78,6 +88,8 @@ Next, [find documents by frontmatter](/mdrefit/guides/querying-with-jq/#filter-a
 ## Move a folder and repair its links
 
 For this edit, switch to a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
+
+Use the full ID from the preview for `MOVE_ID`. Run `mdrefit status` to find it again.
 
 <!-- examples:move -->
 
@@ -105,43 +117,50 @@ Prepared MOVE_ID · 10 files · +16 -16
 
 **After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
 
-<!-- /examples -->
-
-Use `mdrefit status` to find your preview ID if you lose it.
-
-Enter your full ID in `MOVE_ID` below. It fills in the remaining commands on this page. [Review the entire diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) before applying.
+Review the full diff for all ten files. Check links inside the moved folder and links from other pages.
 
 ```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID -s '.diff' -F raw
 ```
 
-The preview shows how the link in `README.md` would change.
-
-```diff
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-1. Read the [guide](../guide.md).
++1. Read the [guide](../../docs/guide.md).
 -| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
 +| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
 ```
 
-Links inside the moved files change too. From `guides/tutorials/first-note.md`, the link must go up two directories to reach `docs/guide.md`.
-
-```diff
--1. Read the [guide](../guide.md).
-+1. Read the [guide](../../docs/guide.md).
+```text title="stderr"
+warning: Applying this edit changes 10 files.
+Apply preview · Edit ID: MOVE_ID
 ```
+
+From `guides/tutorials/first-note.md`, the link to `docs/guide.md` now goes up two directories.
 
 If the changes look right, apply the edit.
 
 ```sh placeholder="MOVE_ID"
-$ mdrefit apply MOVE_ID
+mdrefit apply MOVE_ID
+```
+
+```text title="stdout"
 Applied MOVE_ID · 10 files
 ```
 
-After applying, run the diff query again to preview the reversal. To undo the move and its link repairs, use the same ID.
+**After** — Run the same diff query again to review the reversal.
+
+Undo the move and its link repairs with the same ID.
 
 ```sh placeholder="MOVE_ID"
-$ mdrefit undo MOVE_ID
+mdrefit undo MOVE_ID
+```
+
+```text title="stdout"
 Undone MOVE_ID · 10 files
 ```
+
+<!-- /examples -->
 
 Undo uses [saved history](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). Edits become eligible for cleanup one day after their last state change. You can also [review an agent's edit in your terminal](/mdrefit/guides/mcp-setup/#review-an-agents-edit-in-the-cli) when the CLI and MCP server share a workspace and state directory.
 

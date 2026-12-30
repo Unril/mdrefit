@@ -69,7 +69,7 @@ def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> No
         "query", ".", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
     ) == (code, out, err)
 
-    counts = atlas_cli.text("query", "-s", "[walk_nodes | .links[]?] | length")
+    counts = atlas_cli.text("query", "-s", "[walk | .links[]?] | length")
     assert json.loads(counts) > 0
 
     assert not state_dir.exists()

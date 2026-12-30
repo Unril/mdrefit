@@ -129,7 +129,7 @@ async def test_setup_headings_resume_at_the_next_projected_record(
 ) -> None:
     query: dict[str, object] = {
         "root": "docs/setup.md",
-        "select": "walk_nodes | sections | select(.level == 2) | {path, line}",
+        "select": "walk | sections | select(.level == 2) | {path, line}",
         "limit": 1,
     }
     first = await call_ok(mcp_client, "query", query)
@@ -209,7 +209,7 @@ async def test_select_can_search_section_bodies(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
     section_filter = (
-        'walk_nodes | sections | select((.body // "") | contains("uv sync")) | .path'
+        'walk | sections | select((.body // "") | contains("uv sync")) | .path'
     )
     matches = await call_ok(
         mcp_client, "query", {"root": "docs", "select": section_filter}
@@ -291,7 +291,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
         pytest.param(
             {
                 "root": "a.md",
-                "select": 'walk_nodes | .resolved_links[]? | select(.status == "external") | .target',
+                "select": 'walk | .resolved_links[]? | select(.status == "external") | .target',
             },
             snapshot(["https://example.com"]),
             id="external-link",
@@ -299,7 +299,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
         pytest.param(
             {
                 "root": "a.md",
-                "select": 'walk_nodes | .links[]? | select(.kind == "image") | .target',
+                "select": 'walk | .links[]? | select(.kind == "image") | .target',
             },
             snapshot(["assets/pic.png"]),
             id="image",
@@ -349,7 +349,7 @@ async def test_query_past_last_link_returns_empty_page(
     past_end = await call_ok(
         mcp_client,
         "query",
-        {"root": "a.md", "select": "walk_nodes | .links[]?", "skip": 50},
+        {"root": "a.md", "select": "walk | .links[]?", "skip": 50},
     )
     assert past_end == snapshot(
         {

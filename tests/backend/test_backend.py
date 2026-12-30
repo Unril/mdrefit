@@ -1034,7 +1034,7 @@ lazy.remove("purejq")
 assert query_vfs(fs.workspace, VfsQuery(select="walk_fs | documents | .path")).items == ("a.md", "b.md")
 assert_unloaded()
 lazy.remove("markdown_it")
-assert query_vfs(fs.workspace, VfsQuery(select="walk_nodes | sections | .title")).items == ("A", "B")
+assert query_vfs(fs.workspace, VfsQuery(select="walk | sections | .title")).items == ("A", "B")
 assert_unloaded()
 """
     result = subprocess.run(

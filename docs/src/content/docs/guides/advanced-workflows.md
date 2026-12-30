@@ -47,7 +47,7 @@ Apply preview · Edit ID: RENAME_ID
 Check the repaired targets in the proposed document’s backlinks.
 
 ```sh placeholder="RENAME_ID"
-mdrefit query RENAME_ID/docs/install.md -s 'walk_nodes | sections | select(.title == "Installation") | .backlinks[].target' -F plain
+mdrefit query RENAME_ID/docs/install.md -s 'walk | sections | select(.title == "Installation") | .backlinks | sort_by(.document | ascii_downcase)[].target' -F plain
 ```
 
 ```text title="stdout"
@@ -112,6 +112,32 @@ warning: Applying this edit changes 3 files.
 Apply preview · Edit ID: RENAME_ID
 ```
 
+Read the proposed document at its new path.
+
+```sh placeholder="RENAME_ID"
+mdrefit query RENAME_ID/docs/install.md
+```
+
+```text title="stdout (selected lines)"
+## Installation
+Run the installation command from the repository root.
+```
+
+```text title="stderr"
+Apply preview · Edit ID: RENAME_ID
+```
+
+Audit the entire proposed workspace before applying the rename.
+
+```sh placeholder="RENAME_ID"
+mdrefit query RENAME_ID/. -s '.audit.broken[]' -F ndjson
+```
+
+```text title="stderr"
+meta: scanned=20 excluded=0 skipped=0 total=0
+Apply preview · Edit ID: RENAME_ID
+```
+
 If the labels stayed the same and you have approval, apply the edit.
 
 ```sh placeholder="RENAME_ID"
@@ -127,7 +153,7 @@ Applied RENAME_ID · 3 files · 1 replacement
 Verify the two incoming links on disk using the new address.
 
 ```sh
-mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks[].document' -F plain
+mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
 ```
 
 ```text title="stdout"
@@ -181,7 +207,7 @@ Prepared AUDIT_ID · 1 file · +0 -0
 Scan the entire projected workspace, including `README.md` outside `docs`.
 
 ```sh placeholder="AUDIT_ID"
-mdrefit query AUDIT_ID/. -s '.audit.broken[] | {document, target, status}' --fail-if-any -F ndjson
+mdrefit query AUDIT_ID/. -s '.audit.broken | sort_by(.document | ascii_downcase)[] | {document, target, status}' --fail-if-any -F ndjson
 ```
 
 ```text title="stdout"
@@ -223,7 +249,7 @@ Insert Contents first, then fill its body from the same draft. Exclude Contents 
 ```sh
 mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
   update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md \
-  -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
+  -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
   --result '.changes[].path' -F plain
 ```
 
@@ -309,7 +335,7 @@ mdrefit query 'docs/setup.md/# Setup/## Contents'
 Refresh just the body, excluding the Contents heading from the generated list.
 
 ```sh
-mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
+mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
 ```
 
 <!-- dprint-ignore -->

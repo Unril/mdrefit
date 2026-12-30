@@ -24,7 +24,7 @@ async def test_atlas_review_stays_compact_through_undo(
     assert json.loads(text.text)["workspace"]
     assert len(text.text.encode()) <= 1024
 
-    outline = await call_ok(mcp_client, "query", {"select": "walk_nodes | {path,kind}"})
+    outline = await call_ok(mcp_client, "query", {"select": "walk | {path,kind}"})
     assert len(outline["items"]) == 100
     assert outline["truncated"]
     assert _size(outline) <= 16 * 1024

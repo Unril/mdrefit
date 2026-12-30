@@ -15,25 +15,51 @@ Match the capitalization of each file and directory exactly, even on a case-inse
 
 ## Find the path to a section
 
-Imagine `docs/guide.md` contains YAML frontmatter, a guide with two chapters and a final block of link definitions. The metadata and definitions belong to the document. The Requirements section belongs to Installation.
+Each heading starts a section. A deeper heading starts a child section. Optional frontmatter and closing reference definitions belong directly to the document.
 
-```text
-docs/guide.md
-├── @frontmatter.yaml
-├── # Guide
-│   ├── ## Installation
-│   │   └── ### Requirements
-│   └── ## Configuration
-└── @references
+```mermaid
+treeView
+    accTitle: Parts of a Markdown document
+    accDescr: A document can contain frontmatter, sections and closing references. A section can contain another section.
+    document
+        frontmatter ## optional
+        section
+            section
+        references ## optional
 ```
 
-The path to Requirements is `docs/guide.md/# Guide/## Installation/### Requirements`. A section includes its heading and all its descendants. To replace just the text before its first child, [update the body](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits).
+In the [Project Atlas](/mdrefit/guides/getting-started/#example-workspace) operations guide, two sections are named `### Before`. Their parent headings give them different paths. Use `walk` to see every node or `tree` for a [heading outline](/mdrefit/guides/querying-with-jq/#combine-an-outline-with-a-query) without metadata or definitions.
 
-For your own file, copy an exact path from this query. The same paths work in CLI commands and MCP tool arguments.
+<!-- examples:addresses -->
+
+**Before** — `docs/operations.md` contains nested headings, frontmatter and a closing link definition.
+
+List every address. Copy a full path into a CLI command or MCP argument.
 
 ```sh
-mdrefit query docs/guide.md -s 'walk_nodes | .path' -F plain
+mdrefit query docs/operations.md -s 'walk | .path' -F plain
 ```
+
+```text title="stdout"
+docs/operations.md
+docs/operations.md/@frontmatter.yaml
+docs/operations.md/# Operations
+docs/operations.md/# Operations/## Prepare a review
+docs/operations.md/# Operations/## Triage
+docs/operations.md/# Operations/## Review handoff
+docs/operations.md/# Operations/## Routine maintenance
+docs/operations.md/# Operations/## Move a guide
+docs/operations.md/# Operations/## Move a guide/### Before
+docs/operations.md/# Operations/## Move a guide/### After
+docs/operations.md/# Operations/## Split a checklist
+docs/operations.md/# Operations/## Split a checklist/### Before
+docs/operations.md/# Operations/## Split a checklist/### After
+docs/operations.md/@references
+```
+
+<!-- /examples -->
+
+A section includes its heading and all descendants. To replace just its text before the first child, [update the body](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits).
 
 ## Address files, headings, and frontmatter
 
@@ -50,11 +76,39 @@ Use an empty string for the workspace root. Omit the trailing slash for director
 | TOML frontmatter (`+++`) | `docs/guide.md/@frontmatter.toml` |
 | Final block of top-level link definitions | `docs/guide.md/@references` |
 
-Frontmatter paths select the text between the delimiters. A section edit leaves the closing definitions separate. In [Project Atlas](/mdrefit/guides/getting-started/#example-workspace), inspect the definition used by the operations guide.
+Frontmatter paths select the text between the delimiters.
+
+## Read closing reference definitions
+
+`@references` selects the final group of top-level link definitions, including any blank lines between them. Definitions earlier in the document stay where they were written. Editing the last section leaves the closing block intact.
+
+<!-- examples:definitions -->
+
+**Before** — The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`.
+
+Read the closing definitions separately from the last section.
 
 ```sh
 mdrefit query docs/operations.md/@references
 ```
+
+```text title="stdout"
+[inventory]: ../notes/inventory.txt
+```
+
+Compare the target written in the definition with the file it resolves to.
+
+```sh
+mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F ndjson
+```
+
+```text title="stdout"
+{"label": "inventory", "target": "../notes/inventory.txt", "resolved": "notes/inventory.txt", "status": "ok"}
+```
+
+<!-- /examples -->
+
+See how to [retarget, copy, merge or remove definitions](/mdrefit/guides/cli-workflows/#edit-closing-reference-definitions).
 
 ## Distinguish repeated headings
 

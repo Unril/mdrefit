@@ -125,7 +125,7 @@ async def test_read_only_queries_leave_workspace_and_global_state_absent(
 
     await call_ok(mcp_client, "query", {})
     await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
-    await call_ok(mcp_client, "query", {"select": "walk_nodes | .links[]?"})
+    await call_ok(mcp_client, "query", {"select": "walk | .links[]?"})
     assert not state_dir.exists()
     assert not global_db.exists()
 

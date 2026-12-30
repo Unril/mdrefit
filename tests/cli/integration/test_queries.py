@@ -296,7 +296,7 @@ def test_colored_ndjson_on_narrow_encoding_pipe_writes_utf8_with_ansi(
             "always",
             "query",
             "-s",
-            "walk_nodes | sections | {path, title}",
+            "walk | sections | {path, title}",
             "-F",
             "ndjson",
         ],

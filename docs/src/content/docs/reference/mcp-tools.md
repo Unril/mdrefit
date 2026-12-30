@@ -37,7 +37,7 @@ Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same 
 
 A bare ID such as `2e50d8e9` previews apply for a pending or undone edit (`preview`) and undo for a committed edit (`undo_preview`). Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. These paths read the proposed or already applied result (`preview`).
 
-Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
+Use `walk_fs` for the file tree or `walk` to include headings and metadata blocks. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
 
 ## `prepare_edit`
 

@@ -10,11 +10,12 @@ Start each workflow from the original [Project Atlas](https://unril.github.io/md
 
 <!-- examples:queries -->
 
-- List a document’s headings as section paths. `mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain`
+- Print a document’s heading tree. `mdrefit query docs/setup.md -s tree -F plain`
+- List a document’s headings as section paths. `mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain`
 - Quote the full path for Install to read only that section. `mdrefit query 'docs/setup.md/# Setup/## Install'`
-- Find the pages that link directly to the Install heading. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain`
+- Find the pages that link directly to the Install heading. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain`
 - Read just the `status` field from a document’s frontmatter. `mdrefit query docs/operations.md -s '.frontmatter.status' -F plain`
-- Check local links and heading anchors across the whole workspace. `mdrefit query -s '.audit.broken[]' --fail-if-any`
+- Check local links and heading anchors across the whole workspace. `mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson`
 
 <!-- /examples -->
 
@@ -24,8 +25,8 @@ Copy the returned spelling, including parent headings, `#` markers and any sibli
 
 <!-- examples:links -->
 
-- Find incoming links to this exact heading and their source lines. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[] | {source, line}' -F ndjson`
-- Include links to the document and all its descendants. `mdrefit query docs/setup.md -s 'walk_nodes | .backlinks[] | {source, line, target}' -F ndjson`
+- Find incoming links to this exact heading and their source lines. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[] | {source, line}' -F ndjson`
+- Include links to the document and all its descendants. `mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document | ascii_downcase)[] | {source, line, target}' -F ndjson`
 - Check outgoing links in `docs` and fail on broken targets. `mdrefit query docs -s '.audit.broken[]' --fail-if-any -F ndjson`
 
 <!-- /examples -->
@@ -39,8 +40,10 @@ Check that `docs/install.md` is vacant. The second step uses the file’s new pa
 <!-- examples:rename -->
 
 - Rename the file, then the heading at its new path. `mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation`
-- Check the repaired targets in the proposed document’s backlinks. `mdrefit query EDIT_ID/docs/install.md -s 'walk_nodes | sections | select(.title == "Installation") | .backlinks[].target' -F plain`
+- Check the repaired targets in the proposed document’s backlinks. `mdrefit query EDIT_ID/docs/install.md -s 'walk | sections | select(.title == "Installation") | .backlinks | sort_by(.document | ascii_downcase)[].target' -F plain`
 - Review the full diff before applying. Look for both link repairs and the heading change. `mdrefit query EDIT_ID -s '.diff' -F raw`
+- Read the proposed document at its new path. `mdrefit query EDIT_ID/docs/install.md`
+- Audit the entire proposed workspace before applying the rename. `mdrefit query EDIT_ID/. -s '.audit.broken[]' -F ndjson`
 - If the labels stayed the same and you have approval, apply the edit. `mdrefit apply EDIT_ID`
 - Undo the same ID to restore the file, heading and links. `mdrefit undo EDIT_ID`
 
@@ -82,27 +85,41 @@ Choose one command. Use `--unique` when each target must match exactly once.
 
 For a contextual MCP change, read the current target first and use the MCP-only `patch` operation for V4A hunks.
 
+## Work with closing reference definitions
+
+`@references` selects the final group of top-level definitions. Treat each preview separately and use its own ID for the following query.
+
+<!-- examples:references -->
+
+- Read the closing definitions separately from the last section. `mdrefit query docs/operations.md/@references`
+- Compare the target written in the definition with the file it resolves to. `mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F ndjson`
+- Retarget the definition. Give `file_link` both paths from the workspace root. `mdrefit prepare update docs/operations.md/@references --scope file_link --old notes/inventory.txt --new notes/review.txt`
+- Check the draft. The label stays the same and the new target is relative to `docs/operations.md`. `mdrefit query EDIT_ID/docs/operations.md/@references`
+- Copy just the definitions to another document. The original block stays in place. `mdrefit prepare copy docs/operations.md/@references notes/decisions.md/@references`
+- Check that the copied link still reaches the same file. Both files now live in `notes`. `mdrefit query EDIT_ID/notes/decisions.md/@references`
+- Merge a new label into the existing block. Write its target relative to the document. `mdrefit prepare insert docs/operations.md/@references --content '[checklist]: reference/checklist.md'`
+- Verify that the draft contains both definitions. `mdrefit query EDIT_ID/docs/operations.md/@references`
+- Inserting the same label and target again skips the step. No edit ID is created. `mdrefit prepare insert docs/operations.md/@references --content '[inventory]: ../notes/inventory.txt'`
+- Reusing a label for a different target fails. Choose a new label or use `update` to retarget existing uses. `mdrefit prepare insert docs/operations.md/@references --content '[inventory]: ../notes/review.txt'`
+- Preview removing the entire block. Leave this preview unapplied because the text still uses `[inventory]`. `mdrefit prepare remove docs/operations.md/@references`
+- Convert the only use to an inline link and remove the block in one edit. `mdrefit prepare update docs/operations.md --scope all --old '[inventory link][inventory]' --new '[inventory link](../notes/inventory.txt)' + remove docs/operations.md/@references`
+
+<!-- /examples -->
+
 ## Generate a table of contents
 
 Choose one command. The first creates a new file in Atlas. The second assumes `## Contents` already exists under `# Setup`. Read it first because the update replaces its entire direct body.
 
 <!-- examples:index -->
 
-- Generate a new index through H3. Review its proposed content with `--result`. `mdrefit prepare insert index.md --from docs/setup.md -s 'walk_nodes | toc(3)' --result '.changes[].after' -F raw`
-- Refresh just the body, excluding the Contents heading from the generated list. `mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk_nodes | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json`
+- Generate a new index through H3. Review its proposed content with `--result`. `mdrefit prepare insert index.md --from docs/setup.md -s 'walk | toc(3)' --result '.changes[].after' -F raw`
+- Refresh just the body, excluding the Contents heading from the generated list. `mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json`
 
 <!-- /examples -->
 
 The query reads the draft at that step. Strings join with LF. No results produce empty text for insert and generated copy. An update rejects no results to prevent accidental deletion. Emit `""` to clear a body deliberately.
 
 ## Review, apply or undo
-
-After reviewing the diff, read the proposed file and audit the draft before applying the rename.
-
-```sh
-mdrefit query EDIT_ID/docs/install.md
-mdrefit query EDIT_ID/. -s '.audit.broken[]'
-```
 
 For large edits, select `.changes[] | {path, old_path, derived, trimmed}` first. Filtering the preview leaves the whole edit in scope. Use `mdrefit status` to recover an ID. A new preview changes what `-1` selects.
 

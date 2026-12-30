@@ -116,7 +116,7 @@ def test_reused_filter_binds_the_receiving_document_for_each_step_and_replay() -
     base = Snapshot({guide: b"# Guide\n## Index\nOld\n## Start\n"})
     source = QuerySource(
         root=VfsPath.parse("docs/guide.md"),
-        select='walk_nodes | sections | select(.title == "Start") | md_link, md_link_from("/")',
+        select='walk | sections | select(.title == "Start") | md_link, md_link_from("/")',
     )
     steps = (
         Step(
@@ -163,7 +163,7 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
         ),
         Insert(
             content=QuerySource(
-                root=VfsPath.parse_read(guide.as_posix()), select="walk_nodes | toc"
+                root=VfsPath.parse_read(guide.as_posix()), select="walk | toc"
             ),
             destination=VfsDestination(VfsPath.parse("lists/index.md")),
         ),
@@ -171,7 +171,7 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
     projected = backend.query(
         review.edit_id,
         path=VfsPath.parse_read(guide.parent.as_posix()),
-        query=VfsQuery(select="walk_nodes | sections | [.document, .title]"),
+        query=VfsQuery(select="walk | sections | [.document, .title]"),
     )
     assert projected.items == ([guide.as_posix(), "Install"],)
     assert guide.read_bytes() == b"# Start\n"

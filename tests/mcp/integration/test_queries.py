@@ -31,7 +31,7 @@ async def test_live_query_forwards_paging_and_projection(
     page = await call_ok(
         mcp_client,
         "query",
-        {"root": "guide.md", "select": "walk_nodes | .path", "skip": 1, "limit": 1},
+        {"root": "guide.md", "select": "walk | .path", "skip": 1, "limit": 1},
     )
     assert page == snapshot(
         {

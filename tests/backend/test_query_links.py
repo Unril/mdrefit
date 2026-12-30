@@ -49,7 +49,7 @@ def unreadable_fs(query_snapshot: Snapshot) -> Workspace:
 
 def _link_statuses(fs: Workspace, path: str) -> dict[str, str]:
     links = query_vfs(
-        fs, VfsQuery(select="walk_nodes | .resolved_links[]?"), root=VfsPath.parse(path)
+        fs, VfsQuery(select="walk | .resolved_links[]?"), root=VfsPath.parse(path)
     )
     records = cast(tuple[dict[str, object], ...], links.items)
     return {str(record["target"]): str(record["status"]) for record in records}
@@ -103,7 +103,7 @@ def test_backward_fragment_uses_the_already_scanned_headings() -> None:
         )
     )
     links = query_vfs(
-        reader.workspace, VfsQuery(select="walk_nodes | .resolved_links[]? | .status")
+        reader.workspace, VfsQuery(select="walk | .resolved_links[]? | .status")
     )
     assert links.items == ("ok", "ok")
     assert reader.read == [PurePosixPath("a.md"), PurePosixPath("b.md")]
@@ -121,7 +121,7 @@ def test_broken_link_pages_include_full_audit_metadata() -> None:
             }
         )
     ).workspace
-    links = query_vfs(fs, VfsQuery(limit=1, select="walk_nodes | .links[]? | .target"))
+    links = query_vfs(fs, VfsQuery(limit=1, select="walk | .links[]? | .target"))
     assert links.items == ("a.txt",)
     assert links.next_skip == 1
     assert links.meta is None
@@ -147,7 +147,7 @@ def test_resolved_links_chaining_and_unreadable_file_failure(
 
     all_links = query_vfs(
         fs,
-        VfsQuery(select="walk_nodes | .resolved_links[]?"),
+        VfsQuery(select="walk | .resolved_links[]?"),
         root=VfsPath.parse("docs/toml.md"),
     )
     by_target = {
@@ -164,7 +164,7 @@ def test_resolved_links_chaining_and_unreadable_file_failure(
     images = query_vfs(
         fs,
         VfsQuery(
-            select='walk_nodes | .resolved_links[]? | select(.kind == "image") | .target',
+            select='walk | .resolved_links[]? | select(.kind == "image") | .target',
         ),
         root=VfsPath.parse("docs/toml.md"),
     )
@@ -173,7 +173,7 @@ def test_resolved_links_chaining_and_unreadable_file_failure(
     with raises_storage(StorageErrorCode.DECODE_ERROR):
         query_vfs(
             fs,
-            VfsQuery(select="walk_nodes | .resolved_links[]?"),
+            VfsQuery(select="walk | .resolved_links[]?"),
             root=VfsPath.parse("docs"),
         )
 
@@ -260,7 +260,7 @@ def test_backlinks_across_nodes_use_one_scan_and_exact_owners() -> None:
     reader = CountingReader(_backlinks_snapshot())
     page = query_vfs(
         reader.workspace,
-        VfsQuery(select="walk_nodes | [.path, [.backlinks[].label]]"),
+        VfsQuery(select="walk | [.path, [.backlinks[].label]]"),
         root=VfsPath.parse("docs/target.md"),
     )
     assert page.items == (
@@ -352,7 +352,7 @@ def test_skipped_referenced_target_and_badge_link() -> None:
     with raises_storage(StorageErrorCode.DECODE_ERROR, match=r"bad\.md.*byte 0"):
         query_vfs(
             fs,
-            VfsQuery(select="walk_nodes | .resolved_links[]?"),
+            VfsQuery(select="walk | .resolved_links[]?"),
             root=VfsPath.parse("sub"),
         )
 
@@ -527,7 +527,7 @@ def test_untitled_headings_report_broken_links_and_backlinks_order_independently
 
     walked = query_vfs(
         fs,
-        VfsQuery(select="walk_nodes | .links[]? | [.source, .label]"),
+        VfsQuery(select="walk | .links[]? | [.source, .label]"),
         root=VfsPath.parse("doc.md"),
     )
     assert walked.items == (

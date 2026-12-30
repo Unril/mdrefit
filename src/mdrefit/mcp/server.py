@@ -38,7 +38,7 @@ _PAGE_BYTES = 32 * 1024
 _DEFAULT_LIMIT = 100
 _SERVER_INSTRUCTIONS = (
     'List with query(select=".children[].path") or read a section with query(root="a.md/# A"). '
-    'Use "walk_fs | files | .path" or "walk_nodes | sections | .path". '
+    'Use "walk_fs | files | .path" or "walk | sections | .path". '
     "Review .changes[].trimmed before apply_edit. Retry by full ID. A noop has no ID. "
     "See skill://mdrefit/SKILL.md for guidance or skill://mdrefit/references/jq.md for jq."
 )

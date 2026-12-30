@@ -15,10 +15,23 @@ Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths
 
 **Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
+Print a document’s heading tree.
+
+```sh
+mdrefit query docs/setup.md -s tree -F plain
+```
+
+```text title="stdout"
+setup.md
+└── Setup
+    ├── Requirements
+    └── Install
+```
+
 List a document’s headings as section paths.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
 ```
 
 ```text title="stdout"
@@ -30,7 +43,7 @@ docs/setup.md/# Setup/## Install
 Find the pages that link directly to the Install heading.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
 ```
 
 ```text title="stdout"
@@ -57,17 +70,46 @@ Link repair runs automatically on moves, copies, inserts, and heading renames. P
 | Existing directory | Keep a file or folder's original name inside the directory. A section gets a filename derived from its heading. |
 | Existing Markdown document | Merge the source document or the folder's eligible direct Markdown files into the receiver. A move removes the merged files. A copy keeps them. |
 
-Rename one file to a vacant path. In Atlas, the preview also lists link repairs in `docs/guide.md` and `README.md`.
+<!-- examples:renames -->
+
+**Before** — Two pages link to `docs/setup.md#install`. The path `docs/install.md` is vacant.
+
+Rename a file to a vacant path and check both automatic repairs.
 
 ```sh
 mdrefit prepare move docs/setup.md docs/install.md
 ```
 
-Or rename an entire directory.
+```text title="stdout"
+docs/guide.md (+1 -1, derived)
+README.md (+1 -1, derived)
+docs/setup.md -> docs/install.md (+0 -0, moved)
+Prepared RENAME_FILE_ID · 3 files · +2 -2
+```
+
+**Before** — Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant.
+
+Rename the tutorials folder inside `docs`.
 
 ```sh
 mdrefit prepare move docs/tutorials docs/guides
 ```
+
+```text title="stdout"
+docs/concepts/index.md (+1 -1, derived)
+docs/concepts/notes.md (+1 -1, derived)
+docs/index.md (+2 -2, derived)
+docs/operations.md (+1 -1, derived)
+docs/reference/index.md (+1 -1, derived)
+notes/glossary.md (+1 -1, derived)
+README.md (+1 -1, derived)
+docs/tutorials/first-note.md -> docs/guides/first-note.md (+0 -0, moved)
+docs/tutorials/index.md -> docs/guides/index.md (+0 -0, moved)
+docs/tutorials/organize.md -> docs/guides/organize.md (+0 -0, moved)
+Prepared RENAME_FOLDER_ID · 10 files · +8 -8
+```
+
+<!-- /examples -->
 
 ## Extract a section into a new document
 
@@ -92,7 +134,7 @@ Prepared EXTRACT_ID · 2 files · +4 -4
 Check the link from the new location. It goes up one directory to reach Setup.
 
 ```sh placeholder="EXTRACT_ID"
-mdrefit query EXTRACT_ID/docs/tutorials/first-steps.md -s 'walk_nodes | .links[]? | .target' -F plain
+mdrefit query EXTRACT_ID/docs/tutorials/first-steps.md -s 'walk | .links[]? | .target' -F plain
 ```
 
 ```text title="stdout"
@@ -230,9 +272,22 @@ Prepared COPY_SECTION_ID · 1 file · +4 -0
 
 Copy also works on documents, other files, directories, frontmatter and closing reference blocks. To copy an entire document, give its path without the headings.
 
+<!-- examples:copy-file -->
+
+**Before** — In `docs/guide.md`, `First steps` comes first under Guide and `Before sharing` comes last.
+
+Copy the entire document to a new path. Check rebased links before applying.
+
 ```sh
 mdrefit prepare copy docs/guide.md guides/guide-copy.md
 ```
+
+```text title="stdout"
+guides/guide-copy.md (+53 -0, new)
+Prepared COPY_DOCUMENT_ID · 1 file · +53 -0
+```
+
+<!-- /examples -->
 
 ## Remove content
 
@@ -289,7 +344,7 @@ Check the renamed heading in the proposed file at its new path.
 
 ```sh placeholder="COMBINED_ID"
 mdrefit query COMBINED_ID/guides/tutorials/first-note.md \
-  -s 'walk_nodes | sections | select(.title == "Common problems") | .path' -F plain
+  -s 'walk | sections | select(.title == "Common problems") | .path' -F plain
 ```
 
 ```text title="stdout"
@@ -303,7 +358,7 @@ Apply preview · Edit ID: COMBINED_ID
 Check where the Tutorials link in `README.md` now points.
 
 ```sh placeholder="COMBINED_ID"
-mdrefit query COMBINED_ID/README.md -s 'walk_nodes | .links[]? | select(.label == "Tutorials") | .target' -F plain
+mdrefit query COMBINED_ID/README.md -s 'walk | .links[]? | select(.label == "Tutorials") | .target' -F plain
 ```
 
 ```text title="stdout"
@@ -314,13 +369,26 @@ guides/tutorials/index.md
 Apply preview · Edit ID: COMBINED_ID
 ```
 
-<!-- /examples -->
-
-Review all ten files, including relative links inside the moved folder, before applying.
+Review all ten files, including links inside the moved folder, before applying.
 
 ```sh placeholder="COMBINED_ID"
 mdrefit query COMBINED_ID -s '.diff' -F raw
 ```
+
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-## Troubleshooting
++## Common problems
+-| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
++| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
+```
+
+```text title="stderr"
+warning: Applying this edit changes 10 files.
+Apply preview · Edit ID: COMBINED_ID
+```
+
+<!-- /examples -->
 
 If the whole diff looks right, apply both steps with `mdrefit apply COMBINED_ID` using your ID. Query it again to review the reversal before using `mdrefit undo COMBINED_ID`.
 
@@ -330,11 +398,22 @@ A failed step leaves no partial review. Removing an absent item or replacing a m
 
 ## Insert sections and manage frontmatter
 
-Read Markdown from stdin and insert a section before a sibling.
+<!-- examples:insert -->
+
+**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
+
+Insert a section before Install using Markdown from stdin.
 
 ```sh
-printf '## Tips\n\nUse uv.\n' | mdrefit prepare insert "docs/setup.md/# Setup" --before "## Install"
+printf '%s\n' '## Tips' '' 'Use uv.' | mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Install'
 ```
+
+```text title="stdout"
+docs/setup.md (+4 -0)
+Prepared INSERT_SECTION_ID · 1 file · +4 -0
+```
+
+<!-- /examples -->
 
 <!-- examples:metadata -->
 
@@ -357,17 +436,35 @@ Prepared UPDATE_FRONTMATTER_ID · 1 file · +1 -1 · 1 replacement
 
 To insert or remove a whole block, target the block directly. For TOML, use `@frontmatter.toml` with TOML content.
 
-:::code-tabs
+<!-- examples:blocks -->
 
-```sh label="Insert"
-printf 'title: Guide\nstatus: draft\n' | mdrefit prepare insert docs/guide.md/@frontmatter.yaml
+**Before** — `docs/operations.md` has YAML frontmatter. `docs/guide.md` has none.
+
+Insert a YAML block by supplying its contents on stdin.
+
+```sh
+printf '%s\n' 'title: Guide' 'status: draft' | mdrefit prepare insert docs/guide.md/@frontmatter.yaml
 ```
 
-```sh label="Remove"
+```text title="stdout"
+docs/guide.md (+4 -0)
+Prepared ADD_METADATA_ID · 1 file · +4 -0
+```
+
+**Before** — `docs/operations.md` has a YAML block with `status: reviewed`.
+
+Remove the entire block, including its delimiters.
+
+```sh
 mdrefit prepare remove docs/operations.md/@frontmatter.yaml
 ```
 
-:::
+```text title="stdout"
+docs/operations.md (+0 -6)
+Prepared REMOVE_METADATA_ID · 1 file · +0 -6
+```
+
+<!-- /examples -->
 
 ## Scoped updates and contextual edits
 
@@ -387,11 +484,22 @@ For frontmatter, target the metadata node explicitly and use `body` or `all`. Fo
 
 **Omitting `--old` replaces the whole selected fragment.** Use `body` to keep a section's heading and children. With `all`, omitting `--old` works on a document, frontmatter or `@references`. A section requires `--old` with `all`.
 
-Replace the direct body of `Install` with text from stdin.
+<!-- examples:body -->
+
+**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
+
+Replace the direct body of Install with text from stdin.
 
 ```sh
-printf 'Run `uv sync` to install dependencies.\n' | mdrefit prepare update "docs/setup.md/# Setup/## Install" --scope body --new-file -
+printf '%s\n' 'Run `uv sync` to install dependencies.' | mdrefit prepare update 'docs/setup.md/# Setup/## Install' --scope body --new-file -
 ```
+
+```text title="stdout"
+docs/setup.md (+1 -6)
+Prepared REPLACE_BODY_ID · 1 file · +1 -6 · 1 replacement
+```
+
+<!-- /examples -->
 
 A context flag requires exactly one eligible match per target.
 
@@ -499,6 +607,181 @@ Prepared RETARGET_LINK_ID · 1 file · +1 -1 · 1 replacement
 
 `file_link` requires a nonempty `--old` and rejects `--unique` and context flags. To limit the change, target a section or `@references`.
 
+## Edit closing reference definitions
+
+Use [`@references`](/mdrefit/concepts/virtual-paths/#read-closing-reference-definitions) to inspect the block before editing. Each example starts with the original files. Use the ID from the matching preview.
+
+### Change a target without changing its label
+
+<!-- examples:definition-target -->
+
+**Before** — The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`.
+
+Retarget the definition. Give `file_link` both paths from the workspace root.
+
+```sh
+mdrefit prepare update docs/operations.md/@references --scope file_link --old notes/inventory.txt --new notes/review.txt
+```
+
+```text title="stdout"
+docs/operations.md (+1 -1)
+Prepared RETARGET_DEFINITION_ID · 1 file · +1 -1 · 1 replacement
+```
+
+Check the draft. The label stays the same and the new target is relative to `docs/operations.md`.
+
+```sh placeholder="RETARGET_DEFINITION_ID"
+mdrefit query RETARGET_DEFINITION_ID/docs/operations.md/@references
+```
+
+```text title="stdout"
+[inventory]: ../notes/review.txt
+```
+
+```text title="stderr"
+Apply preview · Edit ID: RETARGET_DEFINITION_ID
+```
+
+<!-- /examples -->
+
+### Copy definitions between folders
+
+<!-- examples:definition-copy -->
+
+**Before** — `docs/operations.md` defines `[inventory]`. The destination `notes/decisions.md` has no closing definitions.
+
+Copy just the definitions to another document. The original block stays in place.
+
+```sh
+mdrefit prepare copy docs/operations.md/@references notes/decisions.md/@references
+```
+
+```text title="stdout"
+notes/decisions.md (+2 -0)
+Prepared COPY_DEFINITIONS_ID · 1 file · +2 -0
+```
+
+Check that the copied link still reaches the same file. Both files now live in `notes`.
+
+```sh placeholder="COPY_DEFINITIONS_ID"
+mdrefit query COPY_DEFINITIONS_ID/notes/decisions.md/@references
+```
+
+```text title="stdout"
+[inventory]: inventory.txt
+```
+
+```text title="stderr"
+Apply preview · Edit ID: COPY_DEFINITIONS_ID
+```
+
+<!-- /examples -->
+
+### Merge labels and handle conflicts
+
+<!-- examples:definition-merge -->
+
+**Before** — The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`.
+
+Merge a new label into the existing block. Write its target relative to the document.
+
+```sh
+mdrefit prepare insert docs/operations.md/@references --content '[checklist]: reference/checklist.md'
+```
+
+```text title="stdout"
+docs/operations.md (+1 -0)
+Prepared MERGE_DEFINITIONS_ID · 1 file · +1 -0
+```
+
+Verify that the draft contains both definitions.
+
+```sh placeholder="MERGE_DEFINITIONS_ID"
+mdrefit query MERGE_DEFINITIONS_ID/docs/operations.md/@references
+```
+
+```text title="stdout"
+[inventory]: ../notes/inventory.txt
+[checklist]: reference/checklist.md
+```
+
+```text title="stderr"
+Apply preview · Edit ID: MERGE_DEFINITIONS_ID
+```
+
+Inserting the same label and target again skips the step. No edit ID is created.
+
+```sh
+mdrefit prepare insert docs/operations.md/@references --content '[inventory]: ../notes/inventory.txt'
+```
+
+```text title="stderr"
+warning: docs/operations.md/@references (noop)
+```
+
+Reusing a label for a different target fails. Choose a new label or use `update` to retarget existing uses.
+
+```sh
+mdrefit prepare insert docs/operations.md/@references --content '[inventory]: ../notes/review.txt'
+```
+
+```text title="stderr"
+mdrefit: Conflicting merge reference definition: INVENTORY
+```
+
+Expected exit code **3**.
+
+<!-- /examples -->
+
+### Remove the block without breaking links
+
+<!-- examples:definition-remove -->
+
+**Before** — The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`.
+
+Preview removing the entire block. Leave this preview unapplied because the text still uses `[inventory]`.
+
+```sh
+mdrefit prepare remove docs/operations.md/@references
+```
+
+```text title="stdout"
+docs/operations.md (+0 -1)
+Prepared REMOVE_DEFINITIONS_ID · 1 file · +0 -1
+```
+
+```text title="stderr"
+warning: Missing reference definitions leave unresolved uses in docs/operations.md
+```
+
+Convert the only use to an inline link and remove the block in one edit.
+
+```sh
+mdrefit prepare update docs/operations.md --scope all --old '[inventory link][inventory]' --new '[inventory link](../notes/inventory.txt)' + remove docs/operations.md/@references
+```
+
+```text title="stdout"
+docs/operations.md (+1 -2)
+Prepared INLINE_REFERENCE_ID · 1 file · +1 -2 · 1 replacement
+```
+
+Check the new preview. The frontmatter and top-level section remain.
+
+```sh placeholder="INLINE_REFERENCE_ID"
+mdrefit query INLINE_REFERENCE_ID/docs/operations.md -s '.children[].kind' -F plain
+```
+
+```text title="stdout"
+frontmatter
+section
+```
+
+```text title="stderr"
+Apply preview · Edit ID: INLINE_REFERENCE_ID
+```
+
+<!-- /examples -->
+
 ## Compose shell pipelines
 
 Pass virtual paths from `query` to `--from-json -` to preserve escaping and whitespace. These shell examples use `&&` so preparation runs only when the producer succeeds. `-e` makes a query with no results exit with code `3`. Stop on failure to avoid previewing partial input.
@@ -520,7 +803,7 @@ The filter emits one operation per destination. `-F json` collects them into the
 Move both `### Before` sections to a vacant `docs/before.md`. To gather H2 sections titled `FAQ` instead, use `.level == 2 and .title == "FAQ"` and a vacant `docs/faq.md`. Check the order, heading levels and any warnings about definitions left in the source files.
 
 ```sh
-paths=$(mdrefit query docs -F ndjson -e -s 'walk_nodes | sections | select(.level == 3 and .title == "Before") | .path') &&
+paths=$(mdrefit query docs -F ndjson -e -s 'walk | sections | select(.level == 3 and .title == "Before") | .path') &&
   printf '%s\n' "$paths" | mdrefit prepare move --from-json - --to docs/before.md
 ```
 
@@ -546,6 +829,8 @@ assets=$(mdrefit query assets -e -F ndjson -s 'walk_fs | select(.kind == "file" 
 ```
 
 ## Inspect previews, recent edits, and export patches
+
+Use the full preview ID for `MOVE_ID`. Use `mdrefit status -n 0` to [find a saved edit](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). The full ID keeps pointing to the same edit even if [stack positions change](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit).
 
 <!-- examples:move -->
 
@@ -573,24 +858,86 @@ Prepared MOVE_ID · 10 files · +16 -16
 
 **After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
 
-<!-- /examples -->
-
-Replace `MOVE_ID` below with the full preview ID. Use `mdrefit status -n 0` to [find a saved edit](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits). The full ID keeps pointing to the same edit even if [stack positions change](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit).
-
-Query the bare edit ID to see the affected paths and totals again. If `--limit` hides rows, select `.stats` for the whole edit. After apply, the preview describes undo (`undo_preview` in JSON).
-
-**Review the whole edit before applying or undoing.** List the affected files first.
+Query the bare ID to see the affected paths and totals again.
 
 ```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID
 ```
 
-To inspect a rename, filter `.changes[]` by the old name (`.old_path`) or the new one (`.path`). To read the resulting file, append **the new path** to the ID. Both commands inspect one file. Apply and undo still cover the whole edit.
+```text title="stdout"
+docs/concepts/index.md (+1 -1, derived)
+docs/concepts/notes.md (+1 -1, derived)
+docs/index.md (+2 -2, derived)
+docs/operations.md (+1 -1, derived)
+docs/reference/index.md (+1 -1, derived)
+docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
+docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
+docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
+notes/glossary.md (+1 -1, derived)
+README.md (+1 -1, derived)
+Total · 10 files · +16 -16
+```
+
+```text title="stderr"
+Apply preview · Edit ID: MOVE_ID
+```
+
+Filter the changes by the old path. Use `.path` for the new name.
 
 ```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID -s '.changes[] | select(.old_path == "docs/tutorials/index.md") | .trimmed' --max-lines 80 -F raw
+```
+
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-4. Use the [review checklist](../reference/checklist.md).
++4. Use the [review checklist](../../docs/reference/checklist.md).
+```
+
+```text title="stderr"
+warning: Applying this edit changes 10 files.
+Apply preview · Edit ID: MOVE_ID
+```
+
+Append the new path to the ID to read the proposed file.
+
+```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID/guides/tutorials/index.md
 ```
+
+```text title="stdout (selected lines)"
+4. Use the [review checklist](../../docs/reference/checklist.md).
+Return to the [guide](../../docs/guide.md) for a broader overview of the workspace.
+```
+
+```text title="stderr"
+Apply preview · Edit ID: MOVE_ID
+```
+
+Review the full diff for all ten files. Check links inside the moved folder and links from other pages.
+
+```sh placeholder="MOVE_ID"
+mdrefit query MOVE_ID -s '.diff' -F raw
+```
+
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-1. Read the [guide](../guide.md).
++1. Read the [guide](../../docs/guide.md).
+-| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
++| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
+```
+
+```text title="stderr"
+warning: Applying this edit changes 10 files.
+Apply preview · Edit ID: MOVE_ID
+```
+
+From `guides/tutorials/first-note.md`, the link to `docs/guide.md` now goes up two directories.
+
+<!-- /examples -->
+
+If `--limit` hides rows, select `.stats` for the whole edit. Filtering only changes what you see. Apply and undo still cover the whole edit. After apply, the preview describes undo (`undo_preview` in JSON).
 
 Compare [`.trimmed` and `.diff`](/mdrefit/reference/query-fields/#edit-fields) to choose how much to review. Use `-s '.diff' -F raw` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
 
@@ -601,6 +948,90 @@ mdrefit query MOVE_ID -F patch > edit.patch
 Patch export preserves the BOM, line endings and missing final newline. The ID, direction and warnings go to stderr. Partial selections, binary content changes and empty directory changes prevent export. Use the saved ID to apply these edits.
 
 If writing files fails, see [Incomplete edits](/mdrefit/concepts/safety-and-transactions/#incomplete-edits).
+
+### Filter a multi-file edit
+
+Start with a fresh copy of Project Atlas. Use the ID from this preview for `REVIEW_FILTERS_ID`.
+
+<!-- examples:filters -->
+
+**Before** — Two documents link to Setup. Setup and the reference index link to `notes/environment.txt`.
+
+Preview a rename and a removal together. Leave this edit unapplied because the removal would break two links.
+
+```sh
+mdrefit prepare move docs/setup.md docs/install.md + remove notes/environment.txt
+```
+
+```text title="stdout"
+docs/guide.md (+1 -1, derived)
+notes/environment.txt (+0 -5, deleted)
+README.md (+1 -1, derived)
+docs/setup.md -> docs/install.md (+0 -0, moved)
+Prepared REVIEW_FILTERS_ID · 4 files · +2 -7
+```
+
+```text title="stderr"
+warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
+warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
+```
+
+List files changed only by automatic repairs.
+
+```sh placeholder="REVIEW_FILTERS_ID"
+mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.derived) | .path' -F plain
+```
+
+```text title="stdout"
+docs/guide.md
+README.md
+```
+
+```text title="stderr"
+warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
+warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
+warning: Applying this edit changes 4 files.
+Apply preview · Edit ID: REVIEW_FILTERS_ID
+```
+
+Read the content that would be deleted.
+
+```sh placeholder="REVIEW_FILTERS_ID"
+mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.action == "delete") | {path, before}' -F ndjson
+```
+
+```text title="stdout"
+{"path": "notes/environment.txt", "before": "Example environment\n\nWorking directory: checkout root\nInterpreter: Python 3.15 or later\nDependency manager: uv\n"}
+```
+
+```text title="stderr"
+warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
+warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
+warning: Applying this edit changes 4 files.
+Apply preview · Edit ID: REVIEW_FILTERS_ID
+```
+
+Rank files by the number of changed lines. Filtering does not narrow the edit.
+
+```sh placeholder="REVIEW_FILTERS_ID"
+mdrefit query REVIEW_FILTERS_ID -s '.changes | sort_by(.added + .removed) | reverse | .[] | {path, added, removed}' -F ndjson
+```
+
+```text title="stdout"
+{"path": "notes/environment.txt", "added": 0, "removed": 5}
+{"path": "README.md", "added": 1, "removed": 1}
+{"path": "docs/guide.md", "added": 1, "removed": 1}
+{"path": "docs/install.md", "added": 0, "removed": 0}
+```
+
+```text title="stderr"
+warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
+warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
+warning: Applying this edit changes 4 files.
+Apply preview · Edit ID: REVIEW_FILTERS_ID
+```
+
+<!-- /examples -->
 
 ### Read a preview in a script
 
@@ -626,7 +1057,7 @@ To filter [file changes](/mdrefit/reference/query-fields/#file-change-fields) in
 Check local links and heading anchors across the whole workspace.
 
 ```sh
-mdrefit query -s '.audit.broken[]' --fail-if-any
+mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
 ```
 
 ```text title="stderr"
@@ -655,11 +1086,29 @@ The narrower scan misses links written in `README.md`. Use the workspace scan in
 
 Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. For example, in your own repository use `docs/tests/fixtures/**` (the shorter `fixtures/**` misses it). Add `--error-format json` for JSON errors on stderr.
 
+<!-- examples:exclusions -->
+
+**Before** — The `docs` directory contains 15 readable Markdown documents with no broken local links.
+
+Exclude the archive and check the number of documents left in the scan.
+
 ```sh
-mdrefit --error-format json query docs -s '.audit.broken[]' --fail-if-any -E 'docs/tests/fixtures/**' -F json
+mdrefit query docs -s '.audit.broken[]' --fail-if-any -E 'docs/archive/**' -F json
 ```
 
-In `-F json` mode, stdout is a plain JSON array of broken link objects and scan metadata goes to stderr. Project Atlas has no `docs/tests/fixtures/` directory (try `-E 'docs/archive/**'` to see exclusions), so the command prints `[]` and `scanned=15 excluded=0 skipped=0`. Check the scan counts even when the array is empty.
+<!-- dprint-ignore -->
+```json title="stdout"
+[]
+```
+
+```text title="stderr"
+meta: scanned=14 excluded=1 skipped=0 total=0
+  excluded: docs/archive/old-guide.md
+```
+
+<!-- /examples -->
+
+With `-F json`, stdout is an array of broken links. Check the scan counts on stderr even when the array is empty.
 
 To check local links on pull requests and pushes to `main`, save the following GitHub Actions workflow.
 

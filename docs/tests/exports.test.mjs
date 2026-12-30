@@ -6,7 +6,12 @@ function read(path) {
   return readFileSync(new URL(`../${path}`, import.meta.url), "utf8").replaceAll("\r\n", "\n");
 }
 
-for (const page of ["guides/mcp-setup", "concepts/safety-and-transactions"]) {
+for (const page of [
+  "guides/mcp-setup",
+  "guides/querying-with-jq",
+  "concepts/safety-and-transactions",
+  "concepts/virtual-paths",
+]) {
   test(`${page} renders accessible diagrams in both themes and exports the source`, () => {
     const source = read(`src/content/docs/${page}.md`);
     const fence = source.match(/^```mermaid\n[\s\S]*?^```/m)?.[0];
@@ -40,6 +45,18 @@ test("home page query buttons copy just the command, even when the result contai
     (match) => match[1].replaceAll("&#x27;", "'"),
   );
   assert.deepEqual(buttons, commands);
+});
+
+test("the query reference links every field and helper in both navigation trees", () => {
+  const html = read("dist/reference/query-fields/index.html");
+  const headings = Array.from(html.matchAll(/<h3 id="([^"]+)"/g), (match) => match[1]);
+  for (const id of ["walk", "walk_fs", "tree", "n_bytes", "trimmed"]) {
+    assert.ok(headings.includes(id), id);
+  }
+  for (const tag of ["starlight-toc", "mobile-starlight-toc"]) {
+    const toc = html.split("<" + tag + " ")[1].split("</" + tag + ">")[0];
+    for (const id of headings) assert.ok(toc.includes("href=\"#" + id + "\""), id);
+  }
 });
 
 test("copying an advanced workflow can only reuse IDs from that workflow", () => {

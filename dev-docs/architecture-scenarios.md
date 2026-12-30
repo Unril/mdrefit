@@ -558,7 +558,7 @@ query(root=f"{e8}/learning/start.md/# Start", select=".resolved_links[]")
 query(root=f"{e8}/learning/start.md", select=".frontmatter")
 query(root=f"{e8}/learning/start.md", select=".backlinks[]")
 query(root=f"{e8}/docs/intro.md")
-query(root=f"{e8}/learning", select="walk_nodes | .backlinks[]?")
+query(root=f"{e8}/learning", select="walk | .backlinks[]?")
 query(root=f"{e8}/.", select=".audit.broken[]")
 ```
 
@@ -596,7 +596,7 @@ sequenceDiagram
     B->>B: Build diff, register e8 and release lock
     B-->>M: EditResult(e8)
     M-->>C: Diff page with full ID
-    C->>M: query(root=e8/learning, select=walk_nodes and backlinks)
+    C->>M: query(root=e8/learning, select=walk and backlinks)
     M->>B: query(e8/learning, subtree backlinks)
     B->>B: Acquire lock and resolve e8
     B->>T: Revalidate pending steps
@@ -898,7 +898,7 @@ e17 = prepare_edit(
     ],
     select=".diff",
 ).edit_id
-query(root=f"{e17}/handbook.md", select="walk_nodes | .path")
+query(root=f"{e17}/handbook.md", select="walk | .path")
 apply_edit(e17)
 undo_edit(e17)
 ```
@@ -958,7 +958,7 @@ A directory supplies one object. Suppose `docs/guide.md` has an H1 Guide and an 
 
 ```py
 query(root="docs", select=".children[].path")
-query(root="docs", select="walk_nodes | sections | {path, title, level}")
+query(root="docs", select="walk | sections | {path, title, level}")
 query(root="docs/guide.md", select=".frontmatter")
 query(root="docs/guide.md/# Guide/## Setup")
 query(root="docs/guide.md/# Guide/## Setup", select=".resolved_links[]")
@@ -966,12 +966,12 @@ query(root="docs/guide.md", select=".backlinks[].target")
 query(root="docs/guide.md/# Guide/## Setup", select=".backlinks[].target")
 ```
 
-The section read includes the heading. The last two calls each return one occurrence from README. Use `walk_nodes | .backlinks[]?` on the document for both. Repeated links count separately. A directory only receives backlinks written to the directory itself.
+The section read includes the heading. The last two calls each return one occurrence from README. Use `walk | .backlinks[]?` on the document for both. Repeated links count separately. A directory only receives backlinks written to the directory itself.
 
 A CLI caller can aggregate a stream with brackets or narrow traversal before reading any document bodies.
 
 ```sh
-mdrefit query docs -s '[walk_nodes | sections | .level] | group_by(.) | map({level: .[0], count: length})'
+mdrefit query docs -s '[walk | sections | .level] | group_by(.) | map({level: .[0], count: length})'
 mdrefit query docs -s 'walk_fs | files | select(.n_bytes <= 5242880) | .path' -F plain
 mdrefit query 'docs/guide.md/# Guide/## Setup' > ../setup.md
 ```
@@ -991,7 +991,7 @@ Suppose `docs/a.md` and `docs/b.md` each have a `## FAQ`. A separate `## Keep` i
 
 ```sh
 faq=$(mdrefit query docs -e -F ndjson \
-  -s 'walk_nodes | select(.kind == "section" and .level == 2 and .title == "FAQ") | .path') &&
+  -s 'walk | select(.kind == "section" and .level == 2 and .title == "FAQ") | .path') &&
   printf '%s\n' "$faq" | mdrefit prepare move --from-json - --to docs/faq.md --result '.diff'
 ```
 
@@ -1380,7 +1380,7 @@ undo_edit(e30b)
 
 ```sh
 obsolete=$(mdrefit query docs -e -F ndjson \
-  -s 'walk_nodes | select(.kind == "section" and .level == 2 and .title == "Deprecated") | .path') &&
+  -s 'walk | select(.kind == "section" and .level == 2 and .title == "Deprecated") | .path') &&
   printf '%s\n' "$obsolete" | mdrefit prepare remove --from-json - --result '.diff'
 ```
 

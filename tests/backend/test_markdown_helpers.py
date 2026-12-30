@@ -36,7 +36,7 @@ def test_link_from_a_document_directory_or_root(origin: str, href: str) -> None:
     result = query_vfs(
         workspace,
         VfsQuery(
-            select="walk_nodes | sections | md_link_from($origin)",
+            select="walk | sections | md_link_from($origin)",
             vars={"origin": origin},
         ),
     )
@@ -83,7 +83,7 @@ def test_links_escape_labels_and_paths_and_skip_empty_fragments() -> None:
     ).workspace
     page = query_vfs(
         workspace,
-        VfsQuery(select=r'walk_nodes | "See \(md_link)"'),
+        VfsQuery(select=r'walk | "See \(md_link)"'),
         root=VfsPath.parse("docs"),
     )
     assert page.items == (
@@ -117,7 +117,7 @@ def test_absolute_tree_keeps_its_address_but_links_from_the_workspace(
     page = query_vfs(
         FileSystem(tmp_path).workspace,
         VfsQuery(
-            select='walk_nodes | sections | [.document, md_link_from("lists/"), md_link_from("/")]'
+            select='walk | sections | [.document, md_link_from("lists/"), md_link_from("/")]'
         ),
         root=VfsPath.parse_read(docs.as_posix()),
     )
@@ -188,7 +188,7 @@ def test_toc_limits_heading_levels_without_resolving_link_targets() -> None:
     )
     result = query_vfs(
         reader.workspace,
-        VfsQuery(select="walk_nodes | toc(2)"),
+        VfsQuery(select="walk | toc(2)"),
         root=VfsPath.parse("docs/guide.md"),
     )
     assert result.items == (
@@ -211,7 +211,7 @@ def test_subsection_toc_indents_from_the_selected_section_across_level_gaps() ->
     ).workspace
     page = query_vfs(
         workspace,
-        VfsQuery(select=".children[] | walk_nodes | toc"),
+        VfsQuery(select=".children[] | walk | toc"),
         root=VfsPath.parse("guide.md/# Guide/## Setup"),
     )
     assert page.items == ("- [Install](#install)", "  - [Windows](#windows)")

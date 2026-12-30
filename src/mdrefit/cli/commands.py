@@ -338,7 +338,7 @@ class QueryFlagOptions:
         Parameter(
             name=["--select", "-s"],
             allow_leading_hyphen=True,
-            help="jq expression over the addressed object. Use walk_fs for the file tree or walk_nodes to include headings.",
+            help="jq expression over the addressed object. Use walk_fs for the file tree or walk to include headings.",
         ),
     ] = None
     arg: Annotated[

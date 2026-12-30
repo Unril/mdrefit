@@ -134,7 +134,7 @@ def test_workflow_guides_show_results_at_the_right_level_of_detail() -> None:
     cli = (guides / "cli-workflows.md").read_text(encoding="utf-8")
     query = (guides / "querying-with-jq.md").read_text(encoding="utf-8")
     for guide in (skill, cli, query):
-        assert "walk_nodes | sections | .path" in guide
+        assert "walk | sections | .path" in guide
     for guide in (cli, query):
         assert "docs/setup.md/# Setup/## Requirements" in guide
     assert "docs/setup.md/# Setup/## Requirements" not in skill
@@ -152,6 +152,18 @@ def test_workflow_guides_show_results_at_the_right_level_of_detail() -> None:
     assert 'select(.level == 2 and .title != "Contents")' in skill
     assert "mdrefit prepare update 'docs/setup.md/# Setup/## Contents'" in skill
     assert "The preview is pending." not in cli
+
+
+def test_query_references_display_multiline_results_as_readable_blocks() -> None:
+    root = _SCRIPTS.parent
+    for path in (
+        root / "docs/src/content/docs/reference/query-fields.md",
+        root / "src/mdrefit/skills/mdrefit/references/jq.md",
+    ):
+        page = path.read_text(encoding="utf-8")
+        assert "```text\nguide.md\n├── FAQ\n│   └── Tips\n└── FAQ\n```" in page
+        assert "```text\n- [FAQ](#faq)\n  - [Tips](#tips)\n- [FAQ](#faq-1)\n```" in page
+        assert "```diff\ndiff --git a/guide.md b/manual.md" in page
 
 
 def test_common_queries_are_copyable_in_the_readme_and_skill() -> None:
@@ -180,6 +192,22 @@ def test_folder_move_is_the_same_example_at_each_entry_point() -> None:
         page = path.read_text(encoding="utf-8")
         assert "mdrefit prepare move docs/tutorials guides/tutorials" in page
         assert "Prepared MOVE_ID · 10 files · +16 -16" in page
+        assert '```diff title="stdout (selected lines)"' in page
+        assert "+1. Read the [guide](../../docs/guide.md)." in page
+        assert ("mdrefit apply MOVE_ID" in page) == (path.name != "cli-workflows.md")
+
+
+def test_generated_input_examples_preserve_markdown_as_literal_text() -> None:
+    guides = _SCRIPTS.parent / "docs/src/content/docs/guides"
+    start = (guides / "getting-started.md").read_text(encoding="utf-8")
+    setup = start.split("<!-- examples:setup -->")[1].split("<!-- /examples -->")[0]
+    assert setup.count("'Install `uv` first.'") == 2
+    assert setup.count("'Start with [Setup](guide.md#setup).'") == 2
+    cli = (guides / "cli-workflows.md").read_text(encoding="utf-8")
+    assert (
+        r"printf '%s\n' 'Run `uv sync` to install dependencies.' | mdrefit prepare update"
+        in cli
+    )
 
 
 def test_prepare_usage_shows_each_supported_input_form() -> None:

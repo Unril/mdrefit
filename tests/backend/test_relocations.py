@@ -367,7 +367,7 @@ def test_archive_and_copy_empty_replacement(tmp_path: Path, *, nested: bool) -> 
     page = backend.query(
         edit.edit_id,
         path=VfsPath.parse("d"),
-        query=VfsQuery(select="walk_nodes | .path"),
+        query=VfsQuery(select="walk | .path"),
     )
     assert page.items == (("d", "d/sub") if nested else ("d",))
     backend.apply(edit.edit_id)

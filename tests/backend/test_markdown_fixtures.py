@@ -346,7 +346,7 @@ def test_query_fixture_structures(name: str) -> None:
         workspace,
         VfsQuery(
             select='[.children[] | select(.kind == "frontmatter") | .path], '
-            "[walk_nodes | sections | [.path, .level, .line, .occurrence]]"
+            "[walk | sections | [.path, .level, .line, .occurrence]]"
         ),
         root=VfsPath.parse(name),
     )
@@ -653,7 +653,7 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
 
     all_links = query_vfs(
         workspace,
-        VfsQuery(select="walk_nodes | .resolved_links[]?"),
+        VfsQuery(select="walk | .resolved_links[]?"),
         root=VfsPath.parse("complex-links.md"),
     )
     all_records = cast(list[dict[str, object]], list(all_links.items))

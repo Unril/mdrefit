@@ -31,6 +31,40 @@ def test_catalogue_covers_public_jq_helpers() -> None:
     assert set(_catalogue()["functions"]) == set(signatures)
 
 
+def test_tree_stops_at_files_and_restarts_at_the_selected_heading(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_text(
+        "# Start\n### A\n#### Child\n### B\n\nLast\npart\n----\n# End\n",
+        encoding="utf-8",
+    )
+    (docs / "opaque.md").write_bytes(b"\xff")
+    cli = DiskCli(tmp_path)
+    assert cli.json("query", "-s", "tree") == [
+        ".",
+        "└── docs",
+        "    ├── guide.md",
+        "    └── opaque.md",
+    ]
+    assert cli.json("query", "docs/guide.md/# Start", "-s", "tree") == [
+        "Start",
+        "├── A",
+        "│   └── Child",
+        "├── B",
+        "└── Last part",
+    ]
+
+
+def test_walk_preserves_standard_jq_walk_with_an_argument(tmp_path: Path) -> None:
+    (tmp_path / "guide.md").write_text("# Start\n## Next\n", encoding="utf-8")
+    selection = '[walk | sections | .title] | walk(if type == "string" then ascii_upcase else . end)'
+    assert DiskCli(tmp_path).json("query", "guide.md", "-s", selection) == [
+        ["START", "NEXT"]
+    ]
+
+
 def test_catalogue_covers_each_node_kind() -> None:
     sample = _catalogue()["types"]["node"]
     workspace = FileSystem(
@@ -41,7 +75,7 @@ def test_catalogue_covers_each_node_kind() -> None:
             }
         )
     ).workspace
-    nodes = query_vfs(workspace, VfsQuery(select="walk_nodes | [.kind, keys]"))
+    nodes = query_vfs(workspace, VfsQuery(select="walk | [.kind, keys]"))
     fields: dict[str, set[str]] = {}
     for kind, names in cast(tuple[tuple[str, list[str]], ...], nodes.items):
         fields.setdefault(kind, set()).update(names)

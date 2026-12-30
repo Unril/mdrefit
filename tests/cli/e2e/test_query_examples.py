@@ -1,13 +1,14 @@
 """Use Atlas query results as inputs to edits."""
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 from inline_snapshot import snapshot
 from ruamel.yaml import YAML
 
-from tests.cli.examples import CATALOGUE, replay
+from tests.cli.examples import CATALOGUE, example_cli, replay
 from tests.cli.helpers import DiskCli
 
 if TYPE_CHECKING:
@@ -17,16 +18,18 @@ _WORKFLOWS: WorkflowCatalogue = YAML(typ="safe", pure=True).load(CATALOGUE)
 
 
 @pytest.mark.parametrize("name", _WORKFLOWS["examples"])
-def test_documented_workflow(name: str, atlas_cli: DiskCli) -> None:
+def test_documented_workflow(name: str, tmp_path: Path) -> None:
     """Run each workflow on its own copy, carrying the real ID between steps."""
-    for step, stdout, stderr in replay(name, _WORKFLOWS["examples"][name], atlas_cli):
+    workflow = _WORKFLOWS["examples"][name]
+    cli = example_cli(_WORKFLOWS, workflow, tmp_path / "workspace")
+    for step, stdout, stderr in replay(name, workflow, cli):
         assert stdout == step["stdout"], step["command"]
         assert stderr == step.get("stderr", ""), step["command"]
 
 
 def test_direct_links_count_each_occurrence_once(atlas_cli: DiskCli) -> None:
     assert atlas_cli.json(
-        "query", "docs/setup.md", "-s", "walk_nodes | .links[]? | .line"
+        "query", "docs/setup.md", "-s", "walk | .links[]? | .line"
     ) == snapshot([18])
 
 
@@ -38,7 +41,7 @@ def test_copy_examples_to_parallel_directories(atlas_cli: DiskCli) -> None:
         "json",
         "-e",
         "-s",
-        'walk_nodes | select(.kind == "section" and .title == "Example") '
+        'walk | select(.kind == "section" and .title == "Example") '
         '| {op: "copy", paths: [.path], destination: ("examples/" + .document)}',
     )
 

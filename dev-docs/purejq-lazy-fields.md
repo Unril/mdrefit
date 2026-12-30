@@ -1,6 +1,6 @@
 # Lazy field access with purejq
 
-A query runs once on an addressed node or edit. For example, `walk_nodes | sections | select(.level == 2) | .resolved_links` checks destinations only for matching sections.
+A query runs once on an addressed node or edit. For example, `walk | sections | select(.level == 2) | .resolved_links` checks destinations only for matching sections.
 
 See [how fields load today](#how-mdrefit-runs-a-query-today), [three ways to defer a lookup](#read-six-books-and-load-three-titles) and [nested object experiments](#nested-objects-and-change-selection). The experiments cover recursive children, one-pass iterators, whole-object comparisons and staged diff rendering.
 
@@ -38,7 +38,7 @@ Times are medians of five alternating runs per path. Small differences for broad
 
 1. Define the field in [jq.yaml](./jq.yaml) with its type, applicable kinds, loading rule and example result. Keep absent keys distinct from empty strings and arrays.
 2. Add the field to the applicable record in `jq/`. Use an existing source range, property or provider when possible. Keep shared parsing on the document and resolution caches on the workspace pass.
-3. Check a selection that rejects the row, repeated access on the same row and whole-object export. For traversal, check both `walk_fs` and `walk_nodes`.
+3. Check a selection that rejects the row, repeated access on the same row and whole-object export. For traversal, check both `walk_fs` and `walk`.
 
 ## Read six books and load three titles
 

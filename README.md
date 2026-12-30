@@ -29,10 +29,23 @@ Run `mdrefit query` from your workspace root to list the top-level entries. Thes
 
 <!-- examples:queries -->
 
+Print a document’s heading tree.
+
+```sh
+mdrefit query docs/setup.md -s tree -F plain
+```
+
+```text title="stdout"
+setup.md
+└── Setup
+    ├── Requirements
+    └── Install
+```
+
 List a document’s headings as section paths.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
 ```
 
 ```text title="stdout"
@@ -60,7 +73,7 @@ uv sync
 Find the pages that link directly to the Install heading.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
 ```
 
 ```text title="stdout"
@@ -83,7 +96,7 @@ reviewed
 Check local links and heading anchors across the whole workspace.
 
 ```sh
-mdrefit query -s '.audit.broken[]' --fail-if-any
+mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
 ```
 
 ```text title="stderr"
@@ -99,6 +112,8 @@ In this scan, `total=0` means no broken targets were found. Check [the scan coun
 ## Preview, apply, and undo
 
 Use a [disposable copy of Project Atlas][sample] for this edit.
+
+Replace `MOVE_ID` in the commands below with the full ID from the preview.
 
 <!-- examples:move -->
 
@@ -126,39 +141,65 @@ Prepared MOVE_ID · 10 files · +16 -16
 
 **After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
 
-<!-- /examples -->
+Append the new path to the ID to read the proposed file.
 
-Replace `MOVE_ID` with the ID from your preview. Inspect the proposed file at its new path, then review the full diff.
-
-```sh
+```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID/guides/tutorials/index.md
+```
+
+```text title="stdout (selected lines)"
+4. Use the [review checklist](../../docs/reference/checklist.md).
+Return to the [guide](../../docs/guide.md) for a broader overview of the workspace.
+```
+
+```text title="stderr"
+Apply preview · Edit ID: MOVE_ID
+```
+
+Review the full diff for all ten files. Check links inside the moved folder and links from other pages.
+
+```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID -s '.diff' -F raw
 ```
 
-For example, the link in `README.md` follows the move.
-
-```diff
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-1. Read the [guide](../guide.md).
++1. Read the [guide](../../docs/guide.md).
 -| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
 +| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
 ```
 
+```text title="stderr"
+warning: Applying this edit changes 10 files.
+Apply preview · Edit ID: MOVE_ID
+```
+
+From `guides/tutorials/first-note.md`, the link to `docs/guide.md` now goes up two directories.
+
 If the changes look right, apply the edit.
 
-```sh
+```sh placeholder="MOVE_ID"
 mdrefit apply MOVE_ID
 ```
 
-After applying, the same diff query shows what **undo** would change.
-
-```sh
-mdrefit query MOVE_ID -s '.diff' -F raw
+```text title="stdout"
+Applied MOVE_ID · 10 files
 ```
 
-To reverse the move and its link repairs, use the same ID.
+**After** — Run the same diff query again to review the reversal.
 
-```sh
+Undo the move and its link repairs with the same ID.
+
+```sh placeholder="MOVE_ID"
 mdrefit undo MOVE_ID
 ```
+
+```text title="stdout"
+Undone MOVE_ID · 10 files
+```
+
+<!-- /examples -->
 
 Run `mdrefit status` to find a saved edit. Both CLI and MCP accept the full ID, a unique prefix of 3-7 lowercase hex digits or a position such as `-1` for the newest edit. You can reapply an undone edit after mdrefit rechecks it.
 

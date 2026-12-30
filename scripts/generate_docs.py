@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -318,56 +319,53 @@ def _loading(field: Field, *, node: bool) -> str:
     return f"E · {', '.join(eager)} / L · {', '.join(lazy)}"
 
 
-def _examples(examples: dict[str, object]) -> list[str]:
-    return [
-        f"`{expr}` → `{json.dumps(value, ensure_ascii=False)}`"
-        for expr, value in examples.items()
-    ]
-
-
-def _record_reference(name: str, record: RecordType) -> str:
-    """Keep simple lookups in the table and pipelines copyable below it."""
-    scope = "Applies to" if name == "node" else "Load"
-    lines = [
-        record["description"],
-        "",
-        f"| Field | Type | {scope} | Meaning and example |",
-        "| - | - | - | - |",
-    ]
-    pipelines: list[str] = []
-    diffs: list[str] = []
-    for key, field in record["fields"].items():
-        description = field["description"]
-        values = field["examples"].copy()
-        if name == "edit" and key in {"diff", "trimmed"}:
-            display = str(values.pop(f".{key}")).removesuffix("\n")
-            diffs.append(
-                f"**`mdrefit query EDIT_ID -s '.{key}' -F raw`**\n\n```diff\n{display}\n```"
+def _examples(examples: dict[str, object], *, root: str, helper: bool = False) -> str:
+    """Keep scalar lookups inline and show multiline results as copyable text."""
+    lines: list[str] = []
+    for expr, value in examples.items():
+        if isinstance(value, str) and "\n" in value:
+            diff = expr in {".diff", ".trimmed"}
+            command = f"mdrefit query {root} -s {shlex.quote(expr)} -F raw"
+            language = "diff" if diff else "text"
+            if lines and lines[-1]:
+                lines.append("")
+            lines.extend([f"`{command}`", ""])
+            if diff or value.startswith("\n") or value.endswith("\n\n"):
+                lines.append("<!-- dprint-ignore -->")
+            lines.extend([f"```{language}\n{value.removesuffix('\n')}\n```", ""])
+        else:
+            source = f"On `{root}`, " if helper else ""
+            lines.append(
+                f"- {source}`{expr}` → `{json.dumps(value, ensure_ascii=False)}`"
             )
-        examples = _examples(values)
-        if examples and "|" not in examples[0]:
-            description += " " + examples.pop(0)
-        lines.append(
-            f"| `{key}` | `{field['type']}` | {_loading(field, node=name == 'node')} | {_escape_md_cell(description)} |"
-        )
-        pipelines.extend(f"- {example}" for example in examples)
-    if pipelines:
-        target = (
-            "`guide.md`"
-            if name in {"node", "link", "audit"}
-            else "the pending move from `guide.md` to `manual.md`"
-        )
-        lines.extend(["", f"**Queries on {target}**", "", *pipelines])
+    return "\n".join(lines).strip()
+
+
+def _record_reference(name: str, record: RecordType, *, site: bool) -> str:
+    """Give each site entry an anchor and keep the same examples compact in the skill."""
+    prefix = {
+        "audit": ".audit",
+        "link": ".resolved_links[]",
+        "stats": ".stats",
+        "change": ".changes[]",
+    }.get(name, "")
+    root = "EDIT_ID" if name in {"edit", "stats", "change"} else "guide.md"
+    lines = [record["description"]]
+    for key, field in record["fields"].items():
+        title = f"`{prefix}.{key}`"
+        detail = f"`{field['type']}` · {_loading(field, node=name == 'node')}"
+        if site:
+            lines.extend(["", f"### {title}", "", detail, "", field["description"]])
+        else:
+            lines.extend(["", f"**{title}** ({detail}). {field['description']}"])
+        lines.extend(["", _examples(field["examples"], root=root)])
     if notes := record.get("notes"):
         lines.extend(["", notes])
-    if diffs:
-        lines.extend(["", "\n\n".join(diffs)])
     return "\n".join(lines)
 
 
-def _jq_sections() -> dict[str, str]:
+def _jq_sections(data: Catalogue, *, site: bool) -> dict[str, str]:
     """Build the same checked examples for the public site and the packaged skill."""
-    data: Catalogue = YAML(typ="safe", pure=True).load(ROOT / "dev-docs/jq.yaml")
     sample = data["types"]["node"].get("sample", "").rstrip()
     sections = {
         "example": (
@@ -384,17 +382,17 @@ def _jq_sections() -> dict[str, str]:
         )
     }
     for name, record in data["types"].items():
-        sections[name] = _record_reference(name, record)
+        sections[name] = _record_reference(name, record, site=site)
     helpers: list[str] = []
     for signature, helper in data["functions"].items():
+        title = f"### `{signature}`\n\n" if site else f"**`{signature}`** "
         helpers.append(
-            f"- **`{signature}`** ({helper['input']} → {helper['output']}). {helper['description']}"
+            f"{title}({helper['input']} → {helper['output']}). {helper['description']}\n"
         )
         root = helper.get("example_root", "guide.md")
-        helpers.extend(
-            f"  - On `{root}`, {example}" for example in _examples(helper["examples"])
-        )
-    sections["functions"] = "\n".join(helpers)
+        helpers.append(_examples(helper["examples"], root=root, helper=True))
+        helpers.append("")
+    sections["functions"] = "\n".join(helpers).rstrip()
     return sections
 
 
@@ -422,7 +420,9 @@ class WorkflowStep(TypedDict):
     command: str
     note: str
     effect: NotRequired[str]
-    skill: NotRequired[bool]
+    only: NotRequired[list[str]]
+    stdin: NotRequired[str]
+    excerpt: NotRequired[list[str]]
     stdout: str
     stderr: NotRequired[str]
     exit_code: NotRequired[int]
@@ -430,14 +430,59 @@ class WorkflowStep(TypedDict):
 
 
 class Workflow(TypedDict):
+    workspace: NotRequired[str]
     tags: list[str]
     before: str
     steps: list[WorkflowStep]
 
 
+class ExampleWorkspace(TypedDict):
+    files: dict[str, str]
+
+
 class WorkflowCatalogue(TypedDict):
+    workspaces: dict[str, ExampleWorkspace]
     states: dict[str, str]
     examples: dict[str, Workflow]
+
+
+def _printf(text: str) -> str:
+    """Quote literal Markdown for a POSIX shell without interpreting its contents."""
+    if not text.endswith("\n"):
+        raise ValueError("Sample input must end with a newline")
+    return "printf '%s\\n' " + shlex.join(text.split("\n")[:-1])
+
+
+def _demo_setup(files: dict[str, str]) -> str:
+    """Create the tutorial files once per shell from the replay fixture."""
+    shell = ["mkdir mdrefit-demo && cd mdrefit-demo"]
+    powershell = [
+        "New-Item -ItemType Directory -Path mdrefit-demo",
+        "Set-Location -LiteralPath mdrefit-demo",
+    ]
+    for path, text in files.items():
+        shell.append(f"{_printf(text)} > {shlex.quote(path)}")
+        values = ", ".join(
+            "'" + line.replace("'", "''") + "'" for line in text.split("\n")
+        )
+        powershell.append(
+            f"""Set-Content -LiteralPath '{path.replace("'", "''")}' -Encoding utf8NoBOM -NoNewline -Value ({values} -join "`n")"""
+        )
+    return "\n".join(
+        [
+            ':::code-tabs{sync="shell"}',
+            "",
+            '```sh label="POSIX shell or Git Bash"',
+            " && \\\n  ".join(shell),
+            "```",
+            "",
+            '```powershell label="PowerShell 7+"',
+            " &&\n  ".join(powershell),
+            "```",
+            "",
+            ":::",
+        ]
+    )
 
 
 def _query_transcript(step: WorkflowStep) -> str:
@@ -450,21 +495,34 @@ def _query_transcript(step: WorkflowStep) -> str:
 def _guide_step(step: WorkflowStep, edit_id: str) -> str:
     """Keep commands copyable separately from the exact output of each stream."""
     command = step["command"]
+    if "stdin" in step:
+        command = f"{_printf(step['stdin'])} | {command}"
     placeholder = ' placeholder="EDIT_ID"' if "EDIT_ID" in command else ""
     blocks = [step["note"], f"```sh{placeholder}\n{command}\n```"]
-    for stream, output in (("stdout", step["stdout"]), ("stderr", step.get("stderr"))):
-        if output:
-            fence = "````" if "```" in output else "```"
-            language = "text"
-            if output.startswith("diff --git "):
-                language = "diff"
-            elif stream == "stdout" and command.endswith("-F json"):
-                language = "json"
-            # Keep the CLI's JSON spacing and any final blank line in a diff hunk.
-            prefix = "<!-- dprint-ignore -->\n" if language != "text" else ""
-            blocks.append(
-                f'{prefix}{fence}{language} title="{stream}"\n{output.removesuffix("\n")}\n{fence}'
-            )
+    output = step["stdout"]
+    title = "stdout"
+    language = "text"
+    if output.startswith(("diff --git ", "--- ")):
+        language = "diff"
+    elif command.endswith("-F json"):
+        language = "json"
+    if excerpt := step.get("excerpt"):
+        if missing := [key for key in excerpt if key not in output]:
+            raise ValueError(f"{command}: missing excerpt text {missing}")
+        output = "\n".join(
+            line for line in output.splitlines() if any(key in line for key in excerpt)
+        )
+        title = "stdout (selected lines)"
+    if output:
+        fence = "````" if "```" in output else "```"
+        # Preserve JSON spacing, blank diff context and leading blank body lines.
+        preserve = language != "text" or output.startswith("\n")
+        prefix = "<!-- dprint-ignore -->\n" if preserve else ""
+        blocks.append(
+            f'{prefix}{fence}{language} title="{title}"\n{output.removesuffix("\n")}\n{fence}'
+        )
+    if stderr := step.get("stderr"):
+        blocks.append(f'```text title="stderr"\n{stderr.removesuffix("\n")}\n```')
     if code := step.get("exit_code"):
         blocks.append(f"Expected exit code **{code}**.")
     if effect := step.get("effect"):
@@ -478,6 +536,8 @@ def _workflow_guides() -> dict[Path, str]:
         ROOT / "dev-docs/examples.yaml"
     )
     paths = {
+        "start": SITE_DOCS / "guides/getting-started.md",
+        "paths": SITE_DOCS / "concepts/virtual-paths.md",
         "readme": ROOT / "README.md",
         "home": SITE_DOCS / "index.md",
         "skill": SKILL_REFS / "workflows.md",
@@ -486,6 +546,7 @@ def _workflow_guides() -> dict[Path, str]:
         "advanced": SITE_DOCS / "guides/advanced-workflows.md",
     }
     groups: dict[str, dict[str, list[str]]] = {name: {} for name in paths}
+    groups["start"]["setup"] = [_demo_setup(catalogue["workspaces"]["demo"]["files"])]
     states = catalogue["states"]
     for name, example in catalogue["examples"].items():
         tags = example["tags"]
@@ -495,20 +556,21 @@ def _workflow_guides() -> dict[Path, str]:
         edit_id = name.upper().replace("-", "_") + "_ID"
         for tag in tags:
             guide, section = tag.split("/")
+            steps = [
+                step
+                for step in example["steps"]
+                if "only" not in step or guide in step["only"]
+            ]
             blocks = groups[guide].setdefault(section, [])
             if tag == "home/queries":
-                blocks.extend(_query_transcript(step) for step in example["steps"])
+                blocks.extend(_query_transcript(step) for step in steps)
             elif guide == "skill":
-                blocks.extend(
-                    f"- {step['note']} `{step['command']}`"
-                    for step in example["steps"]
-                    if step.get("skill", True)
-                )
+                blocks.extend(f"- {step['note']} `{step['command']}`" for step in steps)
             else:
                 before = f"**Before** — {states[example['before']]}"
                 if section != "queries" and before not in blocks:
                     blocks.append(before)
-                blocks.extend(_guide_step(step, edit_id) for step in example["steps"])
+                blocks.extend(_guide_step(step, edit_id) for step in steps)
 
     guides: dict[Path, str] = {}
     for guide, path in paths.items():
@@ -723,7 +785,7 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
                     "Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. "
                     "These paths read the proposed or already applied result (`preview`).",
                     "",
-                    "Use `walk_fs` for the file tree or `walk_nodes` to include headings and metadata blocks. "
+                    "Use `walk_fs` for the file tree or `walk` to include headings and metadata blocks. "
                     "Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). "
                     "See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.",
                     "",
@@ -768,11 +830,13 @@ def main() -> None:
 
     tools = asyncio.run(_get_mcp_tools())
     cli = _cli_markdown()
-    jq = _jq_sections()
+    jq: Catalogue = YAML(typ="safe", pure=True).load(ROOT / "dev-docs/jq.yaml")
     outputs = {
         DEV_CLI_DOC_PATH: render_dev_cli_markdown(cli),
-        SKILL_REFS / "jq.md": render_skill_jq_markdown(jq),
-        QUERY_DOC_PATH: _fill_sections(QUERY_DOC_PATH, "jq", jq),
+        SKILL_REFS / "jq.md": render_skill_jq_markdown(_jq_sections(jq, site=False)),
+        QUERY_DOC_PATH: _fill_sections(
+            QUERY_DOC_PATH, "jq", _jq_sections(jq, site=True)
+        ),
         CLI_DOC_PATH: render_cli_markdown(cli),
         MCP_DOC_PATH: render_mcp_markdown(tools),
         **_workflow_guides(),

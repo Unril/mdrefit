@@ -1,1 +1,2 @@
+/LICENSE text eol=lf
 tests/fixtures/workspace/** -text -whitespace

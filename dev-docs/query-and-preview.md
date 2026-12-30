@@ -59,7 +59,7 @@ MCP `query(root, select, skip, limit, workspace)` uses the same `root` and `sele
 Request:
 
 ```json
-{ "root": "docs/setup.md", "select": "walk_nodes | sections | {title, level, slug}" }
+{ "root": "docs/setup.md", "select": "walk | sections | {title, level, slug}" }
 ```
 
 Response (`QueryResponse`):
@@ -115,23 +115,23 @@ When `-F` is omitted, mdrefit picks a default based on the request and whether s
 Compare the formats on `docs/setup.md`.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F table
+mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F table
 # title         level  slug
 # Setup         1      setup
 # Requirements  2      requirements
 # Install       2      install
 
-mdrefit query docs/setup.md -s 'walk_nodes | sections | .title' -F plain
+mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
 # Setup
 # Requirements
 # Install
 
-mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F ndjson
+mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F ndjson
 # {"title": "Setup", "level": 1, "slug": "setup"}
 # {"title": "Requirements", "level": 2, "slug": "requirements"}
 # {"title": "Install", "level": 2, "slug": "install"}
 
-mdrefit query docs/setup.md -s 'walk_nodes | sections | {title, level, slug}' -F json
+mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F json
 # [{"title": "Setup", "level": 1, "slug": "setup"}, {"title": "Requirements", "level": 2, "slug": "requirements"}, {"title": "Install", "level": 2, "slug": "install"}]
 
 mdrefit query 'docs/setup.md/# Setup/## Install' --arg field title -s '.[$field]' -F raw
@@ -148,11 +148,13 @@ An untitled heading has no address. Reading its parent still includes the source
 
 Selecting `.` can load a whole subtree and its backlinks. The same field can have different costs. Reading `.end_line` on a document needs its source. For a section, finding the heading has already established the range. A staged edit may need to encode changed text to determine `.n_bytes`. See [field loading](./architecture-contracts.md#query-field-loading) for the read and parsing boundaries.
 
-Selecting a section directly preserves its full ancestry. To count steps from the selected node, use `.depth as $start | walk_nodes | {path, steps: (.depth - $start)}`.
+Selecting a section directly preserves its full ancestry. To count steps from the selected node, use `.depth as $start | walk | {path, steps: (.depth - $start)}`.
 
 ### Built-in jq helpers
 
-Queries and generated content use the same [functions](./jq.yaml). [Filter files before walking headings](../docs/src/content/docs/guides/querying-with-jq.md#your-first-query) to avoid opening unrelated documents. A filter after a walk still visits deeper nodes. To prune a subtree, [test depth before recursing](../docs/src/content/docs/guides/querying-with-jq.md#filter-and-aggregate-records).
+Use `tree` for a readable outline and `walk | sections | .path` for exact addresses. A directory tree uses only file listings. Starting at a document or section follows heading ancestry, even when heading levels skip a number. The CLI and MCP receive the same stream of lines.
+
+Queries and generated content use the same [functions](./jq.yaml). [Filter files before walking headings](../docs/src/content/docs/guides/querying-with-jq.md#choose-how-far-to-search) to avoid opening unrelated documents. A filter after a walk still visits deeper nodes. To prune a subtree, [test depth before recursing](../docs/src/content/docs/guides/querying-with-jq.md#limit-traversal-depth).
 
 The link helpers and `toc` share one origin. They collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. Empty slugs omit the `#`. The [origin examples](../docs/src/content/docs/guides/querying-with-jq.md#choose-where-a-link-starts) show the same target from several locations. An origin need not exist. For example, `md_link_from("guides/index.md")` on the Install section of `docs/setup.md` gives `[Install](../docs/setup.md#install)`.
 
@@ -170,7 +172,7 @@ The jq adapter reserves the variable name `__mdrefit` for the link origin and TO
 
 A preamble link belongs to its document. A heading's direct links belong to that section. An untitled heading and its descendants have no address, so their links belong to the nearest addressable section or the document. Self-links and repeats count individually.
 
-Use `walk_nodes | .links[]?` for every occurrence in a subtree. To inspect the target of each occurrence, run `mdrefit query docs/setup.md -s 'walk_nodes | .resolved_links[]?' -F ndjson`. It emits the single link shown inside [the Requirements example](../docs/src/content/docs/guides/querying-with-jq.md#compare-a-written-link-with-its-destination). See `types.link` in [jq.yaml](./jq.yaml) for its fields.
+Use `walk | .links[]?` for every occurrence in a subtree. To inspect the target of each occurrence, run `mdrefit query docs/setup.md -s 'walk | .resolved_links[]?' -F ndjson`. It emits the single link shown inside [the Requirements example](../docs/src/content/docs/guides/querying-with-jq.md#compare-a-written-link-with-its-destination). See `types.link` in [jq.yaml](./jq.yaml) for its fields.
 
 For the other direction, compare [backlinks to one heading and to a whole document](../docs/src/content/docs/guides/querying-with-jq.md#find-images-and-incoming-links).
 
@@ -209,7 +211,7 @@ mdrefit prepare copy docs --to backup
 mdrefit query notes/glossary.md -s '.backlinks | map(.document) | unique[]' -F plain
 
 # Distinguish equal heading titles by their canonical addresses.
-mdrefit query docs -s 'walk_nodes | sections | select(.title == "Before") | {path, slug, body}'
+mdrefit query docs -s 'walk | sections | select(.title == "Before") | {path, slug, body}'
 
 # Inspect automatic link repairs or derived changes in the latest edit.
 mdrefit query -1 -s '.changes[] | select(.derived) | {path, trimmed}'
@@ -223,7 +225,7 @@ The [contents workflow](../docs/src/content/docs/guides/advanced-workflows.md#cr
 mdrefit prepare update 'docs/index.md/# Index/## Paths through the collection' --scope body --from docs \
   -s 'walk_fs | documents | select(.path != "docs/index.md") | "- " + md_link'
 mdrefit prepare update 'docs/guide.md/# Guide/## Next steps' --scope body --from docs/guide.md \
-  -s 'walk_nodes | sections | select(.level == 2 and .title != "Next steps") | "- " + md_link'
+  -s 'walk | sections | select(.level == 2 and .title != "Next steps") | "- " + md_link'
 ```
 
 Both target headings must exist. Insertion under an existing heading requires one complete subtree. A generated input reads the draft at that step. Preserve one string verbatim, join several with LF and reject non-strings or an incomplete scan. A replacement needs at least one result. An explicit empty string clears the body.

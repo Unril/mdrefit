@@ -174,7 +174,7 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
 - `--max-lines INT`: Excerpt size for .trimmed on edits, 1-500 lines (default 40).
-- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk_nodes to include headings.
+- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk to include headings.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
 - `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_

@@ -39,10 +39,21 @@ def string_values(items: Iterable[object], *, hint: str) -> Iterator[str]:
 # definitions compose normally, without modifying purejq's process-wide builtins.
 _MARKDOWN = r"""
 def walk_fs: recurse(if .kind == "directory" then .children[] else empty end);
-def walk_nodes: recurse(.children[]);
+def walk: recurse(.children[]);
 def files: select(.kind == "file" or .kind == "document");
 def documents: select(.kind == "document");
 def sections: select(.kind == "section");
+def _one_line: gsub("[ \t]*\r?\n+[ \t]*"; " ");
+def tree:
+    def caption: (if .kind == "section" then .title elif .name == "" then "." else .name end) | _one_line;
+    def branches($pad; $files_only):
+        (if .kind == "directory" then .children
+         elif $files_only then []
+         else [.children[] | sections] end) |
+        .[-1].path as $last | .[] |
+        if .path == $last then ($pad + "└── " + caption), branches($pad + "    "; $files_only)
+        else ($pad + "├── " + caption), branches($pad + "│   "; $files_only) end;
+    caption, branches(""; .kind == "directory");
 def frontmatter: documents | .frontmatter // empty;
 def broken: select(.status == "broken_file" or .status == "broken_fragment");
 def _path_parts:
@@ -63,7 +74,7 @@ def _md_link($origin):
             (0; if . == $i and $target[$i] == $base[$i] then . + 1 else . end)) as $shared |
         ("../" * (($base | length) - $shared) // "") + ($target[$shared:] | map(@uri) | join("/"));
     def escape_label:
-        gsub("[ \t]*\r?\n+[ \t]*"; " ") |
+        _one_line |
         if test("[\\\\\\[\\]*_~<>&`]") then
             split("") | map(. as $char |
                 if ("\\[]*_~<>&`" | contains($char)) then "\\" + . else . end

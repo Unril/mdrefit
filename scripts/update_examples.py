@@ -1,7 +1,6 @@
-"""Refresh documented command outputs only after all Atlas workflows pass."""
+"""Refresh documented command outputs only after all sample workflows pass."""
 
 import os
-import shutil
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,13 +10,10 @@ from unittest.mock import patch
 from ruamel.yaml import YAML
 from ruamel.yaml.scalarstring import DoubleQuotedScalarString, LiteralScalarString
 
-from tests.cli.examples import CATALOGUE, replay
-from tests.cli.helpers import DiskCli
+from tests.cli.examples import CATALOGUE, example_cli, replay
 
 if TYPE_CHECKING:
     from scripts.generate_docs import WorkflowCatalogue, WorkflowStep
-
-ATLAS = Path(__file__).resolve().parents[1] / "tests/fixtures/workspace"
 
 
 def _record_streams(step: WorkflowStep, stdout: str, stderr: str) -> None:
@@ -48,7 +44,7 @@ def refresh(path: Path) -> None:
             TemporaryDirectory() as temp,
             patch.dict(os.environ, MDREFIT_STATE_DIR=str(Path(temp) / "state")),
         ):
-            cli = DiskCli(shutil.copytree(ATLAS, Path(temp) / "atlas"))
+            cli = example_cli(catalogue, workflow, Path(temp) / "workspace")
             for step, stdout, stderr in replay(name, workflow, cli):
                 _record_streams(step, stdout, stderr)
 

@@ -593,7 +593,7 @@ def test_real_disk_partial_publication_rollback_restores_exact_bytes(
 def test_query_vfs_pagination_invariants() -> None:
     """Pagination slices match the full non-empty query output."""
     ws = session(_seed_snapshot()).workspace
-    paths = "walk_nodes | .path"
+    paths = "walk | .path"
     full = query_vfs(ws, VfsQuery(select=paths, limit=200))
     assert len(full.items) == 8
 

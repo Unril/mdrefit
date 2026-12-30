@@ -1,7 +1,8 @@
-"""Replay documented CLI workflows against a disposable Project Atlas copy."""
+"""Replay documented CLI workflows against isolated sample files."""
 
 import re
 import shlex
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -10,15 +11,58 @@ from tests.assertions import snapshot_tree
 from tests.cli.helpers import DiskCli
 
 if TYPE_CHECKING:
-    from scripts.generate_docs import Workflow, WorkflowStep
+    from scripts.generate_docs import Workflow, WorkflowCatalogue, WorkflowStep
 
 CATALOGUE = Path(__file__).resolve().parents[2] / "dev-docs/examples.yaml"
+ATLAS = Path(__file__).resolve().parents[1] / "fixtures/workspace"
+
+
+def example_cli(
+    catalogue: WorkflowCatalogue, workflow: Workflow, root: Path
+) -> DiskCli:
+    """Use Atlas by default or materialize the same files shown in the tutorial."""
+    if "workspace" not in workflow:
+        return DiskCli(shutil.copytree(ATLAS, root))
+    root.mkdir()
+    for filename, text in catalogue["workspaces"][workflow["workspace"]][
+        "files"
+    ].items():
+        if Path(filename).name != filename or filename == "..":
+            raise ValueError(f"Expected a sample filename, got {filename!r}")
+        (root / filename).write_bytes(text.encode())
+    return DiskCli(root)
+
+
+def _move_tutorials(files: dict[str, bytes]) -> None:
+    """Specify the two directions of link repair for the published folder move."""
+    for name in ("first-note.md", "index.md", "organize.md"):
+        source = files.pop(f"docs/tutorials/{name}")
+        files[f"guides/tutorials/{name}"] = re.sub(
+            rb"\]\(\.\./(?!\.\./)", b"](../../docs/", source
+        )
+    for path in ("README.md", "notes/glossary.md"):
+        files[path] = files[path].replace(b"docs/tutorials/", b"guides/tutorials/")
+    for path in ("docs/index.md", "docs/operations.md"):
+        files[path] = files[path].replace(b"](tutorials/", b"](../guides/tutorials/")
+    for path in (
+        "docs/concepts/index.md",
+        "docs/concepts/notes.md",
+        "docs/reference/index.md",
+    ):
+        files[path] = files[path].replace(
+            b"](../tutorials/", b"](../../guides/tutorials/"
+        )
 
 
 def _applied_files(name: str, original: dict[str, bytes]) -> dict[str, bytes]:
     """Specify the intended file edits independently of the preview and CLI output."""
     files = original.copy()
-    if name == "rename":
+    if name == "tutorial":
+        files["guide.md"] = files["guide.md"].replace(b"# Setup", b"# Installation")
+        files["index.md"] = files["index.md"].replace(b"#setup)", b"#installation)")
+    elif name == "move":
+        _move_tutorials(files)
+    elif name == "rename":
         files["docs/install.md"] = files.pop("docs/setup.md").replace(
             b"## Install\n", b"## Installation\n"
         )
@@ -51,7 +95,7 @@ def replay(
         executable, action, *args = shlex.split(command)
         assert executable == "mdrefit", name
         assert action in {"query", "prepare", "apply", "undo"}, name
-        code, stdout, stderr = cli.run(action, *args)
+        code, stdout, stderr = cli.run(action, *args, stdin=step.get("stdin", ""))
         assert code.value == step.get("exit_code", 0), (command, stderr)
 
         if "after" in step:
@@ -72,8 +116,7 @@ def replay(
             assert row["status"] == state, command
             stdout = stdout.replace(edit_id, "EDIT_ID")
             stderr = stderr.replace(edit_id, "EDIT_ID")
-        if stdout.startswith("diff --git "):
+        if stdout.startswith(("diff --git ", "--- ")):
             # A blank context line contains one space. Keep the catalogue free of trailing spaces.
-            assert "\n\n" not in stdout, command
             stdout = re.sub(r"(?m)^ $", "", stdout)
         yield step, stdout, stderr

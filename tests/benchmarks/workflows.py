@@ -162,9 +162,7 @@ def test_titled_links(benchmark: BenchmarkFixture) -> None:
 def test_outline(benchmark: BenchmarkFixture, tmp_path: Path, sections: int) -> None:
     root = tmp_path.resolve()
     (root / "guide.md").write_bytes(_document("Section", sections))
-    query = VfsQuery(
-        select='walk_nodes | sections | .path + "  L" + (.line | tostring)'
-    )
+    query = VfsQuery(select='walk | sections | .path + "  L" + (.line | tostring)')
 
     def workflow() -> tuple[object, ...]:
         fs = FileSystem(root).workspace

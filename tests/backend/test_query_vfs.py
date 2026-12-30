@@ -138,7 +138,7 @@ def test_walk_fs_selects_documents_before_walking_their_headings() -> None:
         reader.workspace,
         VfsQuery(
             select=(
-                'walk_fs | documents | select(.name == "guide.md") | walk_nodes | sections '
+                'walk_fs | documents | select(.name == "guide.md") | walk | sections '
                 "| [.path, .depth_fs, .depth_h, .level, .occurrence, .slug]"
             )
         ),
@@ -158,7 +158,7 @@ def test_walks_keep_the_selected_sections_document_ancestry(
     root = VfsPath.parse("docs/guide.md/# Guide/## Setup")
     page = query_vfs(
         fs,
-        VfsQuery(select="walk_nodes | [.title, .depth_h, .depth_fs, .depth]"),
+        VfsQuery(select="walk | [.title, .depth_h, .depth_fs, .depth]"),
         root=root,
     )
     assert page.items == (["Setup", 2, 2, 4], ["Notes", 3, 2, 5], ["Notes", 3, 2, 5])
@@ -205,7 +205,7 @@ def test_heading_style_uses_only_levels_with_a_choice(
     page = query_vfs(
         fs.workspace,
         VfsQuery(
-            select='[has("heading_style"), .heading_style, [walk_nodes | sections | .heading_style]]'
+            select='[has("heading_style"), .heading_style, [walk | sections | .heading_style]]'
         ),
         root=VfsPath.parse("guide.md"),
     )
@@ -267,7 +267,7 @@ def test_body_line_spans_atx_setext_frontmatter_and_empty() -> None:
     page = query_vfs(
         fs,
         VfsQuery(
-            select='walk_nodes | select(.kind != "directory")'
+            select='walk | select(.kind != "directory")'
             " | [.path, .line, .end_line, .body_start, .body_end]"
         ),
     )
@@ -297,7 +297,7 @@ def test_written_links_preserve_labels_without_resolving_targets() -> None:
     )
     result = query_vfs(
         reader.workspace,
-        VfsQuery(select="walk_nodes | .links[]?"),
+        VfsQuery(select="walk | .links[]?"),
         root=VfsPath.parse("guide.md"),
     )
     assert reader.read == [PurePosixPath("guide.md")]
@@ -352,7 +352,7 @@ def test_query_and_editing_share_body_and_closing_ranges(
         workspace,
         root=VfsPath.parse("guide.md"),
         query=VfsQuery(
-            select='walk_nodes | select(.kind != "frontmatter") | [.body, .content]'
+            select='walk | select(.kind != "frontmatter") | [.body, .content]'
         ),
     )
     document = Document.parse(source)
@@ -372,7 +372,7 @@ def test_closing_references_are_a_document_child() -> None:
     ).workspace
     result = query_vfs(
         fs,
-        VfsQuery(select="walk_nodes | [.kind, .end_line, .links[].target]"),
+        VfsQuery(select="walk | [.kind, .end_line, .links[].target]"),
         root=VfsPath.parse("guide.md"),
     )
     assert result.items == (
@@ -407,7 +407,7 @@ def test_selected_sections_share_resolution_and_skip_unmatched_targets() -> None
         page = query_vfs(
             reader.workspace,
             VfsQuery(
-                select='walk_nodes | select(.kind == "section" and .title != $skip) | .resolved_links[] | [.source, .line, .status]',
+                select='walk | select(.kind == "section" and .title != $skip) | .resolved_links[] | [.source, .line, .status]',
                 vars={"skip": "Skip"},
             ),
             root=VfsPath.parse("guide.md"),
@@ -432,7 +432,7 @@ def test_select_preserves_link_projection_multiplicity(expression: str) -> None:
     ).workspace
     page = query_vfs(
         fs,
-        VfsQuery(select="walk_nodes | sections | " + expression),
+        VfsQuery(select="walk | sections | " + expression),
     )
     assert page.items == ("a.md", "a.md")
 
@@ -466,7 +466,7 @@ def test_selected_virtual_root_keeps_same_line_links_and_skips_siblings() -> Non
     )
     page = query_vfs(
         reader.workspace,
-        VfsQuery(select='walk_nodes | select(.title == "One") | [.links[].target]'),
+        VfsQuery(select='walk | select(.title == "One") | [.links[].target]'),
         root=VfsPath.parse("guide.md/# Guide"),
     )
     assert page.items == (["a.md", "b.md"],)
@@ -493,14 +493,14 @@ def test_query_defers_and_shares_metadata(block: str, value: str | None) -> None
         selected = query_vfs(
             fs,
             VfsQuery(
-                select='walk_nodes | select(.kind == "section") | [.slug, .frontmatter]'
+                select='walk | select(.kind == "section") | [.slug, .frontmatter]'
             ),
         )
         assert selected.items == (["one", None],)
         decode.assert_not_called()
         metadata = query_vfs(
             fs,
-            VfsQuery(select='walk_nodes | [has("frontmatter"), .frontmatter]'),
+            VfsQuery(select='walk | [has("frontmatter"), .frontmatter]'),
             root=VfsPath.parse("guide.md"),
         )
         mapping = {"name": value} if value is not None else None
@@ -549,12 +549,12 @@ def test_heading_titles_skip_inline_parsing_until_links_or_slugs_are_requested()
         Snapshot({PurePosixPath("guide.md"): b"# *One*\n[A](a.md)\n# Two"})
     ).workspace
     with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
-        titles = query_vfs(fs, VfsQuery(select="walk_nodes | sections | .title"))
+        titles = query_vfs(fs, VfsQuery(select="walk | sections | .title"))
         assert titles.items == ("*One*", "Two")
         assert [call.kwargs["inline"] for call in parse.call_args_list] == [False]
         parse.reset_mock()
         rows = query_vfs(
-            fs, VfsQuery(select="walk_nodes | sections | [.slug, .links[].target]")
+            fs, VfsQuery(select="walk | sections | [.slug, .links[].target]")
         )
         assert rows.items == (["one", "a.md"], ["two"])
         assert sum(call.kwargs["inline"] for call in parse.call_args_list) == 1
@@ -743,13 +743,13 @@ def test_query_follows_external_links_but_skips_cycles_and_excludes_first(
     create_symlink_or_skip(ws / "library", shared, is_dir=True)
     create_symlink_or_skip(ws / "ignored", shared, is_dir=True)
     fs = FileSystem(ws).workspace
-    page = query_vfs(fs, VfsQuery(select="walk_nodes | .path"))
+    page = query_vfs(fs, VfsQuery(select="walk | .path"))
     assert "other/guide.md/# Guide" in page.items
     assert "library/guide.md/# Guide" in page.items
     create_symlink_or_skip(shared / "loop", ws, is_dir=True)
     fs = FileSystem(ws).workspace
     with raises_storage(StorageErrorCode.IO_ERROR):
-        query_vfs(fs, VfsQuery(select="walk_nodes | .path"))
+        query_vfs(fs, VfsQuery(select="walk | .path"))
     audit = query_vfs(fs, VfsQuery(select=".audit.broken[]"))
     assert audit.meta is not None
     assert VfsPath.parse("ignored") in audit.meta.excluded
@@ -836,7 +836,7 @@ def test_multiline_setext_heading_and_anchor(line_break: str) -> None:
     text = f"Line 1{line_break}Line 2\n======\n\n[Jump](#line-1-line-2)\n"
     fs = FileSystem(Snapshot({PurePosixPath("setext.md"): text.encode()})).workspace
     sections = query_vfs(
-        fs, VfsQuery(select="walk_nodes | sections | [.parent, .path, .slug]")
+        fs, VfsQuery(select="walk | sections | [.parent, .path, .slug]")
     )
     assert sections.items == (
         ["setext.md", "setext.md/# Line 1 Line 2", "line-1-line-2"],
@@ -887,7 +887,7 @@ def test_repeated_matches_slice_only_the_requested_range(
         page = query_vfs(
             fs,
             VfsQuery(
-                select=f'walk_nodes | sections | select(.title == "One", .line == 1) | .{field}'
+                select=f'walk | sections | select(.title == "One", .line == 1) | .{field}'
             ),
         )
     assert page.items == (expected, expected)
@@ -941,7 +941,7 @@ def test_single_root_preserves_literal_and_projects_dynamic_children() -> None:
     address = VfsPath.parse("guide.md/# Title")
     assert query_vfs(fs, root=address).items == (raw[1:],)
     with patch.object(type(fs), "read_bytes", wraps=fs.read_bytes) as read:
-        ranges = query_vfs(fs, VfsQuery(select="walk_nodes | .raw"), root=root)
+        ranges = query_vfs(fs, VfsQuery(select="walk | .raw"), root=root)
         assert ranges.items == (raw, raw[1:], "## More\r\nTail")
         read.assert_called_once_with(root)
     assert query_vfs(

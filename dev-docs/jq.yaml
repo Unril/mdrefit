@@ -5,7 +5,8 @@
 # Each quoted key under examples is a complete jq filter. Its value is the one
 # result on this sample. On other inputs, [] can emit several results. Wrap
 # the filter in brackets to collect them in one array.
-# Run mdrefit query ROOT -s 'FILTER' -F ndjson. Start with only guide.md below.
+# Use -F raw for literal text blocks and -F ndjson for typed results.
+# Start with only guide.md below.
 # For node, link, audit and functions, ROOT defaults to guide.md. A helper's
 # example_root supplies the query path. Pass only the filter to -s.
 # For edit, stats and change, use the ID from mdrefit prepare move guide.md manual.md.
@@ -72,7 +73,7 @@ types:
         description: Steps inside a document. Physical nodes have 0, top-level sections and blocks have 1. Each subsection adds 1.
         examples:
           ".depth_h": 0
-          "[walk_nodes | sections | .depth_h]": [1, 2, 1]
+          "[walk | sections | .depth_h]": [1, 2, 1]
       depth:
         type: integer
         lazy: false
@@ -84,7 +85,11 @@ types:
         lazy: true
         description: Direct children in traversal order. Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
         examples:
-          "[.children[].kind]": ["frontmatter", "section", "section", "references"]
+          '[.children[].kind] | join("\n")': |-
+            frontmatter
+            section
+            section
+            references
       backlinks:
         type: link[]
         lazy: true
@@ -214,7 +219,10 @@ types:
         lazy: true
         description: Document preamble after frontmatter, direct section text (including code and lists) before child headings, frontmatter interior or closing definitions. LF, no BOM.
         examples:
-          ".body": "\n[Help](missing.md#faq)\n\n"
+          ".body": |+
+
+            [Help](missing.md#faq)
+
       links:
         type: link[]
         kinds: [frontmatter, document, section, references]
@@ -237,7 +245,7 @@ types:
         examples:
           ".frontmatter.title": "Guide"
           ".frontmatter": { "title": "Guide" }
-          '[walk_nodes | select(has("frontmatter")) | .kind]': ["document", "frontmatter"]
+          '[walk | select(has("frontmatter")) | .kind]': ["document", "frontmatter"]
 
       # Headings
       heading_style:
@@ -247,35 +255,44 @@ types:
         description: "A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX."
         examples:
           ".heading_style": "atx"
-          "[walk_nodes | sections | .heading_style]": ["atx", "atx", "atx"]
+          '[walk | sections | .heading_style] | join("\n")': |-
+            atx
+            atx
+            atx
       title:
         type: string
         kinds: [section]
         lazy: false
         description: Heading text without markers.
         examples:
-          "[walk_nodes | sections | .title]": ["FAQ", "Tips", "FAQ"]
+          '[walk | sections | .title] | join("\n")': |-
+            FAQ
+            Tips
+            FAQ
       level:
         type: integer
         kinds: [section]
         lazy: false
         description: Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2.
         examples:
-          "[walk_nodes | sections | .level]": [1, 2, 1]
+          "[walk | sections | .level]": [1, 2, 1]
       occurrence:
         type: integer
         kinds: [section]
         lazy: false
         description: One-based position among sibling headings with the same title and level. Omitted for a unique heading.
         examples:
-          "[walk_nodes | sections | .occurrence]": [1, null, 2]
+          "[walk | sections | .occurrence]": [1, null, 2]
       slug:
         type: string
         kinds: [section]
         lazy: true
         description: Anchor without `#`. Duplicate anchors gain suffixes such as `-1`.
         examples:
-          "[walk_nodes | sections | .slug]": ["faq", "tips", "faq-1"]
+          '[walk | sections | .slug] | join("\n")': |-
+            faq
+            tips
+            faq-1
 
   link:
     description: One occurrence in `.links[]`. Entries in `.resolved_links[]`, `.backlinks[]` and `.audit.broken[]` also include `resolved` and `status`. For workspace files, `source` and `document` use workspace-relative paths even for absolute queries.
@@ -545,7 +562,9 @@ types:
         lazy: true
         description: Ordered effects on this entry in the review direction, including placement shifts, merged keys and link repairs.
         examples:
-          ".changes[].operations": ["move: guide.md -> manual.md", "repair links (1)"]
+          '.changes[].operations | join("\n")': |-
+            move: guide.md -> manual.md
+            repair links (1)
           '.changes[].operations[] | select(startswith("repair"))': "repair links (1)"
       before:
         type: string or null
@@ -578,16 +597,37 @@ functions:
   walk_fs:
     input: node
     output: nodes
-    description: Emit the input and descend through directories in child order. Stop at files and documents.
+    description: Emit the input and descend through directories in child order. Stop at files and documents. The first line below is blank because the workspace root has an empty path.
     example_root: "."
     examples:
-      "[walk_fs | .path]": ["", "guide.md"]
-  walk_nodes:
+      '[walk_fs | .path] | join("\n")': |-
+
+        guide.md
+  walk:
     input: node
     output: nodes
-    description: Emit the input and every descendant in child order, including headings and metadata blocks.
+    description: Emit the input and every descendant in child order, including headings and metadata blocks. Use `walk_fs` to stop at files. With an argument, `walk(f)` is the standard jq transformation.
     examples:
-      "[walk_nodes | .kind]": ["document", "frontmatter", "section", "section", "section", "references"]
+      '[walk | .kind] | join("\n")': |-
+        document
+        frontmatter
+        section
+        section
+        section
+        references
+  tree:
+    input: directory, document or section
+    output: strings
+    description: Emit one string per line, starting with the root. Directories stop at files. Documents and sections show heading titles on a single line and skip metadata blocks. Select nodes before `tree`. Use `-s tree -F plain` to print the lines directly, `[tree]` for an array or `join` for a single string.
+    examples:
+      '[tree] | join("\n")': |-
+        guide.md
+        ├── FAQ
+        │   └── Tips
+        └── FAQ
+      'walk | sections | select(.slug == "faq") | [tree] | join("\n")': |-
+        FAQ
+        └── Tips
   files:
     input: node
     output: node
@@ -607,7 +647,10 @@ functions:
     output: section
     description: Keep heading sections.
     examples:
-      "[walk_nodes | sections | .path]": ["guide.md/# FAQ[1]", "guide.md/# FAQ[1]/## Tips", "guide.md/# FAQ[2]"]
+      '[walk | sections | .path] | join("\n")': |-
+        guide.md/# FAQ[1]
+        guide.md/# FAQ[1]/## Tips
+        guide.md/# FAQ[2]
   frontmatter:
     input: node
     output: object
@@ -641,12 +684,17 @@ functions:
   toc:
     input: section
     output: string
-    description: Format one section as a Markdown bullet. Use `walk_nodes` to visit its descendants. Shorthand for `toc(6)`.
+    description: Format one section as a Markdown bullet. Use `walk` to visit its descendants. Shorthand for `toc(6)`.
     examples:
-      "[walk_nodes | toc]": ["- [FAQ](#faq)", "  - [Tips](#tips)", "- [FAQ](#faq-1)"]
+      '[walk | toc] | join("\n")': |-
+        - [FAQ](#faq)
+          - [Tips](#tips)
+        - [FAQ](#faq-1)
   toc($level):
     input: section
     output: string
     description: Emit a bullet for the input section if its heading level is at most `$level`. Direct children of the query root start flush left. Each further step adds two spaces.
     examples:
-      "[walk_nodes | toc(1)]": ["- [FAQ](#faq)", "- [FAQ](#faq-1)"]
+      '[walk | toc(1)] | join("\n")': |-
+        - [FAQ](#faq)
+        - [FAQ](#faq-1)

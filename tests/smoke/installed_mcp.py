@@ -40,7 +40,7 @@ async def _check_discovery_and_reads(
     assert jq_uri in client.instructions
     (guide,) = await client.read_resource(jq_uri)
     assert isinstance(guide, TextResourceContents)
-    assert "walk_nodes" in guide.text
+    assert "walk" in guide.text
 
     ws = await call_ok(client, "workspace")
     ws_path = ws["workspace"]
@@ -50,7 +50,7 @@ async def _check_discovery_and_reads(
     page = await call_ok(
         client,
         "query",
-        {"root": "readme.md", "select": "walk_nodes | sections | {kind,title}"},
+        {"root": "readme.md", "select": "walk | sections | {kind,title}"},
     )
     items = cast(list[dict[str, object]], page["items"])
     assert any(item["kind"] == "section" and item["title"] == "Child" for item in items)
@@ -62,7 +62,7 @@ async def _check_discovery_and_reads(
     assert meta["skipped"] == []
 
     links_page = await call_ok(
-        client, "query", {"root": "ref.md", "select": "walk_nodes | .resolved_links[]?"}
+        client, "query", {"root": "ref.md", "select": "walk | .resolved_links[]?"}
     )
     links = cast(list[dict[str, object]], links_page["items"])
     assert any(link["target"] == "readme.md#child" for link in links)

@@ -37,47 +37,84 @@ The examples use the installed `mdrefit` command. For a one-off run, replace `md
 
 Create a fresh directory outside any ignored folders. Choose your shell below. If setup fails, stop and check the directory before continuing.
 
+<!-- examples:setup -->
+
 :::code-tabs{sync="shell"}
 
 ```sh label="POSIX shell or Git Bash"
 mkdir mdrefit-demo && cd mdrefit-demo && \
-  printf '# Setup\n\nInstall `uv` first.\n' > guide.md && \
-  printf '# Docs\n\nStart with [Setup](guide.md#setup).\n' > index.md
+  printf '%s\n' '# Setup' '' 'Install `uv` first.' > guide.md && \
+  printf '%s\n' '# Docs' '' 'Start with [Setup](guide.md#setup).' > index.md
 ```
 
 ```powershell label="PowerShell 7+"
 New-Item -ItemType Directory -Path mdrefit-demo &&
   Set-Location -LiteralPath mdrefit-demo &&
-  Set-Content guide.md -Encoding utf8NoBOM -Value '# Setup', '', 'Install `uv` first.' &&
-  Set-Content index.md -Encoding utf8NoBOM -Value '# Docs', '', 'Start with [Setup](guide.md#setup).'
+  Set-Content -LiteralPath 'guide.md' -Encoding utf8NoBOM -NoNewline -Value ('# Setup', '', 'Install `uv` first.', '' -join "`n") &&
+  Set-Content -LiteralPath 'index.md' -Encoding utf8NoBOM -NoNewline -Value ('# Docs', '', 'Start with [Setup](guide.md#setup).', '' -join "`n")
 ```
 
 :::
+
+<!-- /examples -->
 
 ## Inspect a workspace
 
 Run the following commands in `mdrefit-demo`. If using a local checkout, run them from the checkout instead and replace `mdrefit` with `uv run --locked mdrefit -W /absolute/path/to/mdrefit-demo`.
 
-List the files, then read the guide exactly as stored.
+Use the heading’s [virtual path](/mdrefit/concepts/virtual-paths/) in the edit below.
+
+<!-- examples:inspect -->
+
+**Before** — `index.md` links to the Setup heading in `guide.md`.
+
+List the files in the workspace.
 
 ```sh
-mdrefit query
+mdrefit query -F text
+```
+
+```text title="stdout"
+guide.md
+index.md
+```
+
+Read the guide exactly as stored.
+
+```sh
 mdrefit query guide.md
 ```
 
-Get the exact [virtual path](/mdrefit/concepts/virtual-paths/) of the heading for your edit. The part after `guide.md/` selects the section inside that file.
+```text title="stdout"
+# Setup
+
+Install `uv` first.
+```
+
+Find the heading’s virtual path. The part after `guide.md/` selects the section inside the file.
 
 ```sh
-$ mdrefit query guide.md -s 'walk_nodes | .path' -F plain
+mdrefit query guide.md -s 'walk | .path' -F plain
+```
+
+```text title="stdout"
 guide.md
 guide.md/# Setup
 ```
 
-Check local links and `#fragment` anchors. Broken targets go to stdout and scan counts go to stderr. External URLs are never fetched.
+Check local links and heading anchors. External URLs are never fetched.
 
 ```sh
-mdrefit query -s '.audit.broken[]' --fail-if-any
+mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
 ```
+
+```text title="stderr"
+meta: scanned=2 excluded=0 skipped=0 total=0
+```
+
+Broken targets go to stdout and scan counts go to stderr.
+
+<!-- /examples -->
 
 Look for `scanned=2 excluded=0 skipped=0`. If both files were excluded, start again outside the ignored directory. An empty list of broken links alone doesn't tell you whether mdrefit scanned the files.
 
@@ -87,56 +124,100 @@ See [exit codes](/mdrefit/reference/cli/#exit-codes) for broken links (`4`) and 
 
 `mdrefit prepare` saves a preview outside your workspace. It returns an eight-character hexadecimal `edit_id`. Your files stay unchanged until you apply the edit.
 
-1. Preview renaming `# Setup` to `# Installation`. Continue only if the preview lists both `guide.md` and `index.md`. The `derived` change repairs the link in `index.md`.
+<!-- examples:edit -->
 
-   ```sh
-   $ mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
-   guide.md (+1 -1)
-   index.md (+1 -1, derived)
-   Prepared 145e5bb8 · 2 files · +2 -2 · 1 replacement
-   ```
+**Before** — `index.md` links to the Setup heading in `guide.md`.
 
-2. Enter the full ID from your preview in `RENAME_ID`. The other commands on this page use the same value. Inspect the diff. The link label stays `Setup` and the fragment changes to `#installation`.
+Preview renaming `# Setup` to `# Installation`.
 
-   ```sh placeholder="RENAME_ID"
-   mdrefit query RENAME_ID -s '.diff' -F raw
-   ```
+```sh
+mdrefit prepare update "guide.md/# Setup" --scope heading --old Setup --new Installation
+```
 
-   ```diff frame="none"
-   diff --git a/guide.md b/guide.md
-   --- a/guide.md
-   +++ b/guide.md
-   @@ -1,3 +1,3 @@
-   -# Setup
-   +# Installation
+```text title="stdout"
+guide.md (+1 -1)
+index.md (+1 -1, derived)
+Prepared TUTORIAL_ID · 2 files · +2 -2 · 1 replacement
+```
 
-    Install `uv` first.
+**After** — Check that the preview lists both files. The `derived` change repairs the link in `index.md`.
 
-   diff --git a/index.md b/index.md
-   --- a/index.md
-   +++ b/index.md
-   @@ -1,3 +1,3 @@
-    # Docs
+Enter the full ID from the preview in `TUTORIAL_ID`. Check that the label stays `Setup` and the fragment becomes `#installation`.
 
-   -Start with [Setup](guide.md#setup).
-   +Start with [Setup](guide.md#installation).
-   ```
+```sh placeholder="TUTORIAL_ID"
+mdrefit query TUTORIAL_ID -s '.diff' -F raw
+```
 
-3. If both changes look correct, apply the edit.
+<!-- dprint-ignore -->
+```diff title="stdout"
+diff --git a/guide.md b/guide.md
+--- a/guide.md
++++ b/guide.md
+@@ -1,3 +1,3 @@
+-# Setup
++# Installation
 
-   ```sh placeholder="RENAME_ID"
-   $ mdrefit apply RENAME_ID
-   Applied RENAME_ID · 2 files · 1 replacement
-   ```
+ Install `uv` first.
+diff --git a/index.md b/index.md
+--- a/index.md
++++ b/index.md
+@@ -1,3 +1,3 @@
+ # Docs
 
-4. To reverse the example, use the same ID. Check that the heading and link are back to `Setup` and `guide.md#setup`.
+-Start with [Setup](guide.md#setup).
++Start with [Setup](guide.md#installation).
+```
 
-   ```sh placeholder="RENAME_ID"
-   $ mdrefit undo RENAME_ID
-   Undone RENAME_ID · 2 files · 1 replacement
-   ```
+```text title="stderr"
+warning: Applying this edit changes 2 files.
+Apply preview · Edit ID: TUTORIAL_ID
+```
 
-   Run `mdrefit query guide.md` and `mdrefit query index.md` to compare both files with their originals.
+If both changes look correct, apply the edit.
+
+```sh placeholder="TUTORIAL_ID"
+mdrefit apply TUTORIAL_ID
+```
+
+```text title="stdout"
+Applied TUTORIAL_ID · 2 files · 1 replacement
+```
+
+Reverse both changes with the same ID.
+
+```sh placeholder="TUTORIAL_ID"
+mdrefit undo TUTORIAL_ID
+```
+
+```text title="stdout"
+Undone TUTORIAL_ID · 2 files · 1 replacement
+```
+
+Verify the original heading.
+
+```sh
+mdrefit query guide.md
+```
+
+```text title="stdout"
+# Setup
+
+Install `uv` first.
+```
+
+Verify the restored link target.
+
+```sh
+mdrefit query index.md
+```
+
+```text title="stdout"
+# Docs
+
+Start with [Setup](guide.md#setup).
+```
+
+<!-- /examples -->
 
 Run `mdrefit status -n 0` to list saved edits newest first. See [Choose the right edit](/mdrefit/concepts/safety-and-transactions/#choose-the-right-edit) for prefixes, `-1` positions and retry rules.
 

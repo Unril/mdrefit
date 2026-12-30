@@ -110,7 +110,7 @@ If you want to review the edit yourself, set that expectation in your first mess
 
 Use the following tool calls in order. When a result is truncated, continue with `skip=next_skip` before deciding what to do.
 
-1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Inspect incoming links to the source and its descendants with `{"root":"docs/tutorials","select":"walk_nodes | .backlinks[]?"}`.
+1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Inspect incoming links to the source and its descendants with `{"root":"docs/tutorials","select":"walk | .backlinks[]?"}`.
 2. Call `prepare_edit` once. Even a single step goes in an array. Preparation saves the review without changing the files.
 
    ```json
@@ -125,7 +125,7 @@ After apply, the same file query reads the verified applied file. Querying the b
 
 ### Keep reviews short
 
-List immediate paths with `select=".children[].path"` or written destinations with `select="walk_nodes | .links[]?.target"`. Read a section by its path.
+List immediate paths with `select=".children[].path"` or written destinations with `select="walk | .links[]?.target"`. Read a section by its path.
 
 Review `.stats` first. For large edits, request one excerpt per file so the server can split the results across pages. Whole-edit `.trimmed` returns a single string.
 
