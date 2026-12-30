@@ -1,5 +1,6 @@
 """Tests for structural traversal, field projection, filtering and pagination."""
 
+import sys
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from typing import cast
@@ -14,12 +15,26 @@ from mdrefit.domain.link_checks import resolve_local_path
 from mdrefit.domain.markdown import ParsedSource
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import InputErrorCode, Reason, StorageErrorCode
-from mdrefit.query import VfsQuery, query_vfs
+from mdrefit.query import QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
 from .pub_helpers import create_symlink_or_skip
 from .support import CountingReader
+
+
+@pytest.mark.skipif(
+    not sys.get_int_max_str_digits(), reason="integer conversion limit disabled"
+)
+def test_oversized_heading_occurrence_reports_invalid_path() -> None:
+    digits = "1" * (sys.get_int_max_str_digits() + 1)
+    with raises_input(InputErrorCode.INVALID_PATH, match="Guide"):
+        QueryRoot.parse(f"doc.md/# Guide[{digits}]")
+
+
+def test_projected_workspace_root_retains_separator() -> None:
+    assert QueryRoot.parse("-1/") == QueryRoot.parse("-1/.")
+    assert QueryRoot.parse("-1/").path == VfsPath()
 
 
 def test_walk_fs_lists_nested_entries_without_reading_files(
@@ -978,41 +993,3 @@ def test_unfiltered_paginate_rejects_unpaired_surrogates() -> None:
         VfsQuery().paginate(iter(("\ud800",)))
     with raises_input(InputErrorCode.INVALID_QUERY, match="invalid Unicode"):
         VfsQuery().paginate(iter(({"path": "bad\ud800.md", "kind": "file"},)))
-
-
-def test_trimmed_skips_empty_directory_entries() -> None:
-    """A25: aggregate .trimmed omits empty directory-only entries without blank lines."""
-    from mdrefit.common import EditId
-    from mdrefit.domain.changes import (
-        BatchPreview,
-        ChangeSet,
-        FileChangeStats,
-        FilePreview,
-    )
-    from mdrefit.domain.preview import PreviewMode, Review
-    from mdrefit.jq.edits import EditView
-
-    review = Review(
-        effects=ChangeSet(write_set=()),
-        workspace=FileSystem(Snapshot({})).workspace,
-        batch=BatchPreview(
-            files=(
-                FilePreview(path=VfsPath.parse("a.md"), before="old\n", after="new\n"),
-            ),
-            created_directories=(VfsPath.parse("empty_dir"),),
-        ),
-    )
-    edit = EditView(
-        review=review,
-        edit_id=EditId("0123abcd"),
-        status="pending",
-        mode=PreviewMode.PREVIEW,
-        warnings=(),
-        steps=lambda: iter(()),
-        stats=FileChangeStats,
-    )
-    trimmed = str(edit.record(max_lines=None)["trimmed"])
-    assert not trimmed.startswith("\n")
-    assert not trimmed.endswith("\n")
-    assert "--- a.md" in trimmed
-    assert "empty_dir" not in trimmed

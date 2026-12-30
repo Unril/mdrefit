@@ -7,12 +7,30 @@ from mdrefit.domain.intents import Insert, Update, UpdateContext, UpdateScope
 from mdrefit.domain.markdown import LineIndex, ParsedSource
 from mdrefit.domain.matching import exact_position
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.errors import InputErrorCode, Reason
-from tests.assertions import raises_conflict, raises_input
+from mdrefit.domain.text import FileTextFormat
+from mdrefit.errors import InputErrorCode, Reason, StorageErrorCode
+from tests.assertions import raises_conflict, raises_input, raises_storage
 
 
 def test_slug_uses_formatted_image_alt_text() -> None:
     assert ParsedSource("# ![**Hi** [there](url)](img.png)\n").slugs == ("hi-there",)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected_code"),
+    [
+        (b"a\r\nb\nc", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
+        (b"a\rb", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
+        (b"\xff\xfe\r\n\n", StorageErrorCode.DECODE_ERROR),
+    ],
+    ids=["mixed-crlf-lf", "bare-cr", "invalid-utf8"],
+)
+def test_file_text_format_rejects_bad_eol_and_utf8(
+    raw: bytes, expected_code: StorageErrorCode
+) -> None:
+    """FileTextFormat.decode rejects mixed/bare-CR line endings and invalid UTF-8."""
+    with raises_storage(expected_code):
+        FileTextFormat.decode(raw)
 
 
 def test_normalized_markdown_payloads() -> None:
@@ -111,6 +129,13 @@ def test_inverse_combines_adjacent_deletions() -> None:
     assert inverse(edits, "abcde") == (
         Edit(start=CharOffset(1), end=CharOffset(1), text="bcd"),
     )
+
+
+def test_edits_inverse_rejects_mismatched_positions_length() -> None:
+    """inverse() raises ValueError when positions count does not match edits."""
+    edits = (Edit(start=CharOffset(0), end=CharOffset(1), text="x"),)
+    with pytest.raises(ValueError, match="inverse positions"):
+        inverse(edits, "a", positions=())
 
 
 def test_offset_at_insertion_follows_inserted_text() -> None:

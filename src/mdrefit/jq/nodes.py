@@ -8,9 +8,9 @@ from dataclasses import dataclass, fields, replace
 from functools import cached_property, partial
 from typing import NamedTuple
 
-from ..common import REFERENCES_NAME
 from ..domain.markdown import LineNumber
 from ..domain.paths import (
+    REFERENCES_NAME,
     VfsPath,
     VfsPathPart,
     VirtualTail,

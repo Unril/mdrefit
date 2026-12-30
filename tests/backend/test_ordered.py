@@ -27,6 +27,370 @@ from .support import commit, move_file, prepare, publish, section_update
 
 
 @pytest.mark.parametrize(
+    ("snapshot", "operations"),
+    [
+        pytest.param(
+            Snapshot({}, directories=frozenset({PurePosixPath("d.md")})),
+            (
+                Remove(target=VfsPath.parse("d.md")),
+                Insert(
+                    content="# new\n", destination=VfsDestination(VfsPath.parse("d.md"))
+                ),
+            ),
+            id="remove-empty-dir-then-insert-file",
+        ),
+        pytest.param(
+            Snapshot(
+                {},
+                directories=frozenset({PurePosixPath("D.md")}),
+                case_insensitive=True,
+            ),
+            (
+                Remove(target=VfsPath.parse("D.md")),
+                Insert(
+                    content="# new\n", destination=VfsDestination(VfsPath.parse("d.md"))
+                ),
+            ),
+            id="remove-alias-dir-then-insert-file",
+        ),
+        pytest.param(
+            Snapshot(
+                {PurePosixPath("a.md"): b"# a\n"},
+                directories=frozenset({PurePosixPath("d.md")}),
+            ),
+            (
+                Remove(target=VfsPath.parse("d.md")),
+                Insert(
+                    content=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("d.md")),
+                ),
+            ),
+            id="remove-dir-then-copy-file",
+        ),
+        pytest.param(
+            Snapshot({PurePosixPath("d"): b"raw"}),
+            (
+                Remove(target=VfsPath.parse("d")),
+                Insert(
+                    content="# a\n", destination=VfsDestination(VfsPath.parse("d/a.md"))
+                ),
+            ),
+            id="remove-file-then-insert-nested-file",
+        ),
+        pytest.param(
+            Snapshot({PurePosixPath("d"): b"raw", PurePosixPath("a.md"): b"# a\n"}),
+            (
+                Remove(target=VfsPath.parse("d")),
+                Move(
+                    source=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("d/x.md")),
+                ),
+            ),
+            id="remove-file-then-move-under-dir",
+        ),
+        pytest.param(
+            Snapshot(
+                {PurePosixPath("d"): b"raw", PurePosixPath("src/x.md"): b"# x\n"},
+                directories=frozenset({PurePosixPath("src")}),
+            ),
+            (
+                Remove(target=VfsPath.parse("d")),
+                Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                ),
+            ),
+            id="remove-file-then-copy-nonempty-dir",
+        ),
+        pytest.param(
+            Snapshot(
+                {PurePosixPath("d"): b"raw"},
+                directories=frozenset({PurePosixPath("src")}),
+            ),
+            (
+                Remove(target=VfsPath.parse("d")),
+                Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                ),
+            ),
+            id="remove-file-then-copy-empty-dir",
+        ),
+    ],
+)
+def test_replacing_entry_kind_in_one_edit_is_rejected(
+    snapshot: Snapshot, operations: tuple[Remove | Insert | Move, ...]
+) -> None:
+    """Removing a dir and creating a file (or vice versa) at the same path requires separate edits."""
+    with raises_conflict(Reason.CONSTRAINT, match="separate edits"):
+        plan(FileSystem(snapshot), tuple(Step(operation=op) for op in operations))
+
+
+def test_removing_transient_opposite_kind_replacement_preserves_original_removal() -> (
+    None
+):
+    """Remove(file d) + Copy(dir -> d) + Remove(d) yields a file deletion, not rmdir."""
+    snap = Snapshot(
+        {PurePosixPath("d"): b"raw"},
+        directories=frozenset({PurePosixPath("src")}),
+    )
+    planned = plan(
+        FileSystem(snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+        ),
+    )
+    assert isinstance(planned, tuple)
+    _, cand, _ = planned
+    assert [f.path for f in cand.batch.files] == [PurePosixPath("d")]
+    assert cand.batch.files[0].after is None
+    assert cand.batch.directories == ()
+
+    dir_snap = Snapshot({}, directories=frozenset({PurePosixPath("d.md")}))
+    dir_planned = plan(
+        FileSystem(dir_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d.md"))),
+            Step(
+                operation=Insert(
+                    content="# tmp\n", destination=VfsDestination(VfsPath.parse("d.md"))
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d.md"))),
+        ),
+    )
+    assert isinstance(dir_planned, tuple)
+    _, dir_cand, _ = dir_planned
+    assert dir_cand.batch.files == ()
+    assert [d.path for d in dir_cand.batch.directories] == [PurePosixPath("d.md")]
+
+
+def test_cancelled_move_over_removed_entry_restores_original_removal() -> None:
+    """Remove(d) + Move(src -> d) + Remove(d) deletes both d and src instead of dropping d."""
+    file_snap = Snapshot(
+        {PurePosixPath("d"): b"raw", PurePosixPath("src/x.md"): b"# X\n"},
+        directories=frozenset({PurePosixPath("src")}),
+    )
+    planned = plan(
+        FileSystem(file_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+        ),
+    )
+    assert isinstance(planned, tuple)
+    _, cand, _ = planned
+    assert {f.path: f.after for f in cand.batch.files} == {
+        PurePosixPath("d"): None,
+        PurePosixPath("src/x.md"): None,
+    }
+    assert [d.path for d in cand.batch.directories] == [PurePosixPath("src")]
+    assert cand.batch.relocations == ()
+
+    dir_snap = Snapshot(
+        {PurePosixPath("a.md"): b"# A\n"},
+        directories=frozenset({PurePosixPath("d")}),
+    )
+    dir_planned = plan(
+        FileSystem(dir_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("a.md"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+        ),
+    )
+    assert isinstance(dir_planned, tuple)
+    _, dir_cand, _ = dir_planned
+    assert {f.path: f.after for f in dir_cand.batch.files} == {
+        PurePosixPath("a.md"): None
+    }
+    assert [d.path for d in dir_cand.batch.directories] == [PurePosixPath("d")]
+    assert dir_cand.batch.relocations == ()
+
+
+def test_moving_transient_opposite_kind_entry_away_preserves_original_removal() -> None:
+    """Moving a staged replacement away leaves the original removal pinned at its source path."""
+    file_snap = Snapshot(
+        {PurePosixPath("d"): b"raw", PurePosixPath("src/x.md"): b"# X\n"},
+        directories=frozenset({PurePosixPath("src")}),
+    )
+    planned = plan(
+        FileSystem(file_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("d"),
+                    destination=VfsDestination(VfsPath.parse("e")),
+                )
+            ),
+        ),
+    )
+    assert isinstance(planned, tuple)
+    _, cand, _ = planned
+    assert {f.path: f.after for f in cand.batch.files} == {
+        PurePosixPath("d"): None,
+        PurePosixPath("e/x.md"): b"# X\n",
+    }
+    assert [d.path for d in cand.batch.directories] == [PurePosixPath("e")]
+    assert cand.batch.relocations == ()
+
+    dir_snap = Snapshot({}, directories=frozenset({PurePosixPath("d.md")}))
+    dir_planned = plan(
+        FileSystem(dir_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("d.md"))),
+            Step(
+                operation=Insert(
+                    content="# E\n",
+                    destination=VfsDestination(VfsPath.parse("d.md")),
+                )
+            ),
+            Step(
+                operation=Move(
+                    source=VfsPath.parse("d.md"),
+                    destination=VfsDestination(VfsPath.parse("e.md")),
+                )
+            ),
+        ),
+    )
+    assert isinstance(dir_planned, tuple)
+    _, dir_cand, _ = dir_planned
+    assert {f.path: f.after for f in dir_cand.batch.files} == {
+        PurePosixPath("e.md"): b"# E\n"
+    }
+    assert [d.path for d in dir_cand.batch.directories] == [PurePosixPath("d.md")]
+    assert dir_cand.batch.relocations == ()
+
+
+def test_transient_case_aliased_dir_over_removed_file_does_not_block_file_copy() -> (
+    None
+):
+    """Removing a transiently created dir at d over removed file D leaves no phantom dir removal."""
+    snap = Snapshot(
+        {PurePosixPath("D"): b"raw", PurePosixPath("src2.md"): b"# S2\n"},
+        directories=frozenset({PurePosixPath("src")}),
+        case_insensitive=True,
+    )
+    planned = plan(
+        FileSystem(snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("D"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src2.md"),
+                    destination=VfsDestination(VfsPath.parse("d")),
+                )
+            ),
+        ),
+    )
+    assert isinstance(planned, tuple)
+    _, cand, _ = planned
+    assert {f.path: f.after for f in cand.batch.files} == {
+        PurePosixPath("D"): None,
+        PurePosixPath("d"): b"# S2\n",
+    }
+    assert cand.batch.directories == ()
+
+
+def test_transient_file_creation_removal_allows_directory_copy() -> None:
+    """Transiently creating and removing a file does not leave a phantom file removal."""
+    base_snap = Snapshot(
+        {PurePosixPath("src/x.md"): b"# X\n"},
+        directories=frozenset({PurePosixPath("src")}),
+    )
+    planned = plan(
+        FileSystem(base_snap),
+        (
+            Step(
+                operation=Insert(
+                    content="# tmp\n",
+                    destination=VfsDestination(VfsPath.parse("new.md")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("new.md"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("new.md")),
+                )
+            ),
+        ),
+    )
+    assert isinstance(planned, tuple)
+    _, cand, _ = planned
+    assert {f.path: f.after for f in cand.batch.files} == {
+        PurePosixPath("new.md/x.md"): b"# X\n"
+    }
+    assert [d.path for d in cand.batch.directories] == [PurePosixPath("new.md")]
+
+    folded_snap = Snapshot(
+        {PurePosixPath("src/x.md"): b"# X\n"},
+        directories=frozenset({PurePosixPath("D.md"), PurePosixPath("src")}),
+        case_insensitive=True,
+    )
+    folded_planned = plan(
+        FileSystem(folded_snap),
+        (
+            Step(operation=Remove(target=VfsPath.parse("D.md"))),
+            Step(
+                operation=Insert(
+                    content="# tmp\n",
+                    destination=VfsDestination(VfsPath.parse("d.md")),
+                )
+            ),
+            Step(operation=Remove(target=VfsPath.parse("d.md"))),
+            Step(
+                operation=Insert(
+                    content=VfsPath.parse("src"),
+                    destination=VfsDestination(VfsPath.parse("d.md")),
+                )
+            ),
+        ),
+    )
+    assert isinstance(folded_planned, tuple)
+    _, folded_cand, _ = folded_planned
+    assert {f.path: f.after for f in folded_cand.batch.files} == {
+        PurePosixPath("d.md/x.md"): b"# X\n"
+    }
+    assert {d.path: d.action.value for d in folded_cand.batch.directories} == {
+        PurePosixPath("D.md"): "remove",
+        PurePosixPath("d.md"): "create",
+    }
+
+
+@pytest.mark.parametrize(
     ("source", "destination", "include", "expected"),
     [
         ("hidden", "visible", None, b"[link](../guide.md#setup)\n"),

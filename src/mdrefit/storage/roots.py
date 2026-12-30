@@ -25,6 +25,7 @@ __all__ = [
     "lock_path_for_key",
     "resolve_cli_workspace",
     "state_db_path",
+    "workspace_key_for_resolved_root",
 ]
 
 WORKSPACE_ROOT_ENV: str = "MCP_WORKSPACE_ROOT"
@@ -207,8 +208,13 @@ def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
 
 
 def canonical_workspace_key(root: Path) -> str:
-    """Return the canonical workspace root string (case-folded on Windows) shared by locks and SQLite."""
-    return os.path.normcase(str(root.resolve()))
+    """Resolve a workspace alias before computing its shared lock and SQLite key."""
+    return workspace_key_for_resolved_root(root.resolve())
+
+
+def workspace_key_for_resolved_root(root: Path) -> str:
+    """Normalize case on Windows without looking up an already resolved root again."""
+    return os.path.normcase(str(root))
 
 
 def global_state_dir() -> Path:

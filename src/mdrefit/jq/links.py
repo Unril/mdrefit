@@ -11,7 +11,6 @@ from typing import cast
 
 import attrs
 
-from ..common import REFERENCES_NAME
 from ..domain.frontmatter import Frontmatter
 from ..domain.link_checks import (
     anchor_slug,
@@ -24,7 +23,13 @@ from ..domain.links import (
     may_contain_links,
 )
 from ..domain.markdown import LineIndex, LineNumber, ParsedSource
-from ..domain.paths import VfsPath, VfsPathPart, addressed_headings, heading_key
+from ..domain.paths import (
+    REFERENCES_NAME,
+    VfsPath,
+    VfsPathPart,
+    addressed_headings,
+    heading_key,
+)
 from ..domain.text import line_count, line_offsets
 from ..domain.workspace import VfsEntry, VfsEntryKind, VirtualWorkspace
 from ..errors import ConflictError, StorageError, StorageErrorCode

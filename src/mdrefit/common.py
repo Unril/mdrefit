@@ -18,7 +18,6 @@ __all__ = [
     "MAX_FILE_BYTES",
     "MAX_TRIMMED_LINES",
     "MAX_UNDO_PAYLOAD_BYTES",
-    "REFERENCES_NAME",
     "EditId",
     "EditRef",
     "check_file_size",
@@ -28,7 +27,6 @@ __all__ = [
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_UNDO_PAYLOAD_BYTES = 20 * 1024 * 1024
 MAX_TRIMMED_LINES = 500
-REFERENCES_NAME = "@references"
 
 
 def check_file_size(size_bytes: int) -> None:

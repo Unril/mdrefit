@@ -1,18 +1,14 @@
-"""Tests for path resolution, WorkspaceLock, Windows junctions, and FileTextFormat."""
+"""Tests for path resolution, WorkspaceLock and Windows junctions."""
 
 import os
 import sys
 from asyncio import CancelledError
 from contextlib import ExitStack
 from pathlib import Path, PurePosixPath
-from typing import Literal
 
 import pytest
 from filelock import FileLock
-from hypothesis import example, given
-from hypothesis import strategies as st
 
-from mdrefit.domain.text import FileTextFormat
 from mdrefit.errors import (
     StorageErrorCode,
     TransactionCode,
@@ -292,43 +288,6 @@ def test_junction_guards_reject_reported_junctions(
         WorkspaceLock(root, timeout=0),
     ):
         pass
-
-
-@pytest.mark.crosshair
-@example(text="", bom=True, newline="\r\n")
-@example(text="a\nb\n", bom=False, newline="\r\n")
-@given(
-    text=st.text(alphabet=st.sampled_from("abc \n\t#"), max_size=40),
-    bom=st.booleans(),
-    newline=st.sampled_from(("\n", "\r\n")),
-)
-def test_file_text_format_roundtrip(
-    text: str, bom: bool, newline: Literal["\n", "\r\n"]
-) -> None:
-    """UTF-8 BOM and uniform LF/CRLF round-trip cleanly."""
-    encoded = FileTextFormat(bom, newline).encode(text)
-    decoded, fmt = FileTextFormat.decode(encoded)
-    assert decoded == text
-    assert fmt.bom is bom
-    expected_nl = newline if "\n" in text else "\n"
-    assert fmt.newline == expected_nl
-
-
-@pytest.mark.parametrize(
-    ("raw", "expected_code"),
-    [
-        (b"a\r\nb\nc", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
-        (b"a\rb", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
-        (b"\xff\xfe\r\n\n", StorageErrorCode.DECODE_ERROR),
-    ],
-    ids=["mixed-crlf-lf", "bare-cr", "invalid-utf8"],
-)
-def test_file_text_format_rejects_bad_eol_and_utf8(
-    raw: bytes, expected_code: StorageErrorCode
-) -> None:
-    """FileTextFormat.decode rejects mixed/bare-CR line endings and invalid UTF-8."""
-    with raises_storage(expected_code):
-        FileTextFormat.decode(raw)
 
 
 def test_directory_tracker_rejects_case_aliased_parent_and_uses_exact_prefix(

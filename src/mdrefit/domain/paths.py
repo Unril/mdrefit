@@ -10,12 +10,12 @@ from difflib import get_close_matches
 from functools import lru_cache
 from ntpath import isreserved
 
-from ..common import REFERENCES_NAME
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .frontmatter import FrontmatterFormat
 from .text import is_escaped
 
 __all__ = [
+    "REFERENCES_NAME",
     "VfsDestination",
     "VfsPath",
     "VfsPathPart",
@@ -33,6 +33,7 @@ __all__ = [
     "validate_glob",
 ]
 
+REFERENCES_NAME = "@references"
 _ADDRESS_PART = re.compile(
     r"((?:\\[/\\\[\]]|[^/\\\[\]\x00\r\n])+)(?:\[([1-9][0-9]*)\])?(?=/|$)"
 )

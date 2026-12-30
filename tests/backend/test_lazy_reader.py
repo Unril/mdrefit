@@ -547,6 +547,20 @@ def test_snapshot_listing_validates_gitignore_rules(raw: bytes) -> None:
         fs.workspace.list_children(VfsPath())
 
 
+def test_draft_refreshes_ignore_rules_after_removing_gitignore() -> None:
+    snap = Snapshot(
+        {
+            PurePosixPath(".gitignore"): b"ignored.md\n",
+            PurePosixPath("keep.md"): b"# Keep\n",
+            PurePosixPath("ignored.md"): b"# Ignored\n",
+        }
+    )
+    draft = VfsDraft(FileSystem(snap).workspace)
+    assert draft.view.is_ignored(VfsPath.parse("ignored.md")) is True
+    draft.remove_physical_file(VfsPath.parse(".gitignore"))
+    assert draft.view.is_ignored(VfsPath.parse("ignored.md")) is False
+
+
 def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refresh() -> (
     None
 ):

@@ -26,7 +26,7 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .roots import LOCKS_DIR_NAME, canonical_workspace_key, lock_path_for_key
+from .roots import LOCKS_DIR_NAME, lock_path_for_key, workspace_key_for_resolved_root
 from .workspace import (
     ensure_real_directory,
     is_symlink_or_junction,
@@ -133,7 +133,7 @@ class WorkspaceLock:
     def __init__(self, root: Path, *, timeout: float = _DEFAULT_LOCK_TIMEOUT) -> None:
         """Bind the lock to the canonical workspace root and acquisition timeout."""
         self._root = root.resolve()
-        self._key = canonical_workspace_key(self._root)
+        self._key = workspace_key_for_resolved_root(self._root)
         self._timeout = timeout
         self._active: FileLock | None = None
         self._owner: int | None = None

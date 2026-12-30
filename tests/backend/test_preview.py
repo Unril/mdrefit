@@ -12,8 +12,8 @@ import pytest
 
 from mdrefit._compat import freeze
 from mdrefit.backend import Backend, EditResult
-from mdrefit.common import MAX_FILE_BYTES, EditRef
-from mdrefit.domain.changes import ChangeSet
+from mdrefit.common import MAX_FILE_BYTES, EditId, EditRef
+from mdrefit.domain.changes import BatchPreview, ChangeSet, FileChangeStats, FilePreview
 from mdrefit.domain.intents import (
     Insert,
     Patch,
@@ -23,9 +23,9 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.domain.preview import Review, diff_stats
+from mdrefit.domain.preview import PreviewMode, Review, diff_stats
 from mdrefit.errors import InputErrorCode, StorageErrorCode
-from mdrefit.jq.edits import changes
+from mdrefit.jq.edits import EditView, changes
 from mdrefit.query import QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.batch import (
     UNTRACKED,
@@ -179,6 +179,34 @@ def test_merge_ops_describe_the_direction_under_review(tmp_path: Path) -> None:
     }
     assert records["a.md"] == ["restore from: b.md"]
     assert "frontmatter keys: status" in cast(list[str], records["b.md"])
+
+
+def test_trimmed_skips_empty_directory_entries() -> None:
+    """Aggregate .trimmed omits empty directory-only entries without blank lines."""
+    review = Review(
+        effects=ChangeSet(write_set=()),
+        workspace=FileSystem(Snapshot({})).workspace,
+        batch=BatchPreview(
+            files=(
+                FilePreview(path=VfsPath.parse("a.md"), before="old\n", after="new\n"),
+            ),
+            created_directories=(VfsPath.parse("empty_dir"),),
+        ),
+    )
+    edit = EditView(
+        review=review,
+        edit_id=EditId("0123abcd"),
+        status="pending",
+        mode=PreviewMode.PREVIEW,
+        warnings=(),
+        steps=lambda: iter(()),
+        stats=FileChangeStats,
+    )
+    trimmed = str(edit.record(max_lines=None)["trimmed"])
+    assert not trimmed.startswith("\n")
+    assert not trimmed.endswith("\n")
+    assert "--- a.md" in trimmed
+    assert "empty_dir" not in trimmed
 
 
 @pytest.mark.parametrize(
@@ -985,7 +1013,6 @@ def test_review_line_totals_populates_counts_cache(
     from unittest.mock import MagicMock
 
     from mdrefit.domain import preview as preview_mod
-    from mdrefit.domain.changes import BatchPreview, ChangeSet, FilePreview
     from mdrefit.jq.edits import summaries
 
     item = FilePreview(
@@ -1019,7 +1046,7 @@ def test_review_line_totals_populates_counts_cache(
 def test_review_sides_treats_utf8_with_nul_byte_as_binary() -> None:
     """Valid UTF-8 containing a NUL byte is treated as binary on unchanged relocations."""
     from mdrefit.domain import preview as preview_mod
-    from mdrefit.domain.changes import BatchPreview, ChangeSet, Relocation
+    from mdrefit.domain.changes import Relocation
 
     entry = preview_mod.Entry(
         path=VfsPath.parse("moved.txt"),

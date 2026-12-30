@@ -4,7 +4,6 @@ from collections.abc import Mapping
 from dataclasses import replace
 from operator import attrgetter
 
-from ..common import REFERENCES_NAME
 from ..errors import ConflictError, Reason
 from .changes import ConsumedDocument, FrontmatterChange, PhysicalAction, ReplayMode
 from .documents import (
@@ -28,7 +27,7 @@ from .link_checks import (
     verify_merge_definitions,
 )
 from .markdown import HeadingStyle
-from .paths import VfsDestination, VfsPath, VfsPathPart
+from .paths import REFERENCES_NAME, VfsDestination, VfsPath, VfsPathPart
 from .references import AppendedFragment, ReferenceIndex
 from .text import missing_blank_separator
 from .transfer_finalizer import TransferFinalizer, section_placement

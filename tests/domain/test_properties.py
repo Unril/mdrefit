@@ -1,6 +1,7 @@
 """Pure-domain property-based tests shared across Hypothesis, HypoFuzz, and CrossHair."""
 
 from itertools import pairwise
+from typing import Literal
 
 import pytest
 from hypothesis import event, example, given, target
@@ -18,6 +19,7 @@ from mdrefit.domain.paths import (
     glob_may_match_under_parts,
 )
 from mdrefit.domain.text import (
+    FileTextFormat,
     Span,
     contains_offset,
     line_offsets,
@@ -172,6 +174,26 @@ def test_merge_overlapping_spans_invariants(spans: list[Span], probe: int) -> No
     for boundary in boundaries:
         if not any(start < boundary < end for start, end in spans):
             assert not any(start < boundary < end for start, end in merged)
+
+
+@pytest.mark.crosshair
+@example(text="", bom=True, newline="\r\n")
+@example(text="a\nb\n", bom=False, newline="\r\n")
+@given(
+    text=st.text(alphabet=st.sampled_from("abc \n\t#"), max_size=40),
+    bom=st.booleans(),
+    newline=st.sampled_from(("\n", "\r\n")),
+)
+def test_file_text_format_roundtrip(
+    text: str, bom: bool, newline: Literal["\n", "\r\n"]
+) -> None:
+    """UTF-8 BOM and uniform LF/CRLF round-trip cleanly."""
+    encoded = FileTextFormat(bom, newline).encode(text)
+    decoded, fmt = FileTextFormat.decode(encoded)
+    assert decoded == text
+    assert fmt.bom is bom
+    expected_nl = newline if "\n" in text else "\n"
+    assert fmt.newline == expected_nl
 
 
 @pytest.mark.crosshair

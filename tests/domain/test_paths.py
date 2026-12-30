@@ -1,6 +1,5 @@
 """Tests for VFS addressing, path helpers, globs, and overlay resolution."""
 
-import sys
 from dataclasses import replace
 from pathlib import PurePosixPath
 
@@ -26,18 +25,8 @@ from mdrefit.domain.paths import (
 from mdrefit.domain.virtual_overlay import VirtualOverlay
 from mdrefit.domain.workspace import VfsEntryKind
 from mdrefit.errors import InputErrorCode, Reason
-from mdrefit.query import QueryRoot
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_input
-
-
-@pytest.mark.skipif(
-    not sys.get_int_max_str_digits(), reason="integer conversion limit disabled"
-)
-def test_oversized_heading_occurrence_reports_invalid_path() -> None:
-    digits = "1" * (sys.get_int_max_str_digits() + 1)
-    with raises_input(InputErrorCode.INVALID_PATH, match="Guide"):
-        QueryRoot.parse(f"doc.md/# Guide[{digits}]")
 
 
 def test_destination_accepts_indexed_heading_sibling() -> None:
@@ -65,11 +54,6 @@ def test_occurrences_require_headings(address: str) -> None:
 def test_first_filename_can_look_like_a_heading(root: str) -> None:
     path = VfsPath.parse_read(f"{root}/## Intro")
     assert path.physical_prefix == path.split_virtual()[0] == VfsPath.parse_read(root)
-
-
-def test_projected_workspace_root_retains_separator() -> None:
-    assert QueryRoot.parse("-1/") == QueryRoot.parse("-1/.")
-    assert QueryRoot.parse("-1/").path == VfsPath()
 
 
 def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> None:
@@ -327,20 +311,6 @@ def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     assert draft.read_text(new_path) == "# Old\n\nBody.\n"
 
 
-def test_draft_refreshes_ignore_rules_after_removing_gitignore() -> None:
-    snap = Snapshot(
-        {
-            PurePosixPath(".gitignore"): b"ignored.md\n",
-            PurePosixPath("keep.md"): b"# Keep\n",
-            PurePosixPath("ignored.md"): b"# Ignored\n",
-        }
-    )
-    draft = VfsDraft(FileSystem(snap).workspace)
-    assert draft.view.is_ignored(VfsPath.parse("ignored.md")) is True
-    draft.remove_physical_file(VfsPath.parse(".gitignore"))
-    assert draft.view.is_ignored(VfsPath.parse("ignored.md")) is False
-
-
 def test_created_overlay_entries_have_distinct_identities() -> None:
     overlay = VirtualOverlay(
         FileSystem(Snapshot({PurePosixPath("keep.md"): b"# Keep\n"})).workspace
@@ -452,15 +422,6 @@ def test_validate_glob_rejects_newlines() -> None:
     for bad in ("docs/*.md\n", "docs/*.md\r"):
         with raises_input(InputErrorCode.INVALID_GLOB):
             validate_glob(bad)
-
-
-def test_edits_inverse_rejects_mismatched_positions_length() -> None:
-    """inverse() raises ValueError when positions count does not match edits."""
-    from mdrefit.domain.edits import CharOffset, Edit, inverse
-
-    edits = (Edit(start=CharOffset(0), end=CharOffset(1), text="x"),)
-    with pytest.raises(ValueError, match="inverse positions"):
-        inverse(edits, "a", positions=())
 
 
 def test_text_change_rejects_invalid_and_duplicate_insert_edits() -> None:
