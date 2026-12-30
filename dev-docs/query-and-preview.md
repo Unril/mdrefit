@@ -252,7 +252,7 @@ If both files are absent, MCP and CLI JSON return this entire result.
 
 The CLI exits successfully. Outside JSON, it sends the warnings to stderr and leaves stdout empty, including for patch and raw output. No review was created. Only proceed to apply when preparation returned an `edit_id`.
 
-A sequence can also return `noop` when valid steps cancel. For example, rename a document to a vacant path and move it back. The two steps ran, so neither generates a skipped-step notice. Any invalid intermediate step fails the request.
+A sequence can also return `noop` when valid steps cancel. For example, rename a document to a vacant path and move it back. The two steps ran, so neither generates a skipped-step notice. When no writes remain, preparation keeps notices for genuinely skipped steps and omits warnings about cancelled effects, such as moving an oversized file. Any invalid intermediate step fails the request.
 
 ### Trimmed and full diffs
 

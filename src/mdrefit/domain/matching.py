@@ -34,7 +34,9 @@ __all__ = [
 ]
 
 
-def substitution_edits(operation: Update, starts: list[int]) -> Edits:
+def substitution_edits(
+    operation: Update, starts: list[int], *, at_file_start: bool = False
+) -> Edits:
     """Build non-overlapping edits covering len(operation.old) at each start offset."""
     assert operation.old is not None
     old_len = len(operation.old)
@@ -42,7 +44,11 @@ def substitution_edits(operation: Update, starts: list[int]) -> Edits:
         Edit(
             start=CharOffset(start),
             end=CharOffset(start + old_len),
-            text=operation.replacement,
+            text=(
+                operation.replacement.removeprefix("\ufeff")
+                if at_file_start and start == 0
+                else operation.replacement
+            ),
         )
         for start in starts
     )

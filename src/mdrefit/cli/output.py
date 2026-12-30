@@ -148,9 +148,9 @@ def _emit_strings(ctx: CliContext, page: QueryPage[object], fmt: QueryFormat) ->
     ctx.write_stdout_text("".join(item + end for item in strings), raw_uncolored=True)
 
 
-def _emit_summary(ctx: CliContext, page: QueryPage[object]) -> None:
+def _emit_summary(ctx: CliContext, page: QueryPage[object], *, edit: bool) -> None:
     rows = cast(Sequence[Mapping[str, object]], page.items)
-    if not isinstance(page, EditResult) or (rows and "kind" in rows[0]):
+    if not edit:
         ctx.write_stdout_text(
             "".join(
                 f"{row['path']}{'/' if row['kind'] == 'directory' else ''}\n"
@@ -159,6 +159,7 @@ def _emit_summary(ctx: CliContext, page: QueryPage[object]) -> None:
             raw_uncolored=True,
         )
         return
+    assert isinstance(page, EditResult)
     ctx.write_stdout_text(
         "".join(file_summary(row) + "\n" for row in rows), raw_uncolored=True
     )
@@ -189,6 +190,8 @@ def emit_page(
     ctx: CliContext,
     page: QueryPage[object] | NoopResult,
     fmt: QueryFormat | None,
+    *,
+    edit: bool,
 ) -> None:
     """Serialize a query or preparation and keep diagnostics out of data streams."""
     if not isinstance(page, QueryPage):
@@ -198,7 +201,7 @@ def emit_page(
             _emit_warnings(ctx, page.warnings)
         return
     try:
-        _emit_values(ctx, page, fmt)
+        _emit_values(ctx, page, fmt, edit=edit)
     except InputError as error:
         if isinstance(page, EditResult):
             label = "Prepared edit" if isinstance(page, PreparedEdit) else "Edit"
@@ -214,7 +217,7 @@ def emit_page(
 
 
 def _emit_values(
-    ctx: CliContext, page: QueryPage[object], fmt: QueryFormat | None
+    ctx: CliContext, page: QueryPage[object], fmt: QueryFormat | None, *, edit: bool
 ) -> None:
     if fmt in (None, "text") and page.items and isinstance(page.items[0], str):
         _emit_strings(ctx, page, "raw")
@@ -226,7 +229,7 @@ def _emit_values(
             page.to_dict() if isinstance(page, EditResult) else list(page.items)
         )
     elif fmt == "text":
-        _emit_summary(ctx, page)
+        _emit_summary(ctx, page, edit=edit)
     elif fmt == "patch":
         _export_patch(ctx, page)
     elif fmt == "ndjson":

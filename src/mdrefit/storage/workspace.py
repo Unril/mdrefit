@@ -299,17 +299,19 @@ def disk_spelling(
 def _alias_name(parent: Path, name: str, siblings: set[str]) -> str:
     """A folded match is only a candidate. Confirm it names the entry observed on disk."""
     target = (parent / name).lstat()
+
+    def same_entry(sibling: str) -> bool:
+        try:
+            return os.path.samestat(target, (parent / sibling).lstat())
+        except FileNotFoundError:
+            return False  # The directory listing can outlive a sibling.
+
+    key = filename_key(name)
     for sibling in siblings:
-        if filename_key(sibling) == filename_key(name) and os.path.samestat(
-            target, (parent / sibling).lstat()
-        ):
+        if filename_key(sibling) == key and same_entry(sibling):
             return sibling
     # Filesystem equivalence can differ from Unicode folding. Never guess between hard links.
-    matches = [
-        sibling
-        for sibling in siblings
-        if os.path.samestat(target, (parent / sibling).lstat())
-    ]
+    matches = [sibling for sibling in siblings if same_entry(sibling)]
     if len(matches) == 1:
         return matches[0]
     raise StorageError(

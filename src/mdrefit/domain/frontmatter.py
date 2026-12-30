@@ -656,7 +656,9 @@ def _yaml_entry(source: str, start: int, colon: int, value: Node) -> _YamlEntry:
         block = value.style in ("|", ">")
     else:
         end = _collection_end(source, value)
-        block = "\n" in source[colon + 1 : value_start]
+        block = (
+            isinstance(value, (MappingNode, SequenceNode)) and not value.flow_style
+        ) or "\n" in source[colon + 1 : value_start]
     return _YamlEntry(start, colon, end - int(source[end - 1] == "\n"), block)
 
 

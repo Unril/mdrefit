@@ -16,14 +16,17 @@ from mdrefit.common import MAX_FILE_BYTES, EditId, EditRef
 from mdrefit.domain.changes import BatchPreview, ChangeSet, FileChangeStats, FilePreview
 from mdrefit.domain.intents import (
     Insert,
+    Move,
     Patch,
     PatchHunk,
     Remove,
+    Step,
     Update,
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.preview import PreviewMode, Review, diff_stats
+from mdrefit.engine import NoopResult
 from mdrefit.errors import InputErrorCode, StorageErrorCode
 from mdrefit.jq.edits import EditView, changes
 from mdrefit.query import QueryRoot, VfsQuery, query_vfs
@@ -126,6 +129,103 @@ def test_ops_follow_updates_through_intermediate_names(
         "update (1)",
         f"move: {member(intermediate)} -> {member(target)}",
     ]
+
+
+@pytest.mark.parametrize("suffix", ["", "/guide.md"], ids=["file", "directory"])
+def test_deletion_notes_follow_the_original_through_a_temporary_name(
+    tmp_path: Path, suffix: str
+) -> None:
+    file = tmp_path / ("a.md" + suffix)
+    file.parent.mkdir(exist_ok=True)
+    file.write_bytes(b"Guide\n")
+    review = prepare(
+        Backend.for_workspace(tmp_path),
+        move_file(PurePosixPath("a.md"), PurePosixPath("temp.md")),
+        Remove(target=VfsPath.parse("temp.md")),
+        select=".changes[] | [.path, .operations]",
+    )
+    assert [
+        "a.md" + suffix,
+        [f"move: a.md{suffix} -> temp.md{suffix}", f"remove: temp.md{suffix}"],
+    ] in review.items
+
+
+@pytest.mark.parametrize(
+    ("vacate", "note"),
+    [
+        (Remove(target=VfsPath.parse("a.md")), "remove: a.md"),
+        (move_file(PurePosixPath("a.md"), PurePosixPath("b.md")), "merge into: b.md"),
+    ],
+)
+def test_reused_name_separates_deletion_from_the_replacement_move(
+    tmp_path: Path, vacate: Remove | Move, note: str
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"old\n")
+    (tmp_path / "b.md").write_bytes(b"new\n")
+    review = prepare(
+        Backend.for_workspace(tmp_path),
+        vacate,
+        Insert(content=VfsPath.parse("b.md"), destination=VfsDestination.parse("a.md")),
+        move_file(PurePosixPath("a.md"), PurePosixPath("c.md")),
+        select=".changes[] | [.path, .operations]",
+    )
+    assert ["a.md", [note]] in review.items
+    assert ["c.md", ["restore: a.md", "move: a.md -> c.md"]] in review.items
+
+
+def test_removed_children_follow_only_the_moves_they_participate_in(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "docs/sub/empty").mkdir(parents=True)
+    (tmp_path / "docs/sub/drop.md").write_bytes(b"Drop\n")
+    (tmp_path / "docs/keep.md").write_bytes(b"Keep\n")
+    backend = Backend.for_workspace(tmp_path)
+    docs, temp, archive = map(PurePosixPath, ("docs", "temp", "archive"))
+    select = ".changes[] | [.path, .operations]"
+    review = prepare(
+        backend,
+        move_file(docs, temp),
+        Remove(target=VfsPath.parse("temp/sub")),
+        move_file(temp, archive),
+        select=select,
+    )
+    for child in ("sub/drop.md", "sub/empty/", "sub/"):
+        path = child.rstrip("/")
+        assert [
+            f"docs/{child}",
+            [f"move: docs/{path} -> temp/{path}", f"remove: temp/{path}"],
+        ] in review.items
+    backend.apply(review.edit_id)
+    inverse = inspect_edit(backend, review.edit_id, select=select)
+    for child in ("sub/drop.md", "sub/empty/"):
+        path = child.rstrip("/")
+        assert [
+            f"docs/{child}",
+            [f"restore: temp/{path}", f"move: temp/{path} -> docs/{path}"],
+        ] in inverse.items
+
+
+def test_moved_directory_child_shows_both_sides_of_replacement(tmp_path: Path) -> None:
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/x.md").write_bytes(b"Original\n")
+    (tmp_path / "other.md").write_bytes(b"Replacement\n")
+    review = prepare(
+        Backend.for_workspace(tmp_path),
+        move_file(PurePosixPath("docs"), PurePosixPath("archive")),
+        Remove(target=VfsPath.parse("archive/x.md")),
+        Insert(
+            content=VfsPath.parse("other.md"),
+            destination=VfsDestination.parse("archive/x.md"),
+        ),
+        select='.changes[] | select(.path == "archive/x.md") | .operations',
+    )
+    assert review.items == (
+        [
+            "move: docs/x.md -> archive/x.md",
+            "remove: archive/x.md",
+            "restore: archive/x.md",
+        ],
+    )
 
 
 def test_directory_round_trip_keeps_direct_edits_and_repair_notes(
@@ -346,6 +446,21 @@ def test_unreadable_review_side_keeps_the_move_available(tmp_path: Path) -> None
     assert review.items == ("new.bin",)
     assert any("large.bin" in message for message in review.warnings)
     assert source.exists()
+
+
+def test_cancelled_large_move_keeps_only_skipped_step_notices(tmp_path: Path) -> None:
+    (tmp_path / "large.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    backend = Backend.for_workspace(tmp_path)
+    source, target = PurePosixPath("large.bin"), PurePosixPath("temp.bin")
+    result = backend.prepare(
+        (
+            Step(operation=move_file(source, target)),
+            Step(operation=Remove(target=VfsPath.parse("missing.md"))),
+            Step(operation=move_file(target, source)),
+        )
+    )
+    assert result == NoopResult(warnings=("missing.md (noop)",))
+    assert not backend.list_records()
 
 
 def test_whole_record_includes_automatic_repairs_and_counts(tmp_path: Path) -> None:

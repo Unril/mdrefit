@@ -438,11 +438,11 @@ class Section:
             if not node.in_list and not (
                 style == "setext"
                 and preceding_body
-                and missing_blank_separator(preceding_body)
+                and not preceding_body.endswith("\n")
             ):
                 heading = heading.conform(style)
             headings.append((node, heading))
-            preceding_body = node.body
+            preceding_body = node.body.removesuffix("\n").rstrip(" \t")
         for node, heading in headings:
             node.heading = heading
 
@@ -577,6 +577,12 @@ class Document:
 
     def reparse(self, rendered: str) -> Document:
         """Recheck the frontmatter boundary and build fresh owners from the exact body revision."""
+        if rendered.startswith("\ufeff"):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                "The edit would expose U+FEFF at the start of the file. "
+                "Include it in the replacement range to remove it explicitly.",
+            )
         frontmatter, body = Frontmatter.extract(rendered)
         return self._from_analysis(self._scan_for(body), frontmatter)
 
@@ -663,6 +669,18 @@ class Document:
     def last_body(self) -> Owner:
         """Return the owner immediately before the closing definitions."""
         return self.children[-1].tail_fragment()[0] if self.children else self
+
+    def starts_file(self, owner: Owner, fragment: Fragment) -> bool:
+        """Check the file boundary without rendering the document or walking its tree."""
+        if self.frontmatter is not None:
+            return False
+        if fragment in (Fragment.DOCUMENT, Fragment.PREAMBLE):
+            return True
+        if self.body:
+            return False
+        if self.children:
+            return fragment == Fragment.HEADING and owner is self.children[0]
+        return fragment == Fragment.REFERENCES
 
     def markdown(self) -> str:
         """Concatenate preamble and rendered sections without leading frontmatter."""

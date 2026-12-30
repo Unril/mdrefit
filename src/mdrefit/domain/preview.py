@@ -2,7 +2,7 @@
 
 import re
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from difflib import unified_diff
 from enum import StrEnum
 from functools import cached_property
@@ -470,19 +470,44 @@ def _flush_op_counts(
 def _move_members(
     entries: Sequence[Entry], effects: ChangeSet
 ) -> dict[VfsPath, set[VfsPath]]:
-    """Trace net file rows back through intermediate file and directory names."""
+    """Index possible members at each move, including subtrees removed before the final view."""
     members: defaultdict[VfsPath, set[VfsPath]] = defaultdict(set)
+
+    def include(path: VfsPath) -> None:
+        for root in path.prefixes():
+            members[root].add(path)
+
     for entry in entries:
-        if not entry.directory_action:
-            for root in entry.path.prefixes():
-                members[root].add(entry.path)
-    for move in reversed(effects.write_set):
-        if isinstance(move, Relocation) and move.destination in members:
-            members[move.source].update(
-                path.rebased(move.destination, onto=move.source)
-                for path in members[move.destination]
-            )
+        include(entry.path)
+    for change in reversed(effects.write_set):
+        match change:
+            case PhysicalChange(action=PhysicalAction.REMOVE):
+                for path in change.paths():
+                    include(path)
+            case ConsumedDocument(action=PhysicalAction.REMOVE):
+                include(change.path)
+            case Relocation(source=source, destination=dest) if dest in members:
+                members[source].update(
+                    path.rebased(dest, onto=source) for path in members[dest]
+                )
+            case _:
+                continue  # Other steps add no paths to trace back through earlier moves.
     return members
+
+
+def _move_notes(
+    move: Relocation,
+    members: Mapping[VfsPath, set[VfsPath]],
+    notes: defaultdict[VfsPath, list[str]],
+) -> None:
+    """Only carry children that exist at this step, especially before an undo restores them."""
+    root = move.destination
+    for path in members.get(root, set()) | {root}:
+        source = path.rebased(root, onto=move.source)
+        if path != root and source not in notes:
+            continue
+        notes[path] = notes.pop(source, [])
+        notes[path].append(f"move: {source} -> {path}")
 
 
 def _collect_op_notes(
@@ -490,7 +515,12 @@ def _collect_op_notes(
 ) -> dict[Entry, list[str]]:
     """Keep the replacement's notes separate when undo moves the original back."""
     notes: defaultdict[VfsPath, list[str]] = defaultdict(list)
-    removed: dict[VfsPath, list[str]] = {}
+    # Keep the original entry's list as it moves. Reusing its name starts a new list.
+    originals = {
+        entry: notes[entry.source or entry.path]
+        for entry in entries
+        if entry.action is not EntryAction.ADD
+    }
     members = _move_members(entries, effects)
     known = known.union(*members.values())
     counts: tuple[Counter[VfsPath], Counter[VfsPath], Counter[VfsPath]] = (
@@ -504,23 +534,28 @@ def _collect_op_notes(
             continue
         _flush_op_counts(notes, *counts)
         if isinstance(change, Relocation):
-            root = change.destination
-            for path in members.get(root, set()) | {root}:
-                source = path.rebased(root, onto=change.source)
-                removed[path] = notes.pop(path, [])
-                notes[path] = notes.pop(source, [])
-                notes[path].append(f"move: {source} -> {path}")
+            _move_notes(change, members, notes)
         elif isinstance(change, SubtreeChange):
             _record_subtree_note(change, known, notes)
         else:
             _physical_notes(change, notes)
     _flush_op_counts(notes, *counts)
-    return {
-        entry: removed[entry.path]
-        if entry.action is EntryAction.DELETE and entry.path in removed
-        else notes.get(entry.path, [])
-        for entry in entries
-    }
+    return {entry: _entry_notes(entry, originals, notes) for entry in entries}
+
+
+def _entry_notes(
+    entry: Entry,
+    originals: Mapping[Entry, list[str]],
+    notes: Mapping[VfsPath, list[str]],
+) -> list[str]:
+    """A file replaced in place or during a move has both removal and creation notes."""
+    if entry.action is EntryAction.DELETE:
+        return originals[entry]
+    current = notes.get(entry.path, [])
+    original = originals.get(entry)
+    if original and original is not current:
+        return original + current
+    return current
 
 
 def _physical_notes(
@@ -539,12 +574,12 @@ def _physical_notes(
             else:
                 notes[change.receiver].append(f"merge from: {file}")
                 notes[file].append(f"merge into: {change.receiver}")
+                del notes[file]
         case PhysicalChange():
-            file = change.path
-            notes[file].append(f"{change.action.value}: {file}")
-            for item in change.files:
-                if item.path != file:
-                    notes[item.path].append(f"{change.action.value}: {item.path}")
+            for path in change.paths():
+                notes[path].append(f"{change.action.value}: {path}")
+                if change.action is PhysicalAction.REMOVE:
+                    del notes[path]
 
 
 def _record_subtree_note(

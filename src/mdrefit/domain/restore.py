@@ -23,7 +23,7 @@ def resolve_owned(draft: VfsDraft, placed: PlacedSection) -> Section:
 
 def _restore(
     draft: VfsDraft, gap: GapEvidence, before: PlacedSection, node: Section | None
-) -> None:
+) -> Section:
     """Restore the section between its original neighbors, preserving node identity."""
     parent = draft.resolve_owner(gap.parent)
     children = parent.children
@@ -43,6 +43,7 @@ def _restore(
             existing.body = replacement.body
             existing.in_list = replacement.in_list
     children.insert(index, node)
+    return node
 
 
 def reverse_subtree(
@@ -52,8 +53,8 @@ def reverse_subtree(
     *,
     created_receivers: frozenset[VfsPath],
     retired_sections: set[Section],
-) -> None:
-    """Detach a placed section or created document, drop emptied receivers, and restore prior state."""
+) -> Section | None:
+    """Reverse placement and return the new node when undoing a section removal."""
     if node is not None and isinstance(change.after, PlacedSection):
         moved_to = draft.physical_file(change.after.path)
         draft.documents[moved_to].parent(node).children.remove(node)
@@ -61,6 +62,11 @@ def reverse_subtree(
             draft.remove_physical_file(moved_to)
             draft.namespace.cancel_removed_move(moved_to)
     if isinstance(change.before, PlacedSection):
-        _restore(draft, change.restore_gap or change.before.gap, change.before, node)
+        restored = _restore(
+            draft, change.restore_gap or change.before.gap, change.before, node
+        )
+        if node is None:
+            return restored
     elif node is not None:
         retired_sections.update(node.walk())
+    return None

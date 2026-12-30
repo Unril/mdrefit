@@ -141,7 +141,11 @@ def _inline_markers(
     for match in merge(
         *(p.finditer(text, start, end) for p in patterns), key=methodcaller("start")
     ):
-        if match.re is delimiter or not is_escaped(text, match.start()):
+        if (
+            match.re is delimiter
+            or match.group() == "!["
+            or not is_escaped(text, match.start())
+        ):
             yield match
 
 

@@ -928,6 +928,8 @@ def test_ignored_query_root_scopes_live_and_staged_children_across_depths() -> N
     )
     root = VfsPath.parse("ignored")
     note = VfsPath.parse("ignored/sub/note.md")
+    assert fs.workspace.is_ignored(root)
+    assert not fs.workspace.is_ignored(root, opt_in=root)
     draft = VfsDraft(fs.workspace)
     draft.relocate(VfsPath.parse("note.md"), note)
     batch = FileBatch(

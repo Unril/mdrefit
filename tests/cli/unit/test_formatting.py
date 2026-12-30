@@ -125,4 +125,4 @@ def test_export_patch_uses_invalid_query_code() -> None:
     )
     page = QueryPage[object](items=(), truncated=False, next_skip=None)
     with raises_input(InputErrorCode.INVALID_QUERY, match="Patch export"):
-        emit_page(ctx, page, "patch")
+        emit_page(ctx, page, "patch", edit=True)

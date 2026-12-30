@@ -41,6 +41,25 @@ def test_external_copy_rebases_only_uncopied_links(
     assert (ws / "docs/a.md").read_bytes() == expected
 
 
+def test_absolute_workspace_copy_rebases_peer_link(tmp_path: Path) -> None:
+    donor = tmp_path / "sub"
+    donor.mkdir()
+    source = donor / "a.md"
+    source.write_bytes(b"[B](b.md)\n")
+    (donor / "b.md").write_bytes(b"# B\n")
+    backend = build_backend(tmp_path, build_store(tmp_path))
+    copy = Insert(
+        content=VfsPath.parse_read(source.as_posix()),
+        destination=VfsDestination.parse("copy.md"),
+    )
+    pending = prepare(backend, copy)
+    assert not pending.warnings
+    backend.apply(pending.edit_id)
+    assert (tmp_path / "copy.md").read_bytes() == b"[B](sub/b.md)\n"
+    backend.undo(pending.edit_id)
+    assert source.read_bytes() == b"[B](b.md)\n"
+
+
 @pytest.mark.parametrize("kind", ["relative", "absolute", "hardlink", "symlink"])
 def test_copy_reads_external_content_and_undo_leaves_source_alone(
     tmp_path: Path, kind: str

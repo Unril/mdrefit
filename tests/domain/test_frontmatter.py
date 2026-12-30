@@ -310,6 +310,16 @@ def test_yaml_flow_implicit_null_stays_valid_on_update() -> None:
         ),
         ("child: {}\n", "child: {active: true}\n", "child: {active: true}\n"),
         (
+            "child: &orig # keep\n  x: 1\n",
+            "child: &new # donor\n  x: 2\n",
+            "child: &new # keep\n  x: 2\n",
+        ),
+        (
+            "child: !!map # keep\n  x: 1\n",
+            "child: !!map # donor\n  x: 2\n",
+            "child: !!map # keep\n  x: 2\n",
+        ),
+        (
             "child:\n  old: value\n\n# About the next key\n",
             "child: current\n",
             "child: current\n\n# About the next key\n",

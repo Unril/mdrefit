@@ -835,6 +835,67 @@ def test_undo_restores_removed_move_even_if_a_copy_reused_its_name(
     assert snapshot_tree(tmp_path) == {"a.bin": b"A", "b.bin": b"B"}
 
 
+def _write_move_sources(
+    root: Path, suffix: str, *sources: PurePosixPath
+) -> dict[str, bytes]:
+    for source in sources:
+        file = root / (source.name + suffix)
+        file.parent.mkdir(exist_ok=True)
+        file.write_bytes(source.name.encode())
+    return snapshot_tree(root)
+
+
+@pytest.mark.parametrize("suffix", ["", "/child.md"], ids=["file", "directory"])
+@pytest.mark.parametrize("swap", [False, True], ids=["chain", "swap"])
+def test_removing_both_relocated_entries_deletes_both_originals(
+    tmp_path: Path, suffix: str, *, swap: bool
+) -> None:
+    a, b, c, d = map(PurePosixPath, ("a.md", "b.md", "c.md", "d.md"))
+    other = b if swap else d
+    original = _write_move_sources(tmp_path, suffix, a, other)
+    backend = Backend.for_workspace(tmp_path)
+    moves = ((a, c), (b, a), (c, b)) if swap else ((a, b), (d, c), (c, a))
+    review = prepare(
+        backend,
+        *(move_file(src, dst) for src, dst in moves),
+        Remove(target=VfsPath.parse("a.md" if swap else "b.md")),
+        Remove(target=VfsPath.parse("b.md" if swap else "a.md")),
+        select='.changes[] | select(.action == "delete") | .path',
+    )
+    assert set(review.items) == set(original) | (
+        {"a.md/", f"{other}/"} if suffix else set()
+    )
+    backend.apply(review.edit_id)
+    assert not list(tmp_path.iterdir())
+    backend.undo(review.edit_id)
+    assert snapshot_tree(tmp_path) == original
+
+
+@pytest.mark.parametrize("suffix", ["", "/child.md"], ids=["file", "directory"])
+def test_removal_cancels_only_the_second_trip_through_a_reused_name(
+    tmp_path: Path, suffix: str
+) -> None:
+    a, b, temp, c = map(PurePosixPath, ("a.md", "b.md", "temp.md", "c.md"))
+    original = _write_move_sources(tmp_path, suffix, a, b)
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        move_file(a, temp),
+        move_file(temp, c),
+        move_file(b, a),
+        move_file(a, temp),
+        Remove(target=VfsPath.parse("temp.md")),
+        select=".changes[].path",
+    )
+    assert set(review.items) == {"b.md" + suffix, "c.md" + suffix} | (
+        {"b.md/"} if suffix else set()
+    )
+    backend.apply(review.edit_id)
+    assert snapshot_tree(tmp_path) == {"c.md" + suffix: b"a.md"}
+    backend.undo(review.edit_id)
+    assert snapshot_tree(tmp_path) == original
+
+
 def test_cancelled_removal_follows_donor_after_name_reuse(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_bytes(b"# A\n")
     (tmp_path / "b.md").write_bytes(b"# B\n")

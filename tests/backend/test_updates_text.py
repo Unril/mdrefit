@@ -10,6 +10,7 @@ from mdrefit.domain import markdown
 from mdrefit.domain.changes import TextChange
 from mdrefit.domain.intents import (
     Move,
+    QuerySource,
     Update,
     UpdateContext,
     UpdateScope,
@@ -50,6 +51,88 @@ def test_independent_previews_in_one_body(
     for i in undo_order:
         live = publish(live, by_idx[i].prepare_undo(live).inverse)
     assert live.files == base.files
+
+
+@pytest.mark.parametrize("prefix", [b"", b"\xef\xbb\xbf"])
+@pytest.mark.parametrize(
+    ("old", "new", "expected"),
+    [
+        (None, "\ufeffnew\ufefftext\n", "new\ufefftext\n"),
+        ("old", "\ufeffnew", "new \ufeffnew\n"),
+        (None, QuerySource(root=VfsPath(), select=r'"\ufeffgenerated"'), "generated"),
+    ],
+)
+def test_document_update_preserves_bom_on_retry_and_undo(
+    prefix: bytes, old: str | None, new: str | QuerySource, expected: str
+) -> None:
+    path = PurePosixPath("guide.md")
+    base = Snapshot({path: prefix + b"old old\n"})
+    op = Update(
+        target=VfsPath.parse("guide.md"), scope=UpdateScope.ALL, old=old, new=new
+    )
+    tx, _ = plan(base, (op,))
+    committed, applied = commit(base, tx)
+    assert applied.files[path] == prefix + expected.encode()
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize(
+    ("target", "source", "old", "new", "expected"),
+    [
+        ("guide.md", "# Title\nBody\n", "# Title", "# New", "# New\nBody\n"),
+        ("guide.md", "[id]: a.md\n", "[id]", "[new]", "[new]: a.md\n"),
+        ("guide.md", "old old\n", "old", "old", "old \ufeffold\n"),
+        ("guide.md/@references", "[id]: a.md\n", None, "[n]: a.md\n", "[n]: a.md\n"),
+    ],
+)
+def test_update_ignores_bom_only_at_file_start(
+    target: str, source: str, old: str | None, new: str, expected: str
+) -> None:
+    base = guide_snapshot(source)
+    op = Update(
+        target=VfsPath.parse(target),
+        scope=UpdateScope.ALL,
+        old=old,
+        new="\ufeff" + new,
+    )
+    tx, preview = plan(base, (op,))
+    assert preview.effects.replacements == 1
+    committed, applied = commit(base, tx)
+    assert applied == guide_snapshot(expected)
+    committed.verify_applied(applied)
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+@pytest.mark.parametrize(
+    ("source", "old", "new"),
+    [
+        ("before\n\n\ufeffnew\n", "before\n\n", ""),
+        ("old\n", None, "\ufeff\ufeffnew\n"),
+    ],
+)
+def test_update_rejects_text_that_would_lose_a_character_on_reload(
+    source: str, old: str | None, new: str
+) -> None:
+    op = Update(
+        target=VfsPath.parse("guide.md"), scope=UpdateScope.ALL, old=old, new=new
+    )
+    with raises_conflict(Reason.CONSTRAINT, match="U\\+FEFF"):
+        plan(guide_snapshot(source), (op,))
+
+
+def test_file_start_collision_warns_about_the_written_text() -> None:
+    op = Update(
+        target=VfsPath.parse("guide.md"),
+        scope=UpdateScope.ALL,
+        old="old",
+        new="\ufeffnew",
+    )
+    _, preview = plan(guide_snapshot("old new\n"), (op,))
+    assert any(
+        "1 existing destination occurrence(s) of 'new'" in warning
+        for warning in preview.effects.warnings
+    )
 
 
 def test_update_after_unterminated_heading_can_undo_join() -> None:
@@ -512,6 +595,7 @@ def test_prose_exclusion_boundaries(old: str, new: str, expected: str) -> None:
     ("before", "after"),
     [
         ('[Secret](a.md "Secret")', '[public](a.md "Secret")'),
+        (r'\![Secret](a.md "Secret")', r'\![public](a.md "Secret")'),
         ('> [Secret](a.md "Secret\n> title")', '> [public](a.md "Secret\n> title")'),
         ('> [Secret](a.md\n> "Secret")', '> [public](a.md\n> "Secret")'),
         ('> [Secret](a.md "Secret"\n> )', '> [public](a.md "Secret"\n> )'),

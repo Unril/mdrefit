@@ -198,6 +198,8 @@ class IgnoreCache:
         self, path: PurePosixPath, *, is_dir: bool, opt_in: PurePosixPath | None = None
     ) -> bool:
         """Apply inherited ignore rules unless an explicit root limits them to its subtree."""
+        if path == opt_in:
+            return False
         parser = self._parser_for_parent(path.parent, opt_in)
         if parser is None:
             return True

@@ -75,6 +75,7 @@ def test_candidate_keeps_logical_effects_separate_through_undo() -> None:
     [
         (b"body\n", b"## Two\n"),
         (b"body\n\n", b"Two\n---\n"),
+        (b"\n", b"Two\n---\n"),
         (b"", b"Two\n---\n"),
     ],
 )

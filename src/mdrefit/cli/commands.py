@@ -449,7 +449,7 @@ def cmd_query(
         open_workspace=ctx.deps.open_workspace,
         open_backend=ctx.deps.open_backend,
     )
-    emit_page(ctx, res, fmt)
+    emit_page(ctx, res, fmt, edit=edit)
     if opts.fail_if_any and res.items:
         return ExitCode.MATCH_FOUND
     if res.meta is not None and res.meta.skipped:
@@ -520,7 +520,7 @@ def _prepare_chain(ctx: CliContext, tokens: Sequence[str]) -> ExitCode:
     result = ctx.deps.open_backend(ctx.workspace).prepare(
         steps, select=options.result, patch=fmt == "patch", max_lines=options.max_lines
     )
-    emit_page(ctx, result, fmt)
+    emit_page(ctx, result, fmt, edit=True)
     return ExitCode.SUCCESS
 
 

@@ -90,11 +90,11 @@ def _insert_metadata(
 
 
 def _copy_source(draft: VfsDraft, source: VfsPath) -> VfsPath:
-    """Rebase an external absolute donor so its links share workspace coordinates."""
+    """Rebase an absolute donor so its links share workspace coordinates."""
     if source.parts and source.parts[0].is_anchor:
         root = source.physical_prefix
         relative = draft.view.relative_input(root)
-        if relative is not None and relative.is_external:
+        if relative is not None:
             return source.rebased(root, onto=relative)
     return source
 

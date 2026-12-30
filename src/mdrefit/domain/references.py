@@ -466,7 +466,14 @@ class ReferenceIndex:
     ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
         """Keep the original link evidence needed to validate undo."""
         if removed is not None:
-            return self._section_links(removed, uses)
+            root = next(
+                (node for node, path in self.addresses.items() if path == removed), None
+            )
+            if not isinstance(root, Section):
+                raise ConflictError(
+                    Reason.MODIFIED, f"Section address changed: {removed}"
+                )
+            return self._section_links(root, removed, uses)
         return tuple(
             (self.addresses[link.owner], link.fragment, link.link.signature)
             for move in moves
@@ -477,19 +484,16 @@ class ReferenceIndex:
         )
 
     def _section_links(
-        self, section: VfsPath, uses: Mapping[Owner, set[str]]
+        self, root: Section, section: VfsPath, uses: Mapping[Owner, set[str]]
     ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
         """Record dangling subtree links and working document-level label bindings."""
-        root = next(
-            (node for node, path in self.addresses.items() if path == section), None
-        )
-        if not isinstance(root, Section):
-            raise ConflictError(Reason.MODIFIED, f"Section address changed: {section}")
+        # Compare descendants under the original spelling even if siblings renumbered.
+        current = self.addresses[root]
         # Untitled descendants own links even though they have no VFS address.
         owners = set(walk(root))
         dangling = tuple(
             (
-                self.addresses.get(link.owner, section),
+                self.addresses.get(link.owner, current).rebased(current, onto=section),
                 link.fragment,
                 link.link.signature,
             )
@@ -507,13 +511,14 @@ class ReferenceIndex:
 
     def verify_restored_section(
         self,
+        root: Section,
         section: VfsPath,
         uses: Mapping[Owner, set[str]],
         prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
     ) -> None:
         """Reject new dangling links and loss of previously working reference labels."""
         prior = Counter(prior_links)
-        current = Counter(self._section_links(section, uses))
+        current = Counter(self._section_links(root, section, uses))
         if any(part != Fragment.REFERENCES for _, part, _ in current - prior) or any(
             part == Fragment.REFERENCES for _, part, _ in prior - current
         ):

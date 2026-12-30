@@ -320,14 +320,23 @@ class VfsDraft:
 
     def load_fragment_targets(self, loaded: dict[VfsPath, Document]) -> None:
         """Include direct heading targets without recursively following their links."""
-        for path, doc in tuple(loaded.items()):
-            for link in doc.analysis().links:
-                target = self._fragment_target(path, link)
-                if target is None or target in loaded:
-                    continue
-                entry = self.resolve_physical(target)
-                if entry is not None and entry.kind is VfsEntryKind.DOCUMENT:
-                    loaded[target] = self._load_document(target)
+        targets = (
+            self._fragment_target(path, link)
+            for path, doc in tuple(loaded.items())
+            for link in doc.analysis().links
+        )
+        self.load_targets(loaded, targets)
+
+    def load_targets(
+        self, loaded: dict[VfsPath, Document], targets: Iterable[VfsPath | None]
+    ) -> None:
+        """Add existing Markdown targets to the current reference index inputs."""
+        for target in targets:
+            if target is None or target in loaded:
+                continue
+            entry = self.resolve_physical(target)
+            if entry is not None and entry.kind is VfsEntryKind.DOCUMENT:
+                loaded[target] = self._load_document(target)
 
     def read_physical_bytes(self, physical: VfsPath) -> bytes:
         """Capture a live document during an edit, before its new image is finalized."""

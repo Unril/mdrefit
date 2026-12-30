@@ -59,6 +59,13 @@ def test_patch_refuses_binary_content_without_partial_output(
     assert (tmp_path / "new.png").read_bytes() == payload
 
 
+def test_projected_empty_directory_has_empty_text_listing(tmp_path: Path) -> None:
+    (tmp_path / "empty").mkdir()
+    cli = DiskCli(tmp_path)
+    edit_id = cli.json("prepare", "copy", "empty", "backup")["edit_id"]
+    assert cli.text("query", f"{edit_id}/backup", "-F", "text") == ""
+
+
 def test_patch_refuses_a_directory_only_change(tmp_path: Path) -> None:
     (tmp_path / "empty").mkdir()
     cli = DiskCli(tmp_path)

@@ -29,12 +29,15 @@ __all__ = [
 ]
 
 
-def _project_via_hops(entry: VfsEntry, matched_hops: list[Relocation]) -> VfsEntry:
+type _Hops = list[tuple[int, Relocation]]
+
+
+def _project_via_hops(entry: VfsEntry, matched_hops: _Hops) -> VfsEntry:
     """Keep the observed spelling under moved directories and classify the final filename."""
     if not matched_hops:
         return entry
     current = entry.path
-    for move in reversed(matched_hops):
+    for _, move in reversed(matched_hops):
         current = current.rebased(move.source, onto=move.destination)
     kind = (
         entry.kind
@@ -67,7 +70,7 @@ class VirtualOverlay:
         self._removed: dict[VfsPath, _RemovedEntry] = {}
         self._created_directories: dict[VfsPath, None] = {}
         self._relocations: list[Relocation] = []
-        self._superseded_removals: dict[Relocation, dict[VfsPath, _RemovedEntry]] = {}
+        self._superseded_removals: dict[VfsPath, dict[VfsPath, _RemovedEntry]] = {}
         self._text_cache: dict[VfsPath, str] = {}
         self._staged: dict[tuple[str, ...], VfsEntry] | None = None
         self._version = 0
@@ -196,24 +199,22 @@ class VirtualOverlay:
             if entry.kind is _RemovalKind.FILE and path not in self._created
         )
 
-    def _mask_destination_removals(self, move: Relocation) -> None:
-        """Temporarily mask destination removals while `move` occupies the destination."""
+    def _mask_destination_removals(self, destination: VfsPath) -> None:
+        """A chain and its last hop occupy the same destination but have different sources."""
         dropped = {
             path: entry
             for path, entry in self._removed.items()
-            if path.has_prefix(move.destination)
+            if path.has_prefix(destination)
         }
         if not dropped:
             return
         for path in dropped:
             del self._removed[path]
-        self._superseded_removals.setdefault(move, {}).update(dropped)
+        self._superseded_removals.setdefault(destination, {}).update(dropped)
 
-    def _restore_superseded(self, move: Relocation) -> None:
-        """Restore masked destination removals once `move` is cancelled or moved away."""
-        saved = self._superseded_removals.pop(move, None)
-        if saved is not None:
-            self._removed.update(saved)
+    def _restore_superseded(self, destination: VfsPath) -> None:
+        """Restore masked removals once the destination is vacated."""
+        self._removed.update(self._superseded_removals.pop(destination, {}))
 
     def _remap_removals(self, move: Relocation) -> None:
         # A vacated replacement tree must not mask incoming entries of the same name.
@@ -226,21 +227,22 @@ class VirtualOverlay:
     def cancel_removed_move(self, path: VfsPath) -> None:
         """Charge a deleted tree to its original address before another move reuses the name."""
         original = path
-        cancelled: list[Relocation] = []
+        vacated: list[VfsPath] = []
         _, hops = self._trace_origin(path)
-        for move in hops:
+        for index, move in hops:
             if move.destination != original:
                 break  # Removing a child leaves its parent's move intact.
-            self._relocations.remove(move)
-            cancelled.append(move)
+            # Equal moves can belong to different files. Hops are newest first.
+            self._relocations.pop(index)
+            vacated.append(original)
             original = move.source
         if original != path:
             self._remap_removals(Relocation(source=path, destination=original))
-        for move in cancelled:
-            self._restore_superseded(move)
-        if cancelled:
+        for destination in vacated:
+            self._restore_superseded(destination)
+        if vacated:
             for move in net_relocations(self._relocations):
-                self._mask_destination_removals(move)
+                self._mask_destination_removals(move.destination)
         self._invalidate_staged()
 
     def cancel_created_moves(self, owned: tuple[VfsPath, ...]) -> None:
@@ -270,7 +272,7 @@ class VirtualOverlay:
                 "Cannot move entries into or out of a relocated directory. Use separate edits.",
             )
         if self._has_physical_source(move.source):
-            self._mask_destination_removals(move)
+            self._mask_destination_removals(move.destination)
             self._remap_removals(move)
             self._relocations.append(move)
         self._created = {move.apply(path) for path in self._created}
@@ -278,17 +280,18 @@ class VirtualOverlay:
             move.apply(path) for path in self._created_directories
         )
         for prior in list(self._superseded_removals):
-            if prior.destination.has_prefix(move.source):
+            if prior.has_prefix(move.source):
                 self._restore_superseded(prior)
         self._invalidate_staged()
 
-    def _trace_origin(self, path: VfsPath) -> tuple[VfsPath | None, list[Relocation]]:
-        """Map a staged path back through active relocations and record traversed hops."""
-        hops: list[Relocation] = []
-        for move in reversed(self._relocations):
+    def _trace_origin(self, path: VfsPath) -> tuple[VfsPath | None, _Hops]:
+        """Return the original path and the exact positions of its moves, newest first."""
+        hops: _Hops = []
+        for index in reversed(range(len(self._relocations))):
+            move = self._relocations[index]
             if path.has_prefix(move.destination):
                 path = path.rebased(move.destination, onto=move.source)
-                hops.append(move)
+                hops.append((index, move))
             elif path.has_prefix(move.source):
                 return None, hops
         return path, hops
@@ -343,7 +346,7 @@ class VirtualOverlay:
     def _resolve_origin_entry(
         self,
         origin: VfsPath,
-        matched_hops: list[Relocation],
+        matched_hops: _Hops,
         *,
         include_aliases: bool,
         on_skipped: Callable[[VfsPath, str], None] | None,

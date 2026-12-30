@@ -6,6 +6,7 @@ from pathlib import Path, PurePosixPath
 import pytest
 
 from mdrefit.backend import Backend
+from mdrefit.common import MAX_FILE_BYTES
 from mdrefit.domain.changes import (
     PhysicalAction,
     PhysicalChange,
@@ -407,6 +408,49 @@ def test_undo_removal_refuses_newly_broken_links_and_can_retry(
     backend.undo(later.edit_id)
     backend.undo(removal.edit_id)
     assert snapshot_tree(root) == original
+
+
+@pytest.mark.parametrize("duplicate", [False, True], ids=["unique", "indexed"])
+def test_undo_checks_the_restored_section_after_siblings_shift(
+    tmp_path: Path, *, duplicate: bool
+) -> None:
+    guide, peer = tmp_path / "guide.md", tmp_path / "peer.md"
+    prefix = b"# Alpha\n\n" if duplicate else b""
+    body = b"# Middle\n\n# Alpha\n\n[Peer](peer.md)\n\n[Old](missing.md)\n\n# End\n"
+    guide.write_bytes(prefix + body)
+    peer.write_bytes(b"# Peer\n")
+    backend = Backend.for_workspace(tmp_path)
+    target = "guide.md/# Alpha" + ("[2]" if duplicate else "")
+    edit = prepare(backend, Remove(target=VfsPath.parse(target)))
+    backend.apply(edit.edit_id)
+    inserted = b"# Alpha\n\nUnrelated.\n\n"
+    guide.write_bytes(inserted + guide.read_bytes())
+    peer.unlink()
+    before = snapshot_tree(tmp_path)
+    history = backend.list_records()
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(edit.edit_id)
+    assert snapshot_tree(tmp_path) == before
+    assert backend.list_records() == history
+
+    peer.write_bytes(b"# Peer\n")
+    backend.undo(edit.edit_id)
+    assert guide.read_bytes() == inserted + prefix + body
+
+
+def test_restoring_a_section_skips_unrelated_fragment_targets(tmp_path: Path) -> None:
+    guide = tmp_path / "guide.md"
+    original = b"# Start\n\n# Topic\n\nText.\n\n# End\n"
+    guide.write_bytes(original)
+    (tmp_path / ".gitignore").write_bytes(b"large.md\n")
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(backend, Remove(target=VfsPath.parse("guide.md/# Topic")))
+    backend.apply(edit.edit_id)
+    (tmp_path / "large.md").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
+    unrelated = b"\n[Unrelated](large.md#topic)\n"
+    guide.write_bytes(guide.read_bytes() + unrelated)
+    backend.undo(edit.edit_id)
+    assert guide.read_bytes() == original + unrelated
 
 
 def test_undo_restores_references_after_a_move_repairs_the_definition() -> None:

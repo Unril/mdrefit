@@ -31,6 +31,7 @@ from .draft import VfsDraft
 from .edits import CharOffset
 from .intents import UpdateScope
 from .link_checks import (
+    link_occurrences,
     verify_anchor_slugs,
     verify_link_destinations,
 )
@@ -203,7 +204,7 @@ def _reverse_changes(
     changes: tuple[Change, ...],
     *,
     created_receivers: frozenset[VfsPath],
-) -> set[Section]:
+) -> tuple[set[Section], Section | None]:
     """Bind all final images before reversing nested donor placements in order."""
     owned = {
         change: resolve_owned(draft, change.after)
@@ -211,6 +212,7 @@ def _reverse_changes(
         if isinstance(change, SubtreeChange) and isinstance(change.after, PlacedSection)
     }
     retired: set[Section] = set()
+    restored = None
     for change in _inverse_order(draft, changes):
         if isinstance(change, list):
             _reverse_prose(draft, change)
@@ -223,7 +225,7 @@ def _reverse_changes(
         elif isinstance(change, FrontmatterChange):
             _reverse_frontmatter(draft, change)
         elif isinstance(change, SubtreeChange):
-            reverse_subtree(
+            restored = reverse_subtree(
                 draft,
                 change,
                 owned.get(change),
@@ -231,7 +233,27 @@ def _reverse_changes(
                 retired_sections=retired,
             )
             draft.step.record_change(change.inverse())
-    return retired
+    return retired, restored
+
+
+def _verify_restored_links(draft: VfsDraft, effects: ChangeSet, root: Section) -> None:
+    """Check links in the restored subtree, including definitions elsewhere in its file."""
+    removed = effects.removed_section()
+    assert removed is not None
+    path = draft.physical_file(removed)
+    documents = {path: draft.documents[path]}
+    uses = reference_uses(documents)
+    owners = set(root.walk())
+    labels = {label for owner in owners for label in uses.get(owner, ())}
+    targets = {
+        occurrence.target
+        for occurrence in link_occurrences(documents)
+        if occurrence.link.fragment
+        and (occurrence.owner in owners or occurrence.link.binding in labels)
+    }
+    draft.load_targets(documents, targets)
+    index = ReferenceIndex(draft.resolve_physical, documents)
+    index.verify_restored_section(root, removed, uses, effects.prior_links)
 
 
 def _reverse_relocation(
@@ -352,19 +374,13 @@ def stage_inverse(
             for anchor in item.merged_anchors
         ),
     )
-    retired_sections = _reverse_changes(
+    retired_sections, restored = _reverse_changes(
         draft,
         effects.write_set,
         created_receivers=created_receivers,
     )
-    if repair_links and (removed := effects.removed_section()) is not None:
-        # The pre-undo index cannot see links that return with the removed section.
-        owner = draft.bind_owner(removed)
-        documents = {owner.physical: owner.document}
-        uses = reference_uses(documents)
-        draft.load_fragment_targets(documents)
-        restored = ReferenceIndex(draft.resolve_physical, documents)
-        restored.verify_restored_section(removed, uses, effects.prior_links)
+    if repair_links and restored is not None:
+        _verify_restored_links(draft, effects, restored)
     verify_anchor_slugs(
         draft.reference_documents(),
         (change.before for change in effects.anchor_changes),

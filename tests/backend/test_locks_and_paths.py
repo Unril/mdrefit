@@ -130,6 +130,12 @@ def test_alias_name_recovers_disk_spelling_when_folding_differs(
 
     monkeypatch.setattr(Path, "lstat", alias_stat)
     assert disk_spelling(tmp_path, PurePosixPath("alias")) == PurePosixPath("actual")
+    cached = {tmp_path.parts: {"actual", "vanished"}}
+    assert disk_spelling(tmp_path, PurePosixPath("alias"), cached) == PurePosixPath(
+        "actual"
+    )
+    with pytest.raises(FileNotFoundError):
+        disk_spelling(tmp_path, PurePosixPath("vanished-target"), cached)
 
 
 def test_duplicate_client_roots_select_one_workspace(
