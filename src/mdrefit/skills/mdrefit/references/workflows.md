@@ -11,9 +11,9 @@ Start each workflow from the original [Project Atlas](https://unril.github.io/md
 <!-- examples:queries -->
 
 - Print a document’s heading tree. `mdrefit query docs/setup.md -s tree -F plain`
-- List a document’s headings as section paths. `mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain`
-- Quote the full path for Install to read only that section. `mdrefit query 'docs/setup.md/# Setup/## Install'`
-- Find the pages that link directly to the Install heading. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain`
+- List the exact path to each heading. `mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain`
+- Read only the Install section. `mdrefit query 'docs/setup.md/# Setup/## Install'`
+- Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain`
 - Read just the `status` field from a document’s frontmatter. `mdrefit query docs/operations.md -s '.frontmatter.status' -F plain`
 - Check local links and heading anchors across the whole workspace. `mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson`
 
@@ -25,8 +25,8 @@ Copy the returned spelling, including parent headings, `#` markers and any sibli
 
 <!-- examples:links -->
 
-- Find incoming links to this exact heading and their source lines. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[] | {source, line}' -F ndjson`
-- Include links to the document and all its descendants. `mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document | ascii_downcase)[] | {source, line, target}' -F ndjson`
+- Find incoming links to this exact heading and their source lines. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document)[] | {source, line}' -F ndjson`
+- Include links to the document and all its descendants. `mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document)[] | {source, line, target}' -F ndjson`
 - Check outgoing links in `docs` and fail on broken targets. `mdrefit query docs -s '.audit.broken[]' --fail-if-any -F ndjson`
 
 <!-- /examples -->
@@ -40,11 +40,12 @@ Check that `docs/install.md` is vacant. The second step uses the file’s new pa
 <!-- examples:rename -->
 
 - Rename the file, then the heading at its new path. `mdrefit prepare move docs/setup.md docs/install.md + update 'docs/install.md/# Setup/## Install' --scope heading --old Install --new Installation`
-- Check the repaired targets in the proposed document’s backlinks. `mdrefit query EDIT_ID/docs/install.md -s 'walk | sections | select(.title == "Installation") | .backlinks | sort_by(.document | ascii_downcase)[].target' -F plain`
+- Check the repaired targets in the proposed document’s backlinks. `mdrefit query 'EDIT_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]' -F plain`
 - Review the full diff before applying. Look for both link repairs and the heading change. `mdrefit query EDIT_ID -s '.diff' -F raw`
 - Read the proposed document at its new path. `mdrefit query EDIT_ID/docs/install.md`
 - Audit the entire proposed workspace before applying the rename. `mdrefit query EDIT_ID/. -s '.audit.broken[]' -F ndjson`
 - If the labels stayed the same and you have approval, apply the edit. `mdrefit apply EDIT_ID`
+- Review the inverse diff before undo. The rename now points back to `docs/setup.md` and the added lines restore `#install`. `mdrefit query EDIT_ID -s '.diff' -F raw`
 - Undo the same ID to restore the file, heading and links. `mdrefit undo EDIT_ID`
 
 <!-- /examples -->

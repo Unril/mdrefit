@@ -840,7 +840,7 @@ def test_split_reference_warning_tracks_parsed_reference_links_only(
         (
             Move(
                 source=VfsPath.parse(f"a.md/# A/{section}"),
-                destination=VfsDestination(VfsPath.parse("b.md")),
+                destination=VfsDestination.parse("b.md"),
             ),
         ),
     )

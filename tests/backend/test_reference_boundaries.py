@@ -122,7 +122,7 @@ def test_copy_with_embedded_definitions_to_new_document() -> None:
         (
             Insert(
                 content=VfsPath.parse("notes.md/# A"),
-                destination=VfsDestination(VfsPath.parse("new.md")),
+                destination=VfsDestination.parse("new.md"),
             ),
         ),
     )

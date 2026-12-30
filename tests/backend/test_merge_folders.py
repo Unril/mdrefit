@@ -327,7 +327,7 @@ def test_folder_merge_ignore_rules_bypass_glob_and_harmless_drift() -> None:
         ResolvedMove(
             kind=MoveKind.MERGE_DIRECTORY,
             source=VfsPath.parse("docs/drafts"),
-            destination=VfsDestination(VfsPath.parse("docs/handbook.md")),
+            destination=VfsDestination.parse("docs/handbook.md"),
             donors=(
                 VfsPath.parse("docs/drafts/01-a.md"),
                 VfsPath.parse("docs/drafts/03-c.md"),

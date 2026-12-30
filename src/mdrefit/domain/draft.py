@@ -41,7 +41,8 @@ from .intents import (
     UpdateContext,
     UpdateScope,
 )
-from .links import may_contain_links
+from .link_checks import resolve_local_path
+from .links import Link, may_contain_links
 from .paths import VfsPath, VfsPathPart, VirtualTail, missing_heading_error
 from .virtual_overlay import DraftFile, DraftWorkspace, VirtualOverlay
 from .workspace import (
@@ -308,6 +309,25 @@ class VfsDraft:
         if discover_links:
             self._discover_link_sources()
         return self.reference_documents(include_inputs=True)
+
+    @staticmethod
+    def _fragment_target(path: VfsPath, link: Link) -> VfsPath | None:
+        """Only cross-document fragments can require another document's headings."""
+        if not link.fragment or not link.spelling:
+            return None
+        resolved = resolve_local_path(link, path)
+        return resolved[1] if resolved is not None else None
+
+    def load_fragment_targets(self, loaded: dict[VfsPath, Document]) -> None:
+        """Include direct heading targets without recursively following their links."""
+        for path, doc in tuple(loaded.items()):
+            for link in doc.analysis().links:
+                target = self._fragment_target(path, link)
+                if target is None or target in loaded:
+                    continue
+                entry = self.resolve_physical(target)
+                if entry is not None and entry.kind is VfsEntryKind.DOCUMENT:
+                    loaded[target] = self._load_document(target)
 
     def read_physical_bytes(self, physical: VfsPath) -> bytes:
         """Capture a live document during an edit, before its new image is finalized."""

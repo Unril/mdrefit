@@ -360,7 +360,7 @@ def test_codec_preserves_external_copy_and_query_sources(generated: bool) -> Non
     base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
     pending, _ = plan(base, (_body_update(),))
     donor = VfsPath.parse_read("../guide.md")
-    destination = VfsDestination(VfsPath.parse("doc.md"))
+    destination = VfsDestination.parse("doc.md")
     source = QuerySource(root=donor, select=".body") if generated else donor
     step = Step(operation=Insert(content=source, destination=destination))
     pending = replace(pending, steps=(replace(pending.steps[0], step=step),))

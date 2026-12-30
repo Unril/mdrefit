@@ -626,7 +626,7 @@ def test_unclosed_fence_eof_fixture_insert_refused(tmp_path: Path) -> None:
             backend,
             Insert(
                 content="## After\n\nNew section.\n",
-                destination=VfsDestination(VfsPath.parse("unclosed-fence-eof.md")),
+                destination=VfsDestination.parse("unclosed-fence-eof.md"),
             ),
         )
     assert "line 3" in str(exc.value)
@@ -669,7 +669,7 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
         backend,
         Move(
             source=VfsPath.parse("docs-guide.md"),
-            destination=VfsDestination(VfsPath.parse("guides/docs-guide.md")),
+            destination=VfsDestination.parse("guides/docs-guide.md"),
         ),
     )
     backend.apply(preview.edit_id)

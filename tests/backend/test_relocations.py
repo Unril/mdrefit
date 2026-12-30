@@ -49,7 +49,7 @@ def test_relocation_with_duplicate_link_owners_replays_on_reviewed_input(
     )
     insert = Insert(
         content="## Added\n",
-        destination=VfsDestination(VfsPath.parse("notes.md/# Notes")),
+        destination=VfsDestination.parse("notes.md/# Notes"),
     )
     move = move_file(notes, moved)
     review, _ = plan(base, (insert, move) if staged else (move,))
@@ -141,9 +141,7 @@ def test_transient_merge_donor_is_never_published(
     if not fresh:
         source.write_bytes(b"# Appended\n")
     start = (
-        Insert(
-            content="# Appended\n", destination=VfsDestination(VfsPath.parse("temp.md"))
-        )
+        Insert(content="# Appended\n", destination=VfsDestination.parse("temp.md"))
         if fresh
         else move_file(PurePosixPath("a.md"), PurePosixPath("temp.md"))
     )
@@ -311,7 +309,7 @@ def test_snapshot_tracks_implicit_replacement_of_a_moved_directory() -> None:
     base = Snapshot({PurePosixPath("docs/keep.md"): b"# Keep\n"})
     archive = move_file(PurePosixPath("docs"), PurePosixPath("archive"))
     replace = Insert(
-        content="# New\n", destination=VfsDestination(VfsPath.parse("docs/sub/new.md"))
+        content="# New\n", destination=VfsDestination.parse("docs/sub/new.md")
     )
     pending, _ = plan(base, (archive, replace))
     committed, applied = commit(base, pending)
@@ -330,7 +328,7 @@ def test_archive_and_replace_file_round_trips_on_disk_and_snapshot(
     original = Snapshot({source: b"old"})
     operations = (
         move_file(source, archive),
-        Insert(content="new", destination=VfsDestination(VfsPath.parse("a.md"))),
+        Insert(content="new", destination=VfsDestination.parse("a.md")),
     )
     root = tmp_path / "workspace"
     write_text(root / source, "old")
@@ -360,9 +358,7 @@ def test_archive_and_copy_empty_replacement(tmp_path: Path, *, nested: bool) -> 
     edit = prepare(
         backend,
         move_file(PurePosixPath("d"), PurePosixPath("e")),
-        Insert(
-            content=VfsPath.parse("q"), destination=VfsDestination(VfsPath.parse("d"))
-        ),
+        Insert(content=VfsPath.parse("q"), destination=VfsDestination.parse("d")),
     )
     page = backend.query(
         edit.edit_id,
@@ -495,9 +491,7 @@ def test_archive_replacement_undo_preserves_foreign_content(
     edit = prepare(
         backend,
         move_file(PurePosixPath("d"), PurePosixPath("e")),
-        Insert(
-            content="new", destination=VfsDestination(VfsPath.parse("d/sub/new.md"))
-        ),
+        Insert(content="new", destination=VfsDestination.parse("d/sub/new.md")),
     )
     backend.apply(edit.edit_id)
     write_text(root / foreign, "foreign")

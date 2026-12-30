@@ -293,7 +293,7 @@ def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:
     )
     move = Move(
         source=path_to_vfs(donor),
-        destination=VfsDestination(VfsPath.parse("handbook.md/# Handbook/## Parent")),
+        destination=VfsDestination.parse("handbook.md/# Handbook/## Parent"),
     )
     with raises_conflict(Reason.CONSTRAINT):
         plan(base, (move,), repair_links=True)

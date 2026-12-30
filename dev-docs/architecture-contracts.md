@@ -1024,8 +1024,18 @@ class ReferenceIndex:
         self, lookup: PhysicalLookup, plan: RepairPlan, *, repair_links: bool
     ) -> LinkRepairs: ...
     def prior_links(
-        self, moves: tuple[Relocation, ...]
+        self,
+        moves: tuple[Relocation, ...],
+        *,
+        removed: VfsPath | None,
+        uses: Mapping[Owner, set[str]],
     ) -> tuple[tuple[VfsPath, Fragment, str], ...]: ...
+    def verify_restored_section(
+        self,
+        section: VfsPath,
+        uses: Mapping[Owner, set[str]],
+        prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
+    ) -> None: ...
     def check_relocation_undo(
         self,
         lookup: PhysicalLookup,
@@ -1073,6 +1083,7 @@ Additional reference rules:
 - Reject encoded separators before URL decoding. Check the decoded relative path before and after normalization. A parent segment can reach a sibling directory. If the normalized path still escapes the workspace, keep its spelling and report `LinkStatus.EXTERNAL` with `resolved=None` without opening it.
 - **Relocation undo.** Restore the exact destination tokens that the move changed, including redundant `./` prefixes, queries and fragments. Retry, undo and reapplication accept label-only edits when the owner address is unchanged and the destination identifies one link in that fragment. Changing a label in a heading can rename its section and invalidate that address. Refuse missing, replaced or ambiguous repairs. Never substitute a link in another section.
 - **Previously dangling links.** Record links that already pointed into the vacant destination, keyed by their original owner, fragment and link syntax, including repeats. On reversal, compare the remaining links against these original addresses. A matching link can become dangling again without being rewritten. See [S08](./architecture-scenarios.md#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links).
+- **Section removal.** With `repair_links=True`, remember dangling local links in the removed subtree and the working reference labels it uses. Check each label against its first definition in the document, even outside the section. Before publishing undo, refuse with `UNDO_FILE_CHANGED` if a required definition disappears or a working link would point to a missing file or heading. A repaired definition can follow a moved file. Existing broken links may return unchanged.
 - **Late links.** With `repair_links=True`, reject any newly required repair outside the review on apply (`FILE_CHANGED`) or undo (`UNDO_FILE_CHANGED`). This includes new links to relocated files. A file-level link to an empty receiver being deleted needs no rewrite, so [S28](./architecture-scenarios.md#s28-undo-extraction-consistently-with-forward-removal) warns about the dangling link. A late fragment link that must follow a section still blocks undo.
 
 ### Operations
@@ -1581,7 +1592,8 @@ Batch compilation and verification:
 - For pending and undone edits, the engine checks each consumed donor and ambiguous selection against the input bytes for that step. This includes changes staged earlier in the edit. Only storage checks the exact bytes of committed replacements at vacated move sources.
 - `ValidatedCommit.commit(evidence)` requires non-optional `PhysicalEvidence` (no persistent no-op transactions).
 - `CommittedTransaction.verify_applied` and `prepare_undo` call `FileSystem.verify_evidence` to check absent paths, created directories and relocation inventories. `PhysicalEvidence` derives the undo scope from the verified directories. A missing directory needs no cleanup. A replaced directory blocks reversal.
-- Match inverse moves by their exact endpoints and member identities. Interleaved chains can finish in a different order during undo. Publication still observes the physical dependencies.
+- Match inverse moves by exact endpoints. For a single regular file whose original path was vacated, retry and undo follow the file currently at the destination, even after an atomic save. Recheck the file kind, original vacancy and link repairs. Never follow a later edit to another path. A move that also replaced the original entry and a directory move still require the committed inventory and identities.
+- Capture current identities when compiling the inverse. Recheck them at publication and during rollback. Interleaved chains can finish in a different order during undo. Publication still observes the physical dependencies.
 
 Ordered publication, Windows mechanics, and compensation:
 
@@ -1610,7 +1622,7 @@ Ordered publication, Windows mechanics, and compensation:
 | Merged documents and transferred sections | Each `ConsumedDocument.text` and each `PlacedSection.source` on either side of a change |
 | Text changes | Count each distinct input and resulting fragment (plus `ChangeSet.exposed_definitions` prefixes) once across the transaction |
 | Generated queries | `QuerySource.select` UTF-8 bytes when a step uses generated content |
-| Previously dangling links | Each saved link signature for a relocation |
+| Link evidence | Each saved dangling link signature or required reference label |
 | Merged keys | Each distinct saved `Frontmatter` source in `FrontmatterChange`, including delimiters |
 | Insertions | `Insert.content` when it contains literal text |
 | Updates | `Update.old` when present, `Update.new` and both `UpdateContext.before` and `UpdateContext.after` when supplied |

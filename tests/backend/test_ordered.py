@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
+from mdrefit import engine
 from mdrefit.backend import Backend, PreparedEdit
 from mdrefit.domain.intents import (
     Insert,
@@ -15,7 +16,7 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import NoopResult, PendingTransaction, plan
+from mdrefit.engine import NoopResult, PendingTransaction
 from mdrefit.errors import Reason, TransactionCode
 from mdrefit.persistence.store import SqliteTransactionStore
 from mdrefit.query import VfsQuery
@@ -23,7 +24,7 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
 from .pub_helpers import create_symlink_or_skip
-from .support import commit, move_file, prepare, publish, section_update
+from .support import commit, move_file, plan, prepare, publish, section_update
 
 
 @pytest.mark.parametrize(
@@ -33,9 +34,7 @@ from .support import commit, move_file, prepare, publish, section_update
             Snapshot({}, directories=frozenset({PurePosixPath("d.md")})),
             (
                 Remove(target=VfsPath.parse("d.md")),
-                Insert(
-                    content="# new\n", destination=VfsDestination(VfsPath.parse("d.md"))
-                ),
+                Insert(content="# new\n", destination=VfsDestination.parse("d.md")),
             ),
             id="remove-empty-dir-then-insert-file",
         ),
@@ -47,9 +46,7 @@ from .support import commit, move_file, prepare, publish, section_update
             ),
             (
                 Remove(target=VfsPath.parse("D.md")),
-                Insert(
-                    content="# new\n", destination=VfsDestination(VfsPath.parse("d.md"))
-                ),
+                Insert(content="# new\n", destination=VfsDestination.parse("d.md")),
             ),
             id="remove-alias-dir-then-insert-file",
         ),
@@ -62,7 +59,7 @@ from .support import commit, move_file, prepare, publish, section_update
                 Remove(target=VfsPath.parse("d.md")),
                 Insert(
                     content=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("d.md")),
+                    destination=VfsDestination.parse("d.md"),
                 ),
             ),
             id="remove-dir-then-copy-file",
@@ -71,9 +68,7 @@ from .support import commit, move_file, prepare, publish, section_update
             Snapshot({PurePosixPath("d"): b"raw"}),
             (
                 Remove(target=VfsPath.parse("d")),
-                Insert(
-                    content="# a\n", destination=VfsDestination(VfsPath.parse("d/a.md"))
-                ),
+                Insert(content="# a\n", destination=VfsDestination.parse("d/a.md")),
             ),
             id="remove-file-then-insert-nested-file",
         ),
@@ -83,7 +78,7 @@ from .support import commit, move_file, prepare, publish, section_update
                 Remove(target=VfsPath.parse("d")),
                 Move(
                     source=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("d/x.md")),
+                    destination=VfsDestination.parse("d/x.md"),
                 ),
             ),
             id="remove-file-then-move-under-dir",
@@ -97,7 +92,7 @@ from .support import commit, move_file, prepare, publish, section_update
                 Remove(target=VfsPath.parse("d")),
                 Insert(
                     content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
+                    destination=VfsDestination.parse("d"),
                 ),
             ),
             id="remove-file-then-copy-nonempty-dir",
@@ -111,7 +106,7 @@ from .support import commit, move_file, prepare, publish, section_update
                 Remove(target=VfsPath.parse("d")),
                 Insert(
                     content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
+                    destination=VfsDestination.parse("d"),
                 ),
             ),
             id="remove-file-then-copy-empty-dir",
@@ -123,7 +118,7 @@ def test_replacing_entry_kind_in_one_edit_is_rejected(
 ) -> None:
     """Removing a dir and creating a file (or vice versa) at the same path requires separate edits."""
     with raises_conflict(Reason.CONSTRAINT, match="separate edits"):
-        plan(FileSystem(snapshot), tuple(Step(operation=op) for op in operations))
+        plan(snapshot, operations)
 
 
 def test_removing_transient_opposite_kind_replacement_preserves_original_removal() -> (
@@ -134,40 +129,27 @@ def test_removing_transient_opposite_kind_replacement_preserves_original_removal
         {PurePosixPath("d"): b"raw"},
         directories=frozenset({PurePosixPath("src")}),
     )
-    planned = plan(
-        FileSystem(snap),
+    _, cand = plan(
+        snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Remove(target=VfsPath.parse("d")),
+            Insert(content=VfsPath.parse("src"), destination=VfsDestination.parse("d")),
+            Remove(target=VfsPath.parse("d")),
         ),
     )
-    assert isinstance(planned, tuple)
-    _, cand, _ = planned
     assert [f.path for f in cand.batch.files] == [PurePosixPath("d")]
     assert cand.batch.files[0].after is None
     assert cand.batch.directories == ()
 
     dir_snap = Snapshot({}, directories=frozenset({PurePosixPath("d.md")}))
-    dir_planned = plan(
-        FileSystem(dir_snap),
+    _, dir_cand = plan(
+        dir_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d.md"))),
-            Step(
-                operation=Insert(
-                    content="# tmp\n", destination=VfsDestination(VfsPath.parse("d.md"))
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d.md"))),
+            Remove(target=VfsPath.parse("d.md")),
+            Insert(content="# tmp\n", destination=VfsDestination.parse("d.md")),
+            Remove(target=VfsPath.parse("d.md")),
         ),
     )
-    assert isinstance(dir_planned, tuple)
-    _, dir_cand, _ = dir_planned
     assert dir_cand.batch.files == ()
     assert [d.path for d in dir_cand.batch.directories] == [PurePosixPath("d.md")]
 
@@ -178,21 +160,14 @@ def test_cancelled_move_over_removed_entry_restores_original_removal() -> None:
         {PurePosixPath("d"): b"raw", PurePosixPath("src/x.md"): b"# X\n"},
         directories=frozenset({PurePosixPath("src")}),
     )
-    planned = plan(
-        FileSystem(file_snap),
+    _, cand = plan(
+        file_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d"))),
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Remove(target=VfsPath.parse("d")),
+            Move(source=VfsPath.parse("src"), destination=VfsDestination.parse("d")),
+            Remove(target=VfsPath.parse("d")),
         ),
     )
-    assert isinstance(planned, tuple)
-    _, cand, _ = planned
     assert {f.path: f.after for f in cand.batch.files} == {
         PurePosixPath("d"): None,
         PurePosixPath("src/x.md"): None,
@@ -204,21 +179,14 @@ def test_cancelled_move_over_removed_entry_restores_original_removal() -> None:
         {PurePosixPath("a.md"): b"# A\n"},
         directories=frozenset({PurePosixPath("d")}),
     )
-    dir_planned = plan(
-        FileSystem(dir_snap),
+    _, dir_cand = plan(
+        dir_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d"))),
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d"))),
+            Remove(target=VfsPath.parse("d")),
+            Move(source=VfsPath.parse("a.md"), destination=VfsDestination.parse("d")),
+            Remove(target=VfsPath.parse("d")),
         ),
     )
-    assert isinstance(dir_planned, tuple)
-    _, dir_cand, _ = dir_planned
     assert {f.path: f.after for f in dir_cand.batch.files} == {
         PurePosixPath("a.md"): None
     }
@@ -232,26 +200,14 @@ def test_moving_transient_opposite_kind_entry_away_preserves_original_removal() 
         {PurePosixPath("d"): b"raw", PurePosixPath("src/x.md"): b"# X\n"},
         directories=frozenset({PurePosixPath("src")}),
     )
-    planned = plan(
-        FileSystem(file_snap),
+    _, cand = plan(
+        file_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
-            ),
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("d"),
-                    destination=VfsDestination(VfsPath.parse("e")),
-                )
-            ),
+            Remove(target=VfsPath.parse("d")),
+            Insert(content=VfsPath.parse("src"), destination=VfsDestination.parse("d")),
+            Move(source=VfsPath.parse("d"), destination=VfsDestination.parse("e")),
         ),
     )
-    assert isinstance(planned, tuple)
-    _, cand, _ = planned
     assert {f.path: f.after for f in cand.batch.files} == {
         PurePosixPath("d"): None,
         PurePosixPath("e/x.md"): b"# X\n",
@@ -260,26 +216,16 @@ def test_moving_transient_opposite_kind_entry_away_preserves_original_removal() 
     assert cand.batch.relocations == ()
 
     dir_snap = Snapshot({}, directories=frozenset({PurePosixPath("d.md")}))
-    dir_planned = plan(
-        FileSystem(dir_snap),
+    _, dir_cand = plan(
+        dir_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("d.md"))),
-            Step(
-                operation=Insert(
-                    content="# E\n",
-                    destination=VfsDestination(VfsPath.parse("d.md")),
-                )
-            ),
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("d.md"),
-                    destination=VfsDestination(VfsPath.parse("e.md")),
-                )
+            Remove(target=VfsPath.parse("d.md")),
+            Insert(content="# E\n", destination=VfsDestination.parse("d.md")),
+            Move(
+                source=VfsPath.parse("d.md"), destination=VfsDestination.parse("e.md")
             ),
         ),
     )
-    assert isinstance(dir_planned, tuple)
-    _, dir_cand, _ = dir_planned
     assert {f.path: f.after for f in dir_cand.batch.files} == {
         PurePosixPath("e.md"): b"# E\n"
     }
@@ -296,27 +242,17 @@ def test_transient_case_aliased_dir_over_removed_file_does_not_block_file_copy()
         directories=frozenset({PurePosixPath("src")}),
         case_insensitive=True,
     )
-    planned = plan(
-        FileSystem(snap),
+    _, cand = plan(
+        snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("D"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src2.md"),
-                    destination=VfsDestination(VfsPath.parse("d")),
-                )
+            Remove(target=VfsPath.parse("D")),
+            Insert(content=VfsPath.parse("src"), destination=VfsDestination.parse("d")),
+            Remove(target=VfsPath.parse("d")),
+            Insert(
+                content=VfsPath.parse("src2.md"), destination=VfsDestination.parse("d")
             ),
         ),
     )
-    assert isinstance(planned, tuple)
-    _, cand, _ = planned
     assert {f.path: f.after for f in cand.batch.files} == {
         PurePosixPath("D"): None,
         PurePosixPath("d"): b"# S2\n",
@@ -330,26 +266,16 @@ def test_transient_file_creation_removal_allows_directory_copy() -> None:
         {PurePosixPath("src/x.md"): b"# X\n"},
         directories=frozenset({PurePosixPath("src")}),
     )
-    planned = plan(
-        FileSystem(base_snap),
+    _, cand = plan(
+        base_snap,
         (
-            Step(
-                operation=Insert(
-                    content="# tmp\n",
-                    destination=VfsDestination(VfsPath.parse("new.md")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("new.md"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("new.md")),
-                )
+            Insert(content="# tmp\n", destination=VfsDestination.parse("new.md")),
+            Remove(target=VfsPath.parse("new.md")),
+            Insert(
+                content=VfsPath.parse("src"), destination=VfsDestination.parse("new.md")
             ),
         ),
     )
-    assert isinstance(planned, tuple)
-    _, cand, _ = planned
     assert {f.path: f.after for f in cand.batch.files} == {
         PurePosixPath("new.md/x.md"): b"# X\n"
     }
@@ -360,27 +286,17 @@ def test_transient_file_creation_removal_allows_directory_copy() -> None:
         directories=frozenset({PurePosixPath("D.md"), PurePosixPath("src")}),
         case_insensitive=True,
     )
-    folded_planned = plan(
-        FileSystem(folded_snap),
+    _, folded_cand = plan(
+        folded_snap,
         (
-            Step(operation=Remove(target=VfsPath.parse("D.md"))),
-            Step(
-                operation=Insert(
-                    content="# tmp\n",
-                    destination=VfsDestination(VfsPath.parse("d.md")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("d.md"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("src"),
-                    destination=VfsDestination(VfsPath.parse("d.md")),
-                )
+            Remove(target=VfsPath.parse("D.md")),
+            Insert(content="# tmp\n", destination=VfsDestination.parse("d.md")),
+            Remove(target=VfsPath.parse("d.md")),
+            Insert(
+                content=VfsPath.parse("src"), destination=VfsDestination.parse("d.md")
             ),
         ),
     )
-    assert isinstance(folded_planned, tuple)
-    _, folded_cand, _ = folded_planned
     assert {f.path: f.after for f in folded_cand.batch.files} == {
         PurePosixPath("d.md/x.md"): b"# X\n"
     }
@@ -486,7 +402,7 @@ def test_generated_listing_omits_transient_rename_parent(tmp_path: Path) -> None
         move_file(intermediate, PurePosixPath("docs/b.md")),
         Insert(
             content=QuerySource(root=VfsPath.parse("docs"), select="walk_fs | .path"),
-            destination=VfsDestination(VfsPath.parse("listing.md")),
+            destination=VfsDestination.parse("listing.md"),
         ),
     )
     backend.apply(review.edit_id)
@@ -533,7 +449,7 @@ def test_new_parent_inside_moved_tree_belongs_to_the_published_inventory(
         move_file(PurePosixPath("docs"), PurePosixPath("archive")),
         Insert(
             content="# Created\n",
-            destination=VfsDestination(VfsPath.parse("archive/new/a.md")),
+            destination=VfsDestination.parse("archive/new/a.md"),
         ),
     )
     backend.apply(review.edit_id)
@@ -588,7 +504,7 @@ def test_updated_text_is_visible_to_the_next_step_and_undo() -> None:
     first = Step(operation=section_update("Python", "Rust"))
     second = Step(operation=section_update("Rust", "Go"))
     missing = Step(operation=Remove(target=VfsPath.parse("gone.md")))
-    result = plan(base, (first, missing, second))
+    result = engine.plan(base, (first, missing, second))
     assert isinstance(result, tuple)
     review, preview, warnings = result
     assert tuple(item.step for item in review.steps) == (first, second)
@@ -605,28 +521,19 @@ def test_prose_update_protects_code_after_reinserting_identical_section() -> Non
     path = PurePosixPath("guide.md")
     target = VfsPath.parse("guide.md")
     base = Snapshot({path: b"# Topic\n\nBefore and `needle`\n"})
-    steps = (
-        Step(
-            operation=Update(
-                target=target, scope=UpdateScope.PROSE, old="Before", new="needle"
-            )
-        ),
-        Step(operation=Remove(target=VfsPath.parse("guide.md/# Topic"))),
-        Step(
-            operation=Insert(
+    review, _ = plan(
+        base,
+        (
+            Update(target=target, scope=UpdateScope.PROSE, old="Before", new="needle"),
+            Remove(target=VfsPath.parse("guide.md/# Topic")),
+            Insert(
                 content="# Topic\n\nneedle and `needle`\n",
                 destination=VfsDestination(target),
-            )
-        ),
-        Step(
-            operation=Update(
-                target=target, scope=UpdateScope.PROSE, old="needle", new="Final"
-            )
+            ),
+            Update(target=target, scope=UpdateScope.PROSE, old="needle", new="Final"),
         ),
     )
-    result = plan(base, steps)
-    assert isinstance(result, tuple)
-    committed, applied = commit(base, result[0])
+    committed, applied = commit(base, review)
     assert applied.files == {path: b"# Topic\n\nFinal and `needle`\n"}
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
@@ -647,7 +554,7 @@ def test_edited_text_copy_renamed_to_markdown_keeps_its_format(tmp_path: Path) -
         backend,
         Insert(
             content=VfsPath.parse("a.txt"),
-            destination=VfsDestination(VfsPath.parse("b.txt")),
+            destination=VfsDestination.parse("b.txt"),
         ),
         move_file(copy, target),
         section_update("Python", "Rust"),
@@ -664,14 +571,15 @@ def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
     donor, receiver = PurePosixPath("guide.md"), PurePosixPath("manual.md")
     original = b"## Installation\n\nUse Python.\n"
     base = Snapshot({donor: original, receiver: b"# Manual\n"})
-    steps = (
-        Step(operation=section_update("Python", "Rust")),
-        Step(operation=section_update("Rust", "Python")),
-        Step(operation=move_file(donor, receiver)),
+    review, _ = plan(
+        base,
+        (
+            section_update("Python", "Rust"),
+            section_update("Rust", "Python"),
+            move_file(donor, receiver),
+        ),
     )
-    result = plan(base, steps)
-    assert isinstance(result, tuple)
-    committed, applied = commit(base, result[0])
+    committed, applied = commit(base, review)
     assert applied.files == {receiver: b"# Manual\n" + original}
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
@@ -681,13 +589,13 @@ def test_identical_replacement_still_requires_a_match_and_cancellation_is_noop()
 ):
     base = Snapshot({PurePosixPath("guide.md"): b"## Installation\n\nUse Python.\n"})
     identical = Step(operation=section_update("Python", "Python"))
-    assert plan(base, (identical,)) == NoopResult(
+    assert engine.plan(base, (identical,)) == NoopResult(
         warnings=("guide.md/## Installation (noop)",)
     )
     absent = Step(operation=section_update("Go", "Go"))
     with raises_conflict(Reason.MISSING):
-        plan(base, (identical, absent))
-    assert plan(
+        engine.plan(base, (identical, absent))
+    assert engine.plan(
         base,
         (
             Step(operation=section_update("Python", "Rust")),
@@ -751,7 +659,7 @@ def test_undo_refuses_occupied_intermediate_without_touching_either_file(
         backend,
         Insert(
             content=VfsPath.parse("source.md"),
-            destination=VfsDestination(VfsPath.parse("temp.md")),
+            destination=VfsDestination.parse("temp.md"),
         ),
         move_file(PurePosixPath("temp.md"), PurePosixPath("final.md")),
     )
@@ -772,7 +680,7 @@ def test_extract_then_merge_back_only_rewrites_donor(tmp_path: Path) -> None:
         backend,
         Move(
             source=VfsPath.parse("guide.md/# Guide/## One"),
-            destination=VfsDestination(VfsPath.parse("temp.md")),
+            destination=VfsDestination.parse("temp.md"),
         ),
         move_file(PurePosixPath("temp.md"), PurePosixPath("guide.md")),
     )
@@ -957,35 +865,29 @@ def test_anchor_rebinding_keeps_earlier_edits_and_indexes_the_staged_backlink() 
             PurePosixPath("other.md"): b"# Shown\n",
         }
     )
-    steps = (
-        Step(
-            operation=Update(
+    review, candidate = plan(
+        base,
+        (
+            Update(
                 target=VfsPath.parse("guide.md").child(
                     VfsPathPart.heading("[Shown][ref]", 1)
                 ),
                 scope=UpdateScope.BODY,
                 old="Original.",
                 new="Changed.",
-            )
-        ),
-        Step(
-            operation=Insert(
+            ),
+            Insert(
                 content="[Topic](guide.md#shown)\n",
-                destination=VfsDestination(VfsPath.parse("ref.md")),
-            )
-        ),
-        Step(
-            operation=Update(
+                destination=VfsDestination.parse("ref.md"),
+            ),
+            Update(
                 target=VfsPath.parse("guide.md/@references"),
                 scope=UpdateScope.BODY,
                 old="[ref]: other.md\n",
                 new="",
-            )
+            ),
         ),
     )
-    planned = plan(base, steps)
-    assert isinstance(planned, tuple)
-    review, candidate, _ = planned
     assert candidate.effects.replacements == 2
     committed, applied = commit(base, review)
     assert b"Changed." in applied.files[guide]
@@ -1002,7 +904,7 @@ def test_copy_then_move_rejects_independent_edits_on_retry_and_undo(
         backend,
         Insert(
             content=VfsPath.parse("a.md"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         move_file(PurePosixPath("b.md"), PurePosixPath("c.md")),
     )
@@ -1026,7 +928,7 @@ def test_copy_update_then_move_round_trips_untouched_and_rejects_drift(
         backend,
         Insert(
             content=VfsPath.parse("a.md"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         Update(
             target=VfsPath.parse("b.md"),
@@ -1099,7 +1001,7 @@ def test_vacate_then_insert_case_alias(folding_workspace: Path, *, move: bool) -
     review = prepare(
         backend,
         vacate,
-        Insert(content="new\n", destination=VfsDestination(VfsPath.parse("README.md"))),
+        Insert(content="new\n", destination=VfsDestination.parse("README.md")),
     )
     backend.apply(review.edit_id)
     expected = {"README.md": b"new\n"}
@@ -1119,9 +1021,7 @@ def test_case_only_rename_allows_self_and_blocks_recreating_old_case(
         prepare(
             backend,
             move_file(PurePosixPath("readme.md"), PurePosixPath("README.md")),
-            Insert(
-                content="dup\n", destination=VfsDestination(VfsPath.parse("readme.md"))
-            ),
+            Insert(content="dup\n", destination=VfsDestination.parse("readme.md")),
         )
     review = prepare(
         backend, move_file(PurePosixPath("readme.md"), PurePosixPath("README.md"))
@@ -1143,14 +1043,14 @@ def test_query_discovers_documents_using_the_replaced_gitignore(tmp_path: Path) 
         Remove(target=VfsPath.parse(".gitignore")),
         Insert(
             content=VfsPath.parse("new_ignore.txt"),
-            destination=VfsDestination(VfsPath.parse(".gitignore")),
+            destination=VfsDestination.parse(".gitignore"),
         ),
         Insert(
             content=QuerySource(
                 root=VfsPath(),
                 select='[walk_fs | documents | .path] | join(",")',
             ),
-            destination=VfsDestination(VfsPath.parse("out.md")),
+            destination=VfsDestination.parse("out.md"),
         ),
     )
     backend.apply(review.edit_id)
@@ -1179,7 +1079,7 @@ def test_remove_and_copy_to_same_path_rejects_post_commit_drift_on_undo(
         Remove(target=VfsPath.parse("a.md")),
         Insert(
             content=VfsPath.parse("b.md"),
-            destination=VfsDestination(VfsPath.parse("a.md")),
+            destination=VfsDestination.parse("a.md"),
         ),
     ]
     if extra_step:
@@ -1213,12 +1113,12 @@ def test_extract_then_remove_and_copy_same_path_rejects_post_commit_drift_on_und
         backend,
         Move(
             source=VfsPath.parse("a.md/# Top/## Sec"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         Remove(target=VfsPath.parse("b.md")),
         Insert(
             content=VfsPath.parse("x.md"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
     )
     backend.apply(review.edit_id)
@@ -1280,19 +1180,13 @@ def test_undo_moves_child_out_before_restoring_parent_spelling(
 )
 def test_distinct_unicode_creations_share_one_edit(first: str, second: str) -> None:
     base = Snapshot({}, case_insensitive=True)
-    result = plan(
+    transaction, _ = plan(
         base,
         tuple(
-            Step(
-                operation=Insert(
-                    content=name, destination=VfsDestination(VfsPath.parse(name))
-                )
-            )
+            Insert(content=name, destination=VfsDestination.parse(name))
             for name in (first, second)
         ),
     )
-    assert not isinstance(result, NoopResult)
-    transaction, _, _ = result
     committed, live = commit(base, transaction)
     assert live.files == {
         PurePosixPath(name): name.encode() for name in (first, second)
@@ -1310,20 +1204,15 @@ def test_directory_replacement_does_not_pair_every_deleted_and_created_file() ->
         },
         case_insensitive=True,
     )
-    result = plan(
+    transaction, candidate = plan(
         base,
         (
-            Step(operation=Remove(target=VfsPath.parse("Docs"))),
-            Step(
-                operation=Insert(
-                    content=VfsPath.parse("donor"),
-                    destination=VfsDestination(VfsPath.parse("docs")),
-                )
+            Remove(target=VfsPath.parse("Docs")),
+            Insert(
+                content=VfsPath.parse("donor"), destination=VfsDestination.parse("docs")
             ),
         ),
     )
-    assert not isinstance(result, NoopResult)
-    transaction, candidate, _ = result
     assert len(candidate.batch.files) == 2 * count
     assert not candidate.batch.dependencies
     committed, live = commit(base, transaction)
@@ -1459,27 +1348,18 @@ def test_merge_and_case_alias_cycle_fails_at_plan_only_when_case_folding(
         },
         case_insensitive=case_insensitive,
     )
-    steps = (
-        Step(
-            operation=Move(
-                source=VfsPath.parse("A.md"),
-                destination=VfsDestination(VfsPath.parse("b.md")),
-            )
-        ),
-        Step(
-            operation=Move(
-                source=VfsPath.parse("b.md/# Top/## Sec"),
-                destination=VfsDestination(VfsPath.parse("a.md")),
-            )
+    operations = (
+        Move(source=VfsPath.parse("A.md"), destination=VfsDestination.parse("b.md")),
+        Move(
+            source=VfsPath.parse("b.md/# Top/## Sec"),
+            destination=VfsDestination.parse("a.md"),
         ),
     )
     if case_insensitive:
         with raises_conflict(Reason.CONSTRAINT, match="Circular"):
-            plan(snap, steps)
+            plan(snap, operations)
     else:
-        planned = plan(snap, steps)
-        assert not isinstance(planned, NoopResult)
-        _, candidate, _ = planned
+        _, candidate = plan(snap, operations)
         published = publish(snap, candidate)
         assert PurePosixPath("a.md") in published.files
         assert PurePosixPath("A.md") not in published.files
@@ -1488,20 +1368,12 @@ def test_merge_and_case_alias_cycle_fails_at_plan_only_when_case_folding(
 def test_move_into_subdir_then_remove_subdir_cancels_move_for_undo_and_reuse() -> None:
     """`move a.md sub/a.md + remove sub` cancels the move before dir retention."""
     base = Snapshot({PurePosixPath("a.md"): b"# A\n", PurePosixPath("c.md"): b"# C\n"})
-    planned = plan(
-        base,
-        (
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("sub"))),
-        ),
+    destination = VfsDestination.parse("sub/a.md")
+    move_and_remove = (
+        Move(source=VfsPath.parse("a.md"), destination=destination),
+        Remove(target=VfsPath.parse("sub")),
     )
-    assert not isinstance(planned, NoopResult)
-    tx, _, _ = planned
+    tx, _ = plan(base, move_and_remove)
     committed, applied = commit(base, tx)
     assert PurePosixPath("a.md") not in applied.files
     assert PurePosixPath("sub/a.md") not in applied.files
@@ -1509,27 +1381,10 @@ def test_move_into_subdir_then_remove_subdir_cancels_move_for_undo_and_reuse() -
     assert not undo_candidate.inverse.batch.directories
     assert publish(applied, undo_candidate.inverse) == base
 
-    # Subsequent move/insert into sub/a.md inside the same edit must succeed cleanly.
-    reused_plan = plan(
+    reused, _ = plan(
         base,
-        (
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
-                )
-            ),
-            Step(operation=Remove(target=VfsPath.parse("sub"))),
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("c.md"),
-                    destination=VfsDestination(VfsPath.parse("sub/a.md")),
-                )
-            ),
-        ),
+        (*move_and_remove, Move(source=VfsPath.parse("c.md"), destination=destination)),
     )
-    assert not isinstance(reused_plan, NoopResult)
-    reused, _, _ = reused_plan
     _, reused_live = commit(base, reused)
     assert reused_live.files[PurePosixPath("sub/a.md")] == b"# C\n"
 
@@ -1542,20 +1397,16 @@ def test_no_repair_links_undo_cleans_empty_parent_without_scanning_bad_utf8() ->
             PurePosixPath("broken.md"): b"\xff\xfe",
         }
     )
-    planned = plan(
+    tx, _ = plan(
         base,
         (
-            Step(
-                operation=Move(
-                    source=VfsPath.parse("a.md"),
-                    destination=VfsDestination(VfsPath.parse("nested/a.md")),
-                ),
-                repair_links=False,
+            Move(
+                source=VfsPath.parse("a.md"),
+                destination=VfsDestination.parse("nested/a.md"),
             ),
         ),
+        repair_links=False,
     )
-    assert not isinstance(planned, NoopResult)
-    tx, _, _ = planned
     committed, applied = commit(base, tx)
     assert FileSystem(applied).is_dir_no_follow(PurePosixPath("nested"))
     assert applied.files[PurePosixPath("nested/a.md")] == b"# A\n"
@@ -1567,24 +1418,13 @@ def test_no_repair_links_undo_cleans_empty_parent_without_scanning_bad_utf8() ->
 def test_verify_evidence_detects_deleted_case_aliased_replacement() -> None:
     """Case-folding verify_evidence detects a deleted case-aliased replacement at move.source."""
     base = Snapshot({PurePosixPath("readme.md"): b"old\n"}, case_insensitive=True)
-    planned = plan(
+    tx, _ = plan(
         base,
         (
-            Step(
-                operation=move_file(
-                    PurePosixPath("readme.md"), PurePosixPath("other.md")
-                )
-            ),
-            Step(
-                operation=Insert(
-                    content="new\n",
-                    destination=VfsDestination(VfsPath.parse("README.md")),
-                )
-            ),
+            move_file(PurePosixPath("readme.md"), PurePosixPath("other.md")),
+            Insert(content="new\n", destination=VfsDestination.parse("README.md")),
         ),
     )
-    assert not isinstance(planned, NoopResult)
-    tx, _, _ = planned
     committed, applied = commit(base, tx)
     removed_alias = Snapshot(
         {k: v for k, v in applied.files.items() if k != PurePosixPath("README.md")},

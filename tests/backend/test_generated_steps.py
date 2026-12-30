@@ -33,7 +33,7 @@ def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
     selection = "walk_fs | documents | .path"
     insert = Insert(
         content=QuerySource(root=VfsPath(), select=selection),
-        destination=VfsDestination(VfsPath.parse("index.md")),
+        destination=VfsDestination.parse("index.md"),
     )
     fs = FileSystem(base)
     read = FileSystem.read_entry
@@ -72,7 +72,7 @@ def test_generated_strings_must_be_complete_and_writable(
     base = Snapshot({PurePosixPath("bad.md"): b"\xff"})
     insert = Insert(
         content=QuerySource(root=VfsPath(), select=expression),
-        destination=VfsDestination(VfsPath.parse("index.md")),
+        destination=VfsDestination.parse("index.md"),
     )
     with raises_input(InputErrorCode.INVALID_QUERY, match=message):
         plan(base, (Step(operation=insert),))
@@ -88,7 +88,7 @@ def test_generated_index_includes_explicitly_requested_ignored_entries() -> None
     )
     index = Insert(
         content=QuerySource(root=VfsPath(), select="walk_fs | documents | .path"),
-        destination=VfsDestination(VfsPath.parse("index.md")),
+        destination=VfsDestination.parse("index.md"),
     )
     planned = plan(base, (Step(operation=index, include_ignored_glob="old.md"),))
     assert isinstance(planned, tuple)
@@ -103,7 +103,7 @@ def test_generated_index_needs_only_paths_even_on_replay() -> None:
             root=VfsPath.parse("docs"),
             select="walk_fs | documents | md_link",
         ),
-        destination=VfsDestination(VfsPath.parse("index.md")),
+        destination=VfsDestination.parse("index.md"),
     )
     planned = plan(base, (Step(operation=index, repair_links=False),))
     assert isinstance(planned, tuple)
@@ -122,7 +122,7 @@ def test_reused_filter_binds_the_receiving_document_for_each_step_and_replay() -
         Step(
             operation=Insert(
                 content=source,
-                destination=VfsDestination(VfsPath.parse("out/index.md")),
+                destination=VfsDestination.parse("out/index.md"),
             )
         ),
         Step(
@@ -165,7 +165,7 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
             content=QuerySource(
                 root=VfsPath.parse_read(guide.as_posix()), select="walk | toc"
             ),
-            destination=VfsDestination(VfsPath.parse("lists/index.md")),
+            destination=VfsDestination.parse("lists/index.md"),
         ),
     )
     projected = backend.query(
@@ -202,7 +202,7 @@ def test_repaired_link_needs_encoding_for_size_but_not_discovery() -> None:
             root=VfsPath.parse("ref.md"),
             select=r'"\(.n_bytes) \(.newline) \(.final_newline)"',
         ),
-        destination=VfsDestination(VfsPath.parse("size.md")),
+        destination=VfsDestination.parse("size.md"),
     )
     planned = plan(base, (*moves, Step(operation=report)))
     assert isinstance(planned, tuple)
@@ -259,7 +259,7 @@ def test_generated_index_observes_destination_ignores_and_live_order(
             Step(
                 operation=Insert(
                     content=source,
-                    destination=VfsDestination(VfsPath.parse("index.md")),
+                    destination=VfsDestination.parse("index.md"),
                 )
             ),
         ),
@@ -301,7 +301,7 @@ def test_moving_rules_alone_changes_visibility_of_existing_files(filename: str) 
             Step(
                 operation=Insert(
                     content=source,
-                    destination=VfsDestination(VfsPath.parse("index.md")),
+                    destination=VfsDestination.parse("index.md"),
                 )
             ),
         ),
@@ -327,7 +327,7 @@ def test_generated_query_uses_the_renamed_file_kind(
 ) -> None:
     base = Snapshot({PurePosixPath(before): b"Guide\n"})
     source = QuerySource(root=VfsPath.parse(after), select=".kind")
-    index = VfsDestination(VfsPath.parse("index.md"))
+    index = VfsDestination.parse("index.md")
     steps = (
         Step(operation=move_file(PurePosixPath(before), PurePosixPath(after))),
         Step(operation=Insert(content=source, destination=index)),
@@ -353,8 +353,8 @@ def test_repeated_selection_reads_current_entries_and_replays_each_step() -> Non
         root=VfsPath.parse("new"),
         select='walk_fs | documents | .path + " " + (.n_bytes | tostring)',
     )
-    first = VfsDestination(VfsPath.parse("first.md"))
-    second = VfsDestination(VfsPath.parse("second.md"))
+    first = VfsDestination.parse("first.md")
+    second = VfsDestination.parse("second.md")
     steps = (
         Step(operation=move_file(PurePosixPath("old"), PurePosixPath("new"))),
         Step(operation=Insert(content=source, destination=first)),
@@ -362,7 +362,7 @@ def test_repeated_selection_reads_current_entries_and_replays_each_step() -> Non
         Step(
             operation=Insert(
                 content="# More\n",
-                destination=VfsDestination(VfsPath.parse("new/sub/c.md")),
+                destination=VfsDestination.parse("new/sub/c.md"),
             )
         ),
         Step(operation=Insert(content=source, destination=second)),

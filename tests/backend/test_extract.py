@@ -31,7 +31,7 @@ def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
     )
     move = Move(
         source=VfsPath.parse("guide.md/# Guide/### Notes"),
-        destination=VfsDestination(VfsPath.parse("docs")),
+        destination=VfsDestination.parse("docs"),
     )
     tx, _ = plan(base, (move,))
     # Adding an earlier root heading with the same slug ("notes") keeps
@@ -201,7 +201,7 @@ def test_grouped_extraction_refuses_colliding_slugs() -> None:
     moves = tuple(
         Move(
             source=VfsPath.parse(f"{path}/## Notes"),
-            destination=VfsDestination(VfsPath.parse("docs")),
+            destination=VfsDestination.parse("docs"),
         )
         for path in files
     )

@@ -224,7 +224,7 @@ def test_summary_projection_skips_notes_and_rendering(
     backend = Backend.for_workspace(tmp_path)
     edit = prepare(
         backend,
-        Insert(content="# A\n", destination=VfsDestination(VfsPath.parse("a.md"))),
+        Insert(content="# A\n", destination=VfsDestination.parse("a.md")),
     )
     with (
         patch.object(Review, "notes", new_callable=PropertyMock) as notes,
@@ -272,7 +272,7 @@ def test_jq_compares_whole_changes_and_returns_plain_nested_values(
     backend = Backend.for_workspace(tmp_path)
     edit = prepare(
         backend,
-        Insert(content="# A\n", destination=VfsDestination(VfsPath.parse("a.md"))),
+        Insert(content="# A\n", destination=VfsDestination.parse("a.md")),
     )
     query = VfsQuery(
         select=".changes[] | select(. != {}) | [., .] | unique | {rows: sort | group_by(.)}",
@@ -735,7 +735,7 @@ def test_inverse_patch_refuses_an_empty_replacement_directory(tmp_path: Path) ->
         move_file(PurePosixPath("docs"), PurePosixPath("archive")),
         Insert(
             content=VfsPath.parse("template"),
-            destination=VfsDestination(VfsPath.parse("docs")),
+            destination=VfsDestination.parse("docs"),
         ),
     )
     backend.apply(edit.edit_id)
@@ -803,9 +803,7 @@ def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> N
             new="new",
         ),
         move_file(PurePosixPath(source), PurePosixPath(target)),
-        Insert(
-            content="# New\n", destination=VfsDestination(VfsPath.parse("added.md"))
-        ),
+        Insert(content="# New\n", destination=VfsDestination.parse("added.md")),
         Remove(target=VfsPath.parse("remove.md")),
         patch=True,
     )
@@ -854,12 +852,10 @@ def test_changes_follow_review_direction_across_apply_and_undo(tmp_path: Path) -
         Remove(target=VfsPath.parse("archive/remove.md")),
         Insert(
             content="added\n",
-            destination=VfsDestination(VfsPath.parse("archive/new.md")),
+            destination=VfsDestination.parse("archive/new.md"),
         ),
-        Insert(content="first\n", destination=VfsDestination(VfsPath.parse("a.md"))),
-        Insert(
-            content="new\n", destination=VfsDestination(VfsPath.parse("docs/new.md"))
-        ),
+        Insert(content="first\n", destination=VfsDestination.parse("a.md")),
+        Insert(content="new\n", destination=VfsDestination.parse("docs/new.md")),
     )
     query = VfsQuery(select=".changes[].path")
     expected = tuple(

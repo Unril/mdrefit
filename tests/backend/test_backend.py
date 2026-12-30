@@ -8,6 +8,7 @@ import subprocess
 import sys
 from contextlib import AbstractContextManager, closing
 from datetime import UTC, datetime, timedelta
+from itertools import permutations
 from pathlib import Path, PurePosixPath
 from threading import Thread
 from types import TracebackType
@@ -25,7 +26,15 @@ from mdrefit.backend import (
     resolve_cli_workspace,
 )
 from mdrefit.common import EditRef
-from mdrefit.domain.intents import Insert, Move, Remove, Step, Update, UpdateScope
+from mdrefit.domain.intents import (
+    Insert,
+    Move,
+    Operation,
+    Remove,
+    Step,
+    Update,
+    UpdateScope,
+)
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.domain.workspace import ListingOptions
@@ -50,6 +59,7 @@ from tests.assertions import (
     raises_input,
     raises_storage,
     raises_transaction,
+    snapshot_tree,
 )
 from tests.backend.support import inspect_edit, prepare
 
@@ -458,6 +468,11 @@ def test_undo_retry_and_reapply_after_restart(tmp_path: Path, committed: bool) -
     latest = EditRef.parse("-1")
     if committed:
         backend.apply(latest)
+        records = backend.list_records()
+        with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+            backend.undo(first.edit_id)
+        assert doc.read_bytes() == b"# Guide\n\ngamma\n"
+        assert backend.list_records() == records
     undone = backend.undo(latest)
     assert undone.status is ApplyStatus.UNDONE
     assert undone.stats == FileChangeStats(modified=int(committed))
@@ -602,6 +617,65 @@ def test_query_never_resets_updated_at_and_renders_undo_preview(
     assert backend.list_records()[0].updated_at == applied_updated
 
 
+@pytest.mark.parametrize(
+    "undo_order", list(permutations(("heading", "prose", "insert")))
+)
+def test_atlas_undo_in_any_order_after_restart(
+    atlas_dir: Path, undo_order: tuple[str, ...]
+) -> None:
+    """Reopen persisted edits and preserve every other edit, including repaired links."""
+    original = snapshot_tree(atlas_dir)
+    operations: dict[str, Operation] = {
+        "heading": Update(
+            target=VfsPath.parse("docs/setup.md/# Setup/## Install"),
+            scope=UpdateScope.HEADING,
+            old="Install",
+            new="Installation",
+        ),
+        "prose": Update(
+            target=VfsPath.parse("README.md"),
+            scope=UpdateScope.PROSE,
+            old="connected notes",
+            new="linked documents",
+        ),
+        "insert": Insert(
+            destination=VfsDestination.parse("drafts/plan.md"), content="# Plan\n"
+        ),
+    }
+    active: dict[str, EditId] = {}
+
+    def check_workspace() -> None:
+        expected = original.copy()
+        if "heading" in active:
+            expected["docs/setup.md"] = expected["docs/setup.md"].replace(
+                b"## Install\n", b"## Installation\n"
+            )
+            for path in ("README.md", "docs/guide.md"):
+                expected[path] = expected[path].replace(
+                    b"setup.md#install", b"setup.md#installation"
+                )
+        if "prose" in active:
+            expected["README.md"] = expected["README.md"].replace(
+                b"connected notes", b"linked documents"
+            )
+        if "insert" in active:
+            expected["drafts/plan.md"] = b"# Plan\n"
+        assert snapshot_tree(atlas_dir) == expected
+        assert (atlas_dir / "drafts").exists() == ("insert" in active)
+
+    for name, operation in operations.items():
+        edit_id = prepare(Backend.for_workspace(atlas_dir), operation).edit_id
+        result = Backend.for_workspace(atlas_dir).apply(edit_id)
+        assert result.status is ApplyStatus.APPLIED
+        active[name] = edit_id
+        check_workspace()
+
+    for name in undo_order:
+        result = Backend.for_workspace(atlas_dir).undo(active.pop(name))
+        assert result.status is ApplyStatus.UNDONE
+        check_workspace()
+
+
 def test_s11_overlapping_edits_atomic_save_and_verified_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -743,7 +817,7 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
         backend,
         Move(
             source=VfsPath.parse("guide.md/# Café/## Setup"),
-            destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
+            destination=VfsDestination.parse("tutorials/setup.md"),
         ),
     )
     extracted = backend.apply(ext.edit_id)
@@ -759,7 +833,7 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
         backend,
         Move(
             source=VfsPath.parse("# notes/x.md"),
-            destination=VfsDestination(VfsPath.parse("moved/x.md")),
+            destination=VfsDestination.parse("moved/x.md"),
         ),
     )
     applied_rel = backend.apply(rel.edit_id)
@@ -773,7 +847,7 @@ def test_sqlite_round_trips_extract_relocation_folder_merge_and_unicode(
         backend,
         Move(
             source=VfsPath.parse("notes"),
-            destination=VfsDestination(VfsPath.parse("guide.md/# Café")),
+            destination=VfsDestination.parse("guide.md/# Café"),
         ),
     )
     backend.apply(mrg.edit_id)
@@ -792,7 +866,7 @@ def test_undo_reports_cleanup_failure_after_restoring_file(
         backend,
         Move(
             source=VfsPath.parse("guide.md"),
-            destination=VfsDestination(VfsPath.parse("archive/guide.md")),
+            destination=VfsDestination.parse("archive/guide.md"),
         ),
     )
     backend.apply(edit.edit_id)
@@ -887,7 +961,7 @@ def test_copy_to_another_spelling_requires_a_distinct_destination(
     backend = build_backend(ws, _make_store(ws))
     copy = Insert(
         content=VfsPath.parse("guide.md"),
-        destination=VfsDestination(VfsPath.parse("GUIDE.md")),
+        destination=VfsDestination.parse("GUIDE.md"),
     )
     if (ws / "GUIDE.md").exists():
         with raises_conflict(Reason.OCCUPIED):
@@ -949,7 +1023,7 @@ def test_folder_merge_undo_rejects_later_insert_in_appended_section(
     faq = prepare(
         backend,
         Insert(
-            destination=VfsDestination(VfsPath.parse("handbook.md/# A")),
+            destination=VfsDestination.parse("handbook.md/# A"),
             content="## FAQ\n\nRead this first.\n",
         ),
     )

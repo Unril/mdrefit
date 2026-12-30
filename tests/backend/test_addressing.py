@@ -397,10 +397,10 @@ def test_later_step_uses_renumbered_parent_and_checks_its_identity_on_replay() -
     base = Snapshot({guide: original})
     first = Move(
         source=VfsPath.parse("guide.md/# Guide[1]"),
-        destination=VfsDestination(VfsPath.parse("first.md")),
+        destination=VfsDestination.parse("first.md"),
     )
     add = Insert(
-        destination=VfsDestination(VfsPath.parse("guide.md/# Guide[2]")),
+        destination=VfsDestination.parse("guide.md/# Guide[2]"),
         content="## Added\n",
     )
     tx, _ = plan(base, (first, add))
@@ -421,7 +421,7 @@ def test_later_move_rejects_an_ambiguous_sibling() -> None:
     )
     first = Move(
         source=VfsPath.parse("guide.md/# Guide/## Notes[2]"),
-        destination=VfsDestination(VfsPath.parse("second.md")),
+        destination=VfsDestination.parse("second.md"),
     )
     second = Move(
         source=VfsPath.parse("guide.md/# Guide/## Setup"),
@@ -510,14 +510,14 @@ def test_virtual_move_pins_the_basename_inside_an_existing_directory() -> None:
     base = Snapshot({source: raw}, frozenset({folder}))
     operation = Move(
         source=VfsPath.parse("guide.md"),
-        destination=VfsDestination(VfsPath.parse("archive.md")),
+        destination=VfsDestination.parse("archive.md"),
     )
     tx, tx_cand = plan(base, (operation,))
     assert tx_cand.effects.resolved_moves == (
         ResolvedMove(
             kind=MoveKind.RELOCATE,
             source=operation.source,
-            destination=VfsDestination(VfsPath.parse("archive.md/guide.md")),
+            destination=VfsDestination.parse("archive.md/guide.md"),
         ),
     )
     occupied = Snapshot(dict(base.files) | {folder / source.name: b"# Already there\n"})

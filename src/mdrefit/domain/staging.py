@@ -35,10 +35,8 @@ from .intents import (
 from .link_checks import (
     ReferenceDocuments,
     collect_anchors,
-    resolve_local_path,
     verify_anchor_slugs,
 )
-from .links import Link
 from .paths import VfsPath
 from .references import (
     ReferenceIndex,
@@ -82,36 +80,6 @@ def _needs_reference_index(step: Step) -> bool:
             return scope in (UpdateScope.HEADING, UpdateScope.FILE_LINK)
         case _:
             return True
-
-
-def _fragment_target_doc(
-    draft: VfsDraft,
-    path: VfsPath,
-    link: Link,
-    loaded: Mapping[VfsPath, Document],
-) -> tuple[VfsPath, Document] | None:
-    """Resolve one #fragment link to an unloaded DOCUMENT target, or None."""
-    if not link.fragment or not link.spelling:
-        return None
-    resolved = resolve_local_path(link, path)
-    target = resolved[1] if resolved is not None else None
-    if target is None or target in loaded:
-        return None
-    entry = draft.resolve_physical(target)
-    if entry is None or entry.kind is not VfsEntryKind.DOCUMENT:
-        return None
-    owner = draft.resolve_owner(target)
-    return (target, owner) if isinstance(owner, Document) else None
-
-
-def _load_fragment_targets(draft: VfsDraft, loaded: dict[VfsPath, Document]) -> None:
-    """Load direct fragment targets for slug verification without following links recursively."""
-    for path, doc in tuple(loaded.items()):
-        for link in doc.analysis().links:
-            found = _fragment_target_doc(draft, path, link, loaded)
-            if found is not None:
-                target, document = found
-                loaded[target] = document
 
 
 def _snapshot_anchors(
@@ -296,7 +264,7 @@ def _bind_step_references(
     loaded = draft.load_documents(operands, discover_links=discover)
     if not discover and not _needs_reference_index(step):
         return operands, None
-    _load_fragment_targets(draft, loaded)
+    draft.load_fragment_targets(loaded)
     return operands, ReferenceIndex(draft.resolve_physical, loaded)
 
 
@@ -348,8 +316,13 @@ def _stage_attempt(
     documents = draft.reference_documents()
     shifts = _diff_anchor_snapshots(before, documents)
     verify_anchor_slugs(documents, (change.after for change in shifts))
-    prior = index.prior_links(moves) if index and step.repair_links else ()
-    effects = replace(draft.changes(), anchor_changes=shifts, prior_links=prior)
+    changes = draft.changes()
+    prior = (
+        index.prior_links(moves, removed=changes.removed_section(), uses=uses)
+        if index and step.repair_links
+        else ()
+    )
+    effects = replace(changes, anchor_changes=shifts, prior_links=prior)
     if isinstance(op, Patch):
         return effects.with_direct_replacements()
     return review_update(draft, op, effects) if isinstance(op, Update) else effects

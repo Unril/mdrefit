@@ -2,6 +2,8 @@
 
 import os
 import tempfile
+from dataclasses import replace
+from itertools import count
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -17,17 +19,18 @@ from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     CommitError,
     ConflictError,
+    Reason,
     StorageError,
     StorageErrorCode,
     TransactionCode,
-    TransactionError,
 )
 from mdrefit.persistence.codec import decode_record, encode_record
 from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.filesystem import Snapshot, session
 from mdrefit.storage.roots import resolve_cli_workspace
+from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_transaction
-from tests.backend.support import commit, plan, prepare, publish
+from tests.backend.support import commit, commit_published, plan, prepare, publish
 
 _GUIDE_DOC = (
     "# Guide\n\n"
@@ -102,10 +105,16 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
 
     def __init__(self) -> None:
         super().__init__()
-        self.live: Snapshot = _seed_snapshot()
+        self._inodes = count(1)
+        seed = _seed_snapshot()
+        self.live = replace(
+            seed,
+            identities={
+                path: FileIdentity(1, next(self._inodes)) for path in seed.files
+            },
+        )
         self.history: list[tuple[CommittedTransaction, Snapshot | None]] = []
         self._counter: int = 0
-        self._removed_any: bool = False
         self._max_history: int = 0
 
     def _apply(self, operation: Operation, *, may_conflict: bool = False) -> None:
@@ -118,13 +127,13 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
             event("rule:conflict")
             return
         _assert_codec_roundtrip(pending)
-        committed, after = commit(before, pending)
+        validated = pending.revalidate(before)
+        after = publish(before, validated.candidate, inodes=self._inodes)
+        committed = commit_published(validated, after)
         _assert_codec_roundtrip(committed)
         committed.verify_applied(after)
         self.history.append((committed, before))
         self.live = after
-        if isinstance(operation, Remove) and not operation.target.is_metadata:
-            self._removed_any = True
         self._max_history = max(self._max_history, len(self.history))
 
     @precondition(lambda self: _notes_path(self.live) is not None)
@@ -252,46 +261,41 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         _, sec_path, _ = sections[index % len(sections)]
         self._apply(Remove(target=sec_path), may_conflict=True)
 
+    def _undo(self, index: int) -> Reason | None:
+        """Return a refusal reason only when another edit could have changed the target."""
+        committed, before = self.history[index]
+        latest = index == len(self.history) - 1
+        try:
+            validated = committed.prepare_undo(self.live)
+        except ConflictError as err:
+            if latest and before is not None:
+                raise
+            return err.reason
+        self.live = publish(self.live, validated.inverse, inodes=self._inodes)
+        self.history.pop(index)
+        if latest and before is not None:
+            assert self.live.files == before.files
+            assert self.live.directories == before.directories
+        for idx in range(index, len(self.history)):
+            tx, _ = self.history[idx]
+            self.history[idx] = (tx, None)
+        return None
+
     @precondition(lambda self: bool(self.history))
     @rule()
     def undo_latest(self) -> None:
-        committed, before = self.history[-1]
-        if before is None:
-            try:
-                validated = committed.prepare_undo(self.live)
-            except ConflictError, TransactionError:
-                event("undo_latest:conflict")
-                return
-            self.live = publish(self.live, validated.inverse)
-            self.history.pop()
-            if not self.history:
-                self._removed_any = False
-            event("undo_latest:ok_diverged")
-            return
-        validated = committed.prepare_undo(self.live)
-        self.live = publish(self.live, validated.inverse)
-        self.history.pop()
-        if not self.history:
-            self._removed_any = False
-        event("undo_latest:ok_exact")
-        assert self.live.files == before.files
+        exact = self.history[-1][1] is not None
+        if self._undo(len(self.history) - 1) is None:
+            event("undo_latest:ok_exact" if exact else "undo_latest:ok_diverged")
+        else:
+            event("undo_latest:conflict")
 
     @precondition(lambda self: len(self.history) >= 2)
-    @rule(index=st.integers(min_value=0, max_value=10))
-    def undo_earlier(self, index: int) -> None:
-        pick = index % (len(self.history) - 1)
-        committed, _ = self.history[pick]
-        try:
-            validated = committed.prepare_undo(self.live)
-        except ConflictError, TransactionError:
-            event("undo_earlier:conflict")
-            return
-        self.live = publish(self.live, validated.inverse)
-        self.history.pop(pick)
-        for idx in range(pick, len(self.history)):
-            tx, _ = self.history[idx]
-            self.history[idx] = (tx, None)
-        event("undo_earlier:ok")
+    @rule(data=st.data())
+    def undo_earlier(self, data: st.DataObject) -> None:
+        index = data.draw(st.integers(0, len(self.history) - 2))
+        reason = self._undo(index)
+        event("undo_earlier:ok" if reason is None else "undo_earlier:conflict")
 
     @invariant()
     def all_markdown_remains_valid_and_lossless(self) -> None:
@@ -304,7 +308,12 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
 
     @invariant()
     def live_links_stay_valid_without_removals(self) -> None:
-        if self._removed_any:
+        operations = (
+            item.step.operation for tx, _ in self.history for item in tx.steps
+        )
+        if any(
+            isinstance(op, Remove) and not op.target.is_metadata for op in operations
+        ):
             return
         broken = query_vfs(
             session(self.live).workspace, VfsQuery(select=".audit.broken[]")
@@ -314,13 +323,84 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
     @invariant()
     def empty_history_restores_seed_bytes(self) -> None:
         if not self.history:
-            assert self.live.files == _seed_snapshot().files
+            seed = _seed_snapshot()
+            assert self.live.files == seed.files
+            assert self.live.directories == seed.directories
 
     def teardown(self) -> None:
         target(float(self._max_history), label="history_depth")
+        while self.history:
+            blocked: set[Reason] = set()
+            for index in reversed(range(len(self.history))):
+                reason = self._undo(index)
+                if reason is None:
+                    self.live_links_stay_valid_without_removals()
+                    break
+                blocked.add(reason)
+            else:
+                # Out-of-order undo can remove a placement anchor or make a heading ambiguous.
+                event(f"cleanup:blocked ({', '.join(sorted(blocked))})")
+                self.all_markdown_remains_valid_and_lossless()
+                return
+        event("cleanup:restored")
+        self.empty_history_restores_seed_bytes()
 
 
 TestMarkdownWorkspaceMachine = MarkdownWorkspaceMachine.TestCase
+
+
+# Each site keeps its immediate neighbors, even when two share a paragraph.
+_PROSE_SITES = [
+    ("README.md", "connected notes"),
+    ("README.md", "organizes"),
+    ("README.md", "clear subject"),
+    ("docs/guide.md", "explore Project"),
+    ("docs/guide.md", "groups pages"),
+    ("docs/guide.md", "sequence of actions"),
+    ("docs/guide.md", "term is unfamiliar"),
+    ("docs/setup.md", "installation command"),
+    ("docs/operations.md", "normal update"),
+    ("docs/operations.md", "April review"),
+]
+
+
+@given(
+    sites=st.lists(st.sampled_from(_PROSE_SITES), min_size=3, max_size=10, unique=True),
+    data=st.data(),
+)
+def test_independent_updates_survive_shuffled_undo(
+    atlas_snapshot: Snapshot, sites: list[tuple[str, str]], data: st.DataObject
+) -> None:
+    """Every intermediate workspace must contain exactly the still-active replacements."""
+    live = atlas_snapshot
+    active: dict[int, CommittedTransaction] = {}
+
+    def check_workspace() -> None:
+        expected = dict(atlas_snapshot.files)
+        for i in active:
+            name, word = sites[i]
+            path = PurePosixPath(name)
+            expected[path] = expected[path].replace(
+                word.encode(), f"token-{i}".encode()
+            )
+        assert live.files == expected
+        assert live.directories == atlas_snapshot.directories
+
+    for i, (name, word) in enumerate(sites):
+        update = Update(
+            target=VfsPath.parse(name),
+            scope=UpdateScope.PROSE,
+            old=word,
+            new=f"token-{i}",
+        )
+        pending, _ = plan(live, (update,))
+        active[i], live = commit(live, pending)
+        check_workspace()
+
+    for i in data.draw(st.permutations(list(active)), label="undo order"):
+        inverse = active.pop(i).prepare_undo(live).inverse
+        live = publish(live, inverse)
+        check_workspace()
 
 
 @given(
@@ -366,7 +446,7 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
         elif step == "insert":
             op = Insert(
                 content=f"## Extra {idx}\n\nBody {idx}.\n",
-                destination=VfsDestination(VfsPath.parse("guide.md/# Guide")),
+                destination=VfsDestination.parse("guide.md/# Guide"),
             )
         elif step == "archive":
             source = VfsPath.parse(notes.as_posix())
@@ -439,12 +519,12 @@ def test_algebraic_forward_inverse_operations_restore_exact_state(
         )
         inv = Move(
             source=VfsPath.parse(dest),
-            destination=VfsDestination(VfsPath.parse("notes.md")),
+            destination=VfsDestination.parse("notes.md"),
         )
     elif case == "move_section":
         fwd = Move(
             source=VfsPath.parse("guide.md/# Guide/## Setup"),
-            destination=VfsDestination(VfsPath.parse("notes.md/# Notes")),
+            destination=VfsDestination.parse("notes.md/# Notes"),
         )
         inv = Move(
             source=VfsPath.parse("notes.md/# Notes/## Setup"),
@@ -471,7 +551,7 @@ def test_algebraic_forward_inverse_operations_restore_exact_state(
         sec_title = f"Extra {fresh_word}"
         fwd = Insert(
             content=f"## {sec_title}\n\nTemp.\n",
-            destination=VfsDestination(VfsPath.parse("guide.md/# Guide")),
+            destination=VfsDestination.parse("guide.md/# Guide"),
         )
         inv = Remove(target=VfsPath.parse(f"guide.md/# Guide/## {sec_title}"))
     else:

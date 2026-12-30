@@ -3,7 +3,9 @@ title: Query Fields
 description: Look up jq fields, built-in helpers, link and file-change records, and output formats in the CLI and MCP.
 ---
 
-Use `-s` in the CLI or `select` in MCP. A [virtual path](/mdrefit/concepts/virtual-paths/) gives you a [node](#node-fields). A bare edit ID gives you an [edit](#edit-fields). See [built-in helpers](#built-in-jq-helpers), [output formats](#output-formats) or the [jq guide](/mdrefit/guides/querying-with-jq/) for filtering and sorting.
+Use `-s` in the CLI or `select` in MCP. A [virtual path](/mdrefit/concepts/virtual-paths/) gives you a [node](#node-fields). A bare edit ID gives you an [edit](#edit-fields).
+
+New to jq? Start with [How to read a query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). For a specific task, jump to [built-in helpers](#built-in-jq-helpers) or [output formats](#output-formats).
 
 <!-- jq:example -->
 

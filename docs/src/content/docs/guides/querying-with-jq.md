@@ -5,7 +5,9 @@ description: Read a section, find incoming links, generate a table of contents a
 
 ## Your first query
 
-Start in a disposable copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Each recipe uses the original files. Keep previews unapplied. Replace a name ending in `_ID` with that recipe’s full edit ID. Output examples separate stdout and stderr.
+Start in a copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). mdrefit includes a jq interpreter, so you can run these examples without installing jq.
+
+In the first command, `docs/setup.md` is the file to read, `-s tree` asks for its heading tree and `-F plain` prints each line without JSON quotes. Try replacing just the filename.
 
 <!-- examples:start -->
 
@@ -24,7 +26,9 @@ setup.md
     └── Install
 ```
 
-List a document’s headings as section paths.
+Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
+
+List the exact path to each heading.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
@@ -36,7 +40,9 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-Quote the full path for Install to read only that section.
+Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
+
+Read only the Install section.
 
 ```sh
 mdrefit query 'docs/setup.md/# Setup/## Install'
@@ -52,27 +58,82 @@ uv sync
 ```
 ````
 
-Check the document’s heading style.
+<!-- /examples -->
+
+## How to read a query
+
+The expression after `-s` starts with one input, the file or section you named. A pipe (`|`) passes each result to the next step. Single quotes keep the shell from treating those pipes as separate commands.
+
+<!-- examples:basics -->
+
+**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
+
+Start at one section. The dot means the current input. `.title` reads its heading text.
 
 ```sh
-mdrefit query docs/setup.md -s '.heading_style' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title' -F plain
 ```
 
 ```text title="stdout"
-atx
+Install
 ```
 
-The H1 and H2 headings use `#` markers (`atx`).
+Start at the file instead. Visit its nodes, keep sections and read each title.
+
+```sh
+mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
+```
+
+```text title="stdout"
+Setup
+Requirements
+Install
+```
+
+Keep only level-two headings. `select` passes on each section where the test is true. `==` tests equality.
+
+```sh
+mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | .title' -F plain
+```
+
+```text title="stdout"
+Requirements
+Install
+```
+
+Ask for two fields per section. `{title, path}` creates an object. Use `-F ndjson` to print one JSON value per line.
+
+```sh
+mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | {title, path}' -F ndjson
+```
+
+```text title="stdout"
+{"title": "Requirements", "path": "docs/setup.md/# Setup/## Requirements"}
+{"title": "Install", "path": "docs/setup.md/# Setup/## Install"}
+```
+
+Collect all three titles in one array by wrapping the expression in brackets.
+
+```sh
+mdrefit query docs/setup.md -s '[walk | sections | .title]' -F ndjson
+```
+
+```text title="stdout"
+["Setup", "Requirements", "Install"]
+```
 
 <!-- /examples -->
 
-When copying or moving sections into another document, mdrefit matches the destination's H1 and H2 style when it has a clear preference.
+Brackets work in both directions. `[expression]` collects results into an array. Adding `[]` after an array, as in `.children[]`, gives you one result per item.
+
+Use the [jq manual](https://jqlang.org/manual/) for the language and [mdrefit’s fields and helpers](/mdrefit/reference/query-fields/) for what you can ask about a file, section or edit.
 
 ### Combine an outline with a query
 
-The `-s` expression starts with **one object**. Filter nodes before `tree` while you can still access fields like `.title`. For example, `walk | sections | select(.title == "Move a guide") | tree` prints the subtree of each matching section.
+`tree` emits one line at a time. Use `[tree]` for an array of lines or `[tree] | join("\n")` for one multiline string. For clickable Markdown links, [generate a table of contents](#generate-a-table-of-contents) with `walk | toc`.
 
-After `tree`, each result is a line of text. Use `tree | select(contains("Install"))` to keep matching lines or `[tree] | join("\n")` for a single multiline string. Filtering lines keeps their original indentation and branch marks.
+- **Choose a branch first.** `walk | sections | select(.title == "Move a guide") | tree` prints the matching section and its children.
+- **Search the printed lines.** `tree | select(contains("Install"))` keeps only matching lines, with their original indentation and branch marks.
 
 <!-- examples:tree -->
 
@@ -114,6 +175,28 @@ mdrefit query docs -s 'walk_fs | documents | select(.name == "setup.md") | {path
 ```
 
 <!-- /examples -->
+
+### Check heading style
+
+<!-- examples:style -->
+
+**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
+
+Check the document’s heading style.
+
+```sh
+mdrefit query docs/setup.md -s '.heading_style' -F plain
+```
+
+```text title="stdout"
+atx
+```
+
+The H1 and H2 headings use `#` markers (`atx`).
+
+<!-- /examples -->
+
+When copying or moving sections into another document, mdrefit matches the destination's H1 and H2 style when it has a clear preference.
 
 ### Read just the body or immediate children
 
@@ -203,8 +286,6 @@ Migration notes
 
 <!-- /examples -->
 
-New to filters? The [jq manual](https://jqlang.org/manual/) explains pipes, arrays, `select` and variables. mdrefit runs expressions with purejq and adds its own [fields and helpers](/mdrefit/reference/query-fields/), including `walk_fs` and `walk`.
-
 ## Find images and incoming links
 
 <!-- examples:images -->
@@ -223,7 +304,25 @@ mdrefit query docs -s 'walk | .links[]? | select(.kind == "image") | .target' -F
 https://example.com/example.png
 ```
 
+`.links[]` emits each written link. The `?` skips nodes without a link list. `select(.kind == "image")` keeps only images.
+
+Switch to `.resolved_links` to check destinations. Only resolved records have `status`. An external URL is classified without fetching it.
+
+```sh
+mdrefit query docs -s 'walk | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
+```
+
+```text title="stdout"
+{"target": "../assets/teal.png", "status": "ok"}
+{"target": "../assets/amber.jpg", "status": "ok"}
+{"target": "https://example.com/example.png", "status": "external"}
+```
+
 <!-- /examples -->
+
+### Find incoming links
+
+`.links` looks out from the current section. `.backlinks` looks for links pointing **to that exact section**. Start with `.backlinks[].document` for the source filenames. To see where each link appears, keep the full records until you select the source section and line number.
 
 <!-- examples:links -->
 
@@ -232,23 +331,25 @@ https://example.com/example.png
 Find incoming links to this exact heading and their source lines.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[] | {source, line}' -F ndjson
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document)[] | {source, line}' -F ndjson
 ```
 
 ```text title="stdout"
-{"source": "docs/guide.md/# Guide/## First steps", "line": 7}
 {"source": "README.md/# Project Atlas", "line": 5}
+{"source": "docs/guide.md/# Guide/## First steps", "line": 7}
 ```
+
+`sort_by(.document)` orders links by source filename. The trailing `[]` gives the next step one link at a time.
 
 Include links to the document and all its descendants.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document | ascii_downcase)[] | {source, line, target}' -F ndjson
+mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document)[] | {source, line, target}' -F ndjson
 ```
 
 ```text title="stdout"
-{"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
 {"source": "README.md/# Project Atlas", "line": 5, "target": "docs/setup.md#install"}
+{"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
 ```
 
 Both targets end in `#install` because no other node in this document has incoming links.
@@ -464,11 +565,15 @@ mdrefit query assets -s 'walk_fs | files | {path, n_bytes}' -F ndjson
 
 ## Generate a table of contents
 
+In a query on `docs/setup.md`, `toc` produces local links such as `#install`. In a prepared edit, it builds links relative to the file receiving the contents list.
+
+Keep these previews unapplied. Replace each placeholder ending in `_ID` with the full edit ID from that example’s `prepare` command.
+
 <!-- examples:index -->
 
 **Before** — `docs/setup.md` has three headings. There is no `index.md` at the workspace root.
 
-Print a contents list through H3. A query on the source uses local fragments.
+Print a contents list through H3. The number in `toc(3)` sets the deepest heading level to include.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk | toc(3)' -F plain

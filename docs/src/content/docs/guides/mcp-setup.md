@@ -45,10 +45,10 @@ Add the `mdrefit` entry to your existing `mcpServers` object or use the whole ex
 | Client | Configuration |
 | - | - |
 | Antigravity | `~/.gemini/config/mcp_config.json` |
-| Claude Desktop | `claude_desktop_config.json` |
+| Claude Desktop | Open [Settings → Developer → Edit Config](https://modelcontextprotocol.io/docs/develop/connect-local-servers) to edit `claude_desktop_config.json`. Restart Claude Desktop after saving. |
 | [Pi CLI](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/mcp.md) | `~/.pi/agent/mcp.json` for your user or `.pi/mcp.json` for a trusted project |
 
-If you use the optional [pi-mcp-adapter](https://pi.dev/packages/pi-mcp-adapter) extension, run `/mcp-adapter setup` to configure it separately.
+Pi 0.99 and later read the files above directly. The optional [pi-mcp-adapter](https://pi.dev/packages/pi-mcp-adapter) replaces Pi's built-in MCP support and reads the same files. You can use `/mcp-adapter setup` to import servers from other clients.
 
 Replace the placeholder paths before copying. Use absolute paths with forward slashes, including on Windows (for example, `C:/projects/atlas-demo`). For a local checkout, `uv run --directory` starts the server inside the mdrefit source directory. Set `MCP_WORKSPACE_ROOT` separately to the project you want to **edit**. For a Git install, omit `env` if the client starts in the target workspace or passes `workspace` per call.
 
@@ -86,6 +86,26 @@ Reload your client's MCP configuration and call `workspace` with `{}`. Check tha
 
 If the directory is wrong or `null`, stop. Call `workspace` with `{"path":"/abs/path/to/atlas-demo"}` using your actual path, then check `workspace` again. See [workspace resolution order](#workspace-resolution-order) if you expected a different default.
 
+### Read a section and check its links
+
+In Project Atlas, call `query` with this input. The `root` is the full path to the Requirements section. With no `select`, the first item in `items` is the section text, starting with `## Requirements`.
+
+```json
+{ "root": "docs/setup.md/# Setup/## Requirements" }
+```
+
+Call `query` again with the same `root`. The `select` field takes the same [jq expression](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) as `-s` in the CLI.
+
+<!-- dprint-ignore -->
+```json
+{
+  "root": "docs/setup.md/# Setup/## Requirements",
+  "select": ".resolved_links[] | {target, resolved, status}"
+}
+```
+
+`.resolved_links[]` gives you one link at a time. The pipe (`|`) passes each link to `{target, resolved, status}`, which keeps just those three fields. Here, `../notes/environment.txt` resolves to `notes/environment.txt` in the workspace and its `status` is `ok`.
+
 ## Give an agent the mdrefit skill
 
 The optional `mdrefit` skill covers both the CLI and the five MCP tools. Choose the option your client supports.
@@ -110,7 +130,7 @@ If you want to review the edit yourself, set that expectation in your first mess
 
 Use the following tool calls in order. When a result is truncated, continue with `skip=next_skip` before deciding what to do.
 
-1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Inspect incoming links to the source and its descendants with `{"root":"docs/tutorials","select":"walk | .backlinks[]?"}`.
+1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Then query `{"root":"docs/tutorials","select":"walk | .backlinks[]?"}`. Here `walk` visits the folder and its descendants, and `.backlinks[]?` lists incoming links wherever that field is available.
 2. Call `prepare_edit` once. Even a single step goes in an array. Preparation saves the review without changing the files.
 
    ```json
@@ -121,11 +141,9 @@ Use the following tool calls in order. When a result is truncated, continue with
 4. Call `query` with `{"root":"2e50d8e9","select":".changes[] | {path, diff}"}`. Check the destinations, link repairs and warnings. Read a moved file at `{"root":"2e50d8e9/docs/guides/first-note.md"}`.
 5. Once you approve the changes, apply them in the CLI or have the agent call `apply_edit` with `{"edit_id":"2e50d8e9"}`.
 
-After apply, the same file query reads the verified applied file. Querying the bare ID now previews the reversal (`mode: "undo_preview"`). Review that inverse diff before calling `undo_edit` with the same ID.
+After apply, the same file query reads the verified applied file. To reverse the edit, repeat the diff query from step 4. Check for `mode: "undo_preview"` and confirm that the folder and links would move back. Then call `undo_edit` with `{"edit_id":"2e50d8e9"}`, substituting your ID.
 
 ### Keep reviews short
-
-List immediate paths with `select=".children[].path"` or written destinations with `select="walk | .links[]?.target"`. Read a section by its path.
 
 Review `.stats` first. For large edits, request one excerpt per file so the server can split the results across pages. Whole-edit `.trimmed` returns a single string.
 
@@ -137,9 +155,31 @@ If `prepare_edit` reports a saved ID on a result error, query that ID with a sma
 
 ### Review an agent's edit in the CLI
 
-Once the agent returns the full `edit_id` from `prepare_edit`, open a terminal in the same workspace and use the same [state directory](/mdrefit/concepts/safety-and-transactions/#global-state-directory).
+Ask the agent to stop after `prepare_edit`. Open a terminal in the same workspace and use the same [state directory](/mdrefit/concepts/safety-and-transactions/#global-state-directory). Replace `EDIT_ID` with the full ID the agent returned. If you lose it, `mdrefit status -n 0` lists all saved edits.
 
-Run `mdrefit query EDIT_ID -s '.diff' -F raw` with that ID to [review the full diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches). If you lose the ID, run `mdrefit status -n 0` to list all saved edits. Confirm the intended changes before applying. Only one side needs to apply the edit.
+Review the [full diff](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches), including changes to links in other files.
+
+```sh placeholder="EDIT_ID"
+mdrefit query EDIT_ID -s '.diff' -F raw
+```
+
+If the proposed changes look right, apply them once. The agent can now read the updated files.
+
+```sh placeholder="EDIT_ID"
+mdrefit apply EDIT_ID
+```
+
+To undo, first run the same query again. It now shows the changes that would restore the original files.
+
+```sh placeholder="EDIT_ID"
+mdrefit query EDIT_ID -s '.diff' -F raw
+```
+
+If the reversal looks right, undo the edit.
+
+```sh placeholder="EDIT_ID"
+mdrefit undo EDIT_ID
+```
 
 ```mermaid
 ---

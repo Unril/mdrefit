@@ -359,30 +359,25 @@ class CliContext:
     def write_stdout_ndjson(self, items: Iterable[object]) -> None:
         """Stream items as UTF-8 newline-delimited JSON records to stdout."""
         stream = self.stdout_stream()
+        lines = (json.dumps(item, ensure_ascii=False) for item in items)
         if not self.use_color():
-            for item in items:
-                _write_utf8_pipe(stream, json.dumps(item, ensure_ascii=False) + "\n")
+            for line in lines:
+                _write_utf8_pipe(stream, line + "\n")
             return
         highlighter = JSONHighlighter()
         if self.stdout_is_tty():
             console = self.make_console(force_terminal=True)
-            for item in items:
-                console.print(
-                    highlighter(json.dumps(item, ensure_ascii=False)),
-                    end="\n",
-                    soft_wrap=True,
-                )
-            return
-        stream, buf, console = self._pipe_console(for_stderr=False, force_terminal=True)
-        for item in items:
-            console.print(
-                highlighter(json.dumps(item, ensure_ascii=False)),
-                end="\n",
-                soft_wrap=True,
+            buf = None
+        else:
+            stream, buf, console = self._pipe_console(
+                for_stderr=False, force_terminal=True
             )
-            _write_utf8_pipe(stream, buf.getvalue())
-            buf.seek(0)
-            buf.truncate(0)
+        for line in lines:
+            console.print(highlighter(line), soft_wrap=True)
+            if buf is not None:
+                _write_utf8_pipe(stream, buf.getvalue())
+                buf.seek(0)
+                buf.truncate(0)
 
     def write_diagnostic(self, message: str, *, style: str | None = None) -> None:
         """Write a diagnostic line to stderr without interpreting Rich markup tags."""

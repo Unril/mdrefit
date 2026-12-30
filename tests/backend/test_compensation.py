@@ -56,11 +56,11 @@ def test_reciprocal_section_swap_compensates_then_round_trips(
         backend,
         Move(
             source=VfsPath.parse("a.md/# A/## One"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         Move(
             source=VfsPath.parse("b.md/# B/## Two"),
-            destination=VfsDestination(VfsPath.parse("a.md")),
+            destination=VfsDestination.parse("a.md"),
         ),
     )
 
@@ -353,7 +353,7 @@ def test_end_to_end_s15_extract_and_dir_cleanup_on_real_disk(
 
     move = Move(
         source=VfsPath.parse("guide.md/# Guide/## Installation"),
-        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
+        destination=VfsDestination.parse("tutorials/setup.md"),
     )
     tx, _ = plan(FileSystem(root), (move,), repair_links=True)
     candidate = tx.revalidate(FileSystem(root))
@@ -480,15 +480,13 @@ def _directory_rewrite_batch(root: Path) -> FileBatch:
     [
         pytest.param(Remove(target=VfsPath.parse("e/sub")), id="removed-subdirectory"),
         pytest.param(
-            Insert(
-                content="new\n", destination=VfsDestination(VfsPath.parse("e/new.md"))
-            ),
+            Insert(content="new\n", destination=VfsDestination.parse("e/new.md")),
             id="created-file",
         ),
         pytest.param(
             Insert(
                 content="new\n",
-                destination=VfsDestination(VfsPath.parse("e/nested/new.md")),
+                destination=VfsDestination.parse("e/nested/new.md"),
             ),
             id="created-parents",
         ),

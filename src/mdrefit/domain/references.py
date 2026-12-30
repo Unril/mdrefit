@@ -147,6 +147,15 @@ class Reference:
     section: Section | None
     path_present: bool
 
+    @property
+    def is_dangling(self) -> bool:
+        """Check local paths and heading targets against the indexed revision."""
+        link = self.occurrence
+        return link.target is not None and (
+            not self.path_present
+            or (bool(anchor_slug(link.link.fragment)) and self.section is None)
+        )
+
     def expected_path(self, mapping: Mapping[VfsPath, VfsPath]) -> str:
         """Follow relocated targets but preserve paths that were already missing."""
         target = self.occurrence.target
@@ -433,6 +442,7 @@ class ReferenceIndex:
         anchors = {key: node for node, key in self.anchors.items()}
         self.references: list[Reference] = []
         self.addresses = collect_addresses(documents)
+        self._broken_labels: defaultdict[VfsPath, set[str]] = defaultdict(set)
         for occurrence in occurrences:
             link = occurrence.link
             section = (
@@ -442,12 +452,21 @@ class ReferenceIndex:
                 else None
             )
             present = _path_present(lookup, occurrence.target, link.spelling)
-            self.references.append(Reference(occurrence, section, present))
+            ref = Reference(occurrence, section, present)
+            self.references.append(ref)
+            if link.binding is not None and ref.is_dangling:
+                self._broken_labels[occurrence.document].add(link.binding)
 
     def prior_links(
-        self, moves: tuple[Relocation, ...]
+        self,
+        moves: tuple[Relocation, ...],
+        *,
+        removed: VfsPath | None,
+        uses: Mapping[Owner, set[str]],
     ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
-        """Remember dangling links into a vacant destination at their pre-move addresses."""
+        """Keep the original link evidence needed to validate undo."""
+        if removed is not None:
+            return self._section_links(removed, uses)
         return tuple(
             (self.addresses[link.owner], link.fragment, link.link.signature)
             for move in moves
@@ -456,6 +475,51 @@ class ReferenceIndex:
             and (link := ref.occurrence).target is not None
             and link.target.has_prefix(move.destination)
         )
+
+    def _section_links(
+        self, section: VfsPath, uses: Mapping[Owner, set[str]]
+    ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
+        """Record dangling subtree links and working document-level label bindings."""
+        root = next(
+            (node for node, path in self.addresses.items() if path == section), None
+        )
+        if not isinstance(root, Section):
+            raise ConflictError(Reason.MODIFIED, f"Section address changed: {section}")
+        # Untitled descendants own links even though they have no VFS address.
+        owners = set(walk(root))
+        dangling = tuple(
+            (
+                self.addresses.get(link.owner, section),
+                link.fragment,
+                link.link.signature,
+            )
+            for ref in self.references
+            if (link := ref.occurrence).owner in owners and ref.is_dangling
+        )
+        labels = {label for owner in owners for label in uses.get(owner, ())}
+        if not labels:
+            return dangling
+        path, _ = self.anchors[root]
+        working = labels.difference(self._broken_labels.get(path, ()))
+        return dangling + tuple(
+            (path, Fragment.REFERENCES, label) for label in sorted(working)
+        )
+
+    def verify_restored_section(
+        self,
+        section: VfsPath,
+        uses: Mapping[Owner, set[str]],
+        prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
+    ) -> None:
+        """Reject new dangling links and loss of previously working reference labels."""
+        prior = Counter(prior_links)
+        current = Counter(self._section_links(section, uses))
+        if any(part != Fragment.REFERENCES for _, part, _ in current - prior) or any(
+            part == Fragment.REFERENCES for _, part, _ in prior - current
+        ):
+            raise ConflictError(
+                Reason.MODIFIED, f"Restoring {section} would break a link"
+            )
 
     def original_slug(self, section: Section) -> str:
         """Return the bind-time anchor slug recorded for section, raising if unknown."""

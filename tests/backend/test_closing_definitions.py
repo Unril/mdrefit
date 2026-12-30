@@ -54,7 +54,7 @@ def test_body_replacement_preserves_definition_separator() -> None:
 
 
 def test_insert_definitions_into_document_without_closing_block() -> None:
-    slot = VfsDestination(VfsPath.parse("notes.md/@references"))
+    slot = VfsDestination.parse("notes.md/@references")
     _assert_notes_round_trip(
         b"# Main\nOld",
         Insert(content="[a]: target.md\n", destination=slot),
@@ -65,7 +65,7 @@ def test_insert_definitions_into_document_without_closing_block() -> None:
 def test_insert_section_cannot_discard_definitions() -> None:
     path = PurePosixPath("notes.md")
     base = Snapshot({path: b"# Main\n"})
-    slot = VfsDestination(VfsPath.parse("notes.md"))
+    slot = VfsDestination.parse("notes.md")
     with raises_conflict(Reason.CONSTRAINT, match="@references"):
         plan(base, (Insert(content="# More\n\n[a]: target.md\n", destination=slot),))
 
@@ -104,7 +104,7 @@ def test_transfer_closing_definitions_rebases_links_and_roundtrips(
     [
         Move(
             source=VfsPath.parse("a.md/@references"),
-            destination=VfsDestination(VfsPath.parse("z/b.md")),
+            destination=VfsDestination.parse("z/b.md"),
         ),
         Remove(target=VfsPath.parse("a.md/@references")),
     ],
@@ -146,11 +146,11 @@ def test_departing_definitions_warn_only_for_resolved_donor_uses(
     [
         Move(
             source=VfsPath.parse("a.md/@references"),
-            destination=VfsDestination(VfsPath.parse("z/b.md")),
+            destination=VfsDestination.parse("z/b.md"),
         ),
         Insert(
             content=VfsPath.parse("a.md/@references"),
-            destination=VfsDestination(VfsPath.parse("z/b.md")),
+            destination=VfsDestination.parse("z/b.md"),
         ),
         move_file(PurePosixPath("a.md"), PurePosixPath("z/b.md")),
     ],
@@ -189,7 +189,7 @@ def test_copy_definitions_preserves_donor_uses_without_a_split_warning() -> None
     )
     operation = Insert(
         content=VfsPath.parse("a.md/@references"),
-        destination=VfsDestination(VfsPath.parse("b.md")),
+        destination=VfsDestination.parse("b.md"),
     )
     _, candidate = plan(base, (operation,), repair_links=True)
     assert not any(
@@ -244,7 +244,7 @@ def test_section_transfer_keeps_its_parsed_definition_without_a_split_warning(
         }
     )
     source = VfsPath.parse("a.md/# Guide")
-    destination = VfsDestination(VfsPath.parse("b.md"))
+    destination = VfsDestination.parse("b.md")
     operation = (
         Insert(content=source, destination=destination)
         if copied
@@ -310,7 +310,7 @@ def test_duplicate_omission_does_not_transfer_an_orphan_separator_to_the_receive
     )
     operation = Insert(
         content=VfsPath.parse("a.md/@references"),
-        destination=VfsDestination(VfsPath.parse("b.md")),
+        destination=VfsDestination.parse("b.md"),
     )
     tx, _ = plan(base, (operation,))
     committed, applied = commit(base, tx)
@@ -324,7 +324,7 @@ def test_literal_insert_rejects_conflicting_normalized_labels() -> None:
     base = Snapshot({PurePosixPath("b.md"): b"[my label]: base.md\n"})
     operation = Insert(
         content="[ My  Label ]: changed.md\n",
-        destination=VfsDestination(VfsPath.parse("b.md/@references")),
+        destination=VfsDestination.parse("b.md/@references"),
     )
     with raises_conflict(Reason.CONSTRAINT, match="MY LABEL"):
         plan(base, (operation,))
@@ -335,15 +335,15 @@ def test_literal_insert_rejects_conflicting_normalized_labels() -> None:
     [
         Insert(
             content="[  First ]: image.png\n[keep]: docs/new.png\n",
-            destination=VfsDestination(VfsPath.parse("b.md/@references")),
+            destination=VfsDestination.parse("b.md/@references"),
         ),
         Insert(
             content=VfsPath.parse("docs/a.md/@references"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         Move(
             source=VfsPath.parse("docs/a.md/@references"),
-            destination=VfsDestination(VfsPath.parse("b.md")),
+            destination=VfsDestination.parse("b.md"),
         ),
         move_file(PurePosixPath("docs/a.md"), PurePosixPath("b.md")),
     ],
@@ -383,7 +383,7 @@ def test_copy_definitions_rejects_normalized_conflicts() -> None:
             (
                 Insert(
                     content=VfsPath.parse("a.md/@references"),
-                    destination=VfsDestination(VfsPath.parse("b.md")),
+                    destination=VfsDestination.parse("b.md"),
                 ),
             ),
         )

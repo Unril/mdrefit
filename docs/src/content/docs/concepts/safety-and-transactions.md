@@ -93,7 +93,9 @@ Inspect the current files and prepare a new edit for the changes you still want.
 - **Markdown.** Moves, merges and updates must keep headings within H1-H6. Documents can have YAML (`---`) or TOML (`+++`) frontmatter.
 - **Local links.** mdrefit checks workspace paths and `#fragment` anchors in links, images and reference definitions. It reports web URLs as `"external"` without fetching them and leaves `[[wikilinks]]` and site-root URLs (`/docs/...`) untouched.
 - **Automatic repairs.** Moves, copies, inserts and heading updates repair links by default. To skip repairs, use `--no-repair-links` in the CLI or `"repair_links": false` in MCP. For `update`, mdrefit accepts either setting only with `--scope heading` in the CLI or `"scope": "heading"` in MCP.
+- **Undoing a file move.** If the old path is free, undo moves the regular file now at the destination back to it, preserving later edits. If you reused the destination for a different file, inspect its contents before undoing. A rename-only diff shows just the paths. Undo edits made at the new path first if you want to reverse those too. Their saved paths do not follow the file back. Directory moves still require the original members.
 - **Undoing extraction or copy.** Undo deletes a new file only if you have added no independent content. Remaining links to the file trigger a dangling-link warning. With repairs enabled, a new `#fragment` link to a moved section blocks undo with `UNDO_FILE_CHANGED`.
+- **Restoring a removed section.** With repairs enabled, undo stops if a working link would lose its target or its reference definition, even when the definition was elsewhere in the document. Restore the missing file, heading or definition and retry. A definition updated to point to a moved file still works. Links that were already broken can return unchanged.
 
 ## Incomplete edits
 

@@ -194,11 +194,7 @@ def test_full_document_insert_into_vacant_path_and_undo() -> None:
     base = Snapshot({})
     ins_tx, _ = plan(
         base,
-        (
-            Insert(
-                content=full_doc, destination=VfsDestination(VfsPath.parse("new.md"))
-            ),
-        ),
+        (Insert(content=full_doc, destination=VfsDestination.parse("new.md")),),
     )
     committed, ins_live = commit(base, ins_tx)
     assert ins_live.files[PurePosixPath("new.md")] == full_doc.encode()
@@ -598,7 +594,7 @@ def test_move_suggests_a_missing_parent_without_making_the_source_optional() -> 
     base = guide_snapshot("# Guide\n\n## Installation\n\nSteps.\n")
     move = Move(
         source=VfsPath.parse("guide.md/## Installation"),
-        destination=VfsDestination(VfsPath.parse("install.md")),
+        destination=VfsDestination.parse("install.md"),
     )
     with raises_conflict(Reason.MISSING) as error:
         plan(base, (move,))
@@ -683,7 +679,7 @@ def test_cross_file_move_keeps_blank_line_before_donor_references() -> None:
     )
     move = Move(
         source=VfsPath.parse("donor.md/# Donor/## Move"),
-        destination=VfsDestination(VfsPath.parse("dest.md/# Dest")),
+        destination=VfsDestination.parse("dest.md/# Dest"),
     )
     tx, _ = plan(base, (move,))
     committed, live = commit(base, tx)

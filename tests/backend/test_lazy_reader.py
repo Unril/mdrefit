@@ -1,6 +1,7 @@
 """Check the physical read budget and transaction boundary on in-memory revisions."""
 
 import os
+from itertools import count
 from pathlib import Path, PurePosixPath
 from unittest.mock import Mock
 
@@ -40,7 +41,6 @@ from mdrefit.storage.workspace import (
     resolve_rename_path,
 )
 from tests.assertions import raises_conflict, raises_storage
-from tests.backend.support import plan
 
 from .pub_helpers import create_symlink_or_skip
 from .support import (
@@ -49,6 +49,7 @@ from .support import (
     commit_published,
     commit_validated,
     move_file,
+    plan,
     publish,
 )
 from .support import section_update as update
@@ -436,7 +437,7 @@ def test_list_directory_skips_symlinks_while_resolve_rejects_them(
         fs.resolve_physical(PurePosixPath("alias.md"))
 
 
-def test_move_records_verified_physical_evidence_on_commit() -> None:
+def test_opaque_file_undo_guards_current_identity_without_reading_bytes() -> None:
     old, new = PurePosixPath("asset.bin"), PurePosixPath("docs/asset.bin")
     identity = FileIdentity(1, 17)
     base = Snapshot({old: b"\xff"}, identities={old: identity})
@@ -451,9 +452,16 @@ def test_move_records_verified_physical_evidence_on_commit() -> None:
     live = CountingReader(published)
     committed.verify_applied(live)
     assert not live.read
-    replaced = Snapshot({new: b"\xff"}, identities={new: FileIdentity(1, 18)})
+    replacement = FileIdentity(1, 18)
+    replaced = Snapshot({new: b"\xfe"}, identities={new: replacement})
+    current = CountingReader(replaced)
+    inverse = committed.prepare_undo(current).inverse
+    assert not current.read
+    restored = publish(replaced, inverse)
+    assert restored.files == {old: b"\xfe"}
+    assert restored.identities[old] == replacement
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(CountingReader(replaced))
+        publish(published, inverse)
 
 
 def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
@@ -569,40 +577,32 @@ def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refre
         {path: b"## Installation\n\nUse Python.\n\nStore data in SQLite.\n"},
         identities={path: FileIdentity(1, 1)},
     )
-    first, _ = plan(FileSystem(initial), (update("Python", "Rust"),))
-    second, _ = plan(FileSystem(initial), (update("SQLite", "PostgreSQL"),))
+    inodes = count(2)
+    first, _ = plan(initial, (update("Python", "Rust"),))
+    second, _ = plan(initial, (update("SQLite", "PostgreSQL"),))
 
-    first_cand = first.revalidate(FileSystem(initial))
-    after_first = Snapshot(
-        publish(initial, first_cand.candidate).files,
-        identities={path: FileIdentity(1, 2)},
-    )
+    first_cand = first.revalidate(initial)
+    after_first = publish(initial, first_cand.candidate, inodes=inodes)
     first_committed = commit_published(first_cand, after_first)
 
-    second_cand = second.revalidate(FileSystem(after_first))
-    after_both = Snapshot(
-        publish(after_first, second_cand.candidate).files,
-        identities={path: FileIdentity(1, 3)},
-    )
+    second_cand = second.revalidate(after_first)
+    after_both = publish(after_first, second_cand.candidate, inodes=inodes)
     second_committed = commit_published(second_cand, after_both)
 
-    first_committed.verify_applied(FileSystem(after_both))
-    second_committed.verify_applied(FileSystem(after_both))
+    first_committed.verify_applied(after_both)
+    second_committed.verify_applied(after_both)
 
-    first_inv = first_committed.prepare_undo(FileSystem(after_both)).inverse
-    after_undo_first = Snapshot(
-        publish(after_both, first_inv).files, identities={path: FileIdentity(1, 4)}
-    )
+    first_inv = first_committed.prepare_undo(after_both).inverse
+    after_undo_first = publish(after_both, first_inv, inodes=inodes)
     assert after_undo_first.files[path] == (
         b"## Installation\n\nUse Python.\n\nStore data in PostgreSQL.\n"
     )
 
-    second_inv = second_committed.prepare_undo(FileSystem(after_undo_first)).inverse
-    restored = Snapshot(
-        publish(after_undo_first, second_inv).files,
-        identities={path: FileIdentity(1, 5)},
-    )
+    second_inv = second_committed.prepare_undo(after_undo_first).inverse
+    restored = publish(after_undo_first, second_inv, inodes=inodes)
     assert restored.files == initial.files
+    revisions = (initial, after_first, after_both, after_undo_first, restored)
+    assert len({snapshot.identities[path] for snapshot in revisions}) == len(revisions)
 
 
 def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> None:
@@ -635,14 +635,14 @@ def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> No
     inverse = committed.prepare_undo(FileSystem(published)).inverse
     assert publish(published, inverse).files == base.files
 
-    # An external replacement of the relocated member must still fail retry and undo.
+    # A later atomic save changes identity. Undo must guard the current revision.
     replaced = Snapshot(
         published_files,
         identities={destination: FileIdentity(1, 100), index: FileIdentity(1, 20)},
     )
-    for check in (committed.verify_applied, committed.prepare_undo):
-        with raises_conflict(Reason.MODIFIED):
-            check(FileSystem(replaced))
+    committed.verify_applied(FileSystem(replaced))
+    fresh = committed.prepare_undo(FileSystem(replaced)).inverse
+    assert publish(replaced, fresh).files == base.files
 
 
 def test_workspace_dot_mdrefit_is_treated_as_regular_directory(

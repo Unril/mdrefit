@@ -21,7 +21,9 @@ hero:
 
 ## Common queries
 
-After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run these read-only queries from the root of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace) or use your own workspace paths. The `$` marks the command. The lines below it show the result.
+After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run these read-only queries from the root of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Copy the command after `$`. The lines below it show the result.
+
+Try the first two commands with your own file in place of `docs/setup.md`. Keep `-s tree` for an outline or `-s 'walk | sections | .path'` for section paths. `-F plain` prints each result as plain text. Learn [how to read a jq query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) to adapt the other examples.
 
 <!-- examples:queries -->
 
@@ -35,7 +37,7 @@ setup.md
     └── Install
 ```
 
-**List a document’s headings as section paths.**
+**List the exact path to each heading.**
 
 ```sh
 $ mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
@@ -44,7 +46,7 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-**Quote the full path for Install to read only that section.**
+**Read only the Install section.**
 
 ````sh
 $ mdrefit query 'docs/setup.md/# Setup/## Install'
@@ -57,12 +59,12 @@ uv sync
 ```
 ````
 
-**Find the pages that link directly to the Install heading.**
+**Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.**
 
 ```sh
-$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
-docs/guide.md
+$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
 README.md
+docs/guide.md
 ```
 
 **Read just the `status` field from a document’s frontmatter.**

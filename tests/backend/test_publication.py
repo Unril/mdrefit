@@ -832,14 +832,14 @@ def test_undo_recreates_case_aliased_parent_before_nested_relocation(
             Step(
                 operation=Move(
                     source=VfsPath.parse("dst/sub"),
-                    destination=VfsDestination(VfsPath.parse("src")),
+                    destination=VfsDestination.parse("src"),
                 )
             ),
             Step(operation=Remove(target=VfsPath.parse("dst"))),
             Step(
                 operation=Move(
                     source=VfsPath.parse("src/x.md/# Title/## Sec"),
-                    destination=VfsDestination(VfsPath.parse("DST/old.md")),
+                    destination=VfsDestination.parse("DST/old.md"),
                 )
             ),
         )

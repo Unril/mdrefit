@@ -478,7 +478,7 @@ def test_malformed_and_virtual_links_classified_without_crashing() -> None:
         (
             Move(
                 source=VfsPath.parse("doc.md"),
-                destination=VfsDestination(VfsPath.parse("moved.md")),
+                destination=VfsDestination.parse("moved.md"),
             ),
         ),
         repair_links=True,
@@ -614,7 +614,7 @@ def test_move_doc_with_escaped_backslash_link_across_dirs_and_undo() -> None:
         (
             Move(
                 source=VfsPath.parse("doc.md"),
-                destination=VfsDestination(VfsPath.parse("sub/moved.md")),
+                destination=VfsDestination.parse("sub/moved.md"),
             ),
         ),
         repair_links=True,

@@ -42,7 +42,9 @@ setup.md
     └── Install
 ```
 
-List a document’s headings as section paths.
+Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
+
+List the exact path to each heading.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
@@ -54,7 +56,9 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-Quote the full path for Install to read only that section.
+Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
+
+Read only the Install section.
 
 ```sh
 mdrefit query 'docs/setup.md/# Setup/## Install'
@@ -70,18 +74,18 @@ uv sync
 ```
 ````
 
-Find the pages that link directly to the Install heading.
+Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
 ```
 
 ```text title="stdout"
-docs/guide.md
 README.md
+docs/guide.md
 ```
 
-To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+The brackets collect the filenames into a list. `sort[]` sorts it and emits one filename at a time. For source lines, use `-s '.backlinks[] | {document, line}' -F table`.
 
 Read just the `status` field from a document’s frontmatter.
 

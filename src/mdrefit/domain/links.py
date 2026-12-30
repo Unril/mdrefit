@@ -72,6 +72,7 @@ class _LinkMatch:
     dest_end: int
     kind: LinkKind
     label: str
+    binding: str | None = None
 
 
 def _skip_link_space(text: str, start: int, end: int) -> int:
@@ -338,7 +339,9 @@ def _inline_links(text: str, start: int, end: int) -> Iterator[_LinkMatch]:
             yield parsed
 
 
-def _definition_link(source: ParsedSource, token: Token) -> _LinkMatch | None:
+def _definition_link(
+    source: ParsedSource, token: Token, binding: str | None
+) -> _LinkMatch | None:
     """Locate a parsed definition's original spelling without normalizing its URL or title."""
     first, last = token.require_map()
     text = source.text
@@ -366,21 +369,25 @@ def _definition_link(source: ParsedSource, token: Token) -> _LinkMatch | None:
         dest_end=dest.pos,
         kind=LinkKind.DEFINITION,
         label=label,
+        binding=binding,
     )
 
 
 def _block_links(source: ParsedSource) -> Iterator[_LinkMatch]:
     """Scan inline blocks and definitions, including shadowed labels."""
+    seen: set[str] = set()
     for token in source.tokens:
         if token.type == "inline":
             first, last = token.require_map()
             start, end = source.offsets[first], source.offsets[last]
             yield from _inline_links(source.text, start, end)
-        elif (
-            token.type == "definition"
-            and (link := _definition_link(source, token)) is not None
-        ):
-            yield link
+        elif token.type == "definition":
+            # Only the first definition binds uses, even if its URL is external or empty.
+            label = token.meta["id"]
+            binding = None if label in seen else label
+            seen.add(label)
+            if (link := _definition_link(source, token, binding)) is not None:
+                yield link
 
 
 def may_contain_links(text: str) -> bool:
@@ -404,6 +411,7 @@ class Link:
     line: LineNumber
     signature: str
     label: str
+    binding: str | None
 
     @classmethod
     def from_match(cls, match: _LinkMatch, source: ParsedSource) -> Link:
@@ -425,6 +433,7 @@ class Link:
             line=source.line_at(match.dest_start),
             signature=source.text[match.start : match.end].rstrip("\r\n"),
             label=match.label,
+            binding=match.binding,
         )
 
     @property

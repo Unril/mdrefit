@@ -9,7 +9,7 @@ Start each recipe in a fresh copy of [Project Atlas](/mdrefit/guides/getting-sta
 
 ## Find sections and incoming links
 
-Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/) and check incoming links.
+Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/) and check incoming links. `-s` selects [what to return with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). `-F plain` prints the resulting strings without JSON quotes.
 
 <!-- examples:find -->
 
@@ -28,7 +28,9 @@ setup.md
     └── Install
 ```
 
-List a document’s headings as section paths.
+Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
+
+List the exact path to each heading.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
@@ -40,22 +42,24 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-Find the pages that link directly to the Install heading.
+Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
+
+Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
 ```
 
 ```text title="stdout"
-docs/guide.md
 README.md
+docs/guide.md
 ```
 
-To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+The brackets collect the filenames into a list. `sort[]` sorts it and emits one filename at a time. For source lines, use `-s '.backlinks[] | {document, line}' -F table`.
 
 <!-- /examples -->
 
-See [Querying with jq](/mdrefit/guides/querying-with-jq/) for examples and the [query reference](/mdrefit/reference/query-fields/) for fields and helpers.
+See the [query reference](/mdrefit/reference/query-fields/) for all fields and helpers.
 
 ## Rename a file or directory
 
@@ -274,9 +278,9 @@ Copy also works on documents, other files, directories, frontmatter and closing 
 
 <!-- examples:copy-file -->
 
-**Before** — In `docs/guide.md`, `First steps` comes first under Guide and `Before sharing` comes last.
+**Before** — In `docs/guide.md`, the First steps section links to `setup.md#install`. The path `guides/guide-copy.md` is free.
 
-Copy the entire document to a new path. Check rebased links before applying.
+Copy the entire document to a new path.
 
 ```sh
 mdrefit prepare copy docs/guide.md guides/guide-copy.md
@@ -285,6 +289,20 @@ mdrefit prepare copy docs/guide.md guides/guide-copy.md
 ```text title="stdout"
 guides/guide-copy.md (+53 -0, new)
 Prepared COPY_DOCUMENT_ID · 1 file · +53 -0
+```
+
+Check the Setup link in the proposed copy. The path now starts with `../docs/` and still reaches Install.
+
+```sh placeholder="COPY_DOCUMENT_ID"
+mdrefit query 'COPY_DOCUMENT_ID/guides/guide-copy.md/# Guide/## First steps' -s '.resolved_links[] | {target, resolved, status}' -F ndjson
+```
+
+```text title="stdout"
+{"target": "../docs/setup.md#install", "resolved": "docs/setup.md", "status": "ok"}
+```
+
+```text title="stderr"
+Apply preview · Edit ID: COPY_DOCUMENT_ID
 ```
 
 <!-- /examples -->

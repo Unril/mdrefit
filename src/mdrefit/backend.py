@@ -34,6 +34,7 @@ from .errors import (
     ConflictError,
     InputError,
     InputErrorCode,
+    Reason,
     StorageError,
     StorageErrorCode,
     TransactionCode,
@@ -268,7 +269,13 @@ def _validate[T](
     try:
         return action(session)
     except ConflictError as err:
-        raise TransactionError(code, str(err), reason=err.reason) from err
+        message = str(err)
+        if code is TransactionCode.UNDO_FILE_CHANGED and err.reason is Reason.MISSING:
+            message += (
+                ". If the target moved or was renamed, restore its original path"
+                " or prepare a new edit at its current path."
+            )
+        raise TransactionError(code, message, reason=err.reason) from err
 
 
 def _publish_inverse(

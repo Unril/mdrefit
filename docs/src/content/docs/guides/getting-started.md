@@ -33,9 +33,7 @@ uv run --locked mdrefit --version
 
 ## Create two linked files
 
-The examples use the installed `mdrefit` command. For a one-off run, replace `mdrefit` with `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
-
-Create a fresh directory outside any ignored folders. Choose your shell below. If setup fails, stop and check the directory before continuing.
+Start outside the mdrefit checkout and any ignored folders. Choose your shell below. The commands create `mdrefit-demo`, enter it and write two files. If setup fails, stop and check the directory before continuing.
 
 <!-- examples:setup -->
 
@@ -60,9 +58,12 @@ New-Item -ItemType Directory -Path mdrefit-demo &&
 
 ## Inspect a workspace
 
-Run the following commands in `mdrefit-demo`. If using a local checkout, run them from the checkout instead and replace `mdrefit` with `uv run --locked mdrefit -W /absolute/path/to/mdrefit-demo`.
+Stay in `mdrefit-demo` for the rest of the tutorial. If you installed mdrefit, run the commands as shown. Otherwise, replace the first `mdrefit` in each command with the prefix for your setup.
 
-Use the heading’s [virtual path](/mdrefit/concepts/virtual-paths/) in the edit below.
+- **Local checkout.** `uv run --locked --project "/absolute/path/to/mdrefit" mdrefit`. Use the path to the checkout. [`--project`](https://docs.astral.sh/uv/reference/cli/#uv-run--project) leaves the working directory in `mdrefit-demo`.
+- **Run once.** `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
+
+`query` reads a file or [section path](/mdrefit/concepts/virtual-paths/). Use `-s` to [select what you need with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) and `-F` to choose the output format. Results appear under `stdout` and diagnostics under `stderr`.
 
 <!-- examples:inspect -->
 
@@ -91,7 +92,7 @@ mdrefit query guide.md
 Install `uv` first.
 ```
 
-Find the heading’s virtual path. The part after `guide.md/` selects the section inside the file.
+Find the heading’s virtual path. `walk` visits the document and its contents. `.path` prints each address.
 
 ```sh
 mdrefit query guide.md -s 'walk | .path' -F plain
@@ -100,6 +101,28 @@ mdrefit query guide.md -s 'walk | .path' -F plain
 ```text title="stdout"
 guide.md
 guide.md/# Setup
+```
+
+Copy the section path and quote it so the shell keeps the space and `#`. This section happens to fill the whole file.
+
+```sh
+mdrefit query 'guide.md/# Setup'
+```
+
+```text title="stdout"
+# Setup
+
+Install `uv` first.
+```
+
+Find the file that links to Setup. `.backlinks[]` gives you each incoming link and `.document` reads its source filename.
+
+```sh
+mdrefit query 'guide.md/# Setup' -s '.backlinks[].document' -F plain
+```
+
+```text title="stdout"
+index.md
 ```
 
 Check local links and heading anchors. External URLs are never fetched.
@@ -183,6 +206,25 @@ mdrefit apply TUTORIAL_ID
 Applied TUTORIAL_ID · 2 files · 1 replacement
 ```
 
+Run the same diff query after applying. It now previews undo. Look for the original heading and link on the `+` lines.
+
+```sh placeholder="TUTORIAL_ID"
+mdrefit query TUTORIAL_ID -s '.diff' -F raw
+```
+
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-# Installation
++# Setup
+-Start with [Setup](guide.md#installation).
++Start with [Setup](guide.md#setup).
+```
+
+```text title="stderr"
+warning: Undoing this edit changes 2 files.
+Undo preview · Edit ID: TUTORIAL_ID
+```
+
 Reverse both changes with the same ID.
 
 ```sh placeholder="TUTORIAL_ID"
@@ -251,7 +293,7 @@ New-Item -ItemType Directory -Path ../atlas-demo &&
 
 :::
 
-Run the installed `mdrefit` from `atlas-demo`. Alternatively, stay in the checkout and use `uv run --locked mdrefit -W ../atlas-demo` in place of `mdrefit`. A query for `docs/index.md` should show `# Index`.
+Stay in `atlas-demo`. Run `mdrefit query docs/index.md` using the [same command prefix](#inspect-a-workspace) as in the tutorial. Look for `# Index`.
 
 ## Next steps
 

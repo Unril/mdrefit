@@ -236,11 +236,6 @@ class FileSystem:
 
     def verify_evidence(self, evidence: PhysicalEvidence) -> UndoScope:
         """Verify the published tree and keep only directories still owned by this edit."""
-        strict = frozenset(
-            move.map_path(member.path)
-            for move in evidence.relocations
-            for member in move.members
-        )
         owned: list[PurePosixPath] = []
         for path, expected in evidence.created.items():
             entry = self.resolve_physical(path)
@@ -261,7 +256,6 @@ class FileSystem:
         )
         self.verify_physical_guards(
             evidence.revisions,
-            strict_paths=strict,
             committed_aliases=committed_aliases,
         )
         replacements = evidence.replacements(path_key=self.path_key)
@@ -307,14 +301,13 @@ class FileSystem:
         self,
         guards: LiveInventory | StoredInventory,
         *,
-        strict_paths: frozenset[PurePosixPath] = frozenset(),
         all_strict: bool = False,
         committed_aliases: LiveInventory | StoredInventory | None = None,
     ) -> None:
-        """Check absent paths and strict relocation entries while letting surviving text validate logically."""
+        """Check vacancy on replay. Publication also requires the current identities."""
         aliases = guards if committed_aliases is None else committed_aliases
         for path, expected in guards.items():
-            if all_strict or expected is None or path in strict_paths:
+            if all_strict or expected is None:
                 self._verify_guard(path, expected, committed_aliases=aliases)
 
     def _verify_inventory(
@@ -361,6 +354,16 @@ class FileSystem:
                     f"Exact file content changed or is missing: {path_to_vfs(path)}",
                 )
 
+    def _verify_moved_file(self, path: PurePosixPath) -> None:
+        """Require the exact destination but allow an editor to replace its file."""
+        entry = self.resolve_physical(path)
+        if entry is None:
+            raise ConflictError(Reason.MISSING, f"Moved file missing: {path}")
+        if entry.is_directory:
+            raise ConflictError(
+                Reason.MODIFIED, f"Expected a file at {path}, found a directory"
+            )
+
     def verify_fs_relocation(
         self,
         move: FsMove,
@@ -368,8 +371,11 @@ class FileSystem:
         replacements: Mapping[PurePosixPath, FsEntry | FileGuard] | None = None,
         committed_aliases: Mapping[PurePosixPath, FsEntry | FileGuard] | None = None,
     ) -> None:
-        """Allow only the committed replacement at an otherwise vacant source."""
-        self._verify_inventory(move.destination, move.destination_inventory())
+        """Follow a regular file by path. Keep directory and archive inventories strict."""
+        if move.is_single_file and not replacements:
+            self._verify_moved_file(move.destination)
+        else:
+            self._verify_inventory(move.destination, move.destination_inventory())
         occupant = self.occupied_path(move.source)
         if replacements:
             root = (

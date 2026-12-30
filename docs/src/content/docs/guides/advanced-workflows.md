@@ -47,12 +47,12 @@ Apply preview · Edit ID: RENAME_ID
 Check the repaired targets in the proposed document’s backlinks.
 
 ```sh placeholder="RENAME_ID"
-mdrefit query RENAME_ID/docs/install.md -s 'walk | sections | select(.title == "Installation") | .backlinks | sort_by(.document | ascii_downcase)[].target' -F plain
+mdrefit query 'RENAME_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]' -F plain
 ```
 
 ```text title="stdout"
-install.md#installation
 docs/install.md#installation
+install.md#installation
 ```
 
 ```text title="stderr"
@@ -153,12 +153,35 @@ Applied RENAME_ID · 3 files · 1 replacement
 Verify the two incoming links on disk using the new address.
 
 ```sh
-mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
+mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]' -F plain
 ```
 
 ```text title="stdout"
-docs/guide.md
 README.md
+docs/guide.md
+```
+
+Review the inverse diff before undo. The rename now points back to `docs/setup.md` and the added lines restore `#install`.
+
+```sh placeholder="RENAME_ID"
+mdrefit query RENAME_ID -s '.diff' -F raw
+```
+
+<!-- dprint-ignore -->
+```diff title="stdout (selected lines)"
+-Complete [Setup](install.md#installation).
++Complete [Setup](setup.md#install).
+rename from docs/install.md
+rename to docs/setup.md
+-## Installation
++## Install
+-Start with [Setup](docs/install.md#installation), then read the [guide](docs/guide.md).
++Start with [Setup](docs/setup.md#install), then read the [guide](docs/guide.md).
+```
+
+```text title="stderr"
+warning: Undoing this edit changes 3 files.
+Undo preview · Edit ID: RENAME_ID
 ```
 
 Undo the same ID to restore the file, heading and links.

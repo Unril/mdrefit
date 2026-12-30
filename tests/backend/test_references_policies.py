@@ -41,7 +41,7 @@ def test_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly() -> 
     )
     move = Move(
         source=VfsPath.parse("docs/guide.md/# Guide/## Setup"),
-        destination=VfsDestination(VfsPath.parse("manual.md/# Manual")),
+        destination=VfsDestination.parse("manual.md/# Manual"),
     )
     tx, tx_cand = plan(base, (move,), repair_links=False)
     assert tx.steps[0].step.repair_links is False
@@ -213,7 +213,7 @@ def test_copy_preserves_duplicate_content_and_warns_on_split_definition() -> Non
     )
     copy = Insert(
         content=VfsPath.parse("docs/a.md/## FAQ"),
-        destination=VfsDestination(VfsPath.parse("b.md")),
+        destination=VfsDestination.parse("b.md"),
     )
     _tx, tx_cand = plan(base, (copy,), repair_links=False)
     assert len(tx_cand.batch.files) == 1
@@ -241,7 +241,7 @@ def test_repair_links_warns_for_each_step_touching_ignored_content() -> None:
             ),
             Move(
                 source=VfsPath.parse("sub"),
-                destination=VfsDestination(VfsPath.parse("moved")),
+                destination=VfsDestination.parse("moved"),
             ),
         ),
         repair_links=True,

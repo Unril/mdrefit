@@ -206,6 +206,15 @@ class FsMove:
     members: tuple[FsEntry, ...]
 
     @property
+    def is_single_file(self) -> bool:
+        """A file can survive an atomic save. A directory owns its whole inventory."""
+        return (
+            len(self.members) == 1
+            and self.members[0].path == self.source
+            and not self.members[0].is_directory
+        )
+
+    @property
     def changes_case_only(self) -> bool:
         """The old name can still reach the destination on a case-insensitive volume."""
         return case_only_name_change(self.source, self.destination)
@@ -259,13 +268,14 @@ class FsMove:
         }
 
     def is_inverse_of(self, move: FsMove) -> bool:
-        """Check reversed source/destination paths and matching relocated member identities."""
-        return (
-            self.source == move.destination
-            and self.destination == move.source
-            and {(e.path.as_posix(), e.is_directory): e.identity for e in self.members}
-            == move.destination_inventory()
-        )
+        """Match reversed endpoints and require the same members for a directory."""
+        if self.source != move.destination or self.destination != move.source:
+            return False
+        if move.is_single_file:
+            return self.is_single_file
+        return {
+            (e.path.as_posix(), e.is_directory): e.identity for e in self.members
+        } == move.destination_inventory()
 
     def verify_result(
         self,
@@ -376,7 +386,7 @@ class PhysicalEvidence:
         return result
 
     def verify_inverse_relocations(self, relocations: tuple[FsMove, ...]) -> None:
-        """Match inverse moves to the committed endpoints and member identities."""
+        """Match inverse moves to committed endpoints in any order."""
         if not self.relocations:
             return
         # Interleaved chains can finish in a different order on inverse replay.

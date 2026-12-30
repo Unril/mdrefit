@@ -716,6 +716,17 @@ class ChangeSet:
             if donor != receiver:
                 yield donor, receiver
 
+    def removed_section(self) -> VfsPath | None:
+        """Return the canonical address of a subtree removed by this step."""
+        for change in self.write_set:
+            if (
+                isinstance(change, SubtreeChange)
+                and isinstance(change.before, PlacedSection)
+                and isinstance(change.after, GapEvidence)
+            ):
+                return change.before.path
+        return None
+
     def restore_paths(self) -> tuple[VfsPath, ...]:
         """Collect physical restoration destinations once in first-appearance order."""
         return tuple(

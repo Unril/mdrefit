@@ -39,6 +39,7 @@ from .paths import VfsPath
 from .references import (
     ReferenceIndex,
     RepairPlan,
+    reference_uses,
 )
 from .restore import (
     resolve_owned,
@@ -356,6 +357,14 @@ def stage_inverse(
         effects.write_set,
         created_receivers=created_receivers,
     )
+    if repair_links and (removed := effects.removed_section()) is not None:
+        # The pre-undo index cannot see links that return with the removed section.
+        owner = draft.bind_owner(removed)
+        documents = {owner.physical: owner.document}
+        uses = reference_uses(documents)
+        draft.load_fragment_targets(documents)
+        restored = ReferenceIndex(draft.resolve_physical, documents)
+        restored.verify_restored_section(removed, uses, effects.prior_links)
     verify_anchor_slugs(
         draft.reference_documents(),
         (change.before for change in effects.anchor_changes),

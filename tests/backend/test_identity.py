@@ -7,16 +7,17 @@ from typing import Never
 
 import pytest
 
-from mdrefit.domain.intents import Move
+from mdrefit.backend import ApplyStatus, Backend
+from mdrefit.domain.intents import Insert, Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.workspace import FileRevision, read_revision
-from tests.assertions import raises_conflict, raises_transaction
+from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
 from .pub_helpers import fail_replace_once
-from .support import move_file, plan
+from .support import move_file, plan, prepare
 from .support import section_update as _update
 
 _FILE = Path("guide.md")
@@ -54,7 +55,7 @@ def _plan_extraction(root: Path) -> PendingTransaction:
     (root / "guide.md").write_bytes(b"# Guide\n\n## Setup\n\nBody.\n")
     move = Move(
         source=VfsPath.parse("guide.md/# Guide/## Setup"),
-        destination=VfsDestination(VfsPath.parse("tutorials/setup.md")),
+        destination=VfsDestination.parse("tutorials/setup.md"),
     )
     tx, _ = plan(FileSystem(root), (move,))
     return tx
@@ -218,13 +219,154 @@ def test_relocation_refreshes_rewritten_member_identity_for_undo(
     assert ref.read_bytes() == b"[doc](old.md)\n"
 
 
-def test_relocation_undo_rejects_externally_replaced_member(tmp_path: Path) -> None:
+@pytest.mark.parametrize("undo_update_first", [False, True])
+def test_undo_move_preserves_current_file_after_update(
+    tmp_path: Path, *, undo_update_first: bool
+) -> None:
+    root, original, _ = _seed(tmp_path)
+    backend = Backend.for_workspace(root)
+    destination = PurePosixPath("docs/guide.md")
+    move = prepare(backend, move_file(PurePosixPath(_FILE), destination))
+    backend.apply(move.edit_id)
+    update = prepare(backend, _update("Python", "Rust", path=destination.as_posix()))
+    backend.apply(update.edit_id)
+    if undo_update_first:
+        backend.undo(update.edit_id)
+
+    reopened = Backend.for_workspace(root)
+    assert reopened.apply(move.edit_id).status is ApplyStatus.VERIFIED
+    assert reopened.undo(move.edit_id).status is ApplyStatus.UNDONE
+    assert original.read_bytes() == (_BASE if undo_update_first else _FIRST)
+    assert not (root / "docs").exists()
+    if not undo_update_first:
+        records = reopened.list_records()
+        with raises_transaction(
+            TransactionCode.UNDO_FILE_CHANGED,
+            reason=Reason.MISSING,
+            match="prepare a new edit",
+        ):
+            reopened.undo(update.edit_id)
+        assert snapshot_tree(root) == {"guide.md": _FIRST}
+        assert reopened.list_records() == records
+
+
+def test_undo_update_after_returning_file_to_original_path(tmp_path: Path) -> None:
+    root, _, _ = _seed(tmp_path)
+    backend = Backend.for_workspace(root)
+    update = prepare(backend, _update("Python", "Rust"))
+    backend.apply(update.edit_id)
+    move = prepare(backend, move_file(PurePosixPath(_FILE), PurePosixPath("new.md")))
+    backend.apply(move.edit_id)
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MISSING):
+        backend.undo(update.edit_id)
+    assert snapshot_tree(root) == {"new.md": _FIRST}
+    backend.undo(move.edit_id)
+    backend.undo(update.edit_id)
+    assert snapshot_tree(root) == {"guide.md": _BASE}
+
+
+@pytest.mark.parametrize("together", [True, False], ids=["one-review", "fresh-reverse"])
+def test_move_and_edit_round_trip(tmp_path: Path, *, together: bool) -> None:
+    root, _, _ = _seed(tmp_path)
+    backend = Backend.for_workspace(root)
+    old, new = PurePosixPath(_FILE), PurePosixPath("new.md")
+    move = move_file(old, new)
+    update = _update("Python", "Rust", path=new.as_posix())
+    if together:
+        edit = prepare(backend, move, update)
+        backend.apply(edit.edit_id)
+        assert snapshot_tree(root) == {"new.md": _FIRST}
+        backend.undo(edit.edit_id)
+    else:
+        backend.apply(prepare(backend, move).edit_id)
+        edit = prepare(backend, update)
+        backend.apply(edit.edit_id)
+        backend.undo(edit.edit_id)
+        backend.apply(prepare(backend, move_file(new, old)).edit_id)
+    assert snapshot_tree(root) == {"guide.md": _BASE}
+
+
+def test_move_undo_checks_live_identity_until_publication(tmp_path: Path) -> None:
     root = tmp_path.resolve()
     committed = _move_linked_page(root)
     dst = root / "nested/new.md"
+    _atomic_external_replace(dst, dst.read_bytes() + b"More text.\n")
+    inverse = committed.prepare_undo(FileSystem(root)).inverse
     _atomic_external_replace(dst, dst.read_bytes())
+    before = snapshot_tree(root)
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        FileSystem(root).publish(inverse.batch)
+    assert snapshot_tree(root) == before
+    fresh = committed.prepare_undo(FileSystem(root)).inverse
+    FileSystem(root).publish(fresh.batch)
+    assert snapshot_tree(root) == {
+        "old.md": b"[img](asset.png)\nMore text.\n",
+        "ref.md": b"[doc](old.md)\n",
+    }
+
+
+@pytest.mark.parametrize(
+    ("drift", "reason"),
+    [
+        ("missing", Reason.MISSING),
+        ("directory", Reason.MODIFIED),
+        ("occupied", Reason.OCCUPIED),
+        ("late-link", Reason.MODIFIED),
+    ],
+)
+def test_refused_move_undo_preserves_files_links_and_history(
+    tmp_path: Path, drift: str, reason: Reason
+) -> None:
+    root, original, _ = _seed(tmp_path)
+    (root / "index.md").write_bytes(b"[Guide](guide.md)\n")
+    backend = Backend.for_workspace(root)
+    move = prepare(backend, move_file(PurePosixPath(_FILE), PurePosixPath("new.md")))
+    backend.apply(move.edit_id)
+    current = root / "new.md"
+    if drift in {"missing", "directory"}:
+        current.rename(root / "elsewhere.md")
+        if drift == "directory":
+            current.mkdir()
+    elif drift == "occupied":
+        original.write_bytes(b"Unrelated content.\n")
+    else:
+        _atomic_external_replace(current, _FIRST)
+        (root / "other.md").write_bytes(b"[New link](new.md)\n")
+
+    before = snapshot_tree(root)
+    records = backend.list_records()
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=reason):
+        backend.undo(move.edit_id)
+    assert snapshot_tree(root) == before
+    assert current.is_dir() == (drift == "directory")
+    assert backend.list_records() == records
+
+
+def test_directory_move_rejects_externally_replaced_member(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    (root / "src").mkdir()
+    (root / "src/guide.md").write_bytes(_BASE)
+    move = move_file(PurePosixPath("src"), PurePosixPath("dst"))
+    tx, _ = plan(FileSystem(root), (move,))
+    committed = _commit_on_disk(root, tx)
+    _atomic_external_replace(root / "dst/guide.md", _BASE)
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(FileSystem(root))
+    assert snapshot_tree(root) == {"dst/guide.md": _BASE}
+
+
+def test_archive_replacement_still_requires_the_original_archive(
+    tmp_path: Path,
+) -> None:
+    root, _, _ = _seed(tmp_path)
+    move = move_file(PurePosixPath(_FILE), PurePosixPath("archive.md"))
+    replacement = Insert(destination=VfsDestination.parse("guide.md"), content="New.\n")
+    tx, _ = plan(FileSystem(root), (move, replacement))
+    committed = _commit_on_disk(root, tx)
+    _atomic_external_replace(root / "archive.md", _BASE)
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(FileSystem(root))
+    assert snapshot_tree(root) == {"archive.md": _BASE, "guide.md": b"New.\n"}
 
 
 def test_absent_destination_claimed_externally_is_rejected(tmp_path: Path) -> None:

@@ -61,7 +61,7 @@ def test_copy_reads_external_content_and_undo_leaves_source_alone(
     backend = build_backend(ws, build_store(ws))
     copy = Insert(
         content=VfsPath.parse_read(address),
-        destination=VfsDestination(VfsPath.parse("copy.md")),
+        destination=VfsDestination.parse("copy.md"),
     )
     pending = prepare(backend, copy)
     backend.apply(pending.edit_id)
@@ -87,7 +87,7 @@ def test_external_section_copy_rechecks_the_reviewed_content(
     backend = build_backend(ws, build_store(ws))
     copy = Insert(
         content=VfsPath.parse_read(f"{donor}/# Shared/## Install[2]"),
-        destination=VfsDestination(VfsPath.parse("guide.md")),
+        destination=VfsDestination.parse("guide.md"),
     )
     pending = prepare(backend, copy)
     shared.write_bytes(b"# Shared\n## Install\nSkip\n## Install\nSecond\n")
@@ -117,7 +117,7 @@ def test_directory_link_is_readable_for_copy_but_never_a_write_target(
     (shared / "guide.md").write_bytes(b"# Guide\n")
     backend = build_backend(ws, build_store(ws))
     source = VfsPath.parse("library")
-    copy = Insert(content=source, destination=VfsDestination(VfsPath.parse("local")))
+    copy = Insert(content=source, destination=VfsDestination.parse("local"))
     pending = prepare(backend, copy)
     backend.apply(pending.edit_id)
     assert (ws / "local/guide.md").read_bytes() == b"# Guide\n"
@@ -143,7 +143,7 @@ def test_later_move_repairs_the_copy_without_writing_through_the_donor_link(
     backend = build_backend(ws, build_store(ws))
     copy = Insert(
         content=VfsPath.parse("library/guide.md"),
-        destination=VfsDestination(VfsPath.parse("copy.md")),
+        destination=VfsDestination.parse("copy.md"),
     )
     pending = prepare(
         backend, copy, move_file(PurePosixPath("a.md"), PurePosixPath("b.md"))
@@ -177,7 +177,7 @@ def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -
         (
             Insert(
                 content=VfsPath.parse("notes/decisions.md"),
-                destination=VfsDestination(VfsPath.parse("copy.md")),
+                destination=VfsDestination.parse("copy.md"),
             ),
         ),
     )
@@ -214,7 +214,7 @@ def test_copy_document_to_vacant_inherits_crlf_and_undoes_cleanly() -> None:
         (
             Insert(
                 content=VfsPath.parse("notes/doc.md"),
-                destination=VfsDestination(VfsPath.parse("sub/doc.md")),
+                destination=VfsDestination.parse("sub/doc.md"),
             ),
         ),
     )
@@ -242,7 +242,7 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
         (
             Insert(
                 content=VfsPath.parse("notes/a.md"),
-                destination=VfsDestination(VfsPath.parse("archive")),
+                destination=VfsDestination.parse("archive"),
             ),
         ),
     )
@@ -286,7 +286,7 @@ def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
         (
             Insert(
                 content=VfsPath.parse("img/logo.png"),
-                destination=VfsDestination(VfsPath.parse("out")),
+                destination=VfsDestination.parse("out"),
             ),
         ),
     )
@@ -305,7 +305,7 @@ def test_copy_ignored_directory_requires_matching_glob() -> None:
     )
     copy = Insert(
         content=VfsPath.parse("ignored"),
-        destination=VfsDestination(VfsPath.parse("backup")),
+        destination=VfsDestination.parse("backup"),
     )
     with raises_conflict(
         Reason.CONSTRAINT, match=r"ignored.*\.gitignore.*include_ignored_glob"
@@ -337,7 +337,7 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
         (
             Insert(
                 content=VfsPath.parse("docs/tutorials"),
-                destination=VfsDestination(VfsPath.parse("guides/tutorials")),
+                destination=VfsDestination.parse("guides/tutorials"),
             ),
         ),
     )
@@ -376,7 +376,7 @@ def test_directory_copy_retains_evidence_instead_of_charging_output_bytes(
     }
     copy = Insert(
         content=VfsPath.parse("source"),
-        destination=VfsDestination(VfsPath.parse("nested/target")),
+        destination=VfsDestination.parse("nested/target"),
     )
 
     monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 1024)
@@ -412,7 +412,7 @@ def test_copy_directory_into_existing_document_merges_without_removing_source() 
         (
             Insert(
                 content=VfsPath.parse("notes"),
-                destination=VfsDestination(VfsPath.parse("handbook.md/# Handbook")),
+                destination=VfsDestination.parse("handbook.md/# Handbook"),
             ),
         ),
     )
@@ -532,7 +532,7 @@ def test_copy_directory_sqlite_backend_round_trip(tmp_path: Path) -> None:
         backend,
         Insert(
             content=VfsPath.parse("docs/notes"),
-            destination=VfsDestination(VfsPath.parse("copied/notes")),
+            destination=VfsDestination.parse("copied/notes"),
         ),
     )
     applied = backend.apply(preview.edit_id)
@@ -559,7 +559,7 @@ def test_retry_detects_a_missing_empty_directory_in_an_intact_copy(
         backend,
         Insert(
             content=VfsPath.parse("guide"),
-            destination=VfsDestination(VfsPath.parse("copy")),
+            destination=VfsDestination.parse("copy"),
         ),
     )
     backend.apply(review.edit_id)
@@ -592,11 +592,11 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
         (
             Insert(
                 content=VfsPath.parse("docs/dir"),
-                destination=VfsDestination(VfsPath.parse("copy1")),
+                destination=VfsDestination.parse("copy1"),
             ),
             Insert(
                 content=VfsPath.parse("docs/dir"),
-                destination=VfsDestination(VfsPath.parse("copy2")),
+                destination=VfsDestination.parse("copy2"),
             ),
         ),
     )
@@ -615,7 +615,7 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
         (
             Insert(
                 content=VfsPath.parse("docs/a.md"),
-                destination=VfsDestination(VfsPath.parse("copy/a.md")),
+                destination=VfsDestination.parse("copy/a.md"),
             ),
             Insert(
                 content=VfsPath.parse("docs/a.md"),
@@ -644,7 +644,7 @@ def test_copy_opaque_binary_to_markdown_path_rejected() -> None:
             (
                 Insert(
                     content=VfsPath.parse("a.bin"),
-                    destination=VfsDestination(VfsPath.parse("out.md")),
+                    destination=VfsDestination.parse("out.md"),
                 ),
             ),
         )
@@ -670,7 +670,7 @@ def test_copy_retry_and_undo_refuse_format_drift(
         backend,
         Insert(
             content=VfsPath.parse("docs/crlf.md"),
-            destination=VfsDestination(VfsPath.parse("copy.md")),
+            destination=VfsDestination.parse("copy.md"),
         ),
     )
     assert backend.apply(preview.edit_id).status is ApplyStatus.APPLIED
@@ -715,7 +715,7 @@ def test_copy_section_into_existing_directory_derives_slug_and_undoes(
         (
             Insert(
                 content=VfsPath.parse(f"docs/guide.md/# Guide/{selector}"),
-                destination=VfsDestination(VfsPath.parse("out")),
+                destination=VfsDestination.parse("out"),
             ),
         ),
     )

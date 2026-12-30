@@ -1,6 +1,10 @@
 """CLI unit tests for formatting."""
 
+from collections.abc import Iterator
+from io import StringIO
+
 import pytest
+from rich.text import Text
 
 from mdrefit.cli import ExitCode
 from mdrefit.cli.context import (
@@ -49,6 +53,24 @@ def test_color_policy(
     )
 
 
+@pytest.mark.parametrize("tty", [True, False], ids=["terminal", "pipe"])
+def test_colored_ndjson_streams_each_record_once(tty: bool) -> None:
+    output = StringIO()
+    ctx = CliContext(
+        color=ColorMode.ALWAYS, deps=CliDependencies(stdout=output, is_tty=tty)
+    )
+
+    def records() -> Iterator[str]:
+        yield "Café"
+        assert output.getvalue().endswith("\n")
+        yield "日本語"
+
+    ctx.write_stdout_ndjson(records())
+    lines = output.getvalue().splitlines()
+    assert [Text.from_ansi(line).plain for line in lines] == ['"Café"', '"日本語"']
+    assert all("\x1b[" in line for line in lines)
+
+
 @pytest.mark.parametrize(
     ("error", "expected"),
     [
@@ -94,8 +116,6 @@ def test_exit_code_mapping(error: MdrefitError, expected: ExitCode) -> None:
 
 def test_export_patch_uses_invalid_query_code() -> None:
     """emit_page(..., 'patch') reports INVALID_QUERY consistently with query validation."""
-    from io import StringIO
-
     from mdrefit.cli.output import emit_page
     from mdrefit.query import QueryPage
     from tests.assertions import raises_input

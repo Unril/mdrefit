@@ -1,10 +1,11 @@
 """Uniform and grouped Remove, directory cleanup, and transaction state-transition tests."""
 
 from dataclasses import FrozenInstanceError
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pytest
 
+from mdrefit.backend import Backend
 from mdrefit.domain.changes import (
     PhysicalAction,
     PhysicalChange,
@@ -15,6 +16,7 @@ from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     Reason,
     StorageErrorCode,
+    TransactionCode,
 )
 from mdrefit.storage.batch import (
     DirectoryAction,
@@ -23,9 +25,14 @@ from mdrefit.storage.batch import (
 )
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace, path_to_vfs
 from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevision
-from tests.assertions import raises_conflict, raises_storage
+from tests.assertions import (
+    raises_conflict,
+    raises_storage,
+    raises_transaction,
+    snapshot_tree,
+)
 
-from .support import commit, plan, publish
+from .support import commit, move_file, plan, prepare, publish
 
 
 def _commit_extraction_with_dir(
@@ -346,6 +353,96 @@ def test_s30_ordered_section_removal_resolves_the_remaining_tree(
     assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
 
 
+@pytest.mark.parametrize(
+    ("body", "change"),
+    [
+        pytest.param(
+            "[Ref](notes.md#ref) and [Missing](lost.md)",
+            move_file(PurePosixPath("notes.md"), PurePosixPath("archive.md")),
+            id="move-file",
+        ),
+        pytest.param(
+            "[Ref](notes.md#ref) and [Missing](lost.md)",
+            Update(
+                target=VfsPath.parse("notes.md/# Ref"),
+                scope=UpdateScope.HEADING,
+                old="Ref",
+                new="Other",
+            ),
+            id="rename-heading",
+        ),
+        pytest.param(
+            "[Ref][ID]\n\n[id]: notes.md#ref",
+            Remove(target=VfsPath.parse("guide.md/@references")),
+            id="remove-definition",
+        ),
+        pytest.param(
+            "[Ref][id]\n\n[id]:\n  notes.md#ref\n[id]: lost.md",
+            Remove(target=VfsPath.parse("notes.md/# Ref")),
+            id="remove-referenced-heading",
+        ),
+    ],
+)
+def test_undo_removal_refuses_newly_broken_links_and_can_retry(
+    tmp_path: Path, body: str, change: Move | Update | Remove
+) -> None:
+    root = tmp_path.resolve()
+    (root / "guide.md").write_bytes(f"# Guide\n\n## Setup\n\n###\n\n{body}\n".encode())
+    (root / "notes.md").write_bytes(b"# Ref\n")
+    original = snapshot_tree(root)
+    backend = Backend.for_workspace(root)
+    removal = prepare(
+        backend, Remove(target=VfsPath.parse("guide.md/# Guide/## Setup"))
+    )
+    backend.apply(removal.edit_id)
+    later = prepare(backend, change)
+    backend.apply(later.edit_id)
+    before = snapshot_tree(root)
+    history = backend.list_records()
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(removal.edit_id)
+    assert snapshot_tree(root) == before
+    assert backend.list_records() == history
+
+    backend.undo(later.edit_id)
+    backend.undo(removal.edit_id)
+    assert snapshot_tree(root) == original
+
+
+def test_undo_restores_references_after_a_move_repairs_the_definition() -> None:
+    guide = PurePosixPath("guide.md")
+    notes = PurePosixPath("notes.md")
+    source = (
+        b"# Guide\n\n## Setup\n\n[Ref][id] and [Missing][bad]\n\n"
+        b"[id]: notes.md#ref\n[bad]: lost.md\n"
+    )
+    base = Snapshot({guide: source, notes: b"# Ref\n"})
+    removal, _ = plan(
+        base, (Remove(target=VfsPath.parse("guide.md/# Guide/## Setup")),)
+    )
+    committed, applied = commit(base, removal)
+    rename, _ = plan(applied, (move_file(notes, PurePosixPath("archive.md")),))
+    _, moved = commit(applied, rename)
+
+    restored = publish(moved, committed.prepare_undo(moved).inverse)
+    assert restored.files[guide] == source.replace(b"notes.md", b"archive.md")
+
+
+def test_undo_allows_an_already_broken_multiline_reference_to_stay_broken() -> None:
+    guide = PurePosixPath("guide.md")
+    source = b"# Guide\n\n## Setup\n\n[Ref][id]\n\n[id]:\n  lost.md\n"
+    base = Snapshot({guide: source})
+    removal, _ = plan(
+        base, (Remove(target=VfsPath.parse("guide.md/# Guide/## Setup")),)
+    )
+    committed, applied = commit(base, removal)
+    assert applied.files[guide] == b"# Guide\n\n[id]:\n  lost.md\n"
+    live = Snapshot({guide: b"# Guide\n\n"})
+
+    restored = publish(live, committed.prepare_undo(live).inverse)
+    assert restored.files[guide] == b"# Guide\n\n## Setup\n\n[Ref][id]\n\n"
+
+
 def test_s30_grouped_remove_allows_distinct_case_differing_sibling_headings() -> None:
     guide = PurePosixPath("guide.md")
     base = Snapshot(
@@ -448,7 +545,7 @@ def test_include_ignored_glob_uses_host_casing_in_overlay(
         (
             Move(
                 source=VfsPath.parse("a.md"),
-                destination=VfsDestination(VfsPath.parse("b.md")),
+                destination=VfsDestination.parse("b.md"),
             ),
         ),
         include_ignored_glob="build/**",
@@ -488,7 +585,7 @@ def test_include_ignored_glob_uses_host_casing_in_overlay(
             },
             Move(
                 source=VfsPath.parse("doc.md/# Setup[1]"),
-                destination=VfsDestination(VfsPath.parse("other.md")),
+                destination=VfsDestination.parse("other.md"),
             ),
             b"[Second](doc.md#setup)\n",
             b"# Setup\n\nFirst.\n\n",

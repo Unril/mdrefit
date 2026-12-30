@@ -40,7 +40,7 @@ def test_trim_donor_tails_before_setext_heading_keeps_separator() -> None:
         (
             Move(
                 source=VfsPath.parse("doc.md/# A/## MoveMe"),
-                destination=VfsDestination(VfsPath.parse("out.md")),
+                destination=VfsDestination.parse("out.md"),
             ),
         ),
     )
@@ -271,7 +271,7 @@ def test_reorder_same_file_and_reject_occupied_donor_gap() -> None:
             id="before-second-sibling",
         ),
         pytest.param(
-            VfsDestination(VfsPath.parse("guide.md/# Guide[2]")),
+            VfsDestination.parse("guide.md/# Guide[2]"),
             b"",
             b"# Guide\n\n",
             (b"First.", b"Second.", b"Configure."),
@@ -404,7 +404,7 @@ def test_review_warns_about_automatic_subtree_releveling() -> None:
     )
     move = Move(
         source=VfsPath.parse("a.md/# Setup"),
-        destination=VfsDestination(VfsPath.parse("b.md/# Guide")),
+        destination=VfsDestination.parse("b.md/# Guide"),
     )
     _, candidate = plan(base, (move,))
     assert candidate.effects.warnings == (
@@ -537,7 +537,7 @@ def test_donor_tail_cleanup_uses_the_surviving_section_address(
         ),
         Move(
             source=VfsPath.parse("guide.md/## Notes[1]"),
-            destination=VfsDestination(VfsPath.parse("first.md")),
+            destination=VfsDestination.parse("first.md"),
         ),
     )
     tx, _ = plan(base, moves, repair_links=True)
@@ -566,7 +566,7 @@ def test_extraction_cleans_the_tail_before_the_next_reorder() -> None:
     moves = (
         Move(
             source=VfsPath.parse("guide.md/## Charlie"),
-            destination=VfsDestination(VfsPath.parse("charlie.md")),
+            destination=VfsDestination.parse("charlie.md"),
         ),
         Move(
             source=VfsPath.parse("guide.md/## Alpha"),
@@ -609,7 +609,7 @@ def test_receiver_separator_retry_uses_its_final_range(
         moves += (
             Move(
                 source=VfsPath.parse("donor.md/## Extra"),
-                destination=VfsDestination(VfsPath.parse("extra.md")),
+                destination=VfsDestination.parse("extra.md"),
             ),
         )
     tx, tx_cand = plan(base, moves, repair_links=True)
@@ -884,7 +884,7 @@ def test_invalid_structural_destination_refused(
 @pytest.mark.parametrize("moving", [True, False], ids=["move", "insert"])
 def test_missing_destination_heading_does_not_create_a_document(moving: bool) -> None:
     base = Snapshot({PurePosixPath("guide.md"): b"# Guide\n\n## Notes\n"})
-    destination = VfsDestination(VfsPath.parse("missing.md/# Parent"))
+    destination = VfsDestination.parse("missing.md/# Parent")
     operation = (
         Move(source=VfsPath.parse("guide.md/# Guide/## Notes"), destination=destination)
         if moving
@@ -928,7 +928,7 @@ def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing(
         (
             Move(
                 source=VfsPath.parse("src.md/# Src/## Two"),
-                destination=VfsDestination(VfsPath.parse("dst.md/# Dst")),
+                destination=VfsDestination.parse("dst.md/# Dst"),
             ),
         ),
     )

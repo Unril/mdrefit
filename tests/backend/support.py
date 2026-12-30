@@ -6,6 +6,7 @@ are verified separately against real temporary workspaces in `test_publication.p
 `test_compensation.py`.
 """
 
+from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from mdrefit import engine
@@ -238,7 +239,27 @@ def _apply_move(
             directories.add(new)
 
 
-def publish(base: Snapshot, changes: CommitCandidate) -> Snapshot:
+def _apply_file_change(
+    files: dict[PurePosixPath, bytes],
+    identities: dict[PurePosixPath, FileIdentity],
+    change: FileChange,
+    inodes: Iterator[int] | None,
+) -> None:
+    path = change.path
+    assert files.get(path) == change.before
+    if change.after is None:
+        files.pop(path)
+        identities.pop(path, None)
+        return
+    files[path] = change.after
+    if inodes is not None:
+        identities[path] = FileIdentity(1, next(inodes))
+
+
+def publish(
+    base: Snapshot, changes: CommitCandidate, *, inodes: Iterator[int] | None = None
+) -> Snapshot:
+    """Simulate publication. Supply fresh inode numbers for atomic writes across edits."""
     __tracebackhide__ = True
     FileSystem(base).verify_physical_guards(changes.batch.guards, all_strict=True)
     files = dict(base.files)
@@ -257,13 +278,8 @@ def publish(base: Snapshot, changes: CommitCandidate) -> Snapshot:
             case DirectoryChange(path=path):
                 directories.discard(path)
                 identities.pop(path, None)
-            case FileChange(path=path, before=before, after=after):
-                assert files.get(path) == before
-                if after is None:
-                    files.pop(path)
-                    identities.pop(path, None)
-                else:
-                    files[path] = after
+            case FileChange():
+                _apply_file_change(files, identities, action, inodes)
     for path in sorted(changes.batch.cleanup, key=lambda p: -len(p.parts)):
         if not any(f.is_relative_to(path) for f in files) and not any(
             d.is_relative_to(path) and d != path for d in directories

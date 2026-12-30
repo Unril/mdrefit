@@ -135,12 +135,13 @@ Markdown has no persistent section IDs. Each edit therefore records the smallest
 | - | - |
 | Text replacement, insertion or deletion | Resolve the owner first. Match the exact text and local context, or both neighbors of a gap. For a scoped replacement, check the reviewed match set. |
 | Section transfer | Confirm ancestry, uniqueness, placement and the content being transferred. Preserve independent edits outside the affected region. |
-| Merge or physical relocation | Verify consumed donors, destination vacancy, physical identity and subtree membership where applicable. |
+| File move | Match the exact path and regular-file kind. Check that the old name is free or its reviewed replacement is intact. |
+| Merge or directory move | Verify consumed donors or the exact directory inventory and member identities. |
 | Link repair | Confirm the reviewed targets and repairs. A new link requiring an additional rewrite blocks the entire edit. |
 
 Apply checks the reviewed starting point. Undo checks the committed result. Neither fuzzy similarity nor a nearby line number authorizes a write.
 
-An editor can replace a file during an atomic save. Recheck [surviving text](./architecture-scenarios.md#s11-independently-preview-and-undo-changes-in-one-paragraph) against its logical context without updating older reviews. A [physical relocation](./architecture-scenarios.md#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links) also needs proof of file identity. See [live input checks](./architecture-contracts.md#live-input-checks).
+An editor can replace a file during an atomic save. Recheck [surviving text](./architecture-scenarios.md#s11-independently-preview-and-undo-changes-in-one-paragraph) against its logical context without updating older reviews. A [directory move](./architecture-scenarios.md#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links) also needs proof of member identity. Undoing an ordinary file move preserves the current file at the destination, including unrelated changes. Publication checks its current identity. See [live input checks](./architecture-contracts.md#live-input-checks).
 
 ### Publication and failure
 

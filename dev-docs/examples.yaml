@@ -31,6 +31,7 @@ states:
   links: "Both `docs/guide.md` and `README.md` link to the Install heading in `docs/setup.md`."
   guide: "In `docs/guide.md`, `First steps` comes first under Guide and `Before sharing` comes last."
   copy: "The `First steps` section links to Setup. The directory `docs/tutorials` exists and has no `first-steps.md`."
+  guide-copy: "In `docs/guide.md`, the First steps section links to `setup.md#install`. The path `guides/guide-copy.md` is free."
   status: "`docs/operations.md` has a YAML block with `status: reviewed`."
   prose: "The Install section of `docs/setup.md` mentions the repository root once and contains a shell example."
   target: "The Operations link in `docs/guide.md` points to `operations.md`. Both it and `index.md` exist in `docs`."
@@ -61,7 +62,7 @@ examples:
           index.md
         note: List the files in the workspace.
       - command: mdrefit query guide.md
-        stdout: |
+        stdout: &demo_guide |
           # Setup
 
           Install `uv` first.
@@ -70,7 +71,14 @@ examples:
         stdout: |
           guide.md
           guide.md/# Setup
-        note: Find the heading’s virtual path. The part after `guide.md/` selects the section inside the file.
+        note: Find the heading’s virtual path. `walk` visits the document and its contents. `.path` prints each address.
+      - command: mdrefit query 'guide.md/# Setup'
+        stdout: *demo_guide
+        note: Copy the section path and quote it so the shell keeps the space and `#`. This section happens to fill the whole file.
+      - command: mdrefit query 'guide.md/# Setup' -s '.backlinks[].document' -F plain
+        stdout: |
+          index.md
+        note: Find the file that links to Setup. `.backlinks[]` gives you each incoming link and `.document` reads its source filename.
       - command: mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
         stdout: ""
         note: Check local links and heading anchors. External URLs are never fetched.
@@ -119,16 +127,36 @@ examples:
           Applied EDIT_ID · 2 files · 1 replacement
         after: committed
         note: If both changes look correct, apply the edit.
+      - command: *review_diff
+        stdout: |
+          diff --git a/guide.md b/guide.md
+          --- a/guide.md
+          +++ b/guide.md
+          @@ -1,3 +1,3 @@
+          -# Installation
+          +# Setup
+
+           Install `uv` first.
+          diff --git a/index.md b/index.md
+          --- a/index.md
+          +++ b/index.md
+          @@ -1,3 +1,3 @@
+           # Docs
+
+          -Start with [Setup](guide.md#installation).
+          +Start with [Setup](guide.md#setup).
+        excerpt: ["-# Installation", "+# Setup", "-Start with", "+Start with"]
+        note: Run the same diff query after applying. It now previews undo. Look for the original heading and link on the `+` lines.
+        stderr: |
+          warning: Undoing this edit changes 2 files.
+          Undo preview · Edit ID: EDIT_ID
       - command: mdrefit undo EDIT_ID
         stdout: |
           Undone EDIT_ID · 2 files · 1 replacement
         after: undone
         note: Reverse both changes with the same ID.
       - command: mdrefit query guide.md
-        stdout: |
-          # Setup
-
-          Install `uv` first.
+        stdout: *demo_guide
         note: Verify the original heading.
       - command: mdrefit query index.md
         stdout: |
@@ -148,6 +176,7 @@ examples:
               ├── Requirements
               └── Install
         note: Print a document’s heading tree.
+        effect: Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
 
   subtree:
     tags: [query/tree]
@@ -182,7 +211,8 @@ examples:
           docs/setup.md/# Setup
           docs/setup.md/# Setup/## Requirements
           docs/setup.md/# Setup/## Install
-        note: List a document’s headings as section paths.
+        note: List the exact path to each heading.
+        effect: Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
 
   read-section:
     tags: [home/queries, readme/queries, skill/queries, query/start]
@@ -198,19 +228,19 @@ examples:
           ```sh
           uv sync
           ```
-        note: Quote the full path for Install to read only that section.
+        note: Read only the Install section.
 
   incoming-pages:
     tags: [home/queries, readme/queries, skill/queries, cli/find]
     before: setup
     steps:
       - command: |-
-          mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
+          mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
         stdout: |
-          docs/guide.md
           README.md
-        note: Find the pages that link directly to the Install heading.
-        effect: To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+          docs/guide.md
+        note: Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
+        effect: The brackets collect the filenames into a list. `sort[]` sorts it and emits one filename at a time. For source lines, use `-s '.backlinks[] | {document, line}' -F table`.
 
   frontmatter-field:
     tags: [home/queries, readme/queries, skill/queries, query/filter]
@@ -234,8 +264,37 @@ examples:
         note: Check local links and heading anchors across the whole workspace.
         effect: With no path, the scan starts at the workspace root. Broken targets go to stdout and scan counts go to stderr.
 
+  query-basics:
+    tags: [query/basics]
+    before: setup
+    steps:
+      - command: mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title' -F plain
+        stdout: |
+          Install
+        note: Start at one section. The dot means the current input. `.title` reads its heading text.
+      - command: mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
+        stdout: |
+          Setup
+          Requirements
+          Install
+        note: Start at the file instead. Visit its nodes, keep sections and read each title.
+      - command: mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | .title' -F plain
+        stdout: |
+          Requirements
+          Install
+        note: Keep only level-two headings. `select` passes on each section where the test is true. `==` tests equality.
+      - command: mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | {title, path}' -F ndjson
+        stdout: |
+          {"title": "Requirements", "path": "docs/setup.md/# Setup/## Requirements"}
+          {"title": "Install", "path": "docs/setup.md/# Setup/## Install"}
+        note: Ask for two fields per section. `{title, path}` creates an object. Use `-F ndjson` to print one JSON value per line.
+      - command: mdrefit query docs/setup.md -s '[walk | sections | .title]' -F ndjson
+        stdout: |
+          ["Setup", "Requirements", "Install"]
+        note: Collect all three titles in one array by wrapping the expression in brackets.
+
   heading-style:
-    tags: [query/start]
+    tags: [query/style]
     before: setup
     steps:
       - command: |-
@@ -250,16 +309,17 @@ examples:
     before: links
     steps:
       - command: |-
-          mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document | ascii_downcase)[] | {source, line}' -F ndjson
+          mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document)[] | {source, line}' -F ndjson
         stdout: |
-          {"source": "docs/guide.md/# Guide/## First steps", "line": 7}
           {"source": "README.md/# Project Atlas", "line": 5}
+          {"source": "docs/guide.md/# Guide/## First steps", "line": 7}
         note: Find incoming links to this exact heading and their source lines.
+        effect: "`sort_by(.document)` orders links by source filename. The trailing `[]` gives the next step one link at a time."
       - command: |-
-          mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document | ascii_downcase)[] | {source, line, target}' -F ndjson
+          mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document)[] | {source, line, target}' -F ndjson
         stdout: |
-          {"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
           {"source": "README.md/# Project Atlas", "line": 5, "target": "docs/setup.md#install"}
+          {"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
         note: Include links to the document and all its descendants.
         effect: Both targets end in `#install` because no other node in this document has incoming links.
 
@@ -363,7 +423,7 @@ examples:
           - [Setup](#setup)
             - [Requirements](#requirements)
             - [Install](#install)
-        note: Print a contents list through H3. A query on the source uses local fragments.
+        note: Print a contents list through H3. The number in `toc(3)` sets the deepest heading level to include.
         only: [query]
       - command: |-
           mdrefit prepare insert index.md --from docs/setup.md -s 'walk | toc(3)' --result '.changes[].after' -F raw
@@ -403,10 +463,10 @@ examples:
         note: List files changed only by automatic repairs. Filtering the preview leaves the entire edit in scope.
         only: [advanced]
       - command: |-
-          mdrefit query EDIT_ID/docs/install.md -s 'walk | sections | select(.title == "Installation") | .backlinks | sort_by(.document | ascii_downcase)[].target' -F plain
+          mdrefit query 'EDIT_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]' -F plain
         stdout: |
-          install.md#installation
           docs/install.md#installation
+          install.md#installation
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check the repaired targets in the proposed document’s backlinks.
@@ -508,12 +568,64 @@ examples:
         note: If the labels stayed the same and you have approval, apply the edit.
         effect: The file is now `docs/install.md` on disk. Both referring files link to the new heading.
       - command: |-
-          mdrefit query 'docs/install.md/# Setup/## Installation' -s '.backlinks | sort_by(.document | ascii_downcase)[].document' -F plain
+          mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]' -F plain
         stdout: |
-          docs/guide.md
           README.md
+          docs/guide.md
         note: Verify the two incoming links on disk using the new address.
         only: [advanced]
+      - command: *review_diff
+        stdout: |+
+          diff --git a/docs/guide.md b/docs/guide.md
+          --- a/docs/guide.md
+          +++ b/docs/guide.md
+          @@ -4,7 +4,7 @@
+
+           ## First steps
+
+          -Complete [Setup](install.md#installation).
+          +Complete [Setup](setup.md#install).
+
+           ## Next steps
+
+          diff --git a/docs/install.md b/docs/setup.md
+          rename from docs/install.md
+          rename to docs/setup.md
+          --- a/docs/install.md
+          +++ b/docs/setup.md
+          @@ -25,7 +25,7 @@
+
+           > The examples describe a local workspace; no shared service is required.
+
+          -## Installation
+          +## Install
+
+           Run the installation command from the repository root.
+
+          diff --git a/README.md b/README.md
+          --- a/README.md
+          +++ b/README.md
+          @@ -2,7 +2,7 @@
+
+           Project Atlas keeps a small collection of connected notes.
+
+          -Start with [Setup](docs/install.md#installation), then read the [guide](docs/guide.md).
+          +Start with [Setup](docs/setup.md#install), then read the [guide](docs/guide.md).
+
+           See the [index][index] for the full collection.
+
+        excerpt: [
+          "rename from",
+          "rename to",
+          "-## Installation",
+          "+## Install",
+          "Complete [Setup]",
+          "Start with [Setup]",
+        ]
+        note: Review the inverse diff before undo. The rename now points back to `docs/setup.md` and the added lines restore `#install`.
+        stderr: |
+          warning: Undoing this edit changes 3 files.
+          Undo preview · Edit ID: EDIT_ID
       - command: |-
           mdrefit undo EDIT_ID
         stdout: |
@@ -1245,6 +1357,14 @@ examples:
           ../assets/amber.jpg
           https://example.com/example.png
         note: List image destinations as written in the Markdown without opening the images.
+        effect: '`.links[]` emits each written link. The `?` skips nodes without a link list. `select(.kind == "image")` keeps only images.'
+      - command: |-
+          mdrefit query docs -s 'walk | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
+        stdout: |
+          {"target": "../assets/teal.png", "status": "ok"}
+          {"target": "../assets/amber.jpg", "status": "ok"}
+          {"target": "https://example.com/example.png", "status": "external"}
+        note: Switch to `.resolved_links` to check destinations. Only resolved records have `status`. An external URL is classified without fetching it.
 
   resolved:
     tags: [query/resolved]
@@ -1422,7 +1542,7 @@ examples:
 
   copy-document:
     tags: [cli/copy-file]
-    before: guide
+    before: guide-copy
     steps:
       - command: |-
           mdrefit prepare copy docs/guide.md guides/guide-copy.md
@@ -1430,7 +1550,14 @@ examples:
           guides/guide-copy.md (+53 -0, new)
           Prepared EDIT_ID · 1 file · +53 -0
         after: pending
-        note: Copy the entire document to a new path. Check rebased links before applying.
+        note: Copy the entire document to a new path.
+      - command: |-
+          mdrefit query 'EDIT_ID/guides/guide-copy.md/# Guide/## First steps' -s '.resolved_links[] | {target, resolved, status}' -F ndjson
+        stdout: |
+          {"target": "../docs/setup.md#install", "resolved": "docs/setup.md", "status": "ok"}
+        stderr: |
+          Apply preview · Edit ID: EDIT_ID
+        note: Check the Setup link in the proposed copy. The path now starts with `../docs/` and still reaches Install.
 
   direct-body:
     tags: [query/body]
