@@ -15,7 +15,7 @@ Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths
 
 **Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
-List section paths. Copy the full path, including parent headings.
+List a document’s headings as section paths.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
@@ -27,15 +27,20 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-<!-- /examples -->
-
-Use the full path to check which pages link to Install.
+Find the pages that link directly to the Install heading.
 
 ```sh
-$ mdrefit query "docs/setup.md/# Setup/## Install" -s '.backlinks[].document' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+```
+
+```text title="stdout"
 docs/guide.md
 README.md
 ```
+
+To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+
+<!-- /examples -->
 
 See [Querying with jq](/mdrefit/guides/querying-with-jq/) for examples and the [query reference](/mdrefit/reference/query-fields/) for fields and helpers.
 
@@ -616,6 +621,20 @@ To filter [file changes](/mdrefit/reference/query-fields/#file-change-fields) in
 
 <!-- examples:audit -->
 
+**Before** — Project Atlas has 20 Markdown documents, including `README.md` outside `docs`.
+
+Check local links and heading anchors across the whole workspace.
+
+```sh
+mdrefit query -s '.audit.broken[]' --fail-if-any
+```
+
+```text title="stderr"
+meta: scanned=20 excluded=0 skipped=0 total=0
+```
+
+With no path, the scan starts at the workspace root. Broken targets go to stdout and scan counts go to stderr.
+
 **Before** — The `docs` directory contains 15 readable Markdown documents with no broken local links.
 
 Check outgoing links in `docs` and fail on broken targets.
@@ -632,7 +651,7 @@ Empty stdout and zero skipped files confirm a clean scan.
 
 <!-- /examples -->
 
-A scan of `docs` misses broken links written in `README.md`. Run `mdrefit query -s '.audit.broken[]' --fail-if-any` from the workspace root to include them. You can also [check a proposed move before applying it](/mdrefit/guides/advanced-workflows/#catch-broken-links-before-applying).
+The narrower scan misses links written in `README.md`. Use the workspace scan in CI to catch those too. You can also [check a proposed move before applying it](/mdrefit/guides/advanced-workflows/#catch-broken-links-before-applying).
 
 Each `-E` glob is relative to the workspace root, even when the scan starts at `docs`. For example, in your own repository use `docs/tests/fixtures/**` (the shorter `fixtures/**` misses it). Add `--error-format json` for JSON errors on stderr.
 

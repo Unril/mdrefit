@@ -11,7 +11,7 @@ Use mdrefit when the task depends on Markdown structure, links between documents
 
 Read only the file needed for the task. Use the relative links locally or append the path to `skill://mdrefit/` in an MCP resource reader.
 
-- [Workflows](references/workflows.md) — find targets, audit links, move or update content, generate a table of contents, review edits and recover from conflicts.
+- [Workflows](references/workflows.md) — start with common queries for headings, sections, backlinks, frontmatter and link audits. Then find recipes for edits, tables of contents, review and recovery.
 - [jq reference](references/jq.md) — look up mdrefit functions and fields for nodes, links, audits, edits and individual changes.
 - [CLI choices](references/cli.md) — choose input forms, shared options, output formats and query exit codes. For MCP arguments use the tool schemas.
 

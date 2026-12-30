@@ -19,9 +19,65 @@ hero:
       variant: secondary
 ---
 
+## Common queries
+
+After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run these read-only queries from the root of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace) or use your own workspace paths. The `$` marks the command. The lines below it show the result.
+
+<!-- examples:queries -->
+
+**List a document’s headings as section paths.**
+
+```sh
+$ mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
+docs/setup.md/# Setup
+docs/setup.md/# Setup/## Requirements
+docs/setup.md/# Setup/## Install
+```
+
+**Quote the full path for Install to read only that section.**
+
+````sh
+$ mdrefit query 'docs/setup.md/# Setup/## Install'
+## Install
+
+Run the installation command from the repository root.
+
+```sh
+uv sync
+```
+````
+
+**Find the pages that link directly to the Install heading.**
+
+```sh
+$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+docs/guide.md
+README.md
+```
+
+**Read just the `status` field from a document’s frontmatter.**
+
+```sh
+$ mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+reviewed
+```
+
+**Check local links and heading anchors across the whole workspace.**
+
+```sh
+$ mdrefit query -s '.audit.broken[]' --fail-if-any
+meta: scanned=20 excluded=0 skipped=0 total=0
+```
+
+<!-- /examples -->
+
+The audit scanned all 20 Markdown documents in Atlas and found no broken links (`total=0`). Check [the scan counts](/mdrefit/guides/cli-workflows/#audit-links-in-ci) for skipped or excluded files. The audit never fetches web URLs.
+
+Next, [find documents by frontmatter](/mdrefit/guides/querying-with-jq/#filter-and-aggregate-records) or [generate a table of contents](/mdrefit/guides/querying-with-jq/#generate-a-table-of-contents).
+
 ## Move a folder and repair its links
 
-[Install mdrefit from Git](/mdrefit/guides/getting-started/#install-mdrefit) and open a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
+For this edit, switch to a [disposable copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
 
 <!-- examples:move -->
 

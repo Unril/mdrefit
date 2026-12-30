@@ -44,7 +44,7 @@ just check-all
 
 - **CLI and MCP references** come from CLI help and MCP tool schemas.
 - **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
-- **Project Atlas workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. For example, `skill/read` gives the skill a short recipe and `query/start` shows the same commands with output. Use `cli/…` for everyday edits, `advanced/…` for walkthroughs and `readme/…` or `home/…` for the introductions. Keep shell pipelines and one-off illustrations in Markdown.
+- **Project Atlas workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. Keep `home/queries`, `readme/queries` and `skill/queries` together for common queries. The home page shows terminal sessions, the README separates commands from output and the skill lists commands only. Use `cli/…` for everyday edits, `query/…` for jq recipes and `advanced/…` for walkthroughs. Keep shell pipelines and one-off illustrations in Markdown.
 
 Each workflow starts on a fresh copy of Atlas. Reference a shared starting state in `before`, then list the steps in order. Give every command its own step, including diff reviews. Use `note` for the action and an optional `effect` to explain the result. Add `skill: false` to omit a step from the short recipe. Record `command` and `stdout`, plus `stderr` when present, `exit_code` for nonzero exits and `after` when edit history changes.
 

@@ -16,6 +16,7 @@ states:
   prose: "The Install section of `docs/setup.md` mentions the repository root once and contains a shell example."
   target: "The Operations link in `docs/guide.md` points to `operations.md`. Both it and `index.md` exist in `docs`."
   audit: "The `docs` directory contains 15 readable Markdown documents with no broken local links."
+  workspace: "Project Atlas has 20 Markdown documents, including `README.md` outside `docs`."
   index: "`docs/setup.md` has three headings. There is no `index.md` at the workspace root."
   rename: "Two pages link to `docs/setup.md#install`. The path `docs/install.md` is vacant."
   contents: "`docs/setup.md` contains Requirements and Install under Setup. It has no Contents section."
@@ -31,7 +32,7 @@ states:
 
 examples:
   list-sections:
-    tags: [skill/read, cli/find, query/start]
+    tags: [home/queries, readme/queries, skill/queries, cli/find, query/start]
     before: setup
     steps:
       - command: |-
@@ -40,10 +41,10 @@ examples:
           docs/setup.md/# Setup
           docs/setup.md/# Setup/## Requirements
           docs/setup.md/# Setup/## Install
-        note: List section paths. Copy the full path, including parent headings.
+        note: List a document’s headings as section paths.
 
   read-section:
-    tags: [skill/read, query/start]
+    tags: [home/queries, readme/queries, skill/queries, query/start]
     before: setup
     steps:
       - command: |-
@@ -56,7 +57,41 @@ examples:
           ```sh
           uv sync
           ```
-        note: Read Install verbatim, including its heading and code fence.
+        note: Quote the full path for Install to read only that section.
+
+  incoming-pages:
+    tags: [home/queries, readme/queries, skill/queries, cli/find]
+    before: setup
+    steps:
+      - command: |-
+          mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+        stdout: |
+          docs/guide.md
+          README.md
+        note: Find the pages that link directly to the Install heading.
+        effect: To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+
+  frontmatter-field:
+    tags: [home/queries, readme/queries, skill/queries, query/filter]
+    before: filters
+    steps:
+      - command: |-
+          mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+        stdout: |
+          reviewed
+        note: Read just the `status` field from a document’s frontmatter.
+
+  audit-workspace:
+    tags: [home/queries, readme/queries, skill/queries, cli/audit]
+    before: workspace
+    steps:
+      - command: |-
+          mdrefit query -s '.audit.broken[]' --fail-if-any
+        stdout: ""
+        stderr: |
+          meta: scanned=20 excluded=0 skipped=0 total=0
+        note: Check local links and heading anchors across the whole workspace.
+        effect: With no path, the scan starts at the workspace root. Broken targets go to stdout and scan counts go to stderr.
 
   heading-style:
     tags: [query/start]

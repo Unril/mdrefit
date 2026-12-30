@@ -440,6 +440,13 @@ class WorkflowCatalogue(TypedDict):
     examples: dict[str, Workflow]
 
 
+def _query_transcript(step: WorkflowStep) -> str:
+    """Pair a home-page query with its result. The shell prompt marks what to copy."""
+    output = step["stdout"] + step.get("stderr", "")
+    fence = "````" if "```" in output else "```"
+    return f"**{step['note']}**\n\n{fence}sh\n$ {step['command']}\n{output.removesuffix('\n')}\n{fence}"
+
+
 def _guide_step(step: WorkflowStep, edit_id: str) -> str:
     """Keep commands copyable separately from the exact output of each stream."""
     command = step["command"]
@@ -489,7 +496,9 @@ def _workflow_guides() -> dict[Path, str]:
         for tag in tags:
             guide, section = tag.split("/")
             blocks = groups[guide].setdefault(section, [])
-            if guide == "skill":
+            if tag == "home/queries":
+                blocks.extend(_query_transcript(step) for step in example["steps"])
+            elif guide == "skill":
                 blocks.extend(
                     f"- {step['note']} `{step['command']}`"
                     for step in example["steps"]
@@ -497,7 +506,7 @@ def _workflow_guides() -> dict[Path, str]:
                 )
             else:
                 before = f"**Before** — {states[example['before']]}"
-                if before not in blocks:
+                if section != "queries" and before not in blocks:
                     blocks.append(before)
                 blocks.extend(_guide_step(step, edit_id) for step in example["steps"])
 

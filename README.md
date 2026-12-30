@@ -25,37 +25,80 @@ From a local checkout, use `uv run --locked mdrefit` instead. Run `mdrefit --hel
 
 ## Query Markdown
 
-Run these read-only commands from your project root. The first lists the top-level entries. The second reports broken local links and heading anchors.
+Run `mdrefit query` from your workspace root to list the top-level entries. These read-only examples use the [Project Atlas files](tests/fixtures/workspace/). Substitute your own paths or follow along with [a copy of Atlas][sample].
+
+<!-- examples:queries -->
+
+List a document’s headings as section paths.
 
 ```sh
-mdrefit query
-mdrefit query -s '.audit.broken[]' --fail-if-any
-```
-
-For the examples below, open a [disposable copy of Project Atlas][sample]. The [sample files](tests/fixtures/workspace/) include three tutorials and several pages that link to them.
-
-To see which pages link directly to the tutorial index, select its backlinks with jq. Each row gives the source document and the line containing the link.
-
-```sh
-mdrefit query docs/tutorials/index.md -s '.backlinks[] | {document, line}' -F table
-```
-
-```text
-document                 line
-docs/index.md            3
-docs/reference/index.md  17
-notes/glossary.md        17
-README.md                27
-```
-
-A heading has its own path. Read the Install section, then list all headings in the same file.
-
-```sh
-mdrefit query "docs/setup.md/# Setup/## Install"
 mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
 ```
 
+```text title="stdout"
+docs/setup.md/# Setup
+docs/setup.md/# Setup/## Requirements
+docs/setup.md/# Setup/## Install
+```
+
+Quote the full path for Install to read only that section.
+
+```sh
+mdrefit query 'docs/setup.md/# Setup/## Install'
+```
+
+````text title="stdout"
+## Install
+
+Run the installation command from the repository root.
+
+```sh
+uv sync
+```
+````
+
+Find the pages that link directly to the Install heading.
+
+```sh
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain
+```
+
+```text title="stdout"
+docs/guide.md
+README.md
+```
+
+To include the line number of each link, use `-s '.backlinks[] | {document, line}' -F table`.
+
+Read just the `status` field from a document’s frontmatter.
+
+```sh
+mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+```
+
+```text title="stdout"
+reviewed
+```
+
+Check local links and heading anchors across the whole workspace.
+
+```sh
+mdrefit query -s '.audit.broken[]' --fail-if-any
+```
+
+```text title="stderr"
+meta: scanned=20 excluded=0 skipped=0 total=0
+```
+
+With no path, the scan starts at the workspace root. Broken targets go to stdout and scan counts go to stderr.
+
+<!-- /examples -->
+
+In this scan, `total=0` means no broken targets were found. Check [the scan counts][audit] for skipped or excluded files.
+
 ## Preview, apply, and undo
+
+Use a [disposable copy of Project Atlas][sample] for this edit.
 
 <!-- examples:move -->
 

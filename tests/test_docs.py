@@ -154,6 +154,21 @@ def test_workflow_guides_show_results_at_the_right_level_of_detail() -> None:
     assert "The preview is pending." not in cli
 
 
+def test_common_queries_are_copyable_in_the_readme_and_skill() -> None:
+    root = Path(__file__).resolve().parents[1]
+    home = (root / "docs/src/content/docs/index.md").read_text(encoding="utf-8")
+    readme = (root / "README.md").read_text(encoding="utf-8")
+    skill = (root / "src/mdrefit/skills/mdrefit/references/workflows.md").read_text(
+        encoding="utf-8"
+    )
+    queries = home.split("<!-- examples:queries -->")[1].split("<!-- /examples -->")[0]
+    commands = [line[2:] for line in queries.splitlines() if line.startswith("$ ")]
+    assert commands
+    for command in commands:
+        assert f"```sh\n{command}\n```" in readme
+        assert f"`{command}`" in skill
+
+
 def test_folder_move_is_the_same_example_at_each_entry_point() -> None:
     root = Path(__file__).resolve().parents[1]
     pages = root / "docs/src/content/docs"

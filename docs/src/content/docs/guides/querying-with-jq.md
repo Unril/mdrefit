@@ -11,7 +11,7 @@ Start in a disposable copy of [Project Atlas](/mdrefit/guides/getting-started/#e
 
 **Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
-List section paths. Copy the full path, including parent headings.
+List a document’s headings as section paths.
 
 ```sh
 mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain
@@ -23,7 +23,7 @@ docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
 ```
 
-Read Install verbatim, including its heading and code fence.
+Quote the full path for Install to read only that section.
 
 ```sh
 mdrefit query 'docs/setup.md/# Setup/## Install'
@@ -167,6 +167,16 @@ See [link fields](/mdrefit/reference/query-fields/#link-fields) for the full rec
 <!-- examples:filter -->
 
 **Before** — Only `docs/operations.md` has `status: reviewed`. There are no drafts.
+
+Read just the `status` field from a document’s frontmatter.
+
+```sh
+mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+```
+
+```text title="stdout"
+reviewed
+```
 
 Use `--arg` to bind a string and list matching documents.
 

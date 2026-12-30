@@ -29,6 +29,19 @@ for (const page of ["guides/mcp-setup", "concepts/safety-and-transactions"]) {
   });
 }
 
+test("home page query buttons copy just the command, even when the result contains shell code", () => {
+  const examples =
+    read("src/content/docs/index.md").split("<!-- examples:queries -->")[1].split("<!-- /examples -->")[0];
+  const commands = Array.from(examples.matchAll(/^\$ (mdrefit query .+)$/gm), (match) => match[1]);
+  assert.ok(commands.length > 0);
+  const html = read("dist/index.html");
+  const buttons = Array.from(
+    html.matchAll(/class="[^"]*scb-shell-copy[^"]*" data-code="(mdrefit query [^"]*)"/g),
+    (match) => match[1].replaceAll("&#x27;", "'"),
+  );
+  assert.deepEqual(buttons, commands);
+});
+
 test("copying an advanced workflow can only reuse IDs from that workflow", () => {
   const html = read("dist/guides/advanced-workflows/index.html");
   const sections = html.split(/<h2 id="/);

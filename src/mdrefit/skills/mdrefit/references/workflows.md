@@ -6,12 +6,15 @@ For a truncated MCP response, continue with `query` and `skip=next_skip`. Keep t
 
 Start each workflow from the original [Project Atlas](https://unril.github.io/mdrefit/guides/getting-started/#example-workspace) files. `prepare` saves a preview. Substitute its full ID for `EDIT_ID`. Stop after review unless asked to apply or undo.
 
-## Find and read a section
+## Common queries
 
-<!-- examples:read -->
+<!-- examples:queries -->
 
-- List section paths. Copy the full path, including parent headings. `mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain`
-- Read Install verbatim, including its heading and code fence. `mdrefit query 'docs/setup.md/# Setup/## Install'`
+- List a document’s headings as section paths. `mdrefit query docs/setup.md -s 'walk_nodes | sections | .path' -F plain`
+- Quote the full path for Install to read only that section. `mdrefit query 'docs/setup.md/# Setup/## Install'`
+- Find the pages that link directly to the Install heading. `mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks[].document' -F plain`
+- Read just the `status` field from a document’s frontmatter. `mdrefit query docs/operations.md -s '.frontmatter.status' -F plain`
+- Check local links and heading anchors across the whole workspace. `mdrefit query -s '.audit.broken[]' --fail-if-any`
 
 <!-- /examples -->
 
