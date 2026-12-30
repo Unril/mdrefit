@@ -1,6 +1,6 @@
 # CI and publishing
 
-The [CI workflow](../.github/workflows/ci.yml) and [manual rehearsal](../.github/workflows/release.yml) test the package with read-only repository permissions. Package publication requires a separate decision. See the [distribution and launch strategy](./distribution-and-launch.md) for installation and client setup.
+The [CI workflow](../.github/workflows/ci.yml) tests the package with read-only repository permissions. The [manual release workflow](../.github/workflows/release.yml) defaults to a rehearsal. Only an explicit `publish` run can upload to PyPI. See the [distribution and launch strategy](./distribution-and-launch.md) for installation and client setup.
 
 ## Repository and account setup
 
@@ -14,21 +14,20 @@ Check the entry point, version, README and license in [pyproject.toml](../pyproj
 | - | - |
 | Build on Linux (`ci.yml`) | Check workflow syntax with [actionlint](https://github.com/rhysd/actionlint), validate the Registry schema, run Ruff, complexipy, Vulture, deptry, `pyscn check src`, basedpyright, `uv check`, `scripts/generate_docs.py --check`, and `mdrefit query -s '.audit.broken[]' --fail-if-any` on `dev-docs`, `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `SECURITY.md`, and `CHANGELOG.md`. [Build](https://docs.astral.sh/uv/guides/package/) one wheel and sdist and check both with Twine and the [metadata tests](../tests/test_distribution.py). Upload the distributions, `server.json` and `SHA256SUMS` as one internal artifact. |
 | Docs on Linux (`docs.yml`) | Install locked dependencies with `npm --prefix docs ci`. Run `npm --prefix docs run check` for `astro sync && tsc --noEmit`, then `npm --prefix docs run build` for the site, link validation and postbuild tests. |
-| Test on Linux, Windows and macOS (`ci.yml`) | Download the same artifact, verify SHA-256 checksums, run native tests with branch coverage and report skips, and upload `coverage.xml` plus standard JUnit XML `junit.xml` (`report_type: test_results`) to Codecov via `CODECOV_TOKEN`. Install each distribution in its own temporary environment outside the checkout. Exercise the CLI and the [five stdio tools](../tests/smoke/installed_mcp.py), including `workspace`, read-only queries, link audits, and preview/apply/undo round-trips across all six MCP edit operations (`update`, `insert`, `remove`, `move`, `copy`, `patch`). |
+| Test on Linux and Windows (`ci.yml`) | Download the same artifact, verify SHA-256 checksums, run native tests with branch coverage and report skips, and upload `coverage.xml` plus standard JUnit XML `junit.xml` (`report_type: test_results`) to Codecov via `CODECOV_TOKEN`. Install each distribution in its own temporary environment outside the checkout. Exercise the CLI and the [five stdio tools](../tests/smoke/installed_mcp.py), including `workspace`, read-only queries, link audits, and preview/apply/undo round-trips across all six MCP edit operations (`update`, `insert`, `remove`, `move`, `copy`, `patch`). |
 
-The [`main` ruleset](https://github.com/Unril/mdrefit/rules/30533223) requires three GitHub Actions checks. Each check and its Codecov uploads use the platform name from `matrix.os`. To switch [runner images](https://github.com/actions/runner-images#available-images), change `runner` in the [CI matrix](../.github/workflows/ci.yml) and update the [workflow test](../tests/test_workflows.py). Keep the check names stable.
+Keep the [`main` ruleset](https://github.com/Unril/mdrefit/rules/30533223) in sync with the active checks below. Each check and its Codecov uploads use the platform name from `matrix.os`. To switch [runner images](https://github.com/actions/runner-images#available-images), change `runner` in the [CI matrix](../.github/workflows/ci.yml) and update the [workflow test](../tests/test_workflows.py). Keep the check names stable.
 
 | Required check | Runner |
 | - | - |
 | `test (Linux)` | `ubuntu-latest` |
 | `test (Windows)` | `windows-latest` |
-| `test (macOS)` | `macos-15` |
 
-We pinned macOS 15 after [hosted runners failed to pick up jobs](https://github.com/orgs/community/discussions/211885). If a job ends before any step runs, check its annotations and retry just that job. Increasing `timeout-minutes` only extends the time a job can run.
+**macOS CI is temporarily paused** because [hosted jobs still fail to acquire a runner](https://github.com/Unril/mdrefit/actions/runs/52655401883/job/162950856718). This also affects manual release runs. Before the release candidate rehearsal, restore `macOS` with `macos-15` in the matrix and its test. Once the job runs successfully, require `test (macOS)` again on `main`.
 
 For local verification, run `just build` in a checkout with an empty `dist/`. Use `just test tests/test_distribution.py::test_built_metadata --dist-dir dist` to inspect the artifacts without installing them. Opt into `just smoke --dist-dir dist` to test those exact files. Without `--dist-dir`, `just smoke` builds both formats once. The [distribution tests](../tests/test_distribution.py) require exactly one mdrefit wheel and one source archive.
 
-To rehearse on GitHub, select **Release rehearsal** on `main`. It runs the same CI jobs on the selected commit. Save the run URL, commit, matrix results and checksums. Treat a skipped job or a local build alone as incomplete evidence.
+On GitHub, select **Release** on `main` and leave the mode at `rehearse`. Save the run URL, commit, matrix results and checksums. A two-platform run leaves macOS unverified. The protected job is intentionally skipped in this mode.
 
 ## Dependency updates and code scanning
 
@@ -42,7 +41,19 @@ The [Scorecard workflow](../.github/workflows/scorecard.yml) runs OpenSSF Scorec
 
 ## Release workflow
 
-The manual workflow calls CI on the selected revision. It stops after verification. It cannot create a tag, upload packages to PyPI or publish a GitHub Release.
+Each manual run on `main` calls CI once. Choose the mode before starting the run.
+
+- **`rehearse` (default)** stops after CI. Pushes and pull requests run CI independently and cannot trigger publication.
+- **`verify`** also requests approval for the [`pypi` environment](https://github.com/Unril/mdrefit/settings/environments). After approval it downloads `mdrefit-distributions` from that run and compares the wheel, source archive and `server.json` against `SHA256SUMS`. It needs no release tag and never contacts PyPI for publication.
+- **`publish`** uses the same approval and checksum checks. Approve only after matching the run SHA to the approved release commit and checking the build log. The job requires a stable `X.Y.Z` version and a `vX.Y.Z` tag pointing to the run SHA. It sends only the tested wheel and source archive to PyPI. It cannot create a tag, register an MCP server or publish a GitHub Release.
+
+The protected job alone has `id-token: write`. It runs outside reusable CI, with no source checkout, rebuild or stored PyPI token. Only `publish` invokes [uv Trusted Publishing](https://docs.astral.sh/uv/guides/integration/github/#publishing-to-pypi). A successful `verify` run checks the approval and artifact path but cannot confirm the PyPI account binding.
+
+### Trusted Publisher setup
+
+1. Restrict the [GitHub environment](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) named `pypi` to the branch `main`. Require review by `Unril` and allow self-review so the owner can approve a solo release.
+2. Before the first upload, configure a [pending publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/) in [PyPI account settings](https://pypi.org/manage/account/publishing/). Use project `mdrefit`, owner `Unril`, repository `mdrefit`, workflow filename `release.yml` and environment `pypi`. This does not reserve the project name.
+3. Use `verify` to test the protected job without uploading. Check that the job waits for approval and that the upload step is skipped.
 
 ### Registry manifest
 
@@ -52,12 +63,14 @@ Reference: [Server metadata format](https://github.com/modelcontextprotocol/regi
 
 ## Rehearsal and recovery
 
-Run the [local distribution checks and hosted rehearsal](#pull-request-and-main-branch-ci) before tagging. If a job fails or skips, inspect its logs and rerun the rehearsal on the corrected commit. Save results and checksums from the successful run together.
+Run the [local distribution checks and hosted rehearsal](#pull-request-and-main-branch-ci) before tagging. If a required job fails or skips, inspect its logs and rerun on the corrected commit. Save results and checksums from the successful run together. Each dispatch builds its own archives. Use the publishing run's hashes to verify the PyPI files. If an upload is interrupted, compare the files already on PyPI before retrying.
 
 ## First release checklist (0.1.0)
 
-- Run `just check` and `just md-check` on changed docs.
+- Run `just check-all` on the candidate commit.
+- Check the README in the wheel and source distribution. Use public HTTPS links and a [public image URL](https://packaging.python.org/en/latest/guides/making-a-pypi-friendly-readme/#adding-images) so the description works outside GitHub. Keep [Git installation](../README.md#install) available until the [PyPI checks](./distribution-and-launch.md#cli-install-channels) pass.
 - Complete the [local distribution checks and hosted release rehearsal](#pull-request-and-main-branch-ci). Verify the same artifacts passed on Linux, Windows and macOS.
 - Confirm `pyproject.toml` and `server.json` share version `0.1.0` and `README.md` retains `<!-- mcp-name: io.github.Unril/mdrefit -->`.
 - Verify fresh-client MCP setup (Claude CLI/App, Pi CLI, Codex CLI/App, Grok CLI, Antigravity CLI/App) and demo fixtures.
-- Before tagging `v0.1.0`, confirm how the tested artifacts will be published. The [release workflow](#release-workflow) currently runs a rehearsal only. Complete the [visibility review](#repository-and-account-setup) and check that the repository and demo links work while signed out.
+- Complete [Trusted Publisher setup](#trusted-publisher-setup) and the [visibility review](#repository-and-account-setup). Check the repository and demo links while signed out.
+- With separate release approval, tag the tested commit `v0.1.0`. Run [Release](#release-workflow) in `publish` mode on that same `main` commit. If `main` has advanced, stop and review the candidate again.

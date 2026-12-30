@@ -18,10 +18,16 @@ _update-python:
 _update-dprint:
     dprint config update
 
-# Update Python and npm lockfiles, dprint plugins and Astro (interactive).
+# Update GitHub Actions pins and version comments in workflow files.
+[group('maintenance')]
+actions-update:
+    uvx gha-update@0.2.0
+    dprint fmt ".github/workflows/*.{yml,yaml}"
+
+# Update GitHub Actions, Python and npm lockfiles, dprint plugins and Astro (interactive).
 [group('maintenance')]
 [working-directory('docs')]
-update: _update-python docs-update _update-dprint
+update: actions-update _update-python docs-update _update-dprint
     npx --yes @astrojs/upgrade
 
 # Remove only the local .venv. Run just setup to rebuild it.

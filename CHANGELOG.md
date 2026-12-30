@@ -4,14 +4,14 @@ All notable changes to `mdrefit` are documented in this file. The format follows
 
 ## [Unreleased]
 
+**Upgrading to schema 17 clears earlier edit history across all workspaces.** Use the previous version to finish any edits you still need to apply or undo. Opening the older database resets history and leaves workspace files in place.
+
 ### Added
 
-- Prepare ordered steps with `+` or an operation array. Inspect the projected workspace and complete diffs with `query`. Append document bodies and merge frontmatter by key.
-
-- Retain undone edits for reapplication across CLI and MCP restarts. Apply and undo preserve creation order. History cleanup covers interrupted edits and skips active writers. **Upgrading to schema 17 clears earlier edit history across all workspaces.**
-
-- Query one Markdown node or saved edit with built-in jq. Read exact source directly, list files with `walk_fs`, explore document structure with `walk`, inspect exact backlinks and audit missing targets with `.audit.broken[]`.
-- Lean 5-tool stdio MCP server (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`) supporting `move`, `copy`, `insert`, `remove`, `update` and `patch` operations with compact `$defs`/`$ref` schemas for Claude, Codex, Grok, Pi, and Antigravity.
-- Preview-first transactional edits with lazy edit fields (`stats`, `changes`, `operations`, `trimmed`, `diff`), `-F patch` export, automatic bidirectional link repair, strict reviewed-only conflict checks, independent out-of-order undo, and `EDIT_INCOMPLETE` tracking.
-- Global runtime state under `~/.mdrefit/state.db` (SQLite) and `~/.mdrefit/locks/` (OS kernel locks), overridable via `MDREFIT_STATE_DIR`, leaving no hidden files inside user workspaces.
-- Public Astro Starlight documentation site at `https://unril.github.io/mdrefit/` with Getting Started, CLI Workflows, MCP Server Setup, and Safety/Transactions guides, auto-generated CLI and MCP tool references, link validation, and `llms.txt` generation.
+- Query a Markdown node or saved edit with jq. Read exact source, list files with `walk_fs`, explore headings with `walk`, inspect backlinks and audit missing targets with `.audit.broken[]`.
+- Move, copy, insert, remove or update content. Split and merge documents with automatic link repair and merge frontmatter by key.
+- Prepare an ordered transaction with `+` in the CLI or an operation array in MCP. Inspect the projected workspace with `query`, review `.trimmed` or export a complete diff with `-F patch`.
+- Apply, undo and reapply edits by ID across CLI and MCP restarts. Undo independent edits out of order. Conflicting changes stop publication. If recovery is uncertain, `EDIT_INCOMPLETE` blocks replay of that edit.
+- Use five stdio MCP tools (`workspace`, `query`, `prepare_edit`, `apply_edit`, `undo_edit`) with compact `$defs` and `$ref` schemas. MCP also accepts V4A `patch` hunks.
+- Store history and locks outside the workspace in `~/.mdrefit/state.db` and `~/.mdrefit/locks/`. Override the location with `MDREFIT_STATE_DIR`. Cleanup covers interrupted edits and skips active writers.
+- Follow the [documentation site](https://unril.github.io/mdrefit/) for CLI and MCP walkthroughs, transaction safety, generated references and `llms.txt`.

@@ -86,8 +86,7 @@ jobs:
             runner: ubuntu-latest
           - os: Windows
             runner: windows-latest
-          - os: macOS
-            runner: macos-15
+          # Restore macOS (macos-15) and its required check when runner capacity recovers.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

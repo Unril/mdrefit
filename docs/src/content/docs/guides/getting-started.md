@@ -7,10 +7,7 @@ Rename a heading in a scratch project, check that mdrefit repairs a link in anot
 
 ## Install mdrefit
 
-Install [`uv`](https://docs.astral.sh/uv/) and make sure Git is on your `PATH`. `uv` can download Python `3.15+` for you. The Git commands require access to the repository.
-
-> [!NOTE]
-> Ahead of `0.1.0` on PyPI, install from Git or run from the root of a local checkout. After publication you can use `uv tool install mdrefit` or `uvx mdrefit --version`.
+Install [`uv`](https://docs.astral.sh/uv/). It can download Python 3.15 for you. Until the first PyPI release, install or run directly from Git, or use the root of a local checkout. The Git commands require Git on your `PATH` and access to the repository.
 
 If you're upgrading, [finish any edits you need to keep](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history) before opening older history with this version.
 
@@ -30,6 +27,8 @@ uv run --locked mdrefit --version
 ```
 
 :::
+
+**After 0.1.0 is published on PyPI**, install with `uv tool install --python 3.15 mdrefit` or try it once with `uvx --python 3.15 mdrefit --version`.
 
 ## Create two linked files
 
@@ -61,7 +60,8 @@ New-Item -ItemType Directory -Path mdrefit-demo &&
 Stay in `mdrefit-demo` for the rest of the tutorial. If you installed mdrefit, run the commands as shown. Otherwise, replace the first `mdrefit` in each command with the prefix for your setup.
 
 - **Local checkout.** `uv run --locked --project "/absolute/path/to/mdrefit" mdrefit`. Use the path to the checkout. [`--project`](https://docs.astral.sh/uv/reference/cli/#uv-run--project) leaves the working directory in `mdrefit-demo`.
-- **Run once.** `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
+- **Run once from Git.** `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
+- **Run once after the PyPI release.** `uvx --python 3.15 mdrefit`.
 
 `query` reads a file or [section path](/mdrefit/concepts/virtual-paths/). Use `-s` to [select what you need with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) and `-F` to choose the output format. Results appear under `stdout` and diagnostics under `stderr`.
 

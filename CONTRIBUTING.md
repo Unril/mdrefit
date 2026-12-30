@@ -23,7 +23,13 @@ Site recipes install locked npm dependencies when `docs/node_modules` is missing
 
 ## Updating documentation dependencies
 
-Run `npm --prefix docs outdated` to compare installed, wanted and latest versions. Use `just docs-update` to update within the ranges in `docs/package.json`. Review `docs/package-lock.json`, then run `just docs-check` and `just docs-build`. The broader `just update` also upgrades Python dependencies and dprint plugins and starts the interactive Astro upgrade.
+Run `npm --prefix docs outdated` to compare installed, wanted and latest versions. Use `just docs-update` to update within the ranges in `docs/package.json`. Review `docs/package-lock.json`, then run `just docs-check` and `just docs-build`. The broader `just update` also updates GitHub Actions pins, upgrades Python dependencies and dprint plugins and starts the interactive Astro upgrade.
+
+## Updating GitHub Actions
+
+Run `just actions-update` to update workflow commit SHAs and version comments in place with [gha-update](https://gha-update.readthedocs.io/). The recipe uses `uvx` and formats the workflows with `dprint` to keep LF line endings on Windows.
+
+Updates can cross major versions. Review `git diff -- .github/workflows` for breaking changes. Check tool versions in `with:` inputs and the [CLI guide's workflow example](docs/src/content/docs/guides/cli-workflows.md#audit-links-in-ci) separately. Run `just workflows` and `just test tests/test_workflows.py`.
 
 ## Checks before opening a PR
 

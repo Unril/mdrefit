@@ -1,11 +1,15 @@
 """Check release inputs and workflow wiring without building or installing packages."""
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -44,7 +48,6 @@ def test_ci_required_check_names_are_independent_of_runner_images() -> None:
         "include": [
             {"os": "Linux", "runner": "ubuntu-latest"},
             {"os": "Windows", "runner": "windows-latest"},
-            {"os": "macOS", "runner": "macos-15"},
         ]
     }
 
@@ -217,16 +220,90 @@ def test_codeql_scans_python_and_workflows_with_pinned_actions() -> None:
     assert re.fullmatch(r"github/codeql-action/analyze@[0-9a-f]{40}", analyze["uses"])
 
 
-def test_rehearsal_only_calls_read_only_ci() -> None:
+def test_release_defaults_to_read_only_rehearsal_on_main() -> None:
     release = _workflow("release")
     assert set(release["on"]) == {"workflow_dispatch"}
+    mode = release["on"]["workflow_dispatch"]["inputs"]["mode"]
+    assert mode["type"] == "choice"
+    assert mode["default"] == "rehearse"
+    assert mode["options"] == ["rehearse", "verify", "publish"]
     assert release["permissions"] == {"contents": "read"}
-    assert release["jobs"] == {
-        "rehearse": {
-            "if": "github.ref == 'refs/heads/main'",
-            "uses": "./.github/workflows/ci.yml",
-        }
+    assert set(release["jobs"]) == {"rehearse", "pypi"}
+    assert release["jobs"]["rehearse"] == {
+        "if": "github.ref == 'refs/heads/main'",
+        "uses": "./.github/workflows/ci.yml",
     }
+
+
+def test_pypi_requires_successful_ci_and_explicit_publish_after_verification() -> None:
+    job = _workflow("release")["jobs"]["pypi"]
+    assert job["needs"] == "rehearse"
+    assert job["if"] == (
+        "github.ref == 'refs/heads/main' && "
+        "(inputs.mode == 'verify' || inputs.mode == 'publish')"
+    )
+    assert job["environment"] == "pypi"
+    assert job["permissions"] == {"id-token": "write"}
+    assert job["defaults"]["run"]["shell"] == "bash"
+
+    download, verify, tag, setup, upload = job["steps"]
+    assert re.fullmatch(r"actions/download-artifact@[0-9a-f]{40}", download["uses"])
+    assert download["with"] == {"name": "mdrefit-distributions", "path": "dist"}
+    assert verify["working-directory"] == "dist"
+    assert (
+        verify["run"]
+        == "sha256sum -- *.whl *.tar.gz server.json | diff -u SHA256SUMS -"
+    )
+    assert "if" not in verify
+    for step in (tag, setup, upload):
+        assert step["if"] == "inputs.mode == 'publish'"
+    assert tag["working-directory"] == "dist"
+    assert re.fullmatch(r"astral-sh/setup-uv@[0-9a-f]{40}", setup["uses"])
+    assert setup["with"]["enable-cache"] is False
+    assert (
+        upload["run"]
+        == "uv publish --trusted-publishing always dist/*.whl dist/*.tar.gz"
+    )
+
+
+@pytest.mark.parametrize(
+    ("version", "refs", "allowed"),
+    [
+        ("0.1.0", "abc\trefs/tags/v0.1.0", True),
+        ("0.1.0", "def\trefs/tags/v0.1.0\nabc\trefs/tags/v0.1.0^{}", True),
+        (
+            "0.1.0",
+            "def\trefs/tags/v0.1.0\nabc\trefs/tags/archive/refs/tags/v0.1.0",
+            False,
+        ),
+        ("0.1.0", "", False),
+        ("0.1.0.dev0", "abc\trefs/tags/v0.1.0.dev0", False),
+    ],
+    ids=["lightweight", "annotated", "nested-tag", "missing", "development"],
+)
+def test_release_tag_must_match_the_manifest_and_commit(
+    tmp_path: Path, version: str, refs: str, allowed: bool
+) -> None:
+    """Run the actual gate with local ls-remote output and no network access."""
+    git = shutil.which("git")
+    if os.name == "nt" and git:
+        bash = shutil.which("bash", path=str(Path(git).parents[1] / "bin"))
+    else:
+        bash = shutil.which("bash")
+    if not bash or not shutil.which("jq"):
+        pytest.skip("release gate requires Bash and jq")
+    (tmp_path / "server.json").write_text(json.dumps({"version": version}))
+    guard = _workflow("release")["jobs"]["pypi"]["steps"][2]["run"]
+    result = subprocess.run(
+        [bash, "-eo", "pipefail", "-c", 'git() { echo "$REFS"; }\n' + guard],
+        cwd=tmp_path,
+        env={**os.environ, "GITHUB_SHA": "abc", "REFS": refs},
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert (result.returncode == 0) is allowed, result
 
 
 def test_deploy_docs_triggers_on_docs_push_with_pinned_actions() -> None:

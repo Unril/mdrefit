@@ -14,7 +14,7 @@ Choose a stdio client that supports JSON Schema references (`$defs` and `$ref`).
 
 ## Client configuration
 
-During pre-release testing, use Git or a local checkout. The client must be able to find [`uv` and `uvx`](https://docs.astral.sh/uv/) on its `PATH`. For Git installs it also needs Git and access to the repository.
+Use Git or a local checkout until the [first PyPI release](#after-the-pypi-release). The client must be able to find [`uv` and `uvx`](https://docs.astral.sh/uv/) on its `PATH`. For Git installs it also needs Git and access to the repository.
 
 ### Register a CLI client
 
@@ -301,20 +301,22 @@ Only a nonblank `antigravity.google/conversation_id` string in the request metad
 
 ## After the PyPI release
 
-Once `0.1.0` is available on PyPI, use the shorter registration command for your client. For JSON, keep `"command": "uvx"` and use `"args": ["mdrefit", "mcp"]`.
+Once `0.1.0` is available on PyPI, use the command for your client below. If you already registered mdrefit, edit its launch command instead of adding a second server. Keep your workspace and environment settings.
+
+For JSON configuration, set `"command": "uvx"` and `"args": ["--python", "3.15", "mdrefit", "mcp"]`. Restart the server and call `workspace()` to confirm the root.
 
 :::code-tabs{sync="client"}
 
 ```sh label="Claude Code"
-claude mcp add --scope user mdrefit -- uvx mdrefit mcp
+claude mcp add --scope user mdrefit -- uvx --python 3.15 mdrefit mcp
 ```
 
 ```sh label="Codex"
-codex mcp add mdrefit -- uvx mdrefit mcp
+codex mcp add mdrefit -- uvx --python 3.15 mdrefit mcp
 ```
 
 ```sh label="Grok"
-grok mcp add mdrefit -- uvx mdrefit mcp
+grok mcp add mdrefit -- uvx --python 3.15 mdrefit mcp
 ```
 
 :::

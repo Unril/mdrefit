@@ -2,9 +2,9 @@
 
 <!-- mcp-name: io.github.Unril/mdrefit -->
 
-![mdrefit selects the Requirements and Install headings in docs/setup.md with a jq query.](docs/public/og-image.png)
+![mdrefit selects the Requirements and Install headings in docs/setup.md with a jq query.](https://unril.github.io/mdrefit/og-image.png)
 
-[![Documentation][docs-badge]][docs] [![Python 3.15+][python-badge]](https://www.python.org/) [![Linux, macOS and Windows][platforms-badge]][platforms] [![MCP stdio server][mcp-badge]][mcp-setup] [![MIT license][license-badge]](LICENSE)
+[![Documentation][docs-badge]][docs] [![Python 3.15+][python-badge]](https://www.python.org/) [![Linux, macOS and Windows][platforms-badge]][platforms] [![MCP stdio server][mcp-badge]][mcp-setup] [![MIT license][license-badge]](https://github.com/Unril/mdrefit/blob/main/LICENSE)
 
 [![CI][ci-badge]][ci] [![Docs build][build-badge]][docs-build] [![CodeQL][codeql-badge]][codeql] [![Codecov][coverage-badge]][coverage] [![OpenSSF Scorecard][scorecard-badge]][scorecard] [![OpenSSF Best Practices][practices-badge]][practices]
 
@@ -12,20 +12,24 @@
 
 ## Install
 
-Until the first PyPI release, install from Git with [uv](https://docs.astral.sh/uv/). You need Git on your `PATH`. uv can download Python 3.15 for you.
+Use [uv](https://docs.astral.sh/uv/) to install the CLI and MCP server together. uv can download Python 3.15 for you.
 
 **Upgrading?** Use your previous version to finish any edits you still need. Opening an older database [clears saved edits across all workspaces][upgrade]. Your files stay in place.
+
+**Available now from Git.** Make sure Git is on your `PATH`.
 
 ```sh
 uv tool install --python 3.15 git+https://github.com/Unril/mdrefit
 mdrefit --version
 ```
 
-From a local checkout, use `uv run --locked mdrefit` instead. Run `mdrefit --help` for available commands or follow the [two-file tutorial][tutorial] to start from scratch.
+**After 0.1.0 is published on PyPI**, install with `uv tool install --python 3.15 mdrefit` or try it once with `uvx --python 3.15 mdrefit --version`.
+
+From a local checkout, use `uv run --locked mdrefit`. Run `mdrefit --help` for available commands or follow the [two-file tutorial][tutorial] to start from scratch.
 
 ## Query Markdown
 
-Run `mdrefit query` from your workspace root to list the top-level entries. These read-only examples use the [Project Atlas files](tests/fixtures/workspace/). Substitute your own paths or follow along with [a copy of Atlas][sample].
+Run `mdrefit query` from your workspace root to list the top-level entries. These read-only examples use the [Project Atlas files](https://github.com/Unril/mdrefit/tree/main/tests/fixtures/workspace). Substitute your own paths or follow along with [a copy of Atlas][sample].
 
 <!-- examples:queries -->
 
@@ -247,9 +251,11 @@ Configure your [Model Context Protocol](https://modelcontextprotocol.io/) client
 claude mcp add --scope user mdrefit -- uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit mcp
 ```
 
+After publication, use the [PyPI setup instructions](https://unril.github.io/mdrefit/guides/mcp-setup/#after-the-pypi-release).
+
 Call `workspace()` to confirm the project root. To set a default, define `MCP_WORKSPACE_ROOT` in the server's environment. Use `query` to inspect files, `prepare_edit` to preview a change, and `apply_edit` or `undo_edit` to act on its ID. With the same workspace and state directory, you can [review an agent's edit in the CLI][agent-review].
 
-The [mdrefit agent skill](src/mdrefit/skills/mdrefit/SKILL.md) covers common CLI and MCP workflows, jq fields and functions, and CLI options. [Load it from the server or copy the folder][agent-skill] to give an agent the references on demand.
+The [mdrefit agent skill](https://github.com/Unril/mdrefit/blob/main/src/mdrefit/skills/mdrefit/SKILL.md) covers common CLI and MCP workflows, jq fields and functions, and CLI options. [Load it from the server or copy the folder][agent-skill] to give an agent the references on demand.
 
 See [MCP setup][mcp-setup] for other clients and the [tool reference][mcp-tools] for inputs and results.
 
@@ -269,16 +275,16 @@ See [MCP setup][mcp-setup] for other clients and the [tool reference][mcp-tools]
 
 ### Contributor guide
 
-Start with [Contributing](CONTRIBUTING.md) for setup and checks.
+Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTING.md) for setup and checks.
 
 | Topic | Developer docs |
 | - | - |
-| Product scope | [User stories and requirements](dev-docs/use-cases.md) and [comparison with other tools](dev-docs/agent-tool-comparison.md) |
-| Design | [Architecture and trade-offs](dev-docs/architecture.md), [contracts](dev-docs/architecture-contracts.md) and [worked scenarios](dev-docs/architecture-scenarios.md) |
-| Interfaces | [CLI and MCP design](dev-docs/cli-mcp-design.md), [generated CLI reference](dev-docs/cli-reference.md) and [query and preview data](dev-docs/query-and-preview.md) |
-| Implementation | [Module layout](dev-docs/module-layout.md), [lazy jq fields](dev-docs/purejq-lazy-fields.md) and [benchmarks](dev-docs/performance.md) |
-| Artwork | [Icon and social preview](dev-docs/icon-and-social-preview.md) |
-| Releases | [CI and publishing](dev-docs/ci-and-publishing.md) and [distribution strategy](dev-docs/distribution-and-launch.md) |
+| Product scope | [User stories and requirements][dev-use-cases] and [comparison with other tools][dev-comparison] |
+| Design | [Architecture and trade-offs][dev-architecture], [contracts][dev-contracts] and [worked scenarios][dev-scenarios] |
+| Interfaces | [CLI and MCP design][dev-adapters], [generated CLI reference][dev-cli] and [query and preview data][dev-query] |
+| Implementation | [Module layout][dev-layout], [lazy jq fields][dev-lazy] and [benchmarks][dev-performance] |
+| Artwork | [Icon and social preview][dev-artwork] |
+| Releases | [CI and publishing][dev-ci] and [distribution strategy][dev-distribution] |
 
 [docs-badge]: https://img.shields.io/badge/docs-unril.github.io%2Fmdrefit-5b87f5
 [python-badge]: https://img.shields.io/badge/python-3.15%2B-blue
@@ -316,3 +322,17 @@ Start with [Contributing](CONTRIBUTING.md) for setup and checks.
 [upgrade]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history
 [history]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#manage-saved-edits
 [recovery]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#incomplete-edits
+[dev-use-cases]: https://github.com/Unril/mdrefit/blob/main/dev-docs/use-cases.md
+[dev-comparison]: https://github.com/Unril/mdrefit/blob/main/dev-docs/agent-tool-comparison.md
+[dev-architecture]: https://github.com/Unril/mdrefit/blob/main/dev-docs/architecture.md
+[dev-contracts]: https://github.com/Unril/mdrefit/blob/main/dev-docs/architecture-contracts.md
+[dev-scenarios]: https://github.com/Unril/mdrefit/blob/main/dev-docs/architecture-scenarios.md
+[dev-adapters]: https://github.com/Unril/mdrefit/blob/main/dev-docs/cli-mcp-design.md
+[dev-cli]: https://github.com/Unril/mdrefit/blob/main/dev-docs/cli-reference.md
+[dev-query]: https://github.com/Unril/mdrefit/blob/main/dev-docs/query-and-preview.md
+[dev-layout]: https://github.com/Unril/mdrefit/blob/main/dev-docs/module-layout.md
+[dev-lazy]: https://github.com/Unril/mdrefit/blob/main/dev-docs/purejq-lazy-fields.md
+[dev-performance]: https://github.com/Unril/mdrefit/blob/main/dev-docs/performance.md
+[dev-artwork]: https://github.com/Unril/mdrefit/blob/main/dev-docs/icon-and-social-preview.md
+[dev-ci]: https://github.com/Unril/mdrefit/blob/main/dev-docs/ci-and-publishing.md
+[dev-distribution]: https://github.com/Unril/mdrefit/blob/main/dev-docs/distribution-and-launch.md

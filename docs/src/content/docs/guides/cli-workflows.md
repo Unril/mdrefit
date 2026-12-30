@@ -1155,6 +1155,8 @@ jobs:
         run: uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit query docs -s '.audit.broken[]' --fail-if-any -E 'docs/tests/fixtures/**'
 ```
 
+This example tracks the development branch. After `0.1.0` is published on PyPI, pin that release by replacing `--from git+https://github.com/Unril/mdrefit mdrefit` with `mdrefit@0.1.0`.
+
 Files omitted by your rules count as `excluded` and do not fail the check. Files the audit could not read count as `skipped`.
 
 With `.audit.broken[]` and `--fail-if-any`, expect [exit code](/mdrefit/reference/cli/#exit-codes) `0` on a clean scan, `4` for broken links (even if files were skipped) or `5` for skipped files with no known broken links.
