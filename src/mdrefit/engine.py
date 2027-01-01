@@ -43,7 +43,7 @@ from .errors import (
     InputError,
     Reason,
 )
-from .query import GeneratedContent
+from .query import GeneratedContent, ScanTracker
 from .storage.batch import (
     BatchSpec,
     FileBatch,
@@ -242,6 +242,11 @@ class ReviewedStep:
     effects: ChangeSet
     fingerprint: ReviewFingerprint
 
+    def __post_init__(self) -> None:
+        """Reject unresolved generated operations before replay or persistence."""
+        if self.step.query_source is not None:
+            raise ValueError("ReviewedStep cannot contain an unresolved QuerySource")
+
     def replay(
         self, draft: VfsDraft, generation: GeneratedContent, *, capture_undo: bool
     ) -> ReviewedStep:
@@ -250,7 +255,9 @@ class ReviewedStep:
         guards = self.fingerprint
         draft.begin_step(include_ignored_glob=step.include_ignored_glob)
         guards.verify_input(draft)
-        verify_vacant_destinations(draft, self.effects)
+        verify_vacant_destinations(
+            draft, self.effects, created_receivers=guards.created_receivers
+        )
         if guards.source is not None:
             try:
                 generated = generation.resolve(draft.view, step, guards.source)
@@ -566,8 +573,12 @@ def plan(
     saved: list[ReviewedStep] = []
     skipped: list[str] = []
     generation = GeneratedContent()
-    for request in steps:
-        draft.begin_step(include_ignored_glob=request.include_ignored_glob)
+    for submitted in steps:
+        draft.begin_step(include_ignored_glob=submitted.include_ignored_glob)
+        tracker = ScanTracker(draft.view)
+        request = submitted.bind_paths(
+            tracker.canonical_path, tracker.canonical_destination
+        )
         source = request.query_source
         step = (
             generation.resolve(draft.view, request, source)

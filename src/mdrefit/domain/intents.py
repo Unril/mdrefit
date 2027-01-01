@@ -1,6 +1,6 @@
 """Immutable Markdown refactoring operation intents and validation predicates."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -218,8 +218,10 @@ class Update:
     def _validate_scope(self) -> None:
         """Check target spelling before staging resolves ambiguous document and section names."""
         target = self.target
-        if self.scope is UpdateScope.HEADING and (
-            len(target.parts) < 2 or target.parts[-1].heading_key is None
+        if (
+            self.scope is UpdateScope.HEADING
+            and (len(target.parts) < 2 or target.parts[-1].heading_key is None)
+            and not any(target.fragment_candidates())
         ):
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
@@ -392,6 +394,34 @@ class Step:
                 return source
             case _:
                 return None
+
+    def bind_paths(
+        self,
+        resolve: Callable[[VfsPath], VfsPath],
+        destination: Callable[[VfsDestination], VfsDestination],
+    ) -> Step:
+        """Pin each existing operand to its canonical address before staging and replay."""
+        op = self.operation
+        if not isinstance(op, (Insert, Move)):
+            target = resolve(op.target)
+            if target == op.target:
+                if (
+                    isinstance(op, Update)
+                    and op.scope == UpdateScope.HEADING
+                    and target.parts[-1].heading_key is None
+                ):
+                    raise ConflictError(Reason.CONSTRAINT, f"Not a heading: {target}")
+                return self
+            return replace(self, operation=replace(op, target=target))
+        slot = destination(op.destination)
+        if isinstance(op, Move):
+            return replace(
+                self, operation=Move(source=resolve(op.source), destination=slot)
+            )
+        content = resolve(op.content) if isinstance(op.content, VfsPath) else op.content
+        if slot == op.destination and content == op.content:
+            return self
+        return replace(self, operation=Insert(content=content, destination=slot))
 
     def with_generated_text(self, text: str) -> Step:
         """Bind generated Markdown to the operation reviewed for this step.

@@ -51,18 +51,49 @@ _PREPARE_SUGGESTIONS = {
 }
 _PREPARE_SUBCOMMAND_NAMES = ("move", "copy", "insert", "remove", "update")
 _PREPARE_SUBCOMMANDS = ", ".join(_PREPARE_SUBCOMMAND_NAMES)
+_TARGETS = Group("Targets", sort_key=1)
+_REPLACEMENT = Group("Replacement", sort_key=2)
+_MATCHING = Group("Matching", sort_key=3)
+_LINKS = Group("Link repair", sort_key=4)
+_PREVIEW = Group("Preview", sort_key=5)
+
+
+def _transfer_usage(command: str) -> str:
+    return "\n".join(
+        f"mdrefit prepare {command} {args} [OPTIONS]"
+        for args in (
+            "SOURCE DESTINATION",
+            "SOURCES... --to DESTINATION",
+            "--from-json FILE --to DESTINATION",
+            "--from-lines FILE --to DESTINATION",
+        )
+    )
+
+
+def _target_usage(command: str, required: str = "") -> str:
+    return "\n".join(
+        f"mdrefit prepare {command} {target}{required} [OPTIONS]"
+        for target in ("TARGETS...", "--from-json FILE", "--from-lines FILE")
+    )
+
 
 # Plain Annotated aliases (not PEP 695 `type`) so Cyclopts v5 reads Parameter metadata directly.
 _IgnoreGlobOpt = Annotated[
     str | None,
     Parameter(
         name="--include-ignored",
-        help="Glob bypassing .gitignore for discovery and backlink scans.",
+        metavar="GLOB",
+        help="Glob bypassing `.gitignore` for discovery and backlink scans.",
     ),
 ]
+_TextOpt = Annotated[str | None, Parameter(metavar="TEXT", allow_leading_hyphen=True)]
+_MatchText = Annotated[_TextOpt, Parameter(group=_MATCHING)]
 _UpdateTargetsArg = Annotated[
     str,
-    Parameter(help="Target Markdown documents, sections, frontmatter or @references."),
+    Parameter(
+        group=_TARGETS,
+        help="Target Markdown documents, sections, frontmatter or `@references`.",
+    ),
 ]
 _NoRepairLinksOpt = Annotated[
     bool,
@@ -75,40 +106,53 @@ _NoRepairLinksOpt = Annotated[
 _BeforeOpt = Annotated[
     str | None,
     Parameter(
+        metavar="SIBLING",
         allow_leading_hyphen=True,
-        help="Sibling heading segment to insert before (e.g. '## Setup').",
+        help="Insert before a sibling heading such as `## Setup` or `guide.md#setup`.",
     ),
 ]
 _FromJsonOpt = Annotated[
     str | None,
     Parameter(
-        help="Read a JSON array or NDJSON stream of path strings from file or '-'."
+        metavar="FILE",
+        help="Read a JSON array or NDJSON stream of path strings from a file or `-` for stdin.",
     ),
 ]
 _FromLinesOpt = Annotated[
     str | None,
     Parameter(
-        help="Read one virtual path per line from a file or '-'. Preserve spaces and skip empty lines."
+        metavar="FILE",
+        help="Read one virtual path per line from a file or `-` for stdin. Preserve spaces and skip empty lines.",
     ),
 ]
 _TransferSourcesArg = Annotated[
     str,
     Parameter(
-        help="Pass SOURCE DESTINATION for one pair or use --to for multiple sources."
+        help="Pass `SOURCE DESTINATION` for one pair or use `--to` for multiple sources."
     ),
 ]
 _InsertDestArg = Annotated[
     str,
-    Parameter(help="Target section, new file, frontmatter or @references path."),
+    Parameter(help="Target section, new file, frontmatter or `@references` path."),
 ]
 _TargetsArg = Annotated[
     str,
-    Parameter(help="Target directories, files, sections, frontmatter or @references."),
+    Parameter(
+        help="Target directories, files, sections, frontmatter or `@references`."
+    ),
 ]
 
 prepare_app = App(
     name="prepare",
-    help="Plan ordered steps with + or pass a JSON array with --from-json.",
+    usage="mdrefit prepare STEP [+ STEP ...] [OPTIONS]\nmdrefit prepare --from-json FILE [OPTIONS]",
+    default_parameter=Parameter(show_default=False),
+    help=(
+        "Plan one or more steps and preview the changes.\n\n"
+        "Join steps with a standalone `+` or pass a JSON array with `--from-json`. "
+        "JSON input accepts the same operations as MCP `prepare_edit` except `patch`. "
+        "Each operation also accepts `include_ignored_glob`. For `update`, you can also "
+        "set `before_context`, `after_context` and `unique`."
+    ),
     group=Group("Edit", sort_key=2),
     result_action="return_value",
     exit_on_error=False,
@@ -117,7 +161,7 @@ prepare_app = App(
 )
 
 
-@Parameter(name="*")
+@Parameter(name="*", group=_PREVIEW)
 @dataclass(frozen=True)
 class PreviewFlagOptions:
     """Review options for the complete edit."""
@@ -125,13 +169,15 @@ class PreviewFlagOptions:
     result: Annotated[
         str | None,
         Parameter(
+            metavar="EXPR",
             allow_leading_hyphen=True,
-            help="jq expression over the prepared edit. Use -s within a step to generate content.",
+            help="jq expression over the prepared edit. Use `-s` within a step to generate content.",
         ),
     ] = None
     max_lines: Annotated[
         int | None,
         Parameter(
+            metavar="LINES",
             validator=validators.Number(gte=1, lte=MAX_TRIMMED_LINES),
             help=f"Limit trimmed diffs to 1-{MAX_TRIMMED_LINES} lines (default 40).",
         ),
@@ -140,7 +186,8 @@ class PreviewFlagOptions:
         QueryFormat | None,
         Parameter(
             name=["--format", "-F"],
-            help=f"{FORMAT_DEFAULTS} Use patch without --result to export the complete edit.",
+            metavar="FORMAT",
+            help=f"{FORMAT_DEFAULTS} Use `patch` without `--result` to export the complete edit.",
         ),
     ] = None
 
@@ -193,7 +240,8 @@ def cmd_prepare_default(
     from_json: Annotated[
         str | None,
         Parameter(
-            help="Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'."
+            metavar="FILE",
+            help="Read a nonempty JSON array of operations from a file or `-` for stdin.",
         ),
     ] = None,
     preview_opts: PreviewFlagOptions | None = None,
@@ -263,7 +311,11 @@ class TransferFlagOptions:
 
     to: Annotated[
         str | None,
-        Parameter(allow_leading_hyphen=True, help="Destination virtual path."),
+        Parameter(
+            metavar="DESTINATION",
+            allow_leading_hyphen=True,
+            help="Destination virtual path.",
+        ),
     ] = None
     before: _BeforeOpt = None
     no_repair_links: _NoRepairLinksOpt = False
@@ -276,11 +328,15 @@ _SelectText = Annotated[
     str | None,
     Parameter(
         name=["--select", "-s"],
+        metavar="EXPR",
         help="Generate text from jq string results in the current draft.",
     ),
 ]
 _FromRoot = Annotated[
-    str | None, Parameter(name="--from", help="Draft path to query with --select.")
+    str | None,
+    Parameter(
+        name="--from", metavar="ROOT", help="Draft path to query with `--select`."
+    ),
 ]
 
 
@@ -339,31 +395,39 @@ def _transfer(
     op = transfer(
         paths=paths,
         destination=normalize_cli_path(dest),
-        before=opts.before,
+        before=normalize_cli_path(opts.before) if opts.before else opts.before,
         repair_links=not opts.no_repair_links,
         include_ignored_glob=opts.include_ignored,
     )
     return _Plan([op], preview_opts)
 
 
-@prepare_app.command(name="move")
+@prepare_app.command(name="move", usage=_transfer_usage("move"))
 def cmd_prepare_move(
     *sources: _TransferSourcesArg,
     options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> _Plan:
-    """Move or rename entries. Merging into an existing page removes the source on apply."""
+    """Move or rename entries.
+
+    Merging into an existing page removes the source on apply.
+    """
     return _transfer("move", sources, options, preview_opts)
 
 
-@prepare_app.command(name="copy")
+@prepare_app.command(name="copy", usage=_transfer_usage("copy"))
 def cmd_prepare_copy(
     *sources: _TransferSourcesArg,
     select: _SelectText = None,
     options: TransferFlagOptions | None = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> _Plan:
-    """Copy entries. Merging into an existing page keeps the source."""
+    """Copy entries.
+
+    Merging into an existing page keeps the source.
+
+    With `--select`, query each source in order against the current draft and write the resulting strings to the destination.
+    """
     return _transfer("copy", sources, options, preview_opts, select)
 
 
@@ -375,22 +439,25 @@ def cmd_prepare_insert(
     select: _SelectText = None,
     before: _BeforeOpt = None,
     content: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="Markdown or frontmatter text."),
+        _TextOpt, Parameter(help="Markdown or frontmatter text.")
     ] = None,
     content_file: Annotated[
-        str | None, Parameter(help="Read content from file or '-'.")
+        str | None,
+        Parameter(metavar="FILE", help="Read content from a file or `-` for stdin."),
     ] = None,
     no_repair_links: _NoRepairLinksOpt = False,
     include_ignored: _IgnoreGlobOpt = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> _Plan:
-    """Insert a section, new file, frontmatter or reference definitions."""
+    """Insert a section, new file, frontmatter or reference definitions.
+
+    Use `--from` and `--select` together to generate text instead of passing `--content` or `--content-file`. If no content source is specified, read piped text when stdin is free.
+    """
     body = _edit_text(content, content_file, from_root, select, label="--content")
     op = CliInsertOp(
         op="insert",
         destination=normalize_cli_path(destination),
-        before=before,
+        before=normalize_cli_path(before) if before else before,
         content=body,
         repair_links=not no_repair_links,
         include_ignored_glob=include_ignored,
@@ -428,7 +495,7 @@ def _resolve_simple_targets(
     return tuple(normalize_cli_path(path) for path in targets)
 
 
-@prepare_app.command(name="remove")
+@prepare_app.command(name="remove", usage=_target_usage("remove"))
 def cmd_prepare_remove(
     *targets: _TargetsArg,
     include_ignored: _IgnoreGlobOpt = None,
@@ -447,62 +514,75 @@ def cmd_prepare_remove(
     return _Plan([op], preview_opts)
 
 
-@prepare_app.command(name="update")
+@prepare_app.command(name="update", usage=_target_usage("update", " --scope SCOPE"))
 def cmd_prepare_update(
     *targets: _UpdateTargetsArg,
-    from_root: _FromRoot = None,
-    select: _SelectText = None,
+    from_root: Annotated[_FromRoot, Parameter(group=_REPLACEMENT)] = None,
+    select: Annotated[_SelectText, Parameter(group=_REPLACEMENT)] = None,
     scope: Annotated[
         UpdateScope,
         Parameter(
             name_transform=str.lower,
+            metavar="SCOPE",
+            group=_MATCHING,
             help=(
-                "Choose what to replace. For sections, all includes descendants and "
-                "body stops at the first child heading. Use prose for visible text, "
-                "heading for titles or levels and file_link for destination paths."
+                "For sections, `all` includes descendants and `body` stops at the first child heading. "
+                "Use `prose` for visible text, `heading` for titles or levels and `file_link` for destination paths."
             ),
         ),
     ],
-    old: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="Text to replace."),
-    ] = None,
+    old: Annotated[_MatchText, Parameter(help="Text to replace.")] = None,
     old_file: Annotated[
-        str | None, Parameter(help="Read search text from file or '-'.")
+        str | None,
+        Parameter(
+            group=_MATCHING,
+            metavar="FILE",
+            help="Read search text from a file or `-` for stdin.",
+        ),
     ] = None,
     new: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="Replacement text."),
+        _TextOpt, Parameter(group=_REPLACEMENT, help="Replacement text.")
     ] = None,
     new_file: Annotated[
-        str | None, Parameter(help="Read replacement text from file or '-'.")
+        str | None,
+        Parameter(
+            group=_REPLACEMENT,
+            metavar="FILE",
+            help="Read replacement text from a file or `-` for stdin.",
+        ),
     ] = None,
     before_context: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="Required preceding context."),
+        _MatchText, Parameter(help="Required preceding context.")
     ] = None,
     after_context: Annotated[
-        str | None,
-        Parameter(allow_leading_hyphen=True, help="Required following context."),
+        _MatchText, Parameter(help="Required following context.")
     ] = None,
     unique: Annotated[
         bool,
-        Parameter(negative="", help="Require exactly one match."),
+        Parameter(group=_MATCHING, negative="", help="Require exactly one match."),
     ] = False,
     no_repair_links: Annotated[
         bool,
         Parameter(
             name="--no-repair-links",
+            group=_LINKS,
             negative="",
-            help="Opt out of automatic link repair (valid only with --scope heading).",
+            help="Opt out of automatic link repair (valid only with `--scope heading`).",
         ),
     ] = False,
-    include_ignored: _IgnoreGlobOpt = None,
-    from_json: _FromJsonOpt = None,
-    from_lines: _FromLinesOpt = None,
+    include_ignored: Annotated[_IgnoreGlobOpt, Parameter(group=_TARGETS)] = None,
+    from_json: Annotated[_FromJsonOpt, Parameter(group=_TARGETS)] = None,
+    from_lines: Annotated[_FromLinesOpt, Parameter(group=_TARGETS)] = None,
     preview_opts: PreviewFlagOptions | None = None,
 ) -> _Plan:
-    """Prepare scoped, contextual, or whole-fragment text replacements."""
+    """Replace text within a chosen scope.
+
+    Use `--from` and `--select` together to generate a replacement instead of passing `--new` or `--new-file`. If no replacement source is specified, read piped text when stdin is free.
+
+    Use `--old` or `--old-file` for a literal match. Omit both to replace the whole fragment with `body` or `heading`, or with `all` on a document, frontmatter or reference block.
+
+    Search text is required for `prose`, `file_link` and `all` on a section.
+    """
     ctx = active_context()
     stdin_claimed = validate_single_stdin(
         ("--from-json", from_json),

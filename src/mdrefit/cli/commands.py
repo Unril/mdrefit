@@ -3,6 +3,7 @@
 # Defer heavy optional imports with PEP 810 until first use.
 __lazy_modules__ = [
     "mdrefit.backend",
+    "mdrefit.cli._jq_help",
     "mdrefit.cli.output",
     "mdrefit.query",
     "pydantic",
@@ -37,6 +38,7 @@ from ..errors import (
     StorageErrorCode,
 )
 from ..query import QueryRoot, VfsQuery
+from ._jq_help import TOPICS
 from .context import (
     CLI_CONTEXT,
     CliContext,
@@ -66,20 +68,28 @@ __all__ = ["ExitCode", "app", "main"]
 _INSPECT_GROUP = Group("Inspect", sort_key=1)
 _TX_GROUP = Group("Transactions", sort_key=3)
 _SERVER_GROUP = Group("Server", sort_key=4)
+_GLOBAL = Group("Global options", sort_key=0)
+_INPUT = Group("Query input", sort_key=1)
+_SELECTION = Group("Selection", sort_key=2)
+_OUTPUT = Group("Output", sort_key=3)
+_EXIT = Group("Exit status", sort_key=4)
 
 # Plain Annotated aliases (not PEP 695 `type`) so Cyclopts v5 reads Parameter metadata directly.
 _NoIgnoreOpt = Annotated[
     bool,
     Parameter(
         name=["--no-ignore", "-I"],
+        group=_INPUT,
         negative="",
-        help="Disable .gitignore rules (.git/ is still excluded).",
+        help="Disable `.gitignore` rules. Keep excluding `.git/`.",
     ),
 ]
 _ExcludeOpt = Annotated[
     tuple[str, ...],
     Parameter(
         name=["--exclude", "-E"],
+        group=_INPUT,
+        metavar="GLOB...",
         negative_iterable="",
         help="Workspace-relative exclusion glob (repeatable).",
     ),
@@ -87,14 +97,17 @@ _ExcludeOpt = Annotated[
 _RootArg = Annotated[
     str,
     Parameter(
+        group=_INPUT,
         allow_leading_hyphen=True,
-        help=r"Live path, ID[/path] or -1[/path]. Use / or \ between segments. Prefix ./ to force a live path.",
+        help=r"Live path, `ID[/path]` or `-1[/path]`. Omit for the workspace root. Use `/` or `\` between segments. Prefix with `./` to force a live path. Use `guide.md#setup` for a heading unless that filename exists.",
     ),
 ]
 _EDIT_REF_HELP = "Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time)."
 _EditIdArg = Annotated[str, Parameter(allow_leading_hyphen=True, help=_EDIT_REF_HELP)]
 app = App(
     name="mdrefit",
+    usage="mdrefit [GLOBAL OPTIONS] COMMAND [OPTIONS]",
+    default_parameter=Parameter(show_default=False),
     help="Inspect and refactor Markdown documents.",
     version=version("mdrefit"),
     result_action="return_value",
@@ -120,16 +133,20 @@ def _meta(
         str | None,
         Parameter(
             name=["--workspace", "-W"],
+            metavar="DIR",
+            group=_GLOBAL,
             help="Workspace root directory (overrides `MCP_WORKSPACE_ROOT` and cwd).",
         ),
     ] = None,
     error_format: Annotated[
         ErrorFormat,
-        Parameter(help="Stderr diagnostic format (human or json)."),
+        Parameter(
+            group=_GLOBAL, help="Format diagnostics on stderr.", show_default=True
+        ),
     ] = ErrorFormat.HUMAN,
     color: Annotated[
         ColorMode,
-        Parameter(help="ANSI color policy (auto, always, or never)."),
+        Parameter(group=_GLOBAL, help="Control ANSI colors.", show_default=True),
     ] = ColorMode.AUTO,
 ) -> object:
     """Global options shared by all mdrefit commands."""
@@ -153,7 +170,7 @@ def _meta(
         out = ctx.make_console(markup=True)
         err = ctx.make_console(for_stderr=True, markup=True)
         return app(tokens, console=out, error_console=err)
-    except CycloptsError, ValidationError, MdrefitError, OSError:
+    except CycloptsError, ValidationError, MdrefitError, OSError, KeyboardInterrupt:
         reporting_error = parent_raw is not None
         raise
     finally:
@@ -176,47 +193,59 @@ class QueryFlagOptions:
     max_lines: Annotated[
         int | None,
         Parameter(
+            group=_OUTPUT,
+            metavar="LINES",
             validator=validators.Number(gte=1, lte=MAX_TRIMMED_LINES),
-            help=f"Excerpt size for .trimmed on edits, 1-{MAX_TRIMMED_LINES} lines (default 40).",
+            help=f"Excerpt size for `.trimmed` on edits, 1-{MAX_TRIMMED_LINES} lines (default 40).",
         ),
     ] = None
     select: Annotated[
         str | None,
         Parameter(
             name=["--select", "-s"],
+            group=_SELECTION,
+            metavar="EXPR",
             allow_leading_hyphen=True,
-            help="jq expression over the addressed object. Use keys for field names or describe for a summary and field types. Use traverse_fs for the file tree or 'traverse | sections' for headings.",
+            help="jq expression over the addressed object. Use `keys` for field names or `describe` for a summary and field types. Use `traverse_fs` for the file tree or `traverse | sections` for headings.",
         ),
     ] = None
     arg: Annotated[
         tuple[tuple[str, str], ...],
         Parameter(
             name="--arg",
+            group=_SELECTION,
+            metavar="NAME VALUE",
             negative_iterable="",
             allow_leading_hyphen=True,
-            help="String jq var (NAME VALUE).",
+            help="Bind a jq variable to a string (repeatable).",
         ),
     ] = ()
     argjson: Annotated[
         tuple[tuple[str, str], ...],
         Parameter(
             name="--argjson",
+            group=_SELECTION,
+            metavar="NAME JSON",
             negative_iterable="",
             allow_leading_hyphen=True,
-            help="JSON jq var (NAME JSON).",
+            help="Bind a jq variable to a parsed JSON value (repeatable).",
         ),
     ] = ()
     output_format: Annotated[
         QueryFormat | None,
         Parameter(
             name=["--format", "-F"],
-            help=f"{FORMAT_DEFAULTS} Use raw for one complete scalar or patch for a complete edit.",
+            group=_OUTPUT,
+            metavar="FORMAT",
+            help=f"{FORMAT_DEFAULTS} Use `raw` for one complete scalar or `patch` for a complete edit.",
         ),
     ] = None
     limit: Annotated[
         int | None,
         Parameter(
             validator=validators.Number(gte=1),
+            group=_OUTPUT,
+            metavar="N",
             help="Return at most N results. Omit to see them all. Only MCP supports paging.",
         ),
     ] = None
@@ -224,6 +253,7 @@ class QueryFlagOptions:
         bool,
         Parameter(
             name=["--exit-status", "-e"],
+            group=_EXIT,
             negative="",
             help="Exit 3 when zero records match.",
         ),
@@ -233,6 +263,7 @@ class QueryFlagOptions:
         bool,
         Parameter(
             negative="",
+            group=_EXIT,
             help="Exit 4 on any result (incomplete audits still exit 5 without results).",
         ),
     ] = False
@@ -265,13 +296,17 @@ class QueryFlagOptions:
         )
 
 
-@app.command(name="query", group=_INSPECT_GROUP)
+@app.command(name="query", group=_INSPECT_GROUP, usage="mdrefit query [ROOT] [OPTIONS]")
 def cmd_query(
     root: _RootArg = "",
     *,
     options: QueryFlagOptions | None = None,
 ) -> ExitCode:
-    """Inspect a live path, saved edit or path within it (e.g. -1/docs).
+    """Inspect a path or review a saved edit.
+
+    Use a live path, a saved edit or a path within an edit such as `-1/docs`.
+
+    Run `mdrefit help jq` for fields, functions and examples.
 
     Examples:
       mdrefit query docs/guide.md
@@ -310,9 +345,31 @@ def cmd_query(
     return ExitCode.CONFLICT if opts.exit_status and not res.items else ExitCode.SUCCESS
 
 
-_ApplyFormatOpt = Annotated[
+@app.command(name="help", group=_INSPECT_GROUP, usage="mdrefit help jq [TOPIC]")
+def cmd_help(
+    reference: Annotated[Literal["jq"], Parameter(help="Show the jq overview.")],
+    topic: Annotated[
+        str,
+        Parameter(
+            help="Use fields, functions, examples, a field such as .path or a function such as traverse."
+        ),
+    ] = "",
+    /,
+) -> ExitCode:
+    """Run `mdrefit help jq` to browse the offline jq reference."""
+    ctx = active_context()
+    page = TOPICS.get(topic)
+    if page is None:
+        return ctx.report_error(
+            f"Unknown {reference} topic {topic!r}. Run mdrefit help jq for available topics."
+        )
+    ctx.write_stdout_text(page)
+    return ExitCode.SUCCESS
+
+
+_FormatOpt = Annotated[
     ValueFormat | None,
-    Parameter(name=["--format", "-F"], help=FORMAT_DEFAULTS),
+    Parameter(name=["--format", "-F"], metavar="FORMAT", help=FORMAT_DEFAULTS),
 ]
 
 
@@ -329,16 +386,20 @@ def _run_tx_command(
 
 
 @app.command(name="apply", group=_TX_GROUP)
-def cmd_apply(
-    edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = None
-) -> ExitCode:
-    """Apply a pending or undone edit, or verify a committed one. Retry by full ID."""
+def cmd_apply(edit_id: _EditIdArg, *, output_format: _FormatOpt = None) -> ExitCode:
+    """Write a prepared edit or verify a previous apply.
+
+    Prefer the full ID for retries so a newer edit cannot change the target.
+    """
     return _run_tx_command(edit_id, "apply", output_format)
 
 
 @app.command(name="undo", group=_TX_GROUP)
-def cmd_undo(edit_id: _EditIdArg, *, output_format: _ApplyFormatOpt = None) -> ExitCode:
-    """Reverse a committed edit or mark a pending edit undone. Keep the ID for retries and reapplication."""
+def cmd_undo(edit_id: _EditIdArg, *, output_format: _FormatOpt = None) -> ExitCode:
+    """Reverse a committed edit or mark a pending edit undone.
+
+    Keep the ID for retries and reapplication.
+    """
     return _run_tx_command(edit_id, "undo", output_format)
 
 
@@ -349,6 +410,7 @@ def cmd_status(
         int | None,
         Parameter(
             name=["-n", "--limit"],
+            metavar="N",
             validator=validators.Number(gte=0),
             help="Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for text and table, 0 for JSON and NDJSON.",
         ),
@@ -363,11 +425,15 @@ def cmd_status(
         StatusFormat | None,
         Parameter(
             name=["--format", "-F"],
+            metavar="FORMAT",
             help=FORMAT_DEFAULTS,
         ),
     ] = None,
 ) -> ExitCode:
-    """List retained edits by creation time, newest first. Busy means a held lock, incomplete means an interrupted write."""
+    """List retained edits by creation time, newest first.
+
+    Busy means a held lock, incomplete means an interrupted write.
+    """
     ctx = active_context()
     fmt = output_format or default_format(ctx)
     summaries = ctx.deps.open_backend(ctx.workspace).list_records(
@@ -390,12 +456,16 @@ def cmd_gc(
         str | None,
         Parameter(
             allow_leading_hyphen=True,
+            metavar="DURATION",
             help="Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.",
         ),
     ] = None,
-    output_format: _ApplyFormatOpt = None,
+    output_format: _FormatOpt = None,
 ) -> ExitCode:
-    """Remove old history and compact the database. Skip busy edits and leave workspace files intact."""
+    """Remove old history and compact the database.
+
+    Skip busy edits and leave workspace files intact.
+    """
     ctx = active_context()
     threshold = parse_duration(older_than) if older_than is not None else None
     removed = ctx.deps.open_backend(ctx.workspace).sweep_expired(
@@ -443,6 +513,15 @@ def _requested_json(tokens: Sequence[str]) -> bool:
     return False
 
 
+def _report_interrupt() -> ExitCode:
+    """Flush buffered storage warnings and report KeyboardInterrupt with active styling."""
+    ctx = active_context()
+    for warning in ctx.storage_warnings:
+        ctx.write_diagnostic(warning)
+    ctx.write_diagnostic("mdrefit: interrupted", style="mdrefit.warning")
+    return ExitCode.INTERRUPTED
+
+
 def main(
     argv: Sequence[str] | None = None,
     *,
@@ -476,10 +555,7 @@ def main(
             StorageError(StorageErrorCode.IO_ERROR, str(error))
         )
     except KeyboardInterrupt:
-        active_context().write_diagnostic(
-            "mdrefit: interrupted", style="mdrefit.warning"
-        )
-        return ExitCode.INTERRUPTED
+        return _report_interrupt()
     finally:
         with suppress(ValueError):
             CLI_CONTEXT.reset(ctx_token)

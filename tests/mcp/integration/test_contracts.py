@@ -1,8 +1,12 @@
 """Validate tool schemas, request errors and public MCP responses."""
 
 import json
+import logging
+import sqlite3
+from contextlib import closing
 from importlib.metadata import version
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 from fastmcp import Client
@@ -11,8 +15,9 @@ from fastmcp.skills import SkillsClientExtension
 from inline_snapshot import snapshot
 from jsonschema import Draft202012Validator, ValidationError, validate
 
-from mdrefit.backend import WorkspaceInfo
+from mdrefit.backend import EditBackend, WorkspaceInfo
 from mdrefit.errors import (
+    STORAGE_WARNINGS,
     CommitError,
     ConflictError,
     MdrefitError,
@@ -22,6 +27,8 @@ from mdrefit.errors import (
 )
 from mdrefit.mcp import McpDependencies, create_server
 from mdrefit.mcp.workspace import McpWorkspace
+from mdrefit.persistence.store import SCHEMA_VERSION, SqliteTransactionStore
+from tests.fakes import FakeBackend
 from tests.mcp.helpers import call_error_payload
 from tests.mcp.integration.dependencies import make_deps
 
@@ -542,3 +549,92 @@ async def test_prepare_conflict_payload() -> None:
             "message": "missing section",
         }
     )
+
+
+async def test_mcp_prepare_edit_surfaces_schema_reset_warning_and_logs_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Real schema-reset storage warnings surface in prepare_edit and log when apply_edit fails."""
+    ws = tmp_path / "ws"
+    state = tmp_path / "state"
+    ws.mkdir()
+    state.mkdir()
+    (ws / "guide.md").write_text("# Guide\n\nHello.\n", encoding="utf-8")
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state))
+    monkeypatch.setenv("MCP_WORKSPACE_ROOT", str(ws))
+    store = SqliteTransactionStore(ws.resolve())
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+        conn.commit()
+
+    async with Client(create_server()) as client:
+        prep = await client.call_tool(
+            "prepare_edit",
+            {
+                "operations": [
+                    {
+                        "op": "update",
+                        "paths": ["guide.md"],
+                        "scope": "prose",
+                        "old": "Hello",
+                        "new": "Hi",
+                    }
+                ]
+            },
+        )
+        assert prep.structured_content is not None
+        prep_warnings = prep.structured_content.get("warnings", [])
+        assert any("schema version mismatch" in str(item) for item in prep_warnings)
+        edit_id = prep.structured_content["edit_id"]
+
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION - 1}")
+            conn.commit()
+        with caplog.at_level(logging.WARNING):
+            err = await call_error_payload(client, "apply_edit", {"edit_id": edit_id})
+
+    assert err["code"] == "EDIT_EXPIRED"
+    assert any("schema version mismatch" in rec.message for rec in caplog.records)
+
+
+async def test_mcp_history_tools_prepend_storage_warnings_without_overwriting() -> None:
+    """query (saved edit), apply_edit, and undo_edit keep existing warnings after storage warnings."""
+    deps, calls = make_deps({"/ws/a": {}}, fallback_workspace="/ws/a")
+
+    def open_with_warning(info: WorkspaceInfo) -> EditBackend:
+        sink = STORAGE_WARNINGS.get()
+        if sink is not None:
+            sink.append("storage reset warning")
+        return FakeBackend(
+            label=info.root.as_posix(),
+            calls=calls,
+            preview_warnings=("existing-preview-warning",),
+            undo_warnings=("existing-undo-warning",),
+        )
+
+    server = create_server(
+        McpDependencies(
+            resolve_workspace=deps.resolve_workspace,
+            open_workspace=deps.open_workspace,
+            open_backend=open_with_warning,
+        )
+    )
+    async with Client(server) as client:
+        queried = await client.call_tool("query", {"root": "deadbeef"})
+        applied = await client.call_tool("apply_edit", {"edit_id": "deadbeef"})
+        undone = await client.call_tool("undo_edit", {"edit_id": "deadbeef"})
+
+    assert queried.structured_content is not None
+    assert queried.structured_content["warnings"] == [
+        "storage reset warning",
+        "existing-preview-warning",
+    ]
+    assert applied.structured_content is not None
+    assert applied.structured_content["warnings"] == ["storage reset warning"]
+    assert undone.structured_content is not None
+    assert undone.structured_content["warnings"] == [
+        "storage reset warning",
+        "existing-undo-warning",
+    ]

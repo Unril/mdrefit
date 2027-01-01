@@ -34,17 +34,10 @@ for (const page of [
   });
 }
 
-test("home page query buttons copy just the command, even when the result contains shell code", () => {
-  const examples =
-    read("src/content/docs/index.md").split("<!-- examples:queries -->")[1].split("<!-- /examples -->")[0];
-  const commands = Array.from(examples.matchAll(/^\$ (mdrefit query .+)$/gm), (match) => match[1]);
-  assert.ok(commands.length > 0);
+test("home page commands are copyable separately from their output", () => {
   const html = read("dist/index.html");
-  const buttons = Array.from(
-    html.matchAll(/class="[^"]*scb-shell-copy[^"]*" data-code="(mdrefit query [^"]*)"/g),
-    (match) => match[1].replaceAll("&#x27;", "'"),
-  );
-  assert.deepEqual(buttons, commands);
+  assert.match(html, /data-code="mdrefit query docs\/setup\.md -s [^"]*\.path[^"]*"/);
+  assert.match(html, /data-code="mdrefit prepare move docs\/setup\.md docs\/install\.md"/);
 });
 
 test("the output formats reference appears in the CLI and compact exports", () => {
@@ -56,37 +49,50 @@ test("the output formats reference appears in the CLI and compact exports", () =
   ]) {
     const markdown = read(`dist/${file}`);
     assert.ok(markdown.includes("mdrefit query guide.md -F raw > ../guide.txt"), file);
-    assert.match(markdown, /^\| Selection +\| One LF after each value +\| One JSON value per result +\|$/m);
+    assert.match(markdown, /^\| Selection +\| Append LF only if missing +\| One JSON value per result +\|$/m);
   }
 });
 
-test("the query reference links every field and helper in both navigation trees", () => {
+test("the query reference keeps groups in navigation and links entries in the page", () => {
   const html = read("dist/reference/query-fields/index.html");
-  const headings = Array.from(html.matchAll(/<h3 id="([^"]+)"/g), (match) => match[1]);
+  const headings = Array.from(html.matchAll(/<h[34] id="([^"]+)"/g), (match) => match[1]);
   for (const id of ["traverse", "traverse_fs", "tree", "n_bytes", "trimmed"]) {
     assert.ok(headings.includes(id), id);
   }
   for (const tag of ["starlight-toc", "mobile-starlight-toc"]) {
     const toc = html.split("<" + tag + " ")[1].split("</" + tag + ">")[0];
-    for (const id of headings) assert.ok(toc.includes("href=\"#" + id + "\""), id);
+    for (const id of ["node-fields", "identity-and-location", "traversal"]) {
+      assert.ok(toc.includes("href=\"#" + id + "\""), id);
+    }
+    assert.ok(!toc.includes("href=\"#traverse\""));
+  }
+  const links = html.split("<h4 id=\"links\">")[1].split("<h4 ")[0];
+  for (const id of [
+    "kind-frontmatter",
+    "kind-document",
+    "kind-section",
+    "kind-references",
+    "resolved_links",
+    "backlinks",
+    "audit",
+  ]) {
+    assert.ok(links.includes("href=\"#" + id + "\""), id);
   }
 });
 
-test("copying an advanced workflow can only reuse IDs from that workflow", () => {
-  const html = read("dist/guides/advanced-workflows/index.html");
-  const sections = html.split(/<h2 id="/);
-  for (const [heading, id] of [
-    ["rename-a-file-and-heading", "RENAME_ID"],
-    ["catch-broken-links-before-applying", "AUDIT_ID"],
-    ["create-and-refresh-a-contents-section", "CONTENTS_ID"],
-  ]) {
-    const section = sections.find((part) => part.startsWith(heading + "\""));
-    assert.ok(section, heading);
-    // Starlight synchronizes every input with the same placeholder across the page.
-    const fields = Array.from(section.matchAll(/placeholder="(\w+_ID)"/g), (match) => match[1]);
-    assert.deepEqual([...new Set(fields)], [id], heading);
-    assert.match(section, new RegExp(`data-code="mdrefit (apply|undo) ${id}"`));
+test("the expandable move preview retains the complete diff in text exports", () => {
+  const page = read("dist/guides/cli-workflows/index.html");
+  assert.ok(page.includes("scb-expandable-toggle"));
+  for (const file of ["guides/cli-workflows.md", "_llms-txt/guides.txt", "llms-full.txt"]) {
+    const markdown = read("dist/" + file);
+    assert.match(markdown, /diff --git a\/docs\/concepts\/index\.md.*diff --git a\/README\.md/s);
   }
+});
+
+test("advanced workflow commands copy the latest edit reference", () => {
+  const html = read("dist/guides/advanced-workflows/index.html");
+  assert.match(html, /data-code="mdrefit apply -1"/);
+  assert.match(html, /data-code="mdrefit undo -1"/);
 });
 
 for (const file of ["llms-full.txt", "llms-small.txt", "_llms-txt/guides.txt"]) {

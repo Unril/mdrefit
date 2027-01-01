@@ -1,5 +1,6 @@
 """End-to-end Backend lifecycle, workspace root resolution, and layering tests."""
 
+import errno
 import json
 import os
 import signal
@@ -12,6 +13,7 @@ from itertools import permutations
 from pathlib import Path, PurePosixPath
 from threading import Thread
 from types import TracebackType
+from typing import Literal
 
 import pytest
 
@@ -45,11 +47,13 @@ from mdrefit.engine import (
 from mdrefit.errors import (
     InputErrorCode,
     Reason,
+    StorageError,
     StorageErrorCode,
     TransactionCode,
     TransactionError,
 )
 from mdrefit.persistence import PublicationGuard
+from mdrefit.storage import fs_staging
 from mdrefit.storage.batch import FileBatch, PhysicalEvidence
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.locks import WorkspaceLock, try_workspace_lock
@@ -64,6 +68,7 @@ from tests.assertions import (
 )
 from tests.backend.support import inspect_edit, prepare
 
+from .pub_helpers import patch_uncertain_creation
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
 from .store_helpers import build_backend
@@ -352,6 +357,101 @@ def test_uncertain_publication_paths_survive_retry(
     assert blocked.value.uncertain_paths == ("doc.md",)
 
 
+@pytest.mark.parametrize(
+    ("failure", "expected_bytes"),
+    [
+        pytest.param("fstat-denied", b"", id="fstat-denied"),
+        pytest.param(
+            "write-denied-lseek-failed", b"# ", id="write-denied-lseek-failed"
+        ),
+    ],
+)
+def test_uncertain_creation_blocks_replay_and_preserves_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Literal["fstat-denied", "write-denied-lseek-failed"],
+    expected_bytes: bytes,
+) -> None:
+    """Post-creation descriptor or offset failures return EDIT_INCOMPLETE and block replay."""
+    ws = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    db = tmp_path / "state.db"
+    target = ws / "new.md"
+    backend = build_backend(ws, _make_store(ws, db_path=db))
+    edit_id = prepare(
+        backend,
+        Insert(content="# New\n", destination=VfsDestination.parse("new.md")),
+    ).edit_id
+
+    with monkeypatch.context() as patch:
+        patch_uncertain_creation(patch, target, failure)
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+            backend.apply(edit_id)
+
+    assert failed.value.uncertain_paths == ("new.md",)
+    assert target.read_bytes() == expected_bytes
+    reopened = build_backend(ws, _make_store(ws, db_path=db))
+    (row,) = reopened.list_records()
+    assert row.busy
+    assert row.uncertain_paths == ("new.md",)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as blocked:
+        reopened.apply(edit_id)
+    assert blocked.value.uncertain_paths == ("new.md",)
+
+
+def test_hard_link_created_before_eperm_and_replaced_blocks_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A hard link proven created before EPERM blocks replay even if later replaced."""
+    ws = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    db = tmp_path / "state.db"
+    target = ws / "new.md"
+    backend = build_backend(ws, _make_store(ws, db_path=db))
+    edit_id = prepare(
+        backend,
+        Insert(content="# New\n", destination=VfsDestination.parse("new.md")),
+    ).edit_id
+    real_link = os.link
+    real_lstat = fs_staging.lstat_rename_endpoint
+    replaced = False
+
+    def link_then_eperm(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst) == target:
+            real_link(src, dst)
+            raise PermissionError(errno.EPERM, "access denied after link")
+        real_link(src, dst)
+
+    def lstat_then_replace(path: Path) -> os.stat_result | None:
+        nonlocal replaced
+        info = real_lstat(path)
+        if path == target and info is not None and not replaced:
+            replaced = True
+            foreign = ws / ".foreign.tmp"
+            foreign.write_bytes(b"foreign\n")
+            foreign.replace(target)
+        return info
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "link", link_then_eperm)
+        patch.setattr(fs_staging, "lstat_rename_endpoint", lstat_then_replace)
+        with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+            backend.apply(edit_id)
+
+    assert replaced
+    assert failed.value.uncertain_paths == ("new.md",)
+    assert target.read_bytes() == b"foreign\n"
+    reopened = build_backend(ws, _make_store(ws, db_path=db))
+    (row,) = reopened.list_records()
+    assert row.busy
+    assert row.uncertain_paths == ("new.md",)
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as blocked:
+        reopened.apply(edit_id)
+    assert blocked.value.uncertain_paths == ("new.md",)
+
+
 def test_saved_review_counts_files_only_when_selected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -395,6 +495,33 @@ def test_oversized_review_can_be_requeried_without_preparing_again(
     assert backend.query(
         saved.edit_id, query=backend_mod.VfsQuery(select=".changes[].path")
     ).items == ("doc.md",)
+
+
+def test_prepare_preserves_storage_error_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Backend.prepare retains StorageError.path when re-wrapping query_review errors."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "a.md", "# A\n\nOld.\n")
+    backend = build_backend(ws, _make_store(ws))
+
+    def fail_review(*_args: object, **_kwargs: object) -> object:
+        raise StorageError(StorageErrorCode.FILE_TOO_LARGE, "too big", path="a.md")
+
+    monkeypatch.setattr(backend_mod, "query_review", fail_review)
+
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE, match="a\\.md") as exc_info:
+        prepare(
+            backend,
+            Update(
+                target=VfsPath.parse("a.md"),
+                scope=UpdateScope.PROSE,
+                old="Old.",
+                new="New.",
+            ),
+        )
+
+    assert exc_info.value.path == "a.md"
 
 
 def test_prepare_validates_before_registration(

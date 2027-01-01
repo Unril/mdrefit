@@ -2,8 +2,15 @@
 
 Pass the selector to MCP `query(root=..., select=...)` or `mdrefit query ROOT -s 'EXPR'`. `traverse | .resolved_links[]?` emits one record per link, including images and definitions, from the entire input directory, document or section.
 
-- Which local targets exist even if a fragment is broken? `[traverse | .resolved_links[]? | select(.status == "ok" or .status == "broken_fragment") | .resolved] | unique[]`
-- Which links are broken? `.audit.broken[] | {source, line, target, status}`
+Which local targets exist even if a fragment is broken?
+
+```text
+[traverse | .resolved_links[]?
+ | select(.status == "ok" or .status == "broken_fragment")
+ | .resolved] | unique[]
+```
+
+Which links are broken? `.audit.broken[] | {source, line, target, status}`
 
 - `broken` Keep links with status `broken_file` or `broken_fragment`.
 

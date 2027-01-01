@@ -21,7 +21,12 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .roots import LOCKS_DIR_NAME, lock_path_for_key, workspace_key_for_resolved_root
+from .roots import (
+    LOCKS_DIR_NAME,
+    lock_path_for_key,
+    safe_resolve_dir,
+    workspace_key_for_resolved_root,
+)
 from .signals import check_cancellation
 from .workspace import (
     ensure_real_directory,
@@ -55,6 +60,11 @@ def _validate_lock_entry(path: Path) -> None:
         info = path.lstat()
     except FileNotFoundError:
         return
+    except OSError as error:
+        raise StorageError(
+            StorageErrorCode.IO_ERROR,
+            f"Cannot inspect workspace lock entry: {error}",
+        ) from error
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size != 0:
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
@@ -80,7 +90,7 @@ class WorkspaceLock:
 
     def __init__(self, root: Path, *, timeout: float = _DEFAULT_LOCK_TIMEOUT) -> None:
         """Bind the lock to the canonical workspace root and acquisition timeout."""
-        self._root = root.resolve()
+        self._root = safe_resolve_dir(root)
         self._key = workspace_key_for_resolved_root(self._root)
         self._timeout = timeout
         self._active: FileLock | None = None
@@ -110,6 +120,11 @@ class WorkspaceLock:
             raise TransactionError(
                 TransactionCode.WORKSPACE_BUSY,
                 "Another edit holds the workspace lock. Retry shortly.",
+            ) from error
+        except OSError as error:
+            raise StorageError(
+                StorageErrorCode.IO_ERROR,
+                f"Cannot acquire workspace lock: {error}",
             ) from error
         self._owner = get_ident()
         return self

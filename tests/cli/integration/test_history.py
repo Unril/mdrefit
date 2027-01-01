@@ -39,10 +39,28 @@ def test_status_all_forwards_workspace_flag() -> None:
     assert status_json.calls[0] == ("status", None, True)
 
 
-def test_status_tty_displays_edit_id() -> None:
-    status_tty = make_cli(is_tty=True)
-    assert status_tty.run(["status"]) == ExitCode.SUCCESS
-    assert "0123abcd" in status_tty.out.getvalue()
+def test_status_colors_edit_ids_and_lifecycle_states() -> None:
+    pending, committed, undone, busy, incomplete = _make_summaries(5, busy_index=4)
+    rows = (
+        pending,
+        committed,
+        replace(undone, status=TransactionStatus.UNDONE),
+        busy,
+        replace(incomplete, busy=True, incomplete=True),
+    )
+    cli = make_cli(is_tty=True, summaries=rows)
+    assert cli.run(["--color", "always", "status"]) == ExitCode.SUCCESS
+    output = cli.out.getvalue()
+    for token, style in [
+        ("00000001", "1;32"),
+        ("pending", "33"),
+        ("committed", "32"),
+        ("undone", "2"),
+        ("busy", "33"),
+        ("incomplete", "1;31"),
+        ("2026-12-25", "2"),
+    ]:
+        assert f"\x1b[{style}m{token}" in output
 
 
 def test_gc_all_json() -> None:

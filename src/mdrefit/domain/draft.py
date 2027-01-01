@@ -2,7 +2,6 @@
 
 from collections.abc import Iterable, Mapping
 from dataclasses import replace
-from operator import attrgetter
 
 from .._compat import freeze
 from ..common import MAX_FILE_BYTES
@@ -28,7 +27,7 @@ from .documents import (
     TextSplice,
     collect_addresses,
 )
-from .edits import CharOffset, Edit, Edits
+from .edits import CharOffset, Edit, Edits, normalize_edits
 from .intents import UpdateContext, UpdateScope
 from .ledger import StepChanges
 from .paths import VfsPath
@@ -406,7 +405,7 @@ class VfsDraft:
                     final_owner=path,
                     fragment=fragment,
                     source=FragmentSource(source),
-                    edits=edits,
+                    edits=normalize_edits(edits, source),
                     replay_mode=ReplayMode.EXACT
                     if context is not None
                     else ReplayMode.SCOPED,
@@ -424,7 +423,7 @@ class VfsDraft:
         edits: Edits,
         *,
         owner: Owner,
-        replay_mode: ReplayMode = ReplayMode.SCOPED,
+        replay_mode: ReplayMode,
         scope: UpdateScope | None = None,
         context: UpdateContext | None = None,
         derived_kind: DerivedKind | None = None,
@@ -450,11 +449,7 @@ class VfsDraft:
             final_owner=final_owner,
             fragment=fragment,
             source=FragmentSource(source),
-            edits=tuple(
-                edit
-                for edit in sorted(edits, key=attrgetter("start", "end"))
-                if source[edit.start : edit.end] != edit.text
-            ),
+            edits=normalize_edits(edits, source),
             replay_mode=replay_mode,
             scope=scope,
             context=context,

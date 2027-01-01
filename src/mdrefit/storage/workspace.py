@@ -94,13 +94,24 @@ def ensure_real_directory(
 ) -> None:
     """Ensure path exists as a real non-link directory."""
     name = str(path) if label is None else label
-    reject_symlink(path, name)
     try:
-        info = path.lstat()
-    except FileNotFoundError:
-        path.mkdir(parents=parents, exist_ok=True)
         reject_symlink(path, name)
-        info = path.lstat()
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            path.mkdir(parents=parents, exist_ok=True)
+            reject_symlink(path, name)
+            info = path.lstat()
+    except (FileExistsError, NotADirectoryError) as error:
+        raise StorageError(
+            StorageErrorCode.INVALID_WORKSPACE,
+            f"Directory path '{path}' is not a directory.",
+        ) from error
+    except OSError as error:
+        raise StorageError(
+            StorageErrorCode.IO_ERROR,
+            f"Cannot access directory '{path}': {error}",
+        ) from error
     if not stat.S_ISDIR(info.st_mode):
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE,
@@ -328,7 +339,14 @@ def matches_disk_casing(
 
 def require_unchanged_root(root: Path) -> None:
     """Reject a workspace root whose canonical path has moved or been replaced."""
-    if root.resolve() != root:
+    try:
+        resolved = root.resolve()
+    except OSError as error:
+        raise StorageError(
+            StorageErrorCode.INVALID_WORKSPACE,
+            f"Workspace root changed or inaccessible: {error}",
+        ) from error
+    if resolved != root:
         raise StorageError(
             StorageErrorCode.INVALID_WORKSPACE, "Workspace root changed."
         )

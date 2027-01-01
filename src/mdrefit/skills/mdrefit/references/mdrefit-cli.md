@@ -32,11 +32,13 @@ Inside `move`, `copy`, `remove` or `update`, `--from-json FILE` reads a path arr
 
 ## Route jq and output
 
+Use `mdrefit query guide.md -s '.all_code_blocks[]' -F table` to locate examples. For [code extraction](mdrefit-jq.md#nodes), select one `.code` with `-F raw`. Check the query's exit status before trusting a downstream checker that may accept empty stdin.
+
 In `prepare`, `-s` generates text. `--result` selects from the review without changing the edit.
 
-Terminal stdout defaults to text and redirected stdout to NDJSON. `-F text` adds a newline per selected value and wraps containers at the available width. Use `-F raw` for one complete scalar without an added newline. It preserves strings, writes booleans and finite numbers as JSON and succeeds with zero bytes for null. Use `-F table` for object rows or one array of objects and `-F patch` on an unfiltered edit for a complete diff.
+Terminals default to text, pipes and files to NDJSON. Use `-F raw` for one complete scalar without an added newline, `-F table` for object rows and `-F patch` for a complete unfiltered edit.
 
-`-F json` returns an array for live queries and an object for saved edits, including `ID/path`. It adapts to terminal width and stays compact in pipes and files. Read review records from `items`. With `--result` or an edit query selection, other formats send the ID and warnings to stderr.
+`-F json` returns an array for live queries and an object for saved edits, including `ID/path`. Read selected edit values from `.items`. Selected text and NDJSON send the edit ID and warnings to stderr.
 
 ## Interpret exit codes
 

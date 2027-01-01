@@ -13,7 +13,7 @@ __lazy_modules__ = [
 
 import os
 import sys
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from enum import IntEnum, StrEnum
@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import BinaryIO, Literal, TextIO, assert_never, cast, overload
 
 from rich.console import Console, RenderableType
-from rich.highlighter import Highlighter, JSONHighlighter
+from rich.highlighter import Highlighter
 from rich.text import Text
 from rich.theme import Theme
 
@@ -45,7 +45,8 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
-from .rendering import format_json
+from ..source import CodeBlock, SourceString
+from .rendering import format_json, highlight_source, json_highlighter
 
 __all__ = [
     "CLI_CONTEXT",
@@ -183,6 +184,20 @@ class CliDependencies:
     stderr: TextIO | None = None
     is_tty: bool | None = None
     width: int | None = None
+
+
+def _terminal_values(items: Iterable[object]) -> Iterator[object]:
+    """Preview original blocks and separate adjacent previews with a blank line."""
+    previous_block = False
+    for item in items:
+        block = isinstance(item, CodeBlock)
+        if block:
+            if previous_block:
+                yield ""
+            yield item.code
+        else:
+            yield item
+        previous_block = block
 
 
 def _format_value(
@@ -392,31 +407,44 @@ class CliContext:
             return self.deps.width or _stream_width(self.stdout_stream())
         return None
 
+    def _value_console(self, *, tty: bool) -> tuple[StringIO | None, Console | None]:
+        """Buffer ANSI on pipes so the stream still receives UTF-8 bytes."""
+        if not self.use_color():
+            return None, None
+        if tty:
+            return None, self.make_console(force_terminal=True)
+        _, buf, console = self._pipe_console(for_stderr=False, force_terminal=True)
+        return buf, console
+
     def write_values(self, items: Iterable[object], *, fmt: ValueFormat) -> None:
-        """Stream selected text or JSON with one trailing LF per value."""
+        """Terminate each selection with LF when it lacks one."""
         stream = self.stdout_stream()
-        buf = None
-        console = None
         tty = self.stdout_is_tty()
-        highlighter = JSONHighlighter() if self.use_color() else None
-        if highlighter is not None:
-            if tty:
-                console = self.make_console(force_terminal=True)
-            else:
-                stream, buf, console = self._pipe_console(
-                    for_stderr=False, force_terminal=True
-                )
+        buf, console = self._value_console(tty=tty)
         width = self._layout_width(fmt, tty=tty)
+        if fmt == "text" and tty:
+            items = _terminal_values(items)
         for item in items:
             line, highlight = _format_value(item, fmt, width)
-            if highlighter is None or console is None or not highlight:
-                _write_utf8_pipe(stream, line + "\n")
+            end = "" if line.endswith("\n") else "\n"
+            if console is not None and tty and isinstance(line, SourceString):
+                console.print(highlight_source(line), soft_wrap=True, end=end)
+            elif console is None or not highlight:
+                _write_utf8_pipe(stream, line + end)
                 continue
-            console.print(highlighter(line), soft_wrap=True)
+            else:
+                console.print(json_highlighter()(line), soft_wrap=True)
             if buf is not None:
                 _write_utf8_pipe(stream, buf.getvalue())
                 buf.seek(0)
                 buf.truncate(0)
+
+    def write_source(self, value: SourceString) -> None:
+        """Style a bare terminal read without adding a line ending."""
+        if self.use_color():
+            self.write_renderable(highlight_source(value), end="", soft_wrap=True)
+        else:
+            _write_utf8_pipe(self.stdout_stream(), value)
 
     def write_diagnostic(self, message: str, *, style: str | None = None) -> None:
         """Write a diagnostic line to stderr without interpreting Rich markup tags."""

@@ -1,9 +1,10 @@
 """Core section move, copy, reorder, duplicate disambiguation, and separator cleanup tests."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pytest
 
+from mdrefit.backend import TransactionStatus
 from mdrefit.domain.intents import (
     Insert,
     Move,
@@ -13,16 +14,21 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import (
     CommitCandidate,
+    CommittedTransaction,
 )
 from mdrefit.errors import (
     Reason,
+    TransactionCode,
 )
 from mdrefit.storage.batch import WriteDependency
 from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import FileIdentity, path_to_vfs
-from tests.assertions import raises_conflict
+from tests.assertions import raises_conflict, raises_transaction
 
-from .support import commit, commit_validated, move_file, plan, publish
+from .store_helpers import build_backend
+from .store_helpers import build_store as _make_store
+from .store_helpers import write_text as _write_text
+from .support import commit, commit_validated, move_file, plan, prepare, publish
 
 
 def test_trim_donor_tails_before_setext_heading_keeps_separator() -> None:
@@ -940,3 +946,165 @@ def test_undo_section_move_when_original_gap_neighbor_disappeared_fails_missing(
     )
     with raises_conflict(Reason.MISSING):
         mv_committed.prepare_undo(shifted)
+
+
+_STATEFUL_GUIDE = (
+    b"# Guide\n\n"
+    b"## Setup\n\n"
+    b"Use alpha here.\n\n"
+    b"See [Ref](notes.md#ref).\n\n"
+    b"## Usage\n\n"
+    b"Run alpha command.\n"
+)
+_STATEFUL_NOTES = (
+    b"# Notes\n\n## Ref\n\nDetails about alpha.\n\nBack to [Setup](guide.md#setup).\n"
+)
+
+
+def _stateful_seed() -> Snapshot:
+    return Snapshot(
+        {
+            PurePosixPath("guide.md"): _STATEFUL_GUIDE,
+            PurePosixPath("notes.md"): _STATEFUL_NOTES,
+        }
+    )
+
+
+def test_out_of_order_same_file_section_swap_undo_rejected(tmp_path: Path) -> None:
+    """Undoing edit 1 before edit 2 after a same-file reorder fails MODIFIED; reverse order restores seed."""
+    seed = _stateful_seed()
+    move_setup = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Setup"),
+        destination=VfsDestination.parse("guide.md/# Guide"),
+    )
+    move_usage = Move(
+        source=VfsPath.parse("guide.md/# Guide/## Usage"),
+        destination=VfsDestination.parse("guide.md/# Guide"),
+    )
+    tx1, _ = plan(seed, (move_setup,))
+    c1, s1 = commit(seed, tx1)
+    tx2, _ = plan(s1, (move_usage,))
+    c2, s2 = commit(s1, tx2)
+
+    with raises_conflict(Reason.MODIFIED):
+        c1.prepare_undo(s2)
+    with raises_conflict(Reason.MODIFIED):
+        c1.verify_applied(s2)
+
+    # Safe reverse order (2, 1) restores exact seed bytes including separators.
+    restored_1 = publish(s2, c2.prepare_undo(s2).inverse)
+    restored_seed = publish(restored_1, c1.prepare_undo(restored_1).inverse)
+    assert restored_seed.files == seed.files
+
+    # Through Backend: unsafe undo leaves bytes and edit 1's COMMITTED status untouched.
+    ws = (tmp_path / "ws").resolve()
+    db = tmp_path / "state.db"
+    _write_text(ws / "guide.md", _STATEFUL_GUIDE.decode("utf-8"))
+    _write_text(ws / "notes.md", _STATEFUL_NOTES.decode("utf-8"))
+    backend = build_backend(ws, _make_store(ws, db_path=db))
+    edit1 = prepare(backend, move_setup).edit_id
+    backend.apply(edit1)
+    edit2 = prepare(backend, move_usage).edit_id
+    backend.apply(edit2)
+    before_bytes = (ws / "guide.md").read_bytes()
+
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.MODIFIED):
+        backend.undo(edit1)
+
+    assert (ws / "guide.md").read_bytes() == before_bytes
+    statuses = {row.edit_id: row.status for row in backend.list_records()}
+    assert statuses[edit1] is TransactionStatus.COMMITTED
+    assert statuses[edit2] is TransactionStatus.COMMITTED
+
+
+def test_out_of_order_cross_file_four_move_cycle_undo_rejected() -> None:
+    """Undoing edit 2 out of order in the 4-move Guide/Notes cycle fails MODIFIED; reverse restores seed."""
+    seed = _stateful_seed()
+    moves = (
+        Move(
+            source=VfsPath.parse("guide.md/# Guide/## Setup"),
+            destination=VfsDestination.parse("notes.md/# Notes"),
+        ),
+        Move(
+            source=VfsPath.parse("notes.md/# Notes/## Setup"),
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+        Move(
+            source=VfsPath.parse("guide.md/# Guide/## Usage"),
+            destination=VfsDestination.parse("notes.md/# Notes"),
+        ),
+        Move(
+            source=VfsPath.parse("notes.md/# Notes/## Usage"),
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    )
+    commits: list[CommittedTransaction] = []
+    live = seed
+    for move in moves:
+        tx, _ = plan(live, (move,))
+        committed, live = commit(live, tx)
+        commits.append(committed)
+
+    with raises_conflict(Reason.MODIFIED):
+        commits[1].prepare_undo(live)
+    with raises_conflict(Reason.MODIFIED):
+        commits[1].verify_applied(live)
+
+    restored = live
+    for committed in reversed(commits):
+        restored = publish(restored, committed.prepare_undo(restored).inverse)
+    assert restored.files == seed.files
+
+
+def test_independent_sibling_insertions_remain_undoable_out_of_order() -> None:
+    """Inserting siblings without crossing a placed section keeps retry and undo valid out of order."""
+    seed = _stateful_seed()
+    # Case 1: insert ## Middle between ## Setup (left) and moved ## Ref (placed).
+    move_ref = Move(
+        source=VfsPath.parse("notes.md/# Notes/## Ref"),
+        destination=VfsDestination.parse("guide.md/# Guide"),
+    )
+    tx_ref, _ = plan(seed, (move_ref,))
+    c_ref, s_ref = commit(seed, tx_ref)
+    insert_middle = Insert(
+        content="## Middle\n\nUnrelated.\n\n",
+        destination=VfsDestination(
+            VfsPath.parse("guide.md/# Guide"),
+            VfsPathPart.heading("Ref", 2),
+        ),
+    )
+    tx_mid, _ = plan(s_ref, (insert_middle,))
+    c_mid, s_mid = commit(s_ref, tx_mid)
+
+    c_ref.verify_applied(s_mid)
+    after_undo_ref = publish(s_mid, c_ref.prepare_undo(s_mid).inverse)
+    restored = publish(after_undo_ref, c_mid.prepare_undo(after_undo_ref).inverse)
+    assert restored.files == seed.files
+
+    # Case 2: append ## Added 1 then ## Added 2, undo ## Added 1 out of order first.
+    tx_a1, _ = plan(
+        seed,
+        (
+            Insert(
+                content="## Added 1\n\nFirst.\n",
+                destination=VfsDestination.parse("guide.md/# Guide"),
+            ),
+        ),
+    )
+    c_a1, s_a1 = commit(seed, tx_a1)
+    tx_a2, _ = plan(
+        s_a1,
+        (
+            Insert(
+                content="## Added 2\n\nSecond.\n",
+                destination=VfsDestination.parse("guide.md/# Guide"),
+            ),
+        ),
+    )
+    c_a2, s_a2 = commit(s_a1, tx_a2)
+
+    c_a1.verify_applied(s_a2)
+    after_undo_a1 = publish(s_a2, c_a1.prepare_undo(s_a2).inverse)
+    c_a2.verify_applied(after_undo_a1)
+    restored_2 = publish(after_undo_a1, c_a2.prepare_undo(after_undo_a1).inverse)
+    assert restored_2.files == seed.files

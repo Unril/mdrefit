@@ -1,6 +1,12 @@
 # Query frontmatter
 
-- Which documents have frontmatter and what keys do they use? `traverse_fs | documents | select(.frontmatter != null) | {path, keys: (.frontmatter | keys)}`
+Which documents have frontmatter and what keys do they use?
+
+```text
+traverse_fs | documents
+| select(.frontmatter != null)
+| {path, keys: (.frontmatter | keys)}
+```
 
 - `frontmatter` Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
 

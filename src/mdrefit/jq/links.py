@@ -27,6 +27,7 @@ from ..domain.links import (
 from ..domain.markdown import LineIndex, LineNumber, ParsedSource
 from ..domain.paths import (
     REFERENCES_NAME,
+    VfsDestination,
     VfsPath,
     VfsPathPart,
     addressed_headings,
@@ -34,7 +35,7 @@ from ..domain.paths import (
 )
 from ..domain.text import decode_utf8, line_count, line_offsets
 from ..domain.workspace import VfsEntry, VfsEntryKind, VirtualWorkspace
-from ..errors import ConflictError, StorageError
+from ..errors import ConflictError, Reason, StorageError
 from ._field_types import LINK
 from .records import LazyRecord
 
@@ -138,6 +139,41 @@ class ScanTracker:
             self.sources[path] = DocumentFields(path, self)
         return self.sources[path]
 
+    def canonical_path(self, path: VfsPath) -> VfsPath:
+        """Expand a fragment only after ruling out a literal workspace entry."""
+        for literal, document, fragment in path.fragment_candidates():
+            if literal.parts[-1].is_virtual and literal.parent.parts:
+                parent = self.workspace.resolve(literal.parent)
+                if parent is None or parent.kind != VfsEntryKind.DIRECTORY:
+                    return path
+            if self.workspace.resolve(literal) is not None:
+                continue
+            entry = self.workspace.resolve(document)
+            if entry is None or entry.kind != VfsEntryKind.DOCUMENT:
+                raise ConflictError(Reason.MISSING, f"Document not found: {document}")
+            owner = self.document(document).fragment_path(fragment)
+            return path.rebased(literal, onto=owner)
+        return path
+
+    def canonical_destination(self, slot: VfsDestination) -> VfsDestination:
+        """Resolve a sibling fragment relative to the workspace after literal siblings."""
+        path = self.canonical_path(slot.path)
+        anchor = slot.before_fragment
+        if anchor is None:
+            return VfsDestination(path, slot.before)
+        if (
+            len(anchor.parts) == 1
+            and path.has_physical_spelling
+            and self.workspace.resolve(path.child(anchor.name))
+        ):
+            return VfsDestination(path, anchor.parts[0])
+        sibling = self.canonical_path(anchor)
+        if sibling == anchor or sibling.parent != path:
+            raise ConflictError(
+                Reason.CONSTRAINT, f"{sibling} is not a heading under {path}"
+            )
+        return VfsDestination(path, sibling.parts[-1])
+
     def _resolve_cached(self, path: VfsPath) -> VfsEntry | None:
         """Share successful lookups and confirmed misses, never interrupted probes."""
         if not path.has_physical_spelling:
@@ -209,18 +245,18 @@ class ScanTracker:
         )
 
 
-def _metadata_value(value: object) -> object:
+def metadata_value(value: object) -> object:
     """Convert immutable frontmatter values to jq arrays, objects and scalars."""
     if isinstance(value, Mapping):
         mapping = cast(Mapping[object, object], value)
-        return {str(key): _metadata_value(item) for key, item in mapping.items()}
+        return {str(key): metadata_value(item) for key, item in mapping.items()}
     if isinstance(value, (frozenset, set)):
         return sorted(
-            (_metadata_value(item) for item in cast(Iterable[object], value)),
+            (metadata_value(item) for item in cast(Iterable[object], value)),
             key=lambda item: (type(item).__name__, repr(item)),
         )
     if isinstance(value, (tuple, list)):
-        return [_metadata_value(item) for item in cast(Iterable[object], value)]
+        return [metadata_value(item) for item in cast(Iterable[object], value)]
     if isinstance(value, (datetime, date, time)):
         return value.isoformat()
     if isinstance(value, bytes):
@@ -293,7 +329,7 @@ class DocumentFields:
     @cached_property
     def metadata(self) -> object:
         """Share one JSON mapping between the document and its frontmatter child."""
-        return _metadata_value(self.frontmatter.data()) if self.frontmatter else None
+        return metadata_value(self.frontmatter.data()) if self.frontmatter else None
 
     @cached_property
     def fm_lines(self) -> int:
@@ -354,17 +390,33 @@ class DocumentFields:
         return LinkScan(self.inline).links
 
     @cached_property
-    def heading_owners(self) -> dict[int | None, VfsPath]:
+    def heading_paths(self) -> dict[int | None, VfsPath]:
         """Only descendants of reachable headings have addresses of their own."""
         owners: dict[int | None, VfsPath] = {None: self.path}
         for parent, children in self.heading_children.items():
             if parent in owners:
                 for part, index in children.items():
                     owners[index] = owners[parent].child(part)
-        if len(owners) <= len(self.parsed.headings):
-            for index, parent in enumerate(self.parsed.parent_indices()):
-                owners.setdefault(index, owners[parent])
         return owners
+
+    @cached_property
+    def heading_owners(self) -> dict[int | None, VfsPath]:
+        """Assign unaddressable branches to the nearest visible owner for traversal."""
+        if len(self.heading_paths) > len(self.parsed.headings):
+            return self.heading_paths
+        owners = self.heading_paths.copy()
+        for index, parent in enumerate(self.parsed.parent_indices()):
+            owners.setdefault(index, owners[parent])
+        return owners
+
+    def fragment_path(self, fragment: str) -> VfsPath:
+        """A fragment must select its own section, never a containing link owner."""
+        slug = anchor_slug(fragment)
+        if slug and slug in self.inline.slugs:
+            owner = self.heading_paths.get(self.inline.slugs.index(slug))
+            if owner is not None:
+                return owner
+        raise ConflictError(Reason.MISSING, f"Heading not found: {self.path}{fragment}")
 
     def _owner(self, link: Link) -> VfsPath:
         line_idx = link.line - 1

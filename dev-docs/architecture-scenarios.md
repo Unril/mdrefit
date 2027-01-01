@@ -4,7 +4,7 @@ Use the [scenario index](#scenario-index) to find a worked example. S01--S19 tra
 
 ## Conventions
 
-Start each scenario in a fresh workspace. When a scenario refers to earlier setup, repeat those steps in this workspace through the named step and use the new edit IDs. See the [CLI and MCP design](./cli-mcp-design.md) and [current CLI reference](./cli-reference.md).
+Start each scenario in a fresh workspace. When a scenario refers to earlier setup, repeat those steps in this workspace through the named step and use the new edit IDs. See the [CLI and MCP design](./cli-mcp-design.md) and [current CLI reference](../docs/src/content/docs/reference/cli.md).
 
 - **Read the examples.** Python snippets use MCP pseudocode. `.edit_id` stands for the full ID in the returned edit page. See the [tool signatures](./cli-mcp-design.md#tool-signatures-and-response-types) for wire types.
 - **Select targets.** Query first. Pass a nonempty `paths` array of strings for each `move`, `copy`, `remove` or `update`, even for one path. Expand each list in order into single-path steps with the same options, including the shared `destination` and optional `before` for transfers. Each step reads the previous result. If a step fails, the whole edit is rejected. Unique headings omit `[1]`. Duplicate siblings use `[1]`, `[2]` and so on. The CLI also accepts [JSON and line input](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows).

@@ -1,39 +1,55 @@
 ---
-title: Query Fields
-description: Look up jq fields, loading rules, built-in helpers, link and file-change records in the CLI and MCP.
+title: Query Fields and Helpers
+description: Look up every mdrefit field and jq helper, with examples for documents, sections, code blocks, links and saved edits.
+tableOfContents:
+  maxHeadingLevel: 3
 ---
 
-Use `-s` in the CLI or `select` in MCP. A [virtual path](/mdrefit/concepts/virtual-paths/) gives you a [node](#node-fields). A bare edit ID gives you an [edit](#edit-fields).
+mdrefit sees Markdown as a tree. A directory contains files, a document contains headings, and a heading can contain other headings. Each item in the tree is a **node**. A query starts at one item, called the **root**. A jq expression (the **selector**) tells mdrefit what to return.
 
-New to jq? Start with [How to read a query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). For a specific task, jump to [built-in helpers](#built-in-jq-helpers) or [output formats](/mdrefit/reference/output-formats/).
-
-## Common queries
-
-Run `mdrefit query . -s 'EXPR'` from your workspace root. Replace `EXPR` with a filter below. To search just one directory, replace `.` with its path.
-
-<!-- jq:queries -->
-
-Filter the stream with `select(...)` before collecting it. `unique` and `group_by(...)` take arrays. Wrap the stream in `[...]` first, then use `[]` to emit individual results.
-
-- What is directly under this directory? `.children[]`
-- Which files are in the subtree? `traverse_fs | files | .path`
-- Which documents have frontmatter and what keys do they use? `traverse_fs | documents | select(.frontmatter != null) | {path, keys: (.frontmatter | keys)}`
-- Where are the headings? `traverse | sections | {path, level, slug, line}`
-- Which sibling headings repeat? `traverse | sections | select(.occurrence != null) | .path`
-- Which local targets exist even if a fragment is broken? `[traverse | .resolved_links[]? | select(.status == "ok" or .status == "broken_fragment") | .resolved] | unique[]`
-- Which links are broken? `.audit.broken[] | {source, line, target, status}`
-
-<!-- /jq -->
+Start with the [sample document](#sample-document) or jump to [common queries](#common-queries), [node fields](#node-fields), [helpers](#built-in-jq-helpers), [code blocks](#code-block-fields), [links](#link-fields), [audits](#audit-fields) or [edits](#edit-fields).
 
 ## Reading the examples
 
-<!-- jq:example -->
+For offline lookup, run `mdrefit help jq`. List `fields`, `functions` or `examples`, or look up a name with `mdrefit help jq .title` or `mdrefit help jq traverse`.
 
-Use `keys` for field names or `describe` for types. Returning a whole node (`.`, `traverse`, `.children[]`) gives `path` and `kind`. A whole edit gives `edit_id`, `status`, `mode` and `warnings`. A change gives `path`, `action` and, for moves, `old_path`. Project other values explicitly, for example `traverse | sections | {path, title}`. Missing keys read as `null`.
+Run commands in the directory containing your Markdown files. mdrefit includes jq. For example, `mdrefit query guide.md -s '.name'` starts at the file `guide.md` and prints its name.
 
-Each example shows one jq result for this input. On other files, `.links[]` can emit many results. Use `[.links[].target]` to collect them in one array. Start with only `guide.md` (UTF-8, LF, final newline) in the workspace.
+| Selector | What it returns |
+| - | - |
+| `.` | The current item, shown as a summary for a node |
+| `.name` | One field of that item |
+| `.children[]` | Each direct child as a separate result |
+| `{name, path}` | One object containing two fields |
+| `[EXPR]` | One array containing all results of the expression |
+| `select(.level == 2)` | The current item if its heading level is 2, otherwise no result |
 
-```text
+In `traverse | sections | .title`, each pipe passes results to the next filter. `traverse` visits the root and its descendants, `sections` keeps headings, and `.title` reads each heading's text. Quote the whole selector so the shell leaves the pipes alone.
+
+### Choose the root
+
+Use `mdrefit query ROOT -s 'EXPR'` or MCP `query(root=..., select=...)`. A path selects a node. A bare ID selects a review. `ID/path` reads the draft, `ID/.` its workspace. Use `-1` for the latest edit and `./abc` to force a live path.
+
+Use `keys` for names or `describe` for types. Whole records show only the summary fields below. Select other fields by name, such as `.title`. Missing keys read as `null`.
+
+| Record | Summary fields |
+| - | - |
+| [node](#node-fields) | [`.path`](#path), [`.kind`](#kind) |
+| [code block](#code-block-fields) | [`.all_code_blocks[].path`](#all_code_blockspath), [`.all_code_blocks[].lang`](#all_code_blockslang), [`.all_code_blocks[].line`](#all_code_blocksline), [`.all_code_blocks[].end_line`](#all_code_blocksend_line) |
+| [edit](#edit-fields) | [`.edit_id`](#edit_id), [`.status`](#status), [`.mode`](#mode), [`.warnings`](#warnings) |
+| [change](#file-change-fields) | [`.changes[].path`](#changespath), [`.changes[].action`](#changesaction), [`.changes[].old_path`](#changesold_path) for moves |
+
+Quote paths containing spaces or `#`. For example, `mdrefit query 'guide.md/# FAQ[1]' -s '.title'` reads the first FAQ heading.
+
+Examples show standard output in a wide terminal with color disabled (`--color never`). For short examples, `→` introduces the result. On the sample document, `traverse | sections | .title` prints three titles on separate lines. Wrapping the selector in brackets gives `[traverse | sections | .title]` → `["FAQ", "Tips", "FAQ"]` (one array).
+
+Use `-F ndjson` for one JSON value per line or `-F text` for readable outlines and Markdown. See [how to read a query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) and [output formats](/mdrefit/reference/output-formats/).
+
+## Sample document
+
+Start with only this file in the workspace (UTF-8, LF, final newline).
+
+```text title="guide.md"
 ---
 title: Guide
 ---
@@ -58,337 +74,662 @@ More.
 [home]: guide.md
 ```
 
-Run `mdrefit query ROOT -s 'EXPR' -F ndjson`. Choose the root separately from the expression.
+The two FAQ headings have distinct addresses. Tips belongs to the first FAQ. Help points to a missing file. The final definition, `[home]`, points back to the file itself.
 
-- For nodes, links and audits, use `guide.md`.
-- For helpers, use the path shown with the example. For instance, `mdrefit query . -s 'traverse_fs | files | .name' -F ndjson` starts at the workspace root.
-- For edits, file counts and changes, run `mdrefit prepare move guide.md manual.md` and use the returned ID. Leave the move unapplied.
+Run `mdrefit query . -s tree` to see the outline. Here `.` is the workspace directory.
 
-<!-- /jq -->
+```text
+.
+└── guide.md
+    ├── # FAQ[1]
+    │   └── ## Tips
+    └── # FAQ[2]
+```
+
+### Sample edit
+
+For edit examples, run `mdrefit prepare move guide.md manual.md`. Replace `EDIT_ID` with the returned ID and leave the move unapplied.
+
+Run `mdrefit query EDIT_ID -s '{status, warnings, diff}'` to review the move and its link repair.
+
+## Common queries
+
+Emit records separately for paging. Use `[EXPR]` to collect a stream into one array result.
+
+Filter with `select(...)` before collecting. `unique` and `group_by(...)` take arrays. Use `[]` to emit individual results again.
+
+### Explore a workspace
+
+#### What is directly under this directory?
+
+```sh
+mdrefit query . -s '.children[]'
+```
+
+```text title="Result"
+{"path": "guide.md", "kind": "document"}
+```
+
+`.children[]` emits one summary per immediate child. Use `traverse` for the input and all descendants.
+
+#### Which files are in the subtree?
+
+```sh
+mdrefit query . -s 'traverse_fs | files | .path'
+```
+
+```text title="Result"
+guide.md
+```
+
+#### Which documents have frontmatter and what keys do they use?
+
+```sh
+mdrefit query . -s 'traverse_fs | documents
+| select(.frontmatter != null)
+| {path, keys: (.frontmatter | keys)}'
+```
+
+```text title="Result"
+{"path": "guide.md", "keys": ["title"]}
+```
+
+### Find headings and read sections
+
+#### Where are the headings?
+
+```sh
+mdrefit query . -s 'traverse | sections | {path, level, slug, line}'
+```
+
+```text title="Result"
+{"path": "guide.md/# FAQ[1]", "level": 1, "slug": "faq", "line": 7}
+{"path": "guide.md/# FAQ[1]/## Tips", "level": 2, "slug": "tips", "line": 11}
+{"path": "guide.md/# FAQ[2]", "level": 1, "slug": "faq-1", "line": 15}
+```
+
+Project the fields you need to include the line and slug alongside the path.
+
+#### Which sibling headings repeat?
+
+```sh
+mdrefit query . -s 'traverse | sections | select(.occurrence != null) | .path'
+```
+
+```text title="Result"
+guide.md/# FAQ[1]
+guide.md/# FAQ[2]
+```
+
+#### Which headings are one step from this document?
+
+```sh
+mdrefit query guide.md -s 'traverse(1) | sections | .path'
+```
+
+```text title="Result"
+guide.md/# FAQ[1]
+guide.md/# FAQ[2]
+```
+
+The document is at relative depth zero. Tips is two steps away.
+
+#### How do I distinguish direct text from the entire section?
+
+```sh
+mdrefit query 'guide.md/# FAQ[1]' -s '{body, content}'
+```
+
+```text title="Result"
+{"body": "\nAnswer.\n\n", "content": "# FAQ\n\nAnswer.\n\n## Tips\n\nTry the café.\n\n"}
+```
+
+### Understand result streams
+
+#### How do I return all heading titles in one result?
+
+```sh
+mdrefit query . -s '[traverse | sections | .title]'
+```
+
+```text title="Result"
+["FAQ", "Tips", "FAQ"]
+```
+
+#### What does a missing field return?
+
+```sh
+mdrefit query 'guide.md/# FAQ[1]/## Tips' -s .occurrence
+```
+
+```text title="Result"
+null
+```
+
+Only repeated sibling headings have an occurrence index.
+
+#### How can I skip nodes without links?
+
+```sh
+mdrefit query . -s '.links[]? | .target'
+```
+
+No results.
+
+The workspace directory has no links field. The optional iterator emits zero results.
+
+### Inspect links and references
+
+#### Which local targets exist even if a fragment is broken?
+
+```sh
+mdrefit query . -s '[traverse | .resolved_links[]?
+ | select(.status == "ok" or .status == "broken_fragment")
+ | .resolved] | unique[]'
+```
+
+```text title="Result"
+guide.md
+```
+
+Collect the paths before applying `unique[]`. The optional iterator skips nodes without links.
+
+#### Which links are broken?
+
+```sh
+mdrefit query . -s '.audit.broken[] | {source, line, target, status}'
+```
+
+```text title="Result"
+{"source": "guide.md", "line": 5, "target": "missing.md#faq", "status": "broken_file"}
+```
+
+#### How do written destinations compare with resolved paths?
+
+```sh
+mdrefit query guide.md/@references -s '.resolved_links[] | {target, resolved}'
+```
+
+```text title="Result"
+{"target": "#faq", "resolved": "guide.md"}
+{"target": "#tips", "resolved": "guide.md"}
+{"target": "#faq-1", "resolved": "guide.md"}
+{"target": "guide.md", "resolved": "guide.md"}
+```
+
+### Review prepared edits
+
+#### Which link definitions changed in the preview?
+
+```sh
+mdrefit query EDIT_ID -s '.diff | split("\n")[] | select(startswith("+[") or startswith("-["))'
+```
+
+```text title="Result"
+-[home]: guide.md
++[home]: manual.md
+```
+
+A bare ID opens the review. This filter extracts changed link definitions from the full diff.
+
+#### Which files would exist after applying the edit?
+
+```sh
+mdrefit query EDIT_ID/. -s 'traverse_fs | files | .path'
+```
+
+```text title="Result"
+manual.md
+```
+
+Append `/.` to the edit ID to read the draft workspace.
 
 ## Node fields
 
-You can request a field by name or through a variable. For example, `-s '.content'` and `--arg field content -s '.[$field]'` read the same text. Select `.children` for the immediate children or `traverse | .path` for every path in the subtree.
+Use a [virtual path](/mdrefit/concepts/virtual-paths/) to choose a node. Read a field by name or through a variable. For example, `-s '.content'` and `--arg field content -s '.[$field]'` read the same text. The two examples on `code.md` use the [separate code sample](#code-block-fields).
 
-<!-- jq:node -->
+### Node kinds
+
+Use [`.kind`](#kind) to tell which fields a node supports.
+
+#### Kind: directory
+
+A folder such as `docs` or the workspace root (`.`). Its [children](#children) are files and directories.
+
+#### Kind: file
+
+A non-Markdown file such as `notes.txt` or `logo.png`. Read its [size](#n_bytes) without decoding the contents.
+
+#### Kind: document
+
+A Markdown file such as `guide.md`. Its children can include frontmatter, top-level sections and closing reference definitions.
+
+#### Kind: section
+
+A heading and the text and subsections beneath it. For example, `guide.md/# FAQ[1]` includes Tips. Select [`.body`](#body) for just the direct text.
+
+#### Kind: frontmatter
+
+The metadata block at the start of a document, such as `guide.md/@frontmatter.yaml`. Select [`.frontmatter`](#frontmatter) on the document for its parsed values.
+
+#### Kind: references
+
+The [closing link definitions](#closing-reference-definitions) at the end of a document, addressed as `guide.md/@references`.
+
+### Field index
 
 A path or `ID/path` selects one directory, file, document, section, frontmatter block or closing reference block.
 
-### `.path`
+Examples use `guide.md` as `ROOT` unless stated otherwise.
 
-`string` · all nodes
+| Group | Fields |
+| - | - |
+| Identity and location | [`.path`](#path), [`.kind`](#kind), [`.name`](#name), [`.parent`](#parent), [`.document`](#document) |
+| Children and depth | [`.depth_fs`](#depth_fs), [`.depth_h`](#depth_h), [`.depth`](#depth), [`.children`](#children) |
+| Text and source positions | [`.raw`](#raw), [`.line`](#line), [`.end_line`](#end_line), [`.body_start`](#body_start), [`.body_end`](#body_end), [`.content`](#content), [`.body`](#body) |
+| File metadata | [`.stem`](#stem), [`.suffix`](#suffix), [`.n_bytes`](#n_bytes), [`.n_chars`](#n_chars), [`.n_lines`](#n_lines), [`.bom`](#bom), [`.newline`](#newline), [`.final_newline`](#final_newline) |
+| Headings | [`.heading_style`](#heading_style), [`.title`](#title), [`.level`](#level), [`.occurrence`](#occurrence), [`.slug`](#slug) |
+| Document frontmatter | [`.frontmatter`](#frontmatter) |
+| Code blocks | [`.code_blocks`](#code_blocks), [`.all_code_blocks`](#all_code_blocks) |
+| Links and audits | [`.links`](#links), [`.resolved_links`](#resolved_links), [`.backlinks`](#backlinks), [`.audit`](#audit) |
+
+### Identity and location
+
+#### `.path`
+
+**Type:** string\
+**Available on:** [all nodes](#node-kinds)
 
 Escaped address. The workspace root is `""`. Absolute and external reads retain their supplied prefix.
 
-- `.path` → `"guide.md"`
+Example on `guide.md/# FAQ[1]/## Tips`: `.path` → `guide.md/# FAQ[1]/## Tips`
 
-### `.kind`
+#### `.kind`
 
-`string` · all nodes
+**Type:** string\
+**Available on:** [all nodes](#node-kinds)
 
 One of `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`.
 
-- `.kind` → `"document"`
+Example on `guide.md/# FAQ[1]/## Tips`: `.kind` → `section`
 
-### `.name`
+#### `.name`
 
-`string` · all nodes
+**Type:** string\
+**Available on:** [all nodes](#node-kinds)
 
 Last path component, including heading markers for a section. Empty at the workspace root.
 
-- `.name` → `"guide.md"`
+Example on `guide.md/# FAQ[1]/## Tips`: `.name` → `## Tips`
 
-### `.parent`
+#### `.parent`
 
-`string` · all nodes
+**Type:** string\
+**Available on:** [all nodes](#node-kinds)
 
 Actual parent path even for a subtree query. Omitted at the workspace root.
 
-- `.parent` → `""`
+Example on `guide.md/# FAQ[1]/## Tips`: `.parent` → `guide.md/# FAQ[1]`
 
-### `.depth_fs`
+#### `.document`
 
-`integer` · all nodes
+**Type:** string\
+**Available on:** [document](#kind-document), [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references)
+
+Path of the owning Markdown file.
+
+Example on `guide.md/# FAQ[1]/## Tips`: `.document` → `guide.md`
+
+### Children and depth
+
+#### `.depth_fs`
+
+**Type:** integer\
+**Available on:** [all nodes](#node-kinds)
 
 Filesystem steps from the workspace. An absolute or external root starts at 0. Blocks and headings inherit their file's depth.
 
-- `.depth_fs` → `1`
+Example on `guide.md/# FAQ[1]/## Tips`: `.depth_fs` → `1`
 
-### `.depth_h`
+#### `.depth_h`
 
-`integer` · all nodes
+**Type:** integer\
+**Available on:** [all nodes](#node-kinds)
 
 Steps inside a document. Physical nodes have 0, top-level sections and blocks have 1. Each subsection adds 1.
 
-- `.depth_h` → `0`
-- `[traverse | sections | .depth_h]` → `[1, 2, 1]`
+Example on `guide.md/# FAQ[1]/## Tips`: `.depth_h` → `2`
 
-### `.depth`
+#### `.depth`
 
-`integer` · all nodes
+**Type:** integer\
+**Available on:** [all nodes](#node-kinds)
 
 Total depth, `depth_fs + depth_h`.
 
-- `.depth` → `1`
+Example on `guide.md/# FAQ[1]/## Tips`: `.depth` → `3`
 
-### `.children`
+**See also:** [`.depth_fs`](#depth_fs), [`.depth_h`](#depth_h)
 
-`node[]` · all nodes
+#### `.children`
+
+**Type:** [node](#node-fields) array\
+**Available on:** [all nodes](#node-kinds)
 
 Direct children in traversal order. Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
 
-`mdrefit query guide.md -s '[.children[].kind] | join("\n")' -F raw`
+Example: `.children[].kind`
 
-```text
+```text title="Result"
 frontmatter
 section
 section
 references
 ```
 
-### `.backlinks`
+**See also:** [`traverse`](#traverse), [`traverse_fs`](#traverse_fs), [`tree`](#tree)
 
-`link[]` · all nodes
+### Text and source positions
 
-Resolved links from the workspace targeting exactly this node. Use `traverse | .backlinks[]` to include links to descendants. Repeated links count separately.
+#### `.raw`
 
-- `.backlinks[].source` → `"guide.md/@references"`
-- `[traverse | .backlinks[] | .target]` → `["guide.md", "#faq", "#tips", "#faq-1"]`
-
-### `.audit`
-
-`audit` · all nodes
-
-Complete outgoing link audit of this node and its subtree, before filtering or paging.
-
-- `.audit.total` → `1`
-
-### `.raw`
-
-`string` · document, file, section, frontmatter, references
+**Type:** string\
+**Available on:** [document](#kind-document), [file](#kind-file), [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references)
 
 Original text and line endings. Whole files retain the BOM. Sections start at the heading. Frontmatter excludes delimiters.
 
-- `.raw | startswith("---\n")` → `true`
+Example: `.raw | startswith("---\n")` → `true`
 
-### `.stem`
+#### `.line`
 
-`string` · file, document
-
-Filename without its last extension.
-
-- `.stem` → `"guide"`
-
-### `.suffix`
-
-`string` · file, document
-
-Last extension, including the dot if present.
-
-- `.suffix` → `".md"`
-
-### `.n_bytes`
-
-`integer` · file, document
-
-File size in bytes including the BOM and original line endings. Uses metadata for live files.
-
-- `.n_bytes` → `163`
-- `select(.n_bytes < 1000) | .path` → `"guide.md"`
-
-### `.n_chars`
-
-`integer` · file, document
-
-Unicode code points in normalized text. CRLF counts as one character and the BOM counts as zero.
-
-- `.n_chars` → `162`
-
-### `.n_lines`
-
-`integer` · file, document
-
-Logical lines, including a final unterminated line. A trailing break adds no extra line. Empty text has 0.
-
-- `.n_lines` → `22`
-
-### `.bom`
-
-`boolean` · file, document
-
-Whether the file starts with a UTF-8 byte order mark.
-
-- `.bom` → `false`
-
-### `.newline`
-
-`string or null` · file, document
-
-Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks. Normalized text uses LF for mixed endings.
-
-- `.newline` → `"lf"`
-- `.newline == "crlf"` → `false`
-
-### `.final_newline`
-
-`boolean` · file, document
-
-Whether the file ends in a line break. False for an empty file.
-
-- `.final_newline` → `true`
-
-### `.document`
-
-`string` · document, section, frontmatter, references
-
-Path of the owning Markdown file.
-
-- `.document` → `"guide.md"`
-
-### `.line`
-
-`integer` · document, section, frontmatter, references
+**Type:** integer\
+**Available on:** [document](#kind-document), [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references)
 
 First line of the node, starting at 1 for the document.
 
-- `.line` → `1`
+Example on `guide.md/# FAQ[1]/## Tips`: `.line` → `11`
 
-### `.end_line`
+#### `.end_line`
 
-`integer` · section, frontmatter, references, document
+**Type:** integer\
+**Available on:** [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references), [document](#kind-document)
 
 Last line of the node including descendants, one-based and inclusive.
 
-- `.end_line` → `22`
+Example on `guide.md/# FAQ[1]/## Tips`: `.end_line` → `14`
 
-### `.body_start`
+#### `.body_start`
 
-`integer or null` · section, frontmatter, references, document
+**Type:** integer or null\
+**Available on:** [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references), [document](#kind-document)
 
 First line of direct text. An empty document preamble gives null. Empty sections and blocks omit the field.
 
-- `.body_start` → `4`
+Example on `guide.md/# FAQ[1]/## Tips`: `.body_start` → `12`
 
-### `.body_end`
+#### `.body_end`
 
-`integer or null` · section, frontmatter, references, document
+**Type:** integer or null\
+**Available on:** [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references), [document](#kind-document)
 
 Last line of direct text, inclusive. Same empty-body rules as `body_start`.
 
-- `.body_end` → `6`
+Example on `guide.md/# FAQ[1]/## Tips`: `.body_end` → `14`
 
-### `.content`
+#### `.content`
 
-`string` · document, section, frontmatter, references
+**Type:** string\
+**Available on:** [document](#kind-document), [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references)
 
 Whole document, section with heading and descendants, frontmatter interior or closing definitions. LF, no BOM.
 
-- `.content | contains("# FAQ")` → `true`
+Example on `guide.md/# FAQ[1]`: `.content | @json` → `"# FAQ\n\nAnswer.\n\n## Tips\n\nTry the café.\n\n"`
 
-### `.body`
+**See also:** [`.body`](#body), [`.raw`](#raw)
 
-`string` · document, section, frontmatter, references
+#### `.body`
+
+**Type:** string\
+**Available on:** [document](#kind-document), [section](#kind-section), [frontmatter](#kind-frontmatter), [references](#kind-references)
 
 Document preamble after frontmatter, direct section text (including code and lists) before child headings, frontmatter interior or closing definitions. LF, no BOM.
 
-`mdrefit query guide.md -s .body -F raw`
+Example on `guide.md/# FAQ[1]`: `.body | @json` → `"\nAnswer.\n\n"`
 
-<!-- dprint-ignore -->
-```text
+**See also:** [`.content`](#content), [`.raw`](#raw)
 
-[Help](missing.md#faq)
+### File metadata
 
-```
+#### `.stem`
 
-### `.links`
+**Type:** string\
+**Available on:** [file](#kind-file), [document](#kind-document)
 
-`link[]` · frontmatter, document, section, references
+Filename without its last extension.
 
-Written links owned directly by this node, including images and reference definitions. No target lookup. Empty on frontmatter.
+Example: `.stem` → `guide`
 
-- `.links[].target` → `"missing.md#faq"`
-- `[traverse | .links[]? | .target]` → `["missing.md#faq", "#faq", "#tips", "#faq-1", "guide.md"]`
+#### `.suffix`
 
-### `.resolved_links`
+**Type:** string\
+**Available on:** [file](#kind-file), [document](#kind-document)
 
-`link[]` · frontmatter, document, section, references
+Last extension, including the dot if present.
 
-Direct links with target resolution and status. Classify external URLs without fetching them. Empty on frontmatter.
+Example: `.suffix` → `.md`
 
-- `.resolved_links[].status` → `"broken_file"`
-- `[traverse | .resolved_links[]? | .status]` → `["broken_file", "ok", "ok", "ok", "ok"]`
+#### `.n_bytes`
 
-### `.frontmatter`
+**Type:** integer\
+**Available on:** [file](#kind-file), [document](#kind-document)
 
-`object or null` · document, frontmatter
+File size in bytes including the BOM and original line endings. Uses metadata for live files.
 
-Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key.
+Example: `.n_bytes` → `163`
 
-- `.frontmatter.title` → `"Guide"`
-- `.frontmatter` → `{"title": "Guide"}`
-- `[traverse | select(has("frontmatter")) | .kind]` → `["document", "frontmatter"]`
+#### `.n_chars`
 
-### `.heading_style`
+**Type:** integer\
+**Available on:** [file](#kind-file), [document](#kind-document)
 
-`string or null` · document, section
+Unicode code points in normalized text. CRLF counts as one character and the BOM counts as zero.
+
+Example: `.n_chars` → `162`
+
+#### `.n_lines`
+
+**Type:** integer\
+**Available on:** [file](#kind-file), [document](#kind-document)
+
+Logical lines, including a final unterminated line. A trailing break adds no extra line. Empty text has 0.
+
+Example: `.n_lines` → `22`
+
+#### `.bom`
+
+**Type:** boolean\
+**Available on:** [file](#kind-file), [document](#kind-document)
+
+Whether the file starts with a UTF-8 byte order mark.
+
+Example: `.bom` → `false`
+
+#### `.newline`
+
+**Type:** string or null\
+**Available on:** [file](#kind-file), [document](#kind-document)
+
+Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks. Normalized text uses LF for mixed endings.
+
+Example: `.newline` → `lf`
+
+#### `.final_newline`
+
+**Type:** boolean\
+**Available on:** [file](#kind-file), [document](#kind-document)
+
+Whether the file ends in a line break. False for an empty file.
+
+Example: `.final_newline` → `true`
+
+### Headings
+
+#### `.heading_style`
+
+**Type:** string or null\
+**Available on:** [document](#kind-document), [section](#kind-section)
 
 A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX.
 
-- `.heading_style` → `"atx"`
+Example: `traverse | sections | .heading_style`
 
-`mdrefit query guide.md -s '[traverse | sections | .heading_style] | join("\n")' -F raw`
-
-```text
+```text title="Result"
 atx
 atx
 atx
 ```
 
-### `.title`
+#### `.title`
 
-`string` · section
+**Type:** string\
+**Available on:** [section](#kind-section)
 
 Heading text without markers.
 
-`mdrefit query guide.md -s '[traverse | sections | .title] | join("\n")' -F raw`
+Example: `traverse | sections | .title`
 
-```text
+```text title="Result"
 FAQ
 Tips
 FAQ
 ```
 
-### `.level`
+#### `.level`
 
-`integer` · section
+**Type:** integer\
+**Available on:** [section](#kind-section)
 
 Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2.
 
-- `[traverse | sections | .level]` → `[1, 2, 1]`
+Example: `traverse | sections | .level`
 
-### `.occurrence`
+```text title="Result"
+1
+2
+1
+```
 
-`integer` · section
+#### `.occurrence`
+
+**Type:** integer\
+**Available on:** [section](#kind-section)
 
 One-based position among sibling headings with the same title and level. Omitted for a unique heading.
 
-- `[traverse | sections | .occurrence]` → `[1, null, 2]`
+Example: `traverse | sections | .occurrence`
 
-### `.slug`
+```text title="Result"
+1
+null
+2
+```
 
-`string` · section
+#### `.slug`
 
-Anchor without `#`. Duplicate anchors gain suffixes such as `-1`.
+**Type:** string\
+**Available on:** [section](#kind-section)
 
-`mdrefit query guide.md -s '[traverse | sections | .slug] | join("\n")' -F raw`
+Anchor without `#`. Duplicate anchors gain suffixes such as `-1`. Use `guide.md#faq-1` to address the second FAQ in this sample.
 
-```text
+Example: `traverse | sections | .slug`
+
+```text title="Result"
 faq
 tips
 faq-1
 ```
 
-<!-- /jq -->
+**See also:** [`.path`](#path), [`.occurrence`](#occurrence)
+
+### Document frontmatter
+
+#### `.frontmatter`
+
+**Type:** object or null\
+**Available on:** [document](#kind-document), [frontmatter](#kind-frontmatter)
+
+Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key.
+
+Example: `.frontmatter` → `{"title": "Guide"}`
+
+### Code blocks
+
+#### `.code_blocks`
+
+**Type:** [code block](#code-block-fields) array\
+**Available on:** [document](#kind-document), [section](#kind-section)
+
+Fenced and indented code blocks in the document preamble or the section's direct body, in source order. Use `traverse | .code_blocks[]?` to include descendants once. Inline code spans are excluded.
+
+Example on `code.md`: `.code_blocks[].lang` → `python`
+
+#### `.all_code_blocks`
+
+**Type:** [code block](#code-block-fields) array\
+**Available on:** [document](#kind-document)
+
+Every code block in the document in source order, including blocks under headings.
+
+Example on `code.md`: `.all_code_blocks[].lang`
+
+```text title="Result"
+python
+py
+```
+
+### Links and audits
+
+#### `.links`
+
+**Type:** [link record](#link-fields) array\
+**Available on:** [frontmatter](#kind-frontmatter), [document](#kind-document), [section](#kind-section), [references](#kind-references)
+
+Written links owned directly by this node, including images and reference definitions. No target lookup. Empty on frontmatter.
+
+Example: `.links[].target` → `missing.md#faq`
+
+**See also:** [`.resolved_links`](#resolved_links), [`.backlinks`](#backlinks), [`.audit`](#audit)
+
+#### `.resolved_links`
+
+**Type:** [link record](#link-fields) array\
+**Available on:** [frontmatter](#kind-frontmatter), [document](#kind-document), [section](#kind-section), [references](#kind-references)
+
+Direct links with target resolution and status. Classify external URLs without fetching them. Empty on frontmatter.
+
+Example: `.resolved_links[].status` → `broken_file`
+
+**See also:** [`.links`](#links), [`.backlinks`](#backlinks), [`broken`](#broken)
+
+#### `.backlinks`
+
+**Type:** [link record](#link-fields) array\
+**Available on:** [all nodes](#node-kinds)
+
+Resolved links from the workspace targeting exactly this node. Use `traverse | .backlinks[]` to include links to descendants. Repeated links count separately.
+
+Example: `.backlinks[].source` → `guide.md/@references`
+
+#### `.audit`
+
+**Type:** [audit](#audit-fields)\
+**Available on:** [all nodes](#node-kinds)
+
+Complete outgoing link audit of this node and its subtree, before filtering or paging.
+
+Example: `.audit.total` → `1`
+
+**See also:** [`.audit.broken`](#auditbroken), [`broken`](#broken)
 
 ### Depth and heading level
 
@@ -402,11 +743,7 @@ Inspect `.bom`, `.newline` and `.final_newline` directly from bytes. For mixed l
 
 ### Choosing text
 
-Before replacing a section, check which text belongs to it. In the sample above, `.body` gives you the first FAQ's answer. Compare it with `.content` to see the heading and the nested Tips section as well.
-
-```sh
-mdrefit query 'guide.md/# FAQ[1]' -s '{body, content}'
-```
+Before replacing a section, [compare its body and content](/mdrefit/reference/query-fields/#how-do-i-distinguish-direct-text-from-the-entire-section). In the first FAQ, `.body` gives you the answer. `.content` also includes the heading and the nested Tips section.
 
 For binary files such as PNG images, select `.path` and `.n_bytes` to avoid reading the contents. Selecting `.raw` or the text counts requires UTF-8 and can cause `DECODE_ERROR`.
 
@@ -414,42 +751,55 @@ For binary files such as PNG images, select `.path` and `.n_bytes` to avoid read
 
 mdrefit adds these helpers to every `-s` / `select` program. See the [jq manual](https://jqlang.org/manual/) for standard filter syntax and functions such as `select`, `map` and `recurse`. The variable name `__mdrefit` is reserved for the helpers.
 
-<!-- jq:functions -->
+### Inspection
 
-### `describe`
+#### `describe`
 
-(any value → object or string). Nodes, edits and changes return their summary plus `fields`, a map of available names to declared types. Other objects return a type map, arrays return `{type, length}` and scalars return a type name. Links, audits and stats use declared types. A jq object you build uses the actual types of its immediate values. Finite whole numbers report `integer`. Use `keys` for names alone or `type` for jq's native type.
+any value → object or string
 
-- On `.`, `describe` → `{"path": "", "kind": "directory", "fields": {"audit": "audit", "backlinks": "link[]", "children": "node[]", "depth": "integer", "depth_fs": "integer", "depth_h": "integer", "kind": "string", "name": "string", "path": "string"}}`
-- On `.`, `.depth | describe` → `"integer"`
-- On `.`, `.children | describe` → `{"type": "array", "length": 1}`
-- On `.`, `{name, depth} | describe` → `{"name": "string", "depth": "integer"}`
+Nodes, edits and changes return their summary plus `fields`, a map of available names to declared types. Other objects return a type map, arrays return `{type, length}` and scalars return a type name. Links, audits and stats use declared types. A jq object you build uses the actual types of its immediate values. Finite whole numbers report `integer`. Use `keys` for names alone or `type` for jq's native type.
 
-### `traverse_fs`
+Example on `.`: `{name, depth} | describe` → `{"name": "string", "depth": "integer"}`
 
-(node → nodes). Emit the input and descend through directories in child order. Stop at files and documents without reading their contents. The first line below is blank because the workspace root has an empty path.
+### Traversal
 
-`mdrefit query . -s '[traverse_fs | .path] | join("\n")' -F raw`
+#### `traverse_fs`
 
-<!-- dprint-ignore -->
-```text
+[node](#node-fields) → [node](#node-fields) stream
 
-guide.md
+Emit the input and descend through directories in child order. Stop at files and documents without reading their contents. With `.` as the root, the workspace directory comes first.
+
+Example on `.`: `traverse_fs | .kind`
+
+```text title="Result"
+directory
+document
 ```
 
-### `traverse_fs($depth)`
+**See also:** [`traverse`](#traverse), [`tree`](#tree)
 
-(node → nodes). Limit filesystem traversal to `$depth` steps from the input. Depth zero emits only the input.
+#### `traverse_fs($depth)`
 
-- On `.`, `[traverse_fs(1) | .kind]` → `["directory", "document"]`
+[node](#node-fields) → [node](#node-fields) stream
 
-### `traverse`
+Limit filesystem traversal to `$depth` steps from the input. Depth zero emits only the input.
 
-(node → nodes). Emit the input and every descendant in child order, including headings and metadata blocks. Use `traverse_fs` to stop at files.
+Example on `.`: `traverse_fs(1) | .kind`
 
-`mdrefit query guide.md -s '[traverse | .kind] | join("\n")' -F raw`
+```text title="Result"
+directory
+document
+```
 
-```text
+#### `traverse`
+
+[node](#node-fields) → [node](#node-fields) stream
+
+Emit the input and every descendant in child order, including headings and metadata blocks. Use `traverse_fs` to stop at files.
+
+Example on `guide.md`: `traverse | .kind`
+
+```text title="Result"
 document
 frontmatter
 section
@@ -458,128 +808,157 @@ section
 references
 ```
 
-### `traverse($depth)`
+**See also:** [`traverse_fs`](#traverse_fs), [`tree`](#tree), [`.children`](#children)
 
-(node → nodes). Start at depth zero and stop after `$depth` parent-child steps. Each directory, document or heading adds one step, even across skipped heading levels.
+#### `traverse($depth)`
 
-- On `guide.md`, `[traverse(1) | sections | .slug]` → `["faq", "faq-1"]`
+[node](#node-fields) → [node](#node-fields) stream
 
-### `tree`
+Start at depth zero and stop after `$depth` parent-child steps. Each directory, document or heading adds one step, even across skipped heading levels.
 
-(directory, document or section → strings). Print the input and its descendants as an outline, including headings inside documents. Skip metadata blocks. Use `-s tree` for a terminal outline, `[tree]` for an array or `[tree] | join("\n")` for a single string.
+Example on `guide.md`: `traverse(1) | sections | .slug`
 
-`mdrefit query . -s '[tree] | join("\n")' -F raw`
+```text title="Result"
+faq
+faq-1
+```
 
-```text
+#### `tree`
+
+[directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
+
+Print the input and its descendants as an outline. Section labels use canonical path segments with heading markers, escapes and occurrence indexes in every format. Skip metadata blocks. Use `-s tree` for a terminal outline, `[tree]` for an array or `[tree] | join("\n")` for a single string.
+
+Example on `.`: `tree`
+
+```text title="Result"
 .
 └── guide.md
-    ├── FAQ
-    │   └── Tips
-    └── FAQ
+    ├── # FAQ[1]
+    │   └── ## Tips
+    └── # FAQ[2]
 ```
 
-`mdrefit query . -s 'traverse | sections | select(.slug == "faq") | [tree] | join("\n")' -F raw`
+**See also:** [`traverse`](#traverse), [`toc`](#toc)
 
-```text
-FAQ
-└── Tips
-```
+#### `tree($depth)`
 
-### `tree($depth)`
+[directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
 
-(directory, document or section → strings). Limit the outline to `$depth` steps from the selected root. `tree(0)` prints the root alone. `tree(1)` adds its immediate children.
+Limit the outline to `$depth` steps from the selected root. `tree(0)` prints the root alone. `tree(1)` adds its immediate children.
 
-`mdrefit query guide.md -s '[tree(1)] | join("\n")' -F raw`
+Example on `guide.md`: `tree(1)`
 
-```text
+```text title="Result"
 guide.md
-├── FAQ
-└── FAQ
+├── # FAQ[1]
+└── # FAQ[2]
 ```
 
-### `files`
+### Filtering
 
-(node → node). Keep `file` and `document` nodes. Use `traverse_fs | files` to list files without reading their contents.
+#### `files`
 
-- On `.`, `.children[] | files | .name` → `"guide.md"`
-- On `.`, `traverse_fs | files | .path` → `"guide.md"`
+[node](#node-fields) → [node](#node-fields)
 
-### `documents`
+Keep `file` and `document` nodes. Use `traverse_fs | files` to list files without reading their contents.
 
-(node → document). Keep Markdown documents. Only the `.md` extension counts, case-insensitively. Other files have `.kind == "file"`. Use `traverse_fs | documents` to filter documents before reading headings.
+Example on `.`: `.children[] | files | .name` → `guide.md`
 
-- On `.`, `traverse_fs | documents | .stem` → `"guide"`
+#### `documents`
 
-### `sections`
+[node](#node-fields) → [document](#kind-document)
 
-(node → section). Keep heading sections. `traverse | sections` includes the input if it is a section.
+Keep Markdown documents. Only the `.md` extension counts, case-insensitively. Other files have `.kind == "file"`. Use `traverse_fs | documents` to filter documents before reading headings.
 
-`mdrefit query guide.md -s '[traverse | sections | .path] | join("\n")' -F raw`
+Example on `.`: `traverse_fs | documents | .stem` → `guide`
 
-```text
-guide.md/# FAQ[1]
-guide.md/# FAQ[1]/## Tips
-guide.md/# FAQ[2]
+#### `sections`
+
+[node](#node-fields) → [section](#kind-section)
+
+Keep heading sections. `traverse | sections` includes the input if it is a section.
+
+Example on `guide.md`: `traverse | sections | .title`
+
+```text title="Result"
+FAQ
+Tips
+FAQ
 ```
 
-### `frontmatter`
+#### `frontmatter`
 
-(node → object). Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
+[node](#node-fields) → object
 
-- On `guide.md`, `frontmatter | .title` → `"Guide"`
+Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
 
-### `broken`
+Example on `guide.md`: `frontmatter | .title` → `Guide`
 
-(resolved link → resolved link). Keep links with status `broken_file` or `broken_fragment`.
+#### `broken`
 
-- On `guide.md`, `.resolved_links[] | broken | .target` → `"missing.md#faq"`
+[resolved link](#link-fields) → [resolved link](#link-fields)
 
-### `md_link`
+Keep links with status `broken_file` or `broken_fragment`.
 
-(section, document or file → string). Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
+Example on `guide.md`: `.resolved_links[] | broken | .target` → `missing.md#faq`
 
-- On `guide.md/# FAQ[1]`, `md_link` → `"[FAQ](#faq)"`
+### Markdown generation
 
-### `md_link_from($origin)`
+#### `md_link`
 
-(section, document or file → string). Override the origin with a document, a directory ending in `/`, `"."` for workspace-relative paths or `"/"` for site-root paths.
+[section](#kind-section), [document](#kind-document) or [file](#kind-file) → string
 
-- On `guide.md/# FAQ[1]`, `md_link_from("guide.md")` → `"[FAQ](#faq)"`
-- On `guide.md/# FAQ[1]`, `md_link_from("docs/index.md")` → `"[FAQ](../guide.md#faq)"`
-- On `guide.md/# FAQ[1]`, `md_link_from("docs/")` → `"[FAQ](../guide.md#faq)"`
-- On `guide.md/# FAQ[1]`, `md_link_from(".")` → `"[FAQ](guide.md#faq)"`
-- On `guide.md/# FAQ[1]`, `md_link_from("/")` → `"[FAQ](/guide.md#faq)"`
+Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
 
-### `toc`
+Example on `guide.md/# FAQ[1]`: `md_link` → `[FAQ](#faq)`
 
-(directory, document or section → strings). List all headings below the input as linked Markdown bullets. On a section, start with its children.
+**See also:** [`md_link_from($origin)`](#md_link_fromorigin), [`toc`](#toc)
 
-`mdrefit query guide.md -s '[toc] | join("\n")' -F raw`
+#### `md_link_from($origin)`
 
-```text
+[section](#kind-section), [document](#kind-document) or [file](#kind-file) → string
+
+Override the origin with a document, a directory ending in `/`, `"."` for workspace-relative paths or `"/"` for site-root paths.
+
+Example on `guide.md/# FAQ[1]`: `md_link_from("docs/index.md")` → `[FAQ](../guide.md#faq)`
+
+#### `toc`
+
+[directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
+
+List all headings below the input as linked Markdown bullets. On a section, start with its children.
+
+Example on `guide.md`: `toc`
+
+```text title="Result"
 - [FAQ](#faq)
   - [Tips](#tips)
 - [FAQ](#faq-1)
 ```
 
-### `toc($depth)`
+**See also:** [`md_link`](#md_link), [`md_link_from($origin)`](#md_link_fromorigin)
 
-(directory, document or section → strings). List headings within `$depth` steps of the input. A document's top headings are one step from the document and two from its directory.
+#### `toc($depth)`
 
-`mdrefit query guide.md -s '[toc(1)] | join("\n")' -F raw`
+[directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
 
-```text
+List headings within `$depth` steps of the input. A document's top headings are one step from the document and two from its directory.
+
+Example on `guide.md`: `toc(1)`
+
+```text title="Result"
 - [FAQ](#faq)
 - [FAQ](#faq-1)
 ```
 
-### `toc($from_depth; $to_depth)`
+#### `toc($from_depth; $to_depth)`
 
-(directory, document or section → strings). Include headings at relative depths `$from_depth` through `$to_depth`, inclusive. Each listed ancestor adds two spaces of indentation.
+[directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
 
-- On `guide.md`, `[toc(2; 3)] | join("\n")` → `"- [Tips](#tips)"`
+Include headings at relative depths `$from_depth` through `$to_depth`, inclusive. Each listed ancestor adds two spaces of indentation.
 
-<!-- /jq -->
+Example on `guide.md`: `toc(2; 3)` → `- [Tips](#tips)`
 
 On a section, `toc` lists its direct subsections flush left and indents their children. On a directory, it lists headings from each document in traversal order.
 
@@ -589,139 +968,350 @@ Give `md_link_from` a workspace-relative origin such as `"docs/index.md"` or `"d
 
 An absolute input inside the workspace sees the same staged content and backlinks as the relative path. The node keeps the supplied address in `.path` and `.document`.
 
-## Closing reference definitions
+## Other records
 
-Use `mdrefit query guide.md/@references -F raw` to read the final block of link definitions in the sample document. Editing the last section leaves that block intact. If you remove a chapter and expose earlier definitions at the end, they become part of this block. Inserting definitions skips equivalent labels and rejects conflicting targets.
+### Code block fields
 
-## Audit fields
+Each block summarizes its owner, language and inclusive source lines. Select the payload explicitly for scripts.
 
-<!-- jq:audit -->
+Create `code.md` in a separate directory. From there, run `mdrefit query code.md -s '.all_code_blocks[].code'`. The first block belongs to the document. The second belongs to the Demo section and starts with YAML. Return to the directory containing `guide.md` for the other examples.
+
+````text title="code.md"
+```python
+print(0)
+```
+
+# Demo
+
+```Py title=demo
+---
+title: Demo
+---
+print(1)
+```
+````
+
+Examples use `code.md` as `ROOT` unless stated otherwise.
+
+[`.all_code_blocks[].path`](#all_code_blockspath), [`.all_code_blocks[].lang`](#all_code_blockslang), [`.all_code_blocks[].line`](#all_code_blocksline), [`.all_code_blocks[].end_line`](#all_code_blocksend_line), [`.all_code_blocks[].info`](#all_code_blocksinfo), [`.all_code_blocks[].code`](#all_code_blockscode), [`.all_code_blocks[].body`](#all_code_blocksbody), [`.all_code_blocks[].frontmatter`](#all_code_blocksfrontmatter)
+
+#### `.all_code_blocks[].path`
+
+**Type:** string
+
+Address of the document or section that directly owns this block.
+
+Example: `.all_code_blocks[].path`
+
+```text title="Result"
+code.md
+code.md/# Demo
+```
+
+#### `.all_code_blocks[].lang`
+
+**Type:** string or null
+
+Lowercase first word of the fence info, or null for unlabeled and indented code. Aliases retain their spelling apart from case.
+
+Example: `.all_code_blocks[].lang`
+
+```text title="Result"
+python
+py
+```
+
+#### `.all_code_blocks[].line`
+
+**Type:** integer
+
+First document line, counting from one and including the opening fence.
+
+Example: `.all_code_blocks[].line`
+
+```text title="Result"
+1
+7
+```
+
+#### `.all_code_blocks[].end_line`
+
+**Type:** integer
+
+Last document line, including the closing fence when present.
+
+Example: `.all_code_blocks[].end_line`
+
+```text title="Result"
+3
+12
+```
+
+#### `.all_code_blocks[].info`
+
+**Type:** string
+
+Fence information with original case and options. Empty for indented code.
+
+Example: `.all_code_blocks[].info`
+
+```text title="Result"
+python
+Py title=demo
+```
+
+#### `.all_code_blocks[].code`
+
+**Type:** string
+
+Parser text with LF endings and any leading YAML, without fence lines or container prefixes.
+
+Example: `.all_code_blocks[].code`
+
+```text title="Result"
+print(0)
+---
+title: Demo
+---
+print(1)
+```
+
+#### `.all_code_blocks[].body`
+
+**Type:** string
+
+Code after removing recognized leading YAML frontmatter. Unrecognized or malformed headers stay in the body.
+
+Example: `.all_code_blocks[].body`
+
+```text title="Result"
+print(0)
+print(1)
+```
+
+#### `.all_code_blocks[].frontmatter`
+
+**Type:** object or null
+
+Decoded YAML mapping from the block itself, or null when absent or malformed.
+
+Example: `.all_code_blocks[].frontmatter`
+
+```text title="Result"
+null
+{"title": "Demo"}
+```
+
+### Link fields
+
+`.source` is the owning node, `.document` its file and `.target` the destination as written. For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment. `broken_file` and `external` have null paths. `skipped` means unverified. For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
+
+Use `traverse | .links[]?` for outgoing links in a subtree or `traverse | .resolved_links[]?` to include destination status. Links under an untitled heading belong to the nearest section you can address, or to the document. Use `traverse | .backlinks[]` for incoming links to the subtree. [Compare the two directions on Project Atlas](/mdrefit/guides/querying-with-jq/#find-images-and-incoming-links).
+
+Examples use `guide.md` as `ROOT` unless stated otherwise.
+
+[`.resolved_links[].source`](#resolved_linkssource), [`.resolved_links[].document`](#resolved_linksdocument), [`.resolved_links[].label`](#resolved_linkslabel), [`.resolved_links[].target`](#resolved_linkstarget), [`.resolved_links[].fragment`](#resolved_linksfragment), [`.resolved_links[].kind`](#resolved_linkskind), [`.resolved_links[].line`](#resolved_linksline), [`.resolved_links[].resolved`](#resolved_linksresolved), [`.resolved_links[].status`](#resolved_linksstatus)
+
+#### `.resolved_links[].source`
+
+**Type:** string
+
+Address of the owning document, section or closing `@references` block.
+
+Example on `guide.md/@references`: `.resolved_links[] | select(.label == "tips") | .source` → `guide.md/@references`
+
+#### `.resolved_links[].document`
+
+**Type:** string
+
+Containing Markdown file.
+
+Example on `guide.md/@references`: `.resolved_links[] | select(.label == "tips") | .document` → `guide.md`
+
+#### `.resolved_links[].label`
+
+**Type:** string
+
+Link text or reference label.
+
+Example: `.resolved_links[].label` → `Help`
+
+#### `.resolved_links[].target`
+
+**Type:** string
+
+Destination as written in Markdown.
+
+Example: `.resolved_links[].target` → `missing.md#faq`
+
+#### `.resolved_links[].fragment`
+
+**Type:** string or null
+
+Anchor without `#`, or `null` if absent.
+
+Example: `.resolved_links[].fragment` → `faq`
+
+#### `.resolved_links[].kind`
+
+**Type:** string
+
+One of `link`, `image` or `definition`.
+
+Example: `.resolved_links[].kind` → `link`
+
+#### `.resolved_links[].line`
+
+**Type:** integer
+
+One-based line number in the original document.
+
+Example: `.resolved_links[].line` → `5`
+
+#### `.resolved_links[].resolved`
+
+**Type:** string or null
+
+Workspace path. Null for external URLs and missing files. Skipped targets and missing fragments retain the file path.
+
+Example on `guide.md/@references`: `.resolved_links[] | select(.label == "tips") | .resolved` → `guide.md`
+
+#### `.resolved_links[].status`
+
+**Type:** string
+
+One of `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked.
+
+Example: `.resolved_links[].status` → `broken_file`
+
+### Closing reference definitions
+
+Use `mdrefit query guide.md/@references -F raw` to read the final block of link definitions in the sample document. Without a selector, this path returns the block as a single string. Editing the last section leaves that block intact. If you remove a chapter and expose earlier definitions at the end, they become part of this block. Inserting definitions skips equivalent labels and rejects conflicting targets.
+
+### Audit fields
 
 `.audit` checks outgoing links in the entire selected subtree, even if you filter or page the results.
 
-### `.audit.broken`
+Examples use `guide.md` as `ROOT` unless stated otherwise.
 
-`link[]`
+[`.audit.broken`](#auditbroken), [`.audit.scanned`](#auditscanned), [`.audit.excluded`](#auditexcluded), [`.audit.skipped`](#auditskipped), [`.audit.total`](#audittotal)
+
+#### `.audit.broken`
+
+**Type:** [link record](#link-fields) array
 
 Resolved link records with status `broken_file` or `broken_fragment`.
 
-- `.audit.broken[].line` → `5`
-- `.audit.broken[] | {line, target}` → `{"line": 5, "target": "missing.md#faq"}`
+Example: `.audit.broken[] | {line, target}` → `{"line": 5, "target": "missing.md#faq"}`
 
-### `.audit.scanned`
+#### `.audit.scanned`
 
-`integer`
+**Type:** integer
 
 Number of distinct readable Markdown documents scanned.
 
-- `.audit.scanned` → `1`
+Example: `.audit.scanned` → `1`
 
-### `.audit.excluded`
+#### `.audit.excluded`
 
-`string[]`
+**Type:** string array
 
 Topmost paths omitted by ignore rules or exclusions.
 
-- `.audit.excluded` → `[]`
+Example: `.audit.excluded` → `[]`
 
-### `.audit.skipped`
+#### `.audit.skipped`
 
-`string[]`
+**Type:** string array
 
 Unchecked paths with reasons. A nonempty array means the scan was incomplete even if `total` is zero.
 
-- `.audit.skipped` → `[]`
+Example: `.audit.skipped` → `[]`
 
-### `.audit.total`
+#### `.audit.total`
 
-`integer`
+**Type:** integer
 
 Broken occurrences before filtering or paging. Repeated links count separately.
 
-- `.audit.total` → `1`
-
-<!-- /jq -->
+Example: `.audit.total` → `1`
 
 Scans respect `.gitignore` and `--exclude`. MCP returns `meta` across all evaluated scopes and counts each occurrence once if scopes overlap. Check `skipped` even when `total` is zero.
 
-## Edit fields
+### Edit fields
 
-<!-- jq:edit -->
+A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo.
 
-A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo. The examples use the pending move from `guide.md` to `manual.md`.
+Examples use `EDIT_ID` as `ROOT` unless stated otherwise.
 
-### `.edit_id`
+[`.edit_id`](#edit_id), [`.status`](#status), [`.mode`](#mode), [`.warnings`](#warnings), [`.operations`](#operations), [`.stats`](#stats), [`.changes`](#changes), [`.diff`](#diff), [`.trimmed`](#trimmed)
 
-`string`
+#### `.edit_id`
+
+**Type:** string
 
 Full eight-character lowercase hex identifier.
 
-- `.edit_id | length` → `8`
+Example: `.edit_id | length` → `8`
 
-### `.status`
+#### `.status`
 
-`string`
+**Type:** string
 
 One of `pending`, `committed` or `undone`.
 
-- `.status` → `"pending"`
+Example: `.status` → `pending`
 
-### `.mode`
+#### `.mode`
 
-`string`
+**Type:** string
 
 `preview` for a pending or undone edit, `undo_preview` for a committed edit.
 
-- `.mode` → `"preview"`
+Example: `.mode` → `preview`
 
-### `.warnings`
+#### `.warnings`
 
-`string[]`
+**Type:** string array
 
 Problems to review before applying. The move can repair the self-link but the Help target is missing.
 
-- `.warnings` → `["Unresolved reference [Help](missing.md#faq) in manual.md"]`
-- `.warnings | length` → `1`
-- `[.warnings[] | select(contains("missing.md"))]` → `["Unresolved reference [Help](missing.md#faq) in manual.md"]`
+Example: `.warnings[]` → `Unresolved reference [Help](missing.md#faq) in manual.md`
 
-### `.operations`
+#### `.operations`
 
-`string[]`
+**Type:** string array
 
 Effective forward steps in order, even during undo. See `.changes[].operations` for effects such as link repairs.
 
-- `.operations` → `["move: guide.md -> manual.md"]`
-- `.operations | length` → `1`
+Example: `.operations` → `["move: guide.md -> manual.md"]`
 
-### `.stats`
+#### `.stats`
 
-`stats`
+**Type:** [stats](#file-counts)
 
 File counts for the whole review. Repairing a link inside the moved file does not count it a second time.
 
-- `.stats` → `{"modified": 0, "added": 0, "deleted": 0, "moved": 1}`
-- `.stats | .added + .modified + .deleted + .moved` → `1`
+Example: `.stats` → `{"modified": 0, "added": 0, "deleted": 0, "moved": 1}`
 
-### `.changes`
+#### `.changes`
 
-`change[]`
+**Type:** [change](#file-change-fields) array
 
 Affected entries in review order. Filter these to inspect part of an edit. Apply and undo always act on the whole edit.
 
-- `.changes[].action` → `"move"`
-- `.changes[] | {action, path, added, removed}` → `{"action": "move", "path": "manual.md", "added": 1, "removed": 1}`
-- `[.changes[] | select(.derived) | .path]` → `[]`
+Example: `.changes[] | {action, path, added, removed}` → `{"action": "move", "path": "manual.md", "added": 1, "removed": 1}`
 
-### `.diff`
+#### `.diff`
 
-`string`
+**Type:** string
 
 Complete textual diff in the review direction, including the rename and full changed lines. Use CLI `-F patch` without a selector for patch export.
 
-`mdrefit query EDIT_ID -s .diff -F raw`
+Example: `.diff`
 
 <!-- dprint-ignore -->
-```diff
+```diff title="Result"
 diff --git a/guide.md b/manual.md
 rename from guide.md
 rename to manual.md
@@ -735,18 +1325,18 @@ rename to manual.md
 +[home]: manual.md
 ```
 
-- `.diff | contains("rename from guide.md")` → `true`
+**See also:** [`.trimmed`](#trimmed), [`.changes`](#changes)
 
-### `.trimmed`
+#### `.trimmed`
 
-`string`
+**Type:** string
 
 Excerpts for review. Never apply them as a patch.
 
-`mdrefit query EDIT_ID -s .trimmed -F raw`
+Example: `.trimmed`
 
 <!-- dprint-ignore -->
-```diff
+```diff title="Result"
 --- guide.md
 +++ manual.md
 @@ -21,2 +21,2 @@
@@ -755,7 +1345,7 @@ Excerpts for review. Never apply them as a patch.
 +[home]: manual.md
 ```
 
-- `.trimmed | contains("rename from guide.md")` → `false`
+**See also:** [`.diff`](#diff), [`.changes[].trimmed`](#changestrimmed)
 
 The same limits apply to the whole edit and to individual `.changes[]` entries. mdrefit counts changed lines before clipping.
 
@@ -770,239 +1360,165 @@ The same limits apply to the whole edit and to individual `.changes[]` entries. 
 
 A pure rename shows only `rename from` and `rename to` in `.trimmed`. Use `.diff` to review text changes. It can omit changes such as removing an empty directory. To [export a patch](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches), use `-F patch` without a selector or limit. It rejects edits it cannot represent in full.
 
-<!-- /jq -->
-
 When preparation creates an edit, CLI JSON and MCP envelopes include `diff_stats` (such as `"+16 -16"`) and `replacements`. See [output formats](/mdrefit/reference/output-formats/). Apply and undo include `replacements` but omit `diff_stats`. Neither field is part of the jq edit record.
 
 In `.operations`, a copy shows both paths, as in `copy: docs/guide.md -> docs/manual.md`. Generated copies and inserts share the label `generate: docs -> docs/index.md`. Generated updates name the target and source, as in `update: docs/index.md/# Index/## Paths through the collection (from docs)`.
 
-## File counts
-
-<!-- jq:stats -->
+### File counts
 
 `.stats` counts files in the review direction. Empty directories do not count.
 
-### `.stats.modified`
+Examples use `EDIT_ID` as `ROOT` unless stated otherwise.
 
-`integer`
+[`.stats.modified`](#statsmodified), [`.stats.added`](#statsadded), [`.stats.deleted`](#statsdeleted), [`.stats.moved`](#statsmoved)
+
+#### `.stats.modified`
+
+**Type:** integer
 
 Existing files changed in place.
 
-- `.stats.modified` → `0`
+Example: `.stats.modified` → `0`
 
-### `.stats.added`
+#### `.stats.added`
 
-`integer`
+**Type:** integer
 
 Files created.
 
-- `.stats.added` → `0`
+Example: `.stats.added` → `0`
 
-### `.stats.deleted`
+#### `.stats.deleted`
 
-`integer`
+**Type:** integer
 
 Files removed.
 
-- `.stats.deleted` → `0`
+Example: `.stats.deleted` → `0`
 
-### `.stats.moved`
+#### `.stats.moved`
 
-`integer`
+**Type:** integer
 
 Files moved.
 
-- `.stats.moved` → `1`
+Example: `.stats.moved` → `1`
 
-<!-- /jq -->
-
-## File change fields
-
-<!-- jq:change -->
+### File change fields
 
 Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once. Here the move rewrites `[home]: guide.md` to `[home]: manual.md`.
 
-### `.changes[].path`
+Examples use `EDIT_ID` as `ROOT` unless stated otherwise.
 
-`string`
+[`.changes[].path`](#changespath), [`.changes[].old_path`](#changesold_path), [`.changes[].action`](#changesaction), [`.changes[].derived`](#changesderived), [`.changes[].added`](#changesadded), [`.changes[].removed`](#changesremoved), [`.changes[].operations`](#changesoperations), [`.changes[].before`](#changesbefore), [`.changes[].after`](#changesafter), [`.changes[].diff`](#changesdiff), [`.changes[].trimmed`](#changestrimmed)
+
+#### `.changes[].path`
+
+**Type:** string
 
 Result path, or original path for a deletion. Empty directory paths end in `/`.
 
-- `.changes[].path` → `"manual.md"`
+Example: `.changes[].path` → `manual.md`
 
-### `.changes[].old_path`
+#### `.changes[].old_path`
 
-`string`
+**Type:** string
 
 Previous path of a moved entry, with a trailing `/` for an empty directory. Omitted otherwise.
 
-- `.changes[].old_path` → `"guide.md"`
-- `.changes[] | {old_path, path}` → `{"old_path": "guide.md", "path": "manual.md"}`
+Example: `.changes[] | {old_path, path}` → `{"old_path": "guide.md", "path": "manual.md"}`
 
-### `.changes[].action`
+#### `.changes[].action`
 
-`string`
+**Type:** string
 
 One of `add`, `modify`, `delete` or `move`.
 
-- `.changes[].action` → `"move"`
+Example: `.changes[].action` → `move`
 
-### `.changes[].derived`
+#### `.changes[].derived`
 
-`boolean`
+**Type:** boolean
 
 True when every change to this file is automatic, such as a link repair.
 
-- `.changes[].derived` → `false`
+Example: `.changes[].derived` → `false`
 
-### `.changes[].added`
+#### `.changes[].added`
 
-`integer`
+**Type:** integer
 
 Lines added before clipping. Zero for binary files and empty directories.
 
-- `.changes[].added` → `1`
+Example: `.changes[].added` → `1`
 
-### `.changes[].removed`
+#### `.changes[].removed`
 
-`integer`
+**Type:** integer
 
 Lines removed before clipping. Zero for binary files and empty directories.
 
-- `.changes[].removed` → `1`
+Example: `.changes[].removed` → `1`
 
-### `.changes[].operations`
+#### `.changes[].operations`
 
-`string[]`
+**Type:** string array
 
 Ordered effects on this entry in the review direction, including placement shifts, merged keys and link repairs.
 
-`mdrefit query EDIT_ID -s '.changes[].operations | join("\n")' -F raw`
+Example: `.changes[].operations[]`
 
-```text
+```text title="Result"
 move: guide.md -> manual.md
 repair links (1)
 ```
 
-- `.changes[].operations[] | select(startswith("repair"))` → `"repair links (1)"`
+#### `.changes[].before`
 
-### `.changes[].before`
-
-`string or null`
+**Type:** string or null
 
 Text before the change. Null for an absent side, binary file or empty directory.
 
-- `.changes[].before | contains("[home]: guide.md")` → `true`
-- `.changes[].before | split("\n")[] | select(startswith("[home]:"))` → `"[home]: guide.md"`
+Example:
 
-### `.changes[].after`
+```text
+.changes[].before | split("\n")[] | select(startswith("[home]:"))
+```
 
-`string or null`
+```text title="Result"
+[home]: guide.md
+```
+
+#### `.changes[].after`
+
+**Type:** string or null
 
 Text after the change. Null for a deletion, binary file or empty directory.
 
-- `.changes[].after | contains("[home]: guide.md")` → `false`
-- `.changes[].after | split("\n")[] | select(startswith("[home]:"))` → `"[home]: manual.md"`
+Example:
 
-### `.changes[].diff`
+```text
+.changes[].after | split("\n")[] | select(startswith("[home]:"))
+```
 
-`string`
+```text title="Result"
+[home]: manual.md
+```
+
+#### `.changes[].diff`
+
+**Type:** string
 
 Complete textual diff for this entry.
 
-- `.changes[].diff | contains("+[home]: manual.md")` → `true`
+Example: `.changes[].diff | contains("+[home]: manual.md")` → `true`
 
-### `.changes[].trimmed`
+#### `.changes[].trimmed`
 
-`string`
+**Type:** string
 
 Bounded excerpt of this entry's diff.
 
-- `.changes[].trimmed | contains("+++ manual.md")` → `true`
+Example: `.changes[].trimmed | contains("+++ manual.md")` → `true`
 
-<!-- /jq -->
-
-The default summary includes `path`, `old_path` for moves, `action`, `derived`, `added` and `removed`. See [Filter a multi-file edit](/mdrefit/guides/cli-workflows/#filter-a-multi-file-edit) to find automatic repairs, inspect deleted files or rank changes by line count. The single-file rename above has no separate repairs or deletions.
-
-## Link fields
-
-Use `traverse | .links[]?` for outgoing links in a subtree or `traverse | .resolved_links[]?` to include destination status. Links under an untitled heading belong to the nearest section you can address, or to the document. Use `traverse | .backlinks[]` for incoming links to the subtree. [Compare the two directions on Project Atlas](/mdrefit/guides/querying-with-jq/#find-images-and-incoming-links).
-
-<!-- jq:link -->
-
-`.source` is the owning node, `.document` its file and `.target` the destination as written. For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment. `broken_file` and `external` have null paths. `skipped` means unverified. For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
-
-### `.resolved_links[].source`
-
-`string`
-
-Address of the owning document, section or closing `@references` block.
-
-- `.resolved_links[].source` → `"guide.md"`
-
-### `.resolved_links[].document`
-
-`string`
-
-Containing Markdown file.
-
-- `.resolved_links[].document` → `"guide.md"`
-
-### `.resolved_links[].label`
-
-`string`
-
-Link text or reference label.
-
-- `.resolved_links[].label` → `"Help"`
-
-### `.resolved_links[].target`
-
-`string`
-
-Destination as written in Markdown.
-
-- `.resolved_links[].target` → `"missing.md#faq"`
-
-### `.resolved_links[].fragment`
-
-`string or null`
-
-Anchor without `#`, or `null` if absent.
-
-- `.resolved_links[].fragment` → `"faq"`
-
-### `.resolved_links[].kind`
-
-`string`
-
-One of `link`, `image` or `definition`.
-
-- `.resolved_links[].kind` → `"link"`
-
-### `.resolved_links[].line`
-
-`integer`
-
-One-based line number in the original document.
-
-- `.resolved_links[].line` → `5`
-
-### `.resolved_links[].resolved`
-
-`string or null`
-
-Workspace path. Null for external URLs and missing files. Skipped targets and missing fragments retain the file path.
-
-- `.resolved_links[].resolved` → `null`
-
-### `.resolved_links[].status`
-
-`string`
-
-One of `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked.
-
-- `.resolved_links[].status` → `"broken_file"`
-- `.resolved_links[] | select(.status == "broken_file") | .target` → `"missing.md#faq"`
-
-<!-- /jq -->
+Select `derived`, `added` and `removed` explicitly when you need more than the [change summary](#reading-the-examples). See [Filter a multi-file edit](/mdrefit/guides/cli-workflows/#filter-a-multi-file-edit) to find automatic repairs, inspect deleted files or rank changes by line count. The single-file rename above has no separate repairs or deletions.

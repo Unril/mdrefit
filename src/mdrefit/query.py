@@ -5,6 +5,8 @@ __lazy_modules__ = [
     "mdrefit.domain.preview",
     "mdrefit.jq.edits",
     "mdrefit.jq.records",
+    "mdrefit.jq._field_types",
+    "mdrefit.source",
 ]
 
 import re
@@ -21,11 +23,13 @@ from .domain.paths import VfsPath, validate_glob
 from .domain.preview import PreviewMode
 from .domain.workspace import VfsEntryKind, VirtualWorkspace
 from .errors import InputError, InputErrorCode
+from .jq._field_types import CODE_BLOCK
 from .jq.edits import EditView, summaries
-from .jq.links import LinkStatus, QueryMeta
+from .jq.links import LinkStatus, QueryMeta, ScanTracker
 from .jq.nodes import NodeTree
 from .jq.records import LazyRecord
 from .jq.selection import Selection, string_values
+from .source import CodeBlock, SourceString
 
 __all__ = [
     "GeneratedContent",
@@ -33,6 +37,7 @@ __all__ = [
     "QueryMeta",
     "QueryPage",
     "QueryRoot",
+    "ScanTracker",
     "VfsQuery",
     "query_review",
     "query_vfs",
@@ -126,7 +131,7 @@ class VfsQuery:
                 continue
             if len(page) == self.limit:
                 break
-            item = _export_value(value)
+            item = _export_value(value, top_level=True)
             if self.max_page_bytes is not None:
                 used = _page_bytes_with(item, used=used, limit=self.max_page_bytes)
                 if used > self.max_page_bytes:
@@ -168,7 +173,20 @@ def _json_text(text: str) -> str:
     return text
 
 
-def _export_value(value: object) -> object:
+def _export_object(record: dict[str, object], *, top_level: bool) -> dict[str, object]:
+    """Keep preview source only for a complete block at the top of the stream."""
+    # Directory summaries are plain dicts and need no jq interpreter.
+    if type(record) is dict or not isinstance(record, LazyRecord):
+        return {_json_text(key): _export_value(child) for key, child in record.items()}
+    summary = {
+        _json_text(key): _export_value(child) for key, child in record.summary_items()
+    }
+    if top_level and record.field_types is CODE_BLOCK:
+        return CodeBlock(summary, code=cast(SourceString, record["code"]))
+    return summary
+
+
+def _export_value(value: object, *, top_level: bool = False) -> object:
     """Detach selected objects and check JSON scalars only after jq has run."""
     if (
         isinstance(value, int)
@@ -190,14 +208,7 @@ def _export_value(value: object) -> object:
     if isinstance(value, str):
         return _json_text(value)
     if isinstance(value, dict):
-        # Directory summaries are plain dicts and need no jq interpreter.
-        record = cast(dict[str, object], value)
-        items = (
-            record.summary_items()
-            if type(record) is not dict and isinstance(record, LazyRecord)
-            else record.items()
-        )
-        return {_json_text(key): _export_value(child) for key, child in items}
+        return _export_object(cast(dict[str, object], value), top_level=top_level)
     if isinstance(value, list):
         return [_export_value(child) for child in cast(list[object], value)]
     return value

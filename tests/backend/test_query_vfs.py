@@ -24,6 +24,40 @@ from .pub_helpers import create_symlink_or_skip
 from .support import CountingReader
 
 
+def test_describe_uses_shallow_value_types_for_jq_projections() -> None:
+    fs = FileSystem(Snapshot({PurePosixPath("guide.md"): b"# Guide\n"}))
+    result = query_vfs(
+        fs.workspace,
+        VfsQuery(
+            select=(
+                "{path: 1, kind: false, children: [], node: ., title: null, value: nan} | describe, "
+                '([null, true, "text", 3, 1.25, infinite, -infinite, []] | map(describe)), (1 | type)'
+            )
+        ),
+    )
+    assert result.items == (
+        {
+            "path": "integer",
+            "kind": "boolean",
+            "children": "array",
+            "node": "object",
+            "title": "null",
+            "value": "number",
+        },
+        [
+            "null",
+            "boolean",
+            "string",
+            "integer",
+            "number",
+            "number",
+            "number",
+            {"type": "array", "length": 0},
+        ],
+        "number",
+    )
+
+
 @pytest.mark.skipif(
     not sys.get_int_max_str_digits(), reason="integer conversion limit disabled"
 )

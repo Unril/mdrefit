@@ -216,7 +216,11 @@ class DocumentMerger:
         if doc.references and doc.last_body() is previous:
             prose += missing_blank_separator(prose)
         draft.splice(
-            path, fragment, (Edit(start=end, end=end, text=prose),), owner=previous
+            path,
+            fragment,
+            (Edit(start=end, end=end, text=prose),),
+            owner=previous,
+            replay_mode=ReplayMode.EXACT,
         )
 
     def _append_references(

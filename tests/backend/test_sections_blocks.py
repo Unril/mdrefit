@@ -1,13 +1,15 @@
 """Setext, H6, metadata-only, nested selection, list-embedded headings, and open-fence rules."""
 
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import pytest
 
+from mdrefit.backend import Backend
 from mdrefit.domain.intents import (
     Insert,
     Move,
     Remove,
+    Step,
     Update,
     UpdateContext,
     UpdateScope,
@@ -106,6 +108,36 @@ def test_h6_section_survives_preview_apply_retry_and_undo(copy: bool) -> None:
     assert live.files[source] == (deep_heading_source if copy else b"")
     assert live.files[index] == (link if copy else b"[Deep](docs/deep.md#level-6)\n")
     committed.verify_applied(live)
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+@pytest.mark.parametrize(
+    ("destination", "content", "expected"),
+    [
+        ("a.md", "Two\n---\n\nBody.\n", b"---\ntitle: Hi\n---\nTwo\n---\n\nBody.\n"),
+        (
+            "a.md/@references",
+            "[r]: https://example.com\n",
+            b"---\ntitle: Hi\n---\n[r]: https://example.com\n",
+        ),
+    ],
+    ids=["setext-heading", "references"],
+)
+def test_unterminated_frontmatter_insert_round_trips(
+    destination: str, content: str, expected: bytes
+) -> None:
+    """Unterminated frontmatter receives only one terminator LF, never two."""
+    doc = PurePosixPath("a.md")
+    base = Snapshot({doc: b"---\ntitle: Hi\n---"})
+    tx, _ = plan(
+        base,
+        (Insert(content=content, destination=VfsDestination.parse(destination)),),
+    )
+
+    committed, live = commit(base, tx)
+    committed.verify_applied(live)
+
+    assert live.files[doc] == expected
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
@@ -278,6 +310,36 @@ def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section()
     assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        (b"- ## Task\n", b"- ## Renamed\n"),
+        (b"1. ## Task\n", b"1. ## Renamed\n"),
+        (b"  ## Task\n", b"  ## Renamed\n"),
+        (b"- Task\n  ---\n", b"- Renamed\n  ---\n"),
+        (b"  Task\n  ---\n", b"  Renamed\n  ---\n"),
+    ],
+    ids=["ul-atx", "ol-atx", "indented-atx", "ul-setext", "indented-setext"],
+)
+def test_plain_heading_update_preserves_list_marker_and_indentation(
+    source: bytes, expected: bytes
+) -> None:
+    """Whole-heading plain-title replacement keeps indentation and list markers."""
+    doc = PurePosixPath("doc.md")
+    base = Snapshot({doc: source})
+    target = VfsPath.parse("doc.md/## Task")
+    tx, _ = plan(
+        base,
+        (Update(target=target, scope=UpdateScope.HEADING, old=None, new="Renamed"),),
+    )
+
+    committed, live = commit(base, tx)
+    committed.verify_applied(live)
+
+    assert live.files[doc] == expected
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
 def test_delete_list_embedded_heading_is_rejected() -> None:
     path = PurePosixPath("list.md")
     prefix = b"# Root\n\n- first\n\n  filler\n\n"
@@ -353,4 +415,42 @@ def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> N
     tx, _ = plan(base, (move,))
     committed, live = commit(base, tx)
     assert live.files[source] == b"- ## Keep\n\n  ```text\n  code\n\n"
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+@pytest.mark.parametrize(
+    "content",
+    ["- # Item\n", "# Parent\n\n- ## Child\n"],
+    ids=["root-list-heading", "nested-list-heading"],
+)
+def test_insert_list_embedded_section_rejected_without_registering(
+    tmp_path: Path, content: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Structural insertion of list-embedded headings fails during prepare and leaves history empty."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "doc.md").write_bytes(b"# Doc\n")
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(tmp_path / "state"))
+    backend = Backend.for_workspace(ws)
+    op = Insert(content=content, destination=VfsDestination.parse("doc.md"))
+
+    with raises_conflict(Reason.CONSTRAINT, match="list-embedded"):
+        backend.prepare((Step(operation=op),))
+
+    assert backend.list_records() == ()
+
+
+def test_insert_full_document_with_list_heading_remains_supported() -> None:
+    """Full-document creation at a vacant path still accepts frontmatter with a list heading."""
+    path = PurePosixPath("new.md")
+    base = Snapshot({})
+    content = "---\ntitle: New\n---\n- # Item\n"
+    tx, _ = plan(
+        base, (Insert(content=content, destination=VfsDestination(path_to_vfs(path))),)
+    )
+
+    committed, live = commit(base, tx)
+    committed.verify_applied(live)
+
+    assert live.files[path] == content.encode()
     assert publish(live, committed.prepare_undo(live).inverse) == base

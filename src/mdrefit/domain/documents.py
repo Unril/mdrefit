@@ -167,17 +167,21 @@ class Heading:
                 if ending and not replacement.endswith("\n")
                 else replacement
             )
+        title_span, marker_span = self.regions()
         if self.style == "setext":
             if not replacement.strip(" \t"):
                 raise ConflictError(Reason.CONSTRAINT, "Heading title must be nonempty")
+            prefix = text[: title_span[0]]
             _, _, underline = text.rpartition("\n")
-            candidate = f"{replacement}\n{underline}{ending}"
-            normalized = self.with_source(candidate)
-            if normalized.title != replacement.strip(" \t"):
-                raise ConflictError(Reason.CONSTRAINT, "Invalid synthetic heading")
-            return candidate
-        built = Heading.atx(replacement, self.level).source
-        return built if ending else built.removesuffix("\n")
+            candidate = f"{prefix}{replacement}\n{underline}{ending}"
+        else:
+            prefix = text[: marker_span[0]]
+            built = Heading.atx(replacement, self.level).source
+            candidate = f"{prefix}{built if ending else built.removesuffix('\n')}"
+        normalized = self.with_source(candidate)
+        if normalized.title != replacement.strip(" \t"):
+            raise ConflictError(Reason.CONSTRAINT, "Invalid synthetic heading")
+        return candidate
 
     @property
     def style(self) -> Literal["atx", "setext"]:

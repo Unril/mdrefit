@@ -68,6 +68,7 @@ from .storage.roots import (
     discover_workspace,
     explicit_workspace,
     resolve_cli_workspace,
+    safe_resolve_dir,
 )
 from .storage.signals import check_cancellation, defer_sigint
 
@@ -345,7 +346,7 @@ class Backend:
         cls, root: Path, *, ttl: timedelta | None = DEFAULT_TRANSACTION_TTL
     ) -> Backend:
         """Construct a unified Backend backed by SqliteTransactionStore and WorkspaceLock."""
-        canonical = root.resolve()
+        canonical = safe_resolve_dir(root)
         lock = WorkspaceLock(canonical)
         return cls(
             lambda: FileSystem(canonical),
@@ -463,7 +464,7 @@ class Backend:
             except (InputError, StorageError) as error:
                 message = f"Prepared edit {edit_id}. Inspect it with query {edit_id}. {error.detail}"
                 if isinstance(error, StorageError):
-                    raise StorageError(error.code, message) from error
+                    raise StorageError(error.code, message, path=error.path) from error
                 raise InputError(error.code, message) from error
             return PreparedEdit(
                 edit_id=edit_id,

@@ -4,15 +4,21 @@ import errno
 import os
 import sys
 from asyncio import CancelledError
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import BinaryIO, Literal
 
 import pytest
 
-from mdrefit.storage import publication
+from mdrefit.storage import fs_staging, publication
 from mdrefit.storage.batch import FileBatch, FileChange, FsEntry, FsMove
-from mdrefit.storage.workspace import FileIdentity, FileRevision, read_revision
+from mdrefit.storage.workspace import (
+    FileIdentity,
+    FilePermissions,
+    FileRevision,
+    read_revision,
+)
 
 
 def fail_revision_assembly(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -172,3 +178,75 @@ def moved_referrer_batch(
         },
     )
     return batch, src_rel, dst_rel, ref_rel
+
+
+def _patch_fstat_denied(monkeypatch: pytest.MonkeyPatch, target: Path) -> None:
+    """Fail the first os.fstat call on target's newly opened descriptor."""
+    real_open = fs_staging.exclusive_open
+    real_fstat = os.fstat
+    target_fd: int | None = None
+
+    @contextmanager
+    def record_target_fd(
+        path: Path, mode: FilePermissions | None
+    ) -> Generator[BinaryIO]:
+        nonlocal target_fd
+        with real_open(path, mode) as stream:
+            if path == target:
+                target_fd = stream.fileno()
+            try:
+                yield stream
+            finally:
+                if path == target:
+                    target_fd = None
+
+    def fail_target_fstat(fd: int) -> os.stat_result:
+        if target_fd is not None and fd == target_fd:
+            monkeypatch.setattr(os, "fstat", real_fstat)
+            raise PermissionError("fstat denied")
+        return real_fstat(fd)
+
+    monkeypatch.setattr(fs_staging, "exclusive_open", record_target_fd)
+    monkeypatch.setattr(os, "fstat", fail_target_fstat)
+
+
+def _patch_write_denied_seek_failed(
+    monkeypatch: pytest.MonkeyPatch, target: Path
+) -> None:
+    """Write 2 partial bytes to target, fail os.lseek on that descriptor, and raise PermissionError."""
+    real_write = fs_staging.write_contents
+    real_lseek = os.lseek
+
+    def partial_write_then_deny(
+        stream: BinaryIO, path: Path, raw: bytes, mode: FilePermissions | None
+    ) -> None:
+        if path != target:
+            real_write(stream, path, raw, mode)
+            return
+        stream.write(raw[:2])
+        stream.flush()
+        target_fd = stream.fileno()
+
+        def fail_seek(fd: int, pos: int, how: int) -> int:
+            if fd == target_fd:
+                monkeypatch.setattr(os, "lseek", real_lseek)
+                raise OSError("lseek failed")
+            return real_lseek(fd, pos, how)
+
+        monkeypatch.setattr(os, "lseek", fail_seek)
+        raise PermissionError("write denied")
+
+    monkeypatch.setattr(fs_staging, "write_contents", partial_write_then_deny)
+
+
+def patch_uncertain_creation(
+    monkeypatch: pytest.MonkeyPatch,
+    target: Path,
+    failure: Literal["fstat-denied", "write-denied-lseek-failed"],
+) -> None:
+    """Disable hard links and inject a post-creation fstat failure or 2-byte partial write with failed lseek."""
+    disable_hard_links(monkeypatch)
+    if failure == "fstat-denied":
+        _patch_fstat_denied(monkeypatch, target)
+    else:
+        _patch_write_denied_seek_failed(monkeypatch, target)

@@ -2,7 +2,7 @@
 
 from ..errors import ConflictError, Reason
 from .changes import GapEvidence, PlacedSection, SubtreeChange
-from .documents import Section
+from .documents import Owner, Section
 from .draft import VfsDraft
 from .paths import VfsPath
 
@@ -12,12 +12,39 @@ __all__ = [
 ]
 
 
+def _verify_placed_order(parent: Owner, node: Section, gap: GapEvidence) -> None:
+    """Reject out-of-order rewrites that moved a recorded neighbor across `node`."""
+    children = parent.children
+    node_index = children.index(node)
+    if (
+        gap.left is not None
+        and (left := children.find(gap.left)) is not None
+        and children.index(left) >= node_index
+    ):
+        raise ConflictError(
+            Reason.MODIFIED,
+            f"Owned subtree moved relative to {gap.left} in {gap.parent}",
+        )
+    if (
+        gap.right is not None
+        and (right := children.find(gap.right)) is not None
+        and children.index(right) <= node_index
+    ):
+        raise ConflictError(
+            Reason.MODIFIED,
+            f"Owned subtree moved relative to {gap.right} in {gap.parent}",
+        )
+
+
 def resolve_owned(draft: VfsDraft, placed: PlacedSection) -> Section:
-    """Resolve a section whose rendered source and subtree checks match snapshot."""
-    node = draft.bindings.resolve_owner(placed.path)
+    """Resolve a section whose rendered source, subtree checks, and sibling order match."""
+    bound = draft.bindings.bind_owner(placed.path)
+    node = bound.owner
     if not isinstance(node, Section) or node.render() != placed.source:
         raise ConflictError(Reason.MODIFIED, "Owned subtree changed")
     node.check_subtree()
+    assert bound.parent is not None
+    _verify_placed_order(bound.parent, node, placed.gap)
     return node
 
 

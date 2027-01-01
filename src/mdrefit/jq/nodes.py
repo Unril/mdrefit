@@ -5,10 +5,11 @@ __lazy_modules__ = ["mdrefit.jq._field_types", "mdrefit.jq.records"]
 from codecs import BOM_UTF8
 from collections.abc import Iterator
 from dataclasses import dataclass, fields, replace
-from functools import cached_property, partial
+from functools import cache, cached_property, partial
 from typing import NamedTuple
 
-from ..domain.markdown import LineNumber
+from ..domain.frontmatter import Frontmatter, FrontmatterFormat
+from ..domain.markdown import LineIndex, LineNumber
 from ..domain.paths import (
     REFERENCES_NAME,
     VfsPath,
@@ -31,8 +32,16 @@ from ..errors import (
     Reason,
     StorageError,
 )
-from ._field_types import AUDIT, NODE
-from .links import AuditScope, DocumentFields, LinkStatus, QueryMeta, ScanTracker
+from ..source import SourceString
+from ._field_types import AUDIT, CODE_BLOCK, NODE
+from .links import (
+    AuditScope,
+    DocumentFields,
+    LinkStatus,
+    QueryMeta,
+    ScanTracker,
+    metadata_value,
+)
 from .records import LazyRecord
 from .selection import Selection
 
@@ -106,7 +115,23 @@ class _Row(NamedTuple):
     def source(self) -> DocumentFields:
         return self.tracker.document(self.node.document or self.node.path)
 
+    def tag(self, value: str) -> str:
+        if self.node.kind == VfsEntryKind.FILE:
+            lang = self.node.path.suffix[1:].lower()
+            return (
+                SourceString(value, lang)
+                if lang in ("json", "yaml", "yml", "toml")
+                else value
+            )
+        if self.node.kind == VfsEntryKind.FRONTMATTER:
+            assert self.source.frontmatter is not None
+            return SourceString(value, self.source.frontmatter.format.value)
+        return SourceString(value, "md")
+
     def text(self, *, body: bool) -> str:
+        return self.tag(self._text(body=body))
+
+    def _text(self, *, body: bool) -> str:
         source = self.source
         if self.heading_index is not None:
             parsed = source.parsed
@@ -247,6 +272,35 @@ def _missing_virtual_root_error(
     return ConflictError(Reason.MISSING, detail)
 
 
+def _block_record(
+    path: VfsPath, *, line: int, end_line: int, info: str, code: str
+) -> LazyRecord:
+    words = info.split(maxsplit=1)
+    lang = words[0].lower() if words else None
+
+    @cache
+    def header() -> tuple[int, object]:
+        candidate = Frontmatter.leading(code)
+        if candidate and candidate.format == FrontmatterFormat.YAML:
+            data = candidate.data()
+            if data is not None:
+                return candidate.end, metadata_value(data)
+        return 0, None
+
+    return LazyRecord(
+        CODE_BLOCK,
+        summary=("path", "lang", "line", "end_line"),
+        path=str(path),
+        lang=lang,
+        line=line,
+        end_line=end_line,
+        info=info,
+        code=lambda: SourceString(code, lang or "text"),
+        body=lambda: SourceString(code[header()[0] :], lang or "text"),
+        frontmatter=lambda: header()[1],
+    )
+
+
 class NodeTree:
     """Build just the records reached by jq, with one scan cache per workspace pass."""
 
@@ -263,6 +317,7 @@ class NodeTree:
         self._exclude = exclude
         self._include_ignored_glob = include_ignored_glob
         self.tracker = ScanTracker(workspace)
+        self._blocks: dict[VfsPath, dict[VfsPath | None, list[LazyRecord]]] = {}
         self.root = root
         self.totals: AuditScope | None = None
         self._prefix = VfsPath()
@@ -287,7 +342,9 @@ class NodeTree:
 
     @cached_property
     def _resolved_root(self) -> tuple[VfsPath, VfsEntry | None, VirtualTail]:
-        return _query_path(self.tracker.workspace, self.root)
+        return _query_path(
+            self.tracker.workspace, self.tracker.canonical_path(self.root)
+        )
 
     def _display(self, path: VfsPath) -> VfsPath:
         """Restore the caller's workspace prefix only when presenting a node."""
@@ -366,8 +423,34 @@ class NodeTree:
 
     def literal(self, row: _Row) -> str:
         """Preserve BOM and line endings, including on selected Markdown spans."""
-        return row.source.literal(
+        value = row.source.literal(
             row.node.kind, line=row.node.line, end_line=row.node.end_line
+        )
+        return row.tag(value)
+
+    def _code_blocks(self, row: _Row, *, all_sections: bool) -> list[LazyRecord]:
+        """Index all owners once, keeping a second view in token order."""
+        source = row.source
+        if source.path not in self._blocks:
+            groups: dict[VfsPath | None, list[LazyRecord]] = {None: []}
+            for token in source.parsed.tokens:
+                if token.type not in ("fence", "code_block"):
+                    continue
+                first, stop = token.require_map()
+                index = source.parsed.heading_index_at(LineIndex(first))
+                owner = source.heading_owners[index]
+                block = _block_record(
+                    self._display(owner),
+                    line=source.fm_lines + first + 1,
+                    end_line=source.fm_lines + stop,
+                    info=token.info,
+                    code=token.content,
+                )
+                groups[None].append(block)
+                groups.setdefault(owner, []).append(block)
+            self._blocks[source.path] = groups
+        return self._blocks[source.path].get(
+            None if all_sections else row.node.path, []
         )
 
     def select(
@@ -430,11 +513,15 @@ class NodeTree:
             links=lambda: row.source.direct(node.path, resolve=False),
             resolved_links=lambda: row.source.direct(node.path, resolve=True),
         )
+        if node.kind == VfsEntryKind.REFERENCES:
+            return record
+        record["code_blocks"] = partial(self._code_blocks, row, all_sections=False)
         if index is not None:
             record["slug"] = lambda: row.source.inline.slugs[index]
             record["heading_style"] = lambda: row.source.parsed.headings[index].style
-        elif node.kind == VfsEntryKind.DOCUMENT:
+        else:
             record.update(
+                all_code_blocks=partial(self._code_blocks, row, all_sections=True),
                 heading_style=lambda: row.source.parsed.heading_style,
                 frontmatter=lambda: row.source.metadata,
                 line=1,

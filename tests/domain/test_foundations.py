@@ -179,6 +179,56 @@ def test_edits_inverse_rejects_mismatched_positions_length() -> None:
         inverse(edits, "a", positions=())
 
 
+def test_inverse_sorts_reordered_positions() -> None:
+    """inverse() orders reversed edits by live offset so composition restores prior text."""
+    edits = (
+        Edit(start=CharOffset(0), end=CharOffset(3), text="ONE"),
+        Edit(start=CharOffset(4), end=CharOffset(7), text="TWO"),
+    )
+
+    inv = inverse(edits, "one two", positions=(CharOffset(4), CharOffset(0)))
+
+    assert inv == (
+        Edit(start=CharOffset(0), end=CharOffset(3), text="two"),
+        Edit(start=CharOffset(4), end=CharOffset(7), text="one"),
+    )
+    assert compose(inv, "TWO ONE") == "two one"
+
+
+def test_inverse_collapses_adjacent_deletions_at_shared_gap() -> None:
+    """Adjacent deletions resolving to the same live gap combine in original order."""
+    adjacent_deletions = (
+        Edit(start=CharOffset(1), end=CharOffset(2), text=""),
+        Edit(start=CharOffset(2), end=CharOffset(3), text=""),
+    )
+
+    inv = inverse(adjacent_deletions, "abcd", positions=(CharOffset(2), CharOffset(2)))
+
+    assert inv == (Edit(start=CharOffset(2), end=CharOffset(2), text="bc"),)
+
+
+def test_inverse_rejects_distinct_gaps_colliding_at_one_position() -> None:
+    """Distinct deleted gaps that map to the same live position fail as ambiguous."""
+    distinct_deletions = (
+        Edit(start=CharOffset(0), end=CharOffset(1), text=""),
+        Edit(start=CharOffset(2), end=CharOffset(3), text=""),
+    )
+
+    with raises_conflict(Reason.AMBIGUOUS, match="Distinct gaps"):
+        inverse(distinct_deletions, "aXb", positions=(CharOffset(1), CharOffset(1)))
+
+
+def test_inverse_rejects_overlapping_reordered_edits() -> None:
+    """Reordered inverse spans that overlap in live coordinates fail as ambiguous."""
+    edits = (
+        Edit(start=CharOffset(0), end=CharOffset(3), text="ONE"),
+        Edit(start=CharOffset(4), end=CharOffset(7), text="TWO"),
+    )
+
+    with raises_conflict(Reason.AMBIGUOUS, match="overlap"):
+        inverse(edits, "one two", positions=(CharOffset(2), CharOffset(0)))
+
+
 def test_offset_at_insertion_follows_inserted_text() -> None:
     offset = CharOffset(1)
     insertion = Edit(start=offset, end=offset, text="🙂")

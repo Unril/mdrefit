@@ -25,7 +25,7 @@ mdrefit --version
 
 **After 0.1.0 is published on PyPI**, install with `uv tool install --python 3.15 mdrefit` or try it once with `uvx --python 3.15 mdrefit --version`.
 
-From a local checkout, use `uv run --locked mdrefit`. Run `mdrefit --help` for available commands or follow the [two-file tutorial][tutorial] to start from scratch.
+From a local checkout, use `uv run --locked mdrefit`. Run `mdrefit --help` for available commands or [try the examples on Project Atlas][sample].
 
 ## Query Markdown
 
@@ -33,9 +33,7 @@ Run `mdrefit query` from your workspace root to list the top-level entries. Pick
 
 The examples below use the [Project Atlas files](https://github.com/Unril/mdrefit/tree/main/tests/fixtures/workspace). Substitute your own paths or follow along with [a copy of Atlas][sample].
 
-<!-- examples:queries -->
-
-Print a document’s heading tree.
+**See how the headings in `docs/setup.md` fit together.**
 
 ```sh
 mdrefit query docs/setup.md -s tree
@@ -43,42 +41,12 @@ mdrefit query docs/setup.md -s tree
 
 ```text title="stdout"
 setup.md
-└── Setup
-    ├── Requirements
-    └── Install
+└── # Setup
+    ├── ## Requirements
+    └── ## Install
 ```
 
-Use `traverse | sections` to visit each heading and `.path` to read its exact address.
-
-```sh
-mdrefit query docs/setup.md -s 'traverse | sections | .path'
-```
-
-```text title="stdout"
-docs/setup.md/# Setup
-docs/setup.md/# Setup/## Requirements
-docs/setup.md/# Setup/## Install
-```
-
-Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
-
-Read only the Install section.
-
-```sh
-mdrefit query 'docs/setup.md/# Setup/## Install'
-```
-
-````text title="stdout"
-## Install
-
-Run the installation command from the repository root.
-
-```sh
-uv sync
-```
-````
-
-Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
+**List pages linking to `Install` in filename order.**
 
 ```sh
 mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]'
@@ -91,17 +59,7 @@ docs/guide.md
 
 The brackets collect the filenames into a list. `sort[]` sorts it and emits one filename at a time. For source lines, use `-s '.backlinks[] | {document, line}' -F table`.
 
-Read just the `status` field from a document’s frontmatter.
-
-```sh
-mdrefit query docs/operations.md -s '.frontmatter.status'
-```
-
-```text title="stdout"
-reviewed
-```
-
-Check local links and heading anchors across the whole workspace.
+**Catch broken local links anywhere in the workspace.**
 
 ```sh
 mdrefit query -s '.audit.broken[]' --fail-if-any -F ndjson
@@ -113,111 +71,33 @@ meta: scanned=20 excluded=0 skipped=0 total=0
 
 With no path, the scan starts at the workspace root. Broken targets go to stdout and scan counts go to stderr.
 
-<!-- /examples -->
+Check [the audit counts][audit] on stderr. A scan that skips files can miss broken links.
 
-In this scan, `total=0` means no broken targets were found. Check [the scan counts][audit] for skipped or excluded files.
+## Preview a rename
 
-## Preview, apply, and undo
+Try this in a [disposable copy of Project Atlas][sample].
 
-Use a [disposable copy of Project Atlas][sample] for this edit.
-
-Replace `MOVE_ID` in the commands below with the full ID from the preview.
-
-<!-- examples:move -->
-
-**Before** — Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant.
-
-Preview moving the tutorials and repairing their links.
+**Check incoming link repairs for a file rename.**
 
 ```sh
-mdrefit prepare move docs/tutorials guides/tutorials
+mdrefit prepare move docs/setup.md docs/install.md
 ```
 
 ```text title="stdout"
-docs/concepts/index.md (+1 -1, derived)
-docs/concepts/notes.md (+1 -1, derived)
-docs/index.md (+2 -2, derived)
-docs/operations.md (+1 -1, derived)
-docs/reference/index.md (+1 -1, derived)
-docs/tutorials/first-note.md -> guides/tutorials/first-note.md (+2 -2, moved)
-docs/tutorials/index.md -> guides/tutorials/index.md (+3 -3, moved)
-docs/tutorials/organize.md -> guides/tutorials/organize.md (+3 -3, moved)
-notes/glossary.md (+1 -1, derived)
+docs/guide.md (+1 -1, derived)
 README.md (+1 -1, derived)
-Prepared MOVE_ID · 10 files · +16 -16
+docs/setup.md -> docs/install.md (+0 -0, moved)
+Prepared a1b2c3d4 · 3 files · +2 -2
 ```
 
-**After** — The preview lists three moves and seven automatic link repairs (`derived`). Files stay unchanged until you apply the edit.
-
-Append the new path to the ID to read the proposed file.
-
-```sh placeholder="MOVE_ID"
-mdrefit query MOVE_ID/guides/tutorials/index.md
-```
-
-```text title="stdout (selected lines)"
-4. Use the [review checklist](../../docs/reference/checklist.md).
-Return to the [guide](../../docs/guide.md) for a broader overview of the workspace.
-```
-
-```text title="stderr"
-Apply preview · Edit ID: MOVE_ID
-```
-
-Review the full diff for all ten files. Check links inside the moved folder and links from other pages.
-
-```sh placeholder="MOVE_ID"
-mdrefit query MOVE_ID -s '.diff' -F raw
-```
-
-<!-- dprint-ignore -->
-```diff title="stdout (selected lines)"
--1. Read the [guide](../guide.md).
-+1. Read the [guide](../../docs/guide.md).
--| [Tutorials](docs/tutorials/index.md) | Walk through common tasks |
-+| [Tutorials](guides/tutorials/index.md) | Walk through common tasks |
-```
-
-```text title="stderr"
-warning: Applying this edit changes 10 files.
-Apply preview · Edit ID: MOVE_ID
-```
-
-From `guides/tutorials/first-note.md`, the link to `docs/guide.md` now goes up two directories.
-
-If the changes look right, apply the edit.
-
-```sh placeholder="MOVE_ID"
-mdrefit apply MOVE_ID
-```
-
-```text title="stdout"
-Applied MOVE_ID · 10 files
-```
-
-**After** — Run the same diff query again to review the reversal.
-
-Undo the move and its link repairs with the same ID.
-
-```sh placeholder="MOVE_ID"
-mdrefit undo MOVE_ID
-```
-
-```text title="stdout"
-Undone MOVE_ID · 10 files
-```
-
-<!-- /examples -->
-
-Run `mdrefit status` to find a saved edit. Both CLI and MCP accept the full ID, a unique prefix of 3-7 lowercase hex digits or a position such as `-1` for the newest edit. You can reapply an undone edit after mdrefit rechecks it.
-
-**Retry with the full ID.** Applying or undoing keeps an edit in place, but new previews and history cleanup can change which edit `-1` selects.
+The two `derived` files contain automatic link repairs. Nothing has been written to the workspace yet. Use the full preview ID to [review, apply and undo an edit][tutorial].
 
 ## CLI commands
 
 | Task | Command |
 | - | - |
 | Inspect a path or saved edit | `mdrefit query` with an optional [jq expression][jq] |
+| Look up jq fields, helpers and examples offline | `mdrefit help jq` |
 | Preview changes | `mdrefit prepare` with `move`, `copy`, `insert`, `remove` or `update` |
 | Apply or reverse an edit | `mdrefit apply` or `mdrefit undo` |
 | List or clean up saved edits | `mdrefit status` or `mdrefit gc` |
@@ -273,7 +153,7 @@ Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTIN
 | - | - |
 | Product scope | [User stories and requirements][dev-use-cases] and [comparison with other tools][dev-comparison] |
 | Design | [Architecture and trade-offs][dev-architecture], [contracts][dev-contracts] and [worked scenarios][dev-scenarios] |
-| Interfaces | [CLI and MCP design][dev-adapters], [generated CLI reference][dev-cli] and [query and preview data][dev-query] |
+| Interfaces | [CLI and MCP design][dev-adapters], [generated CLI reference][cli] and [query and preview data][dev-query] |
 | Implementation | [Module layout][dev-layout], [lazy jq fields][dev-lazy] and [benchmarks][dev-performance] |
 | Artwork | [Icon and social preview][dev-artwork] |
 | Releases | [CI and publishing][dev-ci] and [distribution strategy][dev-distribution] |
@@ -322,7 +202,6 @@ Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTIN
 [dev-contracts]: https://github.com/Unril/mdrefit/blob/main/dev-docs/architecture-contracts.md
 [dev-scenarios]: https://github.com/Unril/mdrefit/blob/main/dev-docs/architecture-scenarios.md
 [dev-adapters]: https://github.com/Unril/mdrefit/blob/main/dev-docs/cli-mcp-design.md
-[dev-cli]: https://github.com/Unril/mdrefit/blob/main/dev-docs/cli-reference.md
 [dev-query]: https://github.com/Unril/mdrefit/blob/main/dev-docs/query-and-preview.md
 [dev-layout]: https://github.com/Unril/mdrefit/blob/main/dev-docs/module-layout.md
 [dev-lazy]: https://github.com/Unril/mdrefit/blob/main/dev-docs/purejq-lazy-fields.md

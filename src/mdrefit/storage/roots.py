@@ -24,6 +24,7 @@ __all__ = [
     "lock_file_path",
     "lock_path_for_key",
     "resolve_cli_workspace",
+    "safe_resolve_dir",
     "state_db_path",
     "workspace_key_for_resolved_root",
 ]
@@ -94,7 +95,7 @@ def _normalize_client_root(raw: str) -> Path:
     return Path(raw)
 
 
-def _safe_resolve(path: Path) -> Path:
+def safe_resolve_dir(path: Path) -> Path:
     """Resolve a candidate workspace path, translating NUL/OS/ValueError to INVALID_WORKSPACE."""
     if "\0" in str(path):
         raise StorageError(
@@ -136,7 +137,7 @@ def _resolve_explicit_dir(
             StorageErrorCode.INVALID_WORKSPACE,
             f"Workspace path from {label} must be an absolute directory (or start with '~').",
         )
-    return _checked_workspace_dir(_safe_resolve(expanded), explicit=explicit)
+    return _checked_workspace_dir(safe_resolve_dir(expanded), explicit=explicit)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -181,7 +182,7 @@ def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
         )
     if not client_roots:
         return WorkspaceInfo(
-            root=_checked_workspace_dir(_safe_resolve(Path.cwd())),
+            root=_checked_workspace_dir(safe_resolve_dir(Path.cwd())),
             source=WorkspaceSource.CWD,
         )
     paths = [_normalize_client_root(root) for root in client_roots]
@@ -190,13 +191,13 @@ def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
             StorageErrorCode.INVALID_WORKSPACE,
             "Client workspace paths must be absolute directories.",
         )
-    resolved = {_safe_resolve(path) for path in paths}
+    resolved = {safe_resolve_dir(path) for path in paths}
     if len(resolved) == 1:
         return WorkspaceInfo(
             root=_checked_workspace_dir(resolved.pop()),
             source=WorkspaceSource.CLIENT,
         )
-    cwd = _safe_resolve(Path.cwd())
+    cwd = safe_resolve_dir(Path.cwd())
     if cwd in resolved:
         return WorkspaceInfo(
             root=_checked_workspace_dir(cwd), source=WorkspaceSource.CLIENT_CWD
@@ -209,7 +210,7 @@ def discover_workspace(client_roots: tuple[str, ...] = ()) -> WorkspaceInfo:
 
 def canonical_workspace_key(root: Path) -> str:
     """Resolve a workspace alias before computing its shared lock and SQLite key."""
-    return workspace_key_for_resolved_root(root.resolve())
+    return workspace_key_for_resolved_root(safe_resolve_dir(root))
 
 
 def workspace_key_for_resolved_root(root: Path) -> str:

@@ -1,0 +1,735 @@
+types:
+  node:
+    selector: '.'
+    summary: [path, kind]
+    description: A path or `ID/path` selects one directory, file, document, section, frontmatter block or closing reference block.
+    skill_notes: |-
+      `.kind` is `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`. Use `.path` as returned. `.parent` is a path, absent at the workspace root. `.document` is the owning file path.
+
+      `.depth` = `.depth_fs` + `.depth_h`. Siblings with the same level and title get a one-based `.occurrence` in paths and distinct slugs in links. Unique headings omit `.occurrence`.
+
+      `.raw` preserves line endings and, for whole files, the BOM. `.content` includes descendants. `.body` is the document preamble, direct section text or block interior. Both use LF without BOM. To locate original body lines in the file, use `.body_start` through `.body_end` (one-based, inclusive, null or absent if empty). `.newline` is `lf`, `crlf`, `cr`, `mixed` or null for no breaks.
+
+    fields:
+      path:
+        group: Identity and location
+        root: &tips 'guide.md/# FAQ[1]/## Tips'
+        type: string
+        description: 'Escaped address. The workspace root is `""`. Absolute and external reads retain their supplied prefix.'
+        examples:
+          '.path': |
+            guide.md/# FAQ[1]/## Tips
+      kind:
+        root: *tips
+        type: string
+        description: One of `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`.
+        examples:
+          '.kind': |
+            section
+      name:
+        root: *tips
+        type: string
+        description: Last path component, including heading markers for a section. Empty at the workspace root.
+        examples:
+          '.name': |
+            ## Tips
+      parent:
+        root: *tips
+        type: string
+        description: Actual parent path even for a subtree query. Omitted at the workspace root.
+        examples:
+          '.parent': |
+            guide.md/# FAQ[1]
+      document:
+        root: *tips
+        type: string
+        kinds: [document, section, frontmatter, references]
+        description: Path of the owning Markdown file.
+        examples:
+          '.document': |
+            guide.md
+
+      depth_fs:
+        group: Children and depth
+        root: *tips
+        type: integer
+        description: Filesystem steps from the workspace. An absolute or external root starts at 0. Blocks and headings inherit their file's depth.
+        examples:
+          '.depth_fs': |
+            1
+      depth_h:
+        root: *tips
+        type: integer
+        description: Steps inside a document. Physical nodes have 0, top-level sections and blocks have 1. Each subsection adds 1.
+        examples:
+          '.depth_h': |
+            2
+      depth:
+        related: ['.depth_fs', '.depth_h']
+        root: *tips
+        type: integer
+        description: Total depth, `depth_fs + depth_h`.
+        examples:
+          '.depth': |
+            3
+      children:
+        related: ['traverse', 'traverse_fs', 'tree']
+        type: node[]
+        description: Direct children in traversal order. Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
+        examples:
+          '.children[].kind': |
+            frontmatter
+            section
+            section
+            references
+          '[traverse | sections | .depth_h]': |
+            [1, 2, 1]
+
+      raw:
+        group: Text and source positions
+        type: string
+        kinds: [document, file, section, frontmatter, references]
+        description: Original text and line endings. Whole files retain the BOM. Sections start at the heading. Frontmatter excludes delimiters.
+        examples:
+          '.raw | startswith("---\n")': |
+            true
+      line:
+        root: *tips
+        type: integer
+        kinds: [document, section, frontmatter, references]
+        description: First line of the node, starting at 1 for the document.
+        examples:
+          '.line': |
+            11
+      end_line:
+        root: *tips
+        type: integer
+        kinds: [section, frontmatter, references, document]
+        description: Last line of the node including descendants, one-based and inclusive.
+        examples:
+          '.end_line': |
+            14
+      body_start:
+        root: *tips
+        type: integer or null
+        kinds: [section, frontmatter, references, document]
+        description: First line of direct text. An empty document preamble gives null. Empty sections and blocks omit the field.
+        examples:
+          '.body_start': |
+            12
+      body_end:
+        root: *tips
+        type: integer or null
+        kinds: [section, frontmatter, references, document]
+        description: Last line of direct text, inclusive. Same empty-body rules as `body_start`.
+        examples:
+          '.body_end': |
+            14
+      content:
+        related: ['.body', '.raw']
+        root: &faq 'guide.md/# FAQ[1]'
+        type: string
+        kinds: [document, section, frontmatter, references]
+        description: Whole document, section with heading and descendants, frontmatter interior or closing definitions. LF, no BOM.
+        examples:
+          '.content | @json': |
+            "# FAQ\n\nAnswer.\n\n## Tips\n\nTry the café.\n\n"
+          '.content | contains("# FAQ")': |
+            true
+      body:
+        related: ['.content', '.raw']
+        root: *faq
+        type: string
+        kinds: [document, section, frontmatter, references]
+        description: Document preamble after frontmatter, direct section text (including code and lists) before child headings, frontmatter interior or closing definitions. LF, no BOM.
+        examples:
+          '.body | @json': |
+            "\nAnswer.\n\n"
+      stem:
+        group: File metadata
+        type: string
+        kinds: [file, document]
+        description: Filename without its last extension.
+        examples:
+          '.stem': |
+            guide
+      suffix:
+        type: string
+        kinds: [file, document]
+        description: Last extension, including the dot if present.
+        examples:
+          '.suffix': |
+            .md
+      n_bytes:
+        type: integer
+        kinds: [file, document]
+        description: File size in bytes including the BOM and original line endings. Uses metadata for live files.
+        examples:
+          '.n_bytes': |
+            163
+          'select(.n_bytes < 1000) | .path': |
+            guide.md
+      n_chars:
+        type: integer
+        kinds: [file, document]
+        description: Unicode code points in normalized text. CRLF counts as one character and the BOM counts as zero.
+        examples:
+          '.n_chars': |
+            162
+      n_lines:
+        type: integer
+        kinds: [file, document]
+        description: Logical lines, including a final unterminated line. A trailing break adds no extra line. Empty text has 0.
+        examples:
+          '.n_lines': |
+            22
+      bom:
+        type: boolean
+        kinds: [file, document]
+        description: Whether the file starts with a UTF-8 byte order mark.
+        examples:
+          '.bom': |
+            false
+      newline:
+        type: string or null
+        kinds: [file, document]
+        description: 'Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks. Normalized text uses LF for mixed endings.'
+        examples:
+          '.newline': |
+            lf
+          '.newline == "crlf"': |
+            false
+      final_newline:
+        type: boolean
+        kinds: [file, document]
+        description: Whether the file ends in a line break. False for an empty file.
+        examples:
+          '.final_newline': |
+            true
+
+      heading_style:
+        group: Headings
+        type: string or null
+        kinds: [document, section]
+        description: 'A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX.'
+        examples:
+          'traverse | sections | .heading_style': |
+            atx
+            atx
+            atx
+          '.heading_style': |
+            atx
+      title:
+        type: string
+        kinds: [section]
+        description: Heading text without markers.
+        examples:
+          'traverse | sections | .title': |
+            FAQ
+            Tips
+            FAQ
+      level:
+        type: integer
+        kinds: [section]
+        description: Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2.
+        examples:
+          'traverse | sections | .level': |
+            1
+            2
+            1
+          '[traverse | sections | .level]': |
+            [1, 2, 1]
+      occurrence:
+        type: integer
+        kinds: [section]
+        description: One-based position among sibling headings with the same title and level. Omitted for a unique heading.
+        examples:
+          'traverse | sections | .occurrence': |
+            1
+            null
+            2
+          '[traverse | sections | .occurrence]': |
+            [1, null, 2]
+      slug:
+        related: ['.path', '.occurrence']
+        type: string
+        kinds: [section]
+        description: Anchor without `#`. Duplicate anchors gain suffixes such as `-1`. Use `guide.md#faq-1` to address the second FAQ in this sample.
+        examples:
+          'traverse | sections | .slug': |
+            faq
+            tips
+            faq-1
+
+      frontmatter:
+        group: Document frontmatter
+        type: object or null
+        kinds: [document, frontmatter]
+        description: Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key.
+        examples:
+          '.frontmatter': |
+            {"title": "Guide"}
+          '.frontmatter.title': |
+            Guide
+          'traverse | select(has("frontmatter")) | .kind': |
+            document
+            frontmatter
+
+      code_blocks:
+        group: Code blocks
+        sample: code.md
+        root: code.md
+        type: code_block[]
+        kinds: [document, section]
+        description: Fenced and indented code blocks in the document preamble or the section's direct body, in source order. Use `traverse | .code_blocks[]?` to include descendants once. Inline code spans are excluded.
+        examples:
+          '.code_blocks[].lang': |
+            python
+          '.code_blocks': |
+            [{"path": "code.md", "lang": "python", "line": 1, "end_line": 3}]
+      all_code_blocks:
+        sample: code.md
+        root: code.md
+        type: code_block[]
+        kinds: [document]
+        description: Every code block in the document in source order, including blocks under headings.
+        examples:
+          '.all_code_blocks[].lang': |
+            python
+            py
+          '.all_code_blocks': |
+            [{"path": "code.md", "lang": "python", "line": 1, "end_line": 3}, {"path": "code.md/# Demo", "lang": "py", "line": 7, "end_line": 12}]
+      links:
+        related: ['.resolved_links', '.backlinks', '.audit']
+        group: Links and audits
+        type: link[]
+        kinds: [frontmatter, document, section, references]
+        description: Written links owned directly by this node, including images and reference definitions. No target lookup. Empty on frontmatter.
+        examples:
+          '.links[].target': |
+            missing.md#faq
+          '[traverse | .links[]? | .target]': |
+            ["missing.md#faq", "#faq", "#tips", "#faq-1", "guide.md"]
+      resolved_links:
+        related: ['.links', '.backlinks', 'broken']
+        type: link[]
+        kinds: [frontmatter, document, section, references]
+        description: Direct links with target resolution and status. Classify external URLs without fetching them. Empty on frontmatter.
+        examples:
+          '.resolved_links[].status': |
+            broken_file
+          '[traverse | .resolved_links[]? | .status]': |
+            ["broken_file", "ok", "ok", "ok", "ok"]
+      backlinks:
+        type: link[]
+        description: Resolved links from the workspace targeting exactly this node. Use `traverse | .backlinks[]` to include links to descendants. Repeated links count separately.
+        examples:
+          '.backlinks[].source': |
+            guide.md/@references
+          '[traverse | .backlinks[] | .target]': |
+            ["guide.md", "#faq", "#tips", "#faq-1"]
+      audit:
+        related: ['.audit.broken', 'broken']
+        type: audit
+        description: Complete outgoing link audit of this node and its subtree, before filtering or paging.
+        examples:
+          '.audit.total': |
+            1
+
+  code_block:
+    selector: .all_code_blocks[]
+    sample: code.md
+    root: code.md
+    summary: [path, lang, line, end_line]
+    description: Each block summarizes its owner, language and inclusive source lines. Select the payload explicitly for scripts.
+    skill_notes: |-
+      Use `.all_code_blocks[]` once per document or `.code_blocks[]` for direct ownership. Select `.code` to include YAML or `.body` to skip recognized frontmatter. For example, `first(.all_code_blocks[] | select(.lang == "mermaid") | .code)` exports the first diagram with `-F raw`.
+    fields:
+      path:
+        type: string
+        description: Address of the document or section that directly owns this block.
+        examples:
+          '.all_code_blocks[].path': |
+            code.md
+            code.md/# Demo
+      lang:
+        type: string or null
+        description: Lowercase first word of the fence info, or null for unlabeled and indented code. Aliases retain their spelling apart from case.
+        examples:
+          '.all_code_blocks[].lang': |
+            python
+            py
+      line:
+        type: integer
+        description: First document line, counting from one and including the opening fence.
+        examples:
+          '.all_code_blocks[].line': |
+            1
+            7
+      end_line:
+        type: integer
+        description: Last document line, including the closing fence when present.
+        examples:
+          '.all_code_blocks[].end_line': |
+            3
+            12
+      info:
+        type: string
+        description: Fence information with original case and options. Empty for indented code.
+        examples:
+          '.all_code_blocks[].info': |
+            python
+            Py title=demo
+      code:
+        type: string
+        description: Parser text with LF endings and any leading YAML, without fence lines or container prefixes.
+        examples:
+          '.all_code_blocks[].code': |
+            print(0)
+            ---
+            title: Demo
+            ---
+            print(1)
+      body:
+        type: string
+        description: Code after removing recognized leading YAML frontmatter. Unrecognized or malformed headers stay in the body.
+        examples:
+          '.all_code_blocks[].body': |
+            print(0)
+            print(1)
+      frontmatter:
+        type: object or null
+        description: Decoded YAML mapping from the block itself, or null when absent or malformed.
+        examples:
+          '.all_code_blocks[].frontmatter': |
+            null
+            {"title": "Demo"}
+
+  link:
+    selector: .resolved_links[]
+    skill_notes: |-
+      `.links[]` and `.resolved_links[]` are outgoing from this node only. Use `traverse | .resolved_links[]? | broken` across a subtree. `.backlinks[]` matches the exact target. Use `traverse | .backlinks[]` to include links to descendants.
+
+      Only `.md` counts as Markdown. Test `ascii_downcase | endswith(".md")` on each resolved path, preserving its original spelling in the output. Filter before collecting. Use `[EXPR] | unique[]` to emit distinct values separately.
+    description: >-
+      `.source` is the owning node, `.document` its file and `.target` the destination as written.
+      For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment.
+      `broken_file` and `external` have null paths. `skipped` means unverified.
+    detail: |-
+      For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
+
+      Use `traverse | .links[]?` for outgoing links in a subtree or `traverse | .resolved_links[]?` to include destination status. Links under an untitled heading belong to the nearest section you can address, or to the document. Use `traverse | .backlinks[]` for incoming links to the subtree. [Compare the two directions on Project Atlas](/mdrefit/guides/querying-with-jq/#find-images-and-incoming-links).
+    fields:
+      source:
+        root: &references guide.md/@references
+        type: string
+        description: Address of the owning document, section or closing `@references` block.
+        examples:
+          '.resolved_links[] | select(.label == "tips") | .source': |
+            guide.md/@references
+      document:
+        root: *references
+        type: string
+        description: Containing Markdown file.
+        examples:
+          '.resolved_links[] | select(.label == "tips") | .document': |
+            guide.md
+      label:
+        type: string
+        description: Link text or reference label.
+        examples:
+          '.resolved_links[].label': |
+            Help
+      target:
+        type: string
+        description: Destination as written in Markdown.
+        examples:
+          '.resolved_links[].target': |
+            missing.md#faq
+      fragment:
+        type: string or null
+        description: Anchor without `#`, or `null` if absent.
+        examples:
+          '.resolved_links[].fragment': |
+            faq
+      kind:
+        type: string
+        description: One of `link`, `image` or `definition`.
+        examples:
+          '.resolved_links[].kind': |
+            link
+      line:
+        type: integer
+        description: One-based line number in the original document.
+        examples:
+          '.resolved_links[].line': |
+            5
+      resolved:
+        root: *references
+        type: string or null
+        description: Workspace path. Null for external URLs and missing files. Skipped targets and missing fragments retain the file path.
+        examples:
+          '.resolved_links[] | select(.label == "tips") | .resolved': |
+            guide.md
+          '.resolved_links[].resolved': |
+            guide.md
+            guide.md
+            guide.md
+            guide.md
+      status:
+        type: string
+        description: One of `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked.
+        examples:
+          '.resolved_links[].status': |
+            broken_file
+          '.resolved_links[] | select(.status == "broken_file") | .target': |
+            missing.md#faq
+
+  audit:
+    selector: .audit
+    description: '`.audit` checks outgoing links in the entire selected subtree, even if you filter or page the results.'
+    skill_notes: 'Read `.audit | {total, scanned, excluded, skipped}` for coverage. `.total` counts broken occurrences before filtering or paging. `.excluded` lists ignored paths. Nonempty `.skipped` means incomplete, even at zero. For all unchecked paths, page through `.audit.skipped[]`.'
+    fields:
+      broken:
+        type: link[]
+        description: Resolved link records with status `broken_file` or `broken_fragment`.
+        examples:
+          '.audit.broken[] | {line, target}': |
+            {"line": 5, "target": "missing.md#faq"}
+          '.audit.broken[].line': |
+            5
+      scanned:
+        type: integer
+        description: Number of distinct readable Markdown documents scanned.
+        examples:
+          '.audit.scanned': |
+            1
+      excluded:
+        type: string[]
+        description: Topmost paths omitted by ignore rules or exclusions.
+        examples:
+          '.audit.excluded': |
+            []
+      skipped:
+        type: string[]
+        description: Unchecked paths with reasons. A nonempty array means the scan was incomplete even if `total` is zero.
+        examples:
+          '.audit.skipped': |
+            []
+      total:
+        type: integer
+        description: Broken occurrences before filtering or paging. Repeated links count separately.
+        examples:
+          '.audit.total': |
+            1
+
+  edit:
+    selector: '.'
+    root: &edit EDIT_ID
+    summary: [edit_id, status, mode, warnings]
+    description: A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo.
+    skill_notes: 'A bare ID previews apply for pending or undone edits and undo for committed edits. `.operations` always lists forward steps. Use `.trimmed` for excerpts and `.diff` for full text changes. Only CLI `-F patch` checks that the entire edit can be exported.'
+    fields:
+      edit_id:
+        type: string
+        description: Full eight-character lowercase hex identifier.
+        examples:
+          '.edit_id | length': |
+            8
+      status:
+        type: string
+        description: One of `pending`, `committed` or `undone`.
+        examples:
+          '.status': |
+            pending
+      mode:
+        type: string
+        description: '`preview` for a pending or undone edit, `undo_preview` for a committed edit.'
+        examples:
+          '.mode': |
+            preview
+      warnings:
+        type: string[]
+        description: Problems to review before applying. The move can repair the self-link but the Help target is missing.
+        examples:
+          '.warnings[]': |
+            Unresolved reference [Help](missing.md#faq) in manual.md
+          '.warnings': |
+            ["Unresolved reference [Help](missing.md#faq) in manual.md"]
+          '.warnings | length': |
+            1
+          '[.warnings[] | select(contains("missing.md"))]': |
+            ["Unresolved reference [Help](missing.md#faq) in manual.md"]
+      operations:
+        type: string[]
+        description: Effective forward steps in order, even during undo. See `.changes[].operations` for effects such as link repairs.
+        examples:
+          '.operations': |
+            ["move: guide.md -> manual.md"]
+          '.operations | length': |
+            1
+      stats:
+        type: stats
+        description: File counts for the whole review. Repairing a link inside the moved file does not count it a second time.
+        examples:
+          '.stats': |
+            {"modified": 0, "added": 0, "deleted": 0, "moved": 1}
+          '.stats | .added + .modified + .deleted + .moved': |
+            1
+      changes:
+        type: change[]
+        description: Affected entries in review order. Filter these to inspect part of an edit. Apply and undo always act on the whole edit.
+        examples:
+          '.changes[] | {action, path, added, removed}': |
+            {"action": "move", "path": "manual.md", "added": 1, "removed": 1}
+          '.changes[].action': |
+            move
+          '[.changes[] | select(.derived) | .path]': |
+            []
+      diff:
+        related: ['.trimmed', '.changes']
+        type: string
+        description: Complete textual diff in the review direction, including the rename and full changed lines. Use CLI `-F patch` without a selector for patch export.
+        examples:
+          '.diff': |
+            diff --git a/guide.md b/manual.md
+            rename from guide.md
+            rename to manual.md
+            --- a/guide.md
+            +++ b/manual.md
+            @@ -19,4 +19,4 @@
+             [first]: #faq
+             [tips]: #tips
+             [second]: #faq-1
+            -[home]: guide.md
+            +[home]: manual.md
+          '.diff | contains("rename from guide.md")': |
+            true
+      trimmed:
+        related: ['.diff', '.changes[].trimmed']
+        type: string
+        description: Excerpts for review. Never apply them as a patch.
+        examples:
+          '.trimmed': |
+            --- guide.md
+            +++ manual.md
+            @@ -21,2 +21,2 @@
+             [second]: #faq-1
+            -[home]: guide.md
+            +[home]: manual.md
+          '.trimmed | contains("rename from guide.md")': |
+            false
+
+  stats:
+    selector: .stats
+    root: *edit
+    description: '`.stats` counts files in the review direction. Empty directories do not count.'
+    fields:
+      modified:
+        type: integer
+        description: Existing files changed in place.
+        examples:
+          '.stats.modified': |
+            0
+      added:
+        type: integer
+        description: Files created.
+        examples:
+          '.stats.added': |
+            0
+      deleted:
+        type: integer
+        description: Files removed.
+        examples:
+          '.stats.deleted': |
+            0
+      moved:
+        type: integer
+        description: Files moved.
+        examples:
+          '.stats.moved': |
+            1
+
+  change:
+    selector: .changes[]
+    root: *edit
+    summary: [path, action]
+    optional_summary: { old_path: 'for moves' }
+    description: 'Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once. Here the move rewrites `[home]: guide.md` to `[home]: manual.md`.'
+    skill_notes: 'Each `.changes[]` entry covers one file or empty directory (trailing `/`). Paths can repeat. `.old_path` appears on moves. `.derived` means entirely automatic. Check `.operations[]` for individual effects including repairs, in review order. Counts are lines before clipping. `.before` and `.after` are text or null for absent sides, binary files and directories.'
+    fields:
+      path:
+        type: string
+        description: Result path, or original path for a deletion. Empty directory paths end in `/`.
+        examples:
+          '.changes[].path': |
+            manual.md
+      old_path:
+        type: string
+        description: Previous path of a moved entry, with a trailing `/` for an empty directory. Omitted otherwise.
+        examples:
+          '.changes[] | {old_path, path}': |
+            {"old_path": "guide.md", "path": "manual.md"}
+          '.changes[].old_path': |
+            guide.md
+      action:
+        type: string
+        description: One of `add`, `modify`, `delete` or `move`.
+        examples:
+          '.changes[].action': |
+            move
+      derived:
+        type: boolean
+        description: True when every change to this file is automatic, such as a link repair.
+        examples:
+          '.changes[].derived': |
+            false
+      added:
+        type: integer
+        description: Lines added before clipping. Zero for binary files and empty directories.
+        examples:
+          '.changes[].added': |
+            1
+      removed:
+        type: integer
+        description: Lines removed before clipping. Zero for binary files and empty directories.
+        examples:
+          '.changes[].removed': |
+            1
+      operations:
+        type: string[]
+        description: Ordered effects on this entry in the review direction, including placement shifts, merged keys and link repairs.
+        examples:
+          '.changes[].operations[]': |
+            move: guide.md -> manual.md
+            repair links (1)
+          '.changes[].operations[] | select(startswith("repair"))': |
+            repair links (1)
+      before:
+        type: string or null
+        description: Text before the change. Null for an absent side, binary file or empty directory.
+        examples:
+          '.changes[].before | split("\n")[] | select(startswith("[home]:"))': |
+            [home]: guide.md
+          '.changes[].before | contains("[home]: guide.md")': |
+            true
+      after:
+        type: string or null
+        description: Text after the change. Null for a deletion, binary file or empty directory.
+        examples:
+          '.changes[].after | split("\n")[] | select(startswith("[home]:"))': |
+            [home]: manual.md
+          '.changes[].after | contains("[home]: guide.md")': |
+            false
+      diff:
+        type: string
+        description: Complete textual diff for this entry.
+        examples:
+          '.changes[].diff | contains("+[home]: manual.md")': |
+            true
+      trimmed:
+        type: string
+        description: Bounded excerpt of this entry's diff.
+        examples:
+          '.changes[].trimmed | contains("+++ manual.md")': |
+            true

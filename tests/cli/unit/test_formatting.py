@@ -12,6 +12,7 @@ from mdrefit.cli.context import (
     CliDependencies,
     ColorMode,
 )
+from mdrefit.cli.rendering import highlight_source
 from mdrefit.errors import (
     CommitError,
     ConflictError,
@@ -24,6 +25,33 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
+from mdrefit.source import SourceString
+
+
+@pytest.mark.parametrize(
+    ("slashes", "styled"),
+    [
+        (0, True),
+        (1, False),
+        (2, True),
+        (3, False),
+        (4, True),
+    ],
+    ids=["zero", "one-odd", "two-even", "three-odd", "four-even"],
+)
+def test_highlight_source_tree_occurrence_handles_backslash_runs(
+    slashes: int, styled: bool
+) -> None:
+    """Only an occurrence suffix [N] after an even backslash run is dimmed/yellow."""
+    prefix = "├── # Title " + ("\\" * slashes)
+
+    text = highlight_source(SourceString(f"{prefix}[2]", "tree"))
+
+    occ_spans = [s for s in text.spans if s.style == "dim yellow not bold"]
+    if styled:
+        assert [(s.start, s.end) for s in occ_spans] == [(len(prefix), len(prefix) + 3)]
+    else:
+        assert occ_spans == []
 
 
 @pytest.mark.parametrize(

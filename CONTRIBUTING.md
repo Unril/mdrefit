@@ -29,7 +29,7 @@ Run `npm --prefix docs outdated` to compare installed, wanted and latest version
 
 Run `just actions-update` to update workflow commit SHAs and version comments in place with [gha-update](https://gha-update.readthedocs.io/). The recipe uses `uvx` and formats the workflows with `dprint` to keep LF line endings on Windows.
 
-Updates can cross major versions. Review `git diff -- .github/workflows` for breaking changes. Check tool versions in `with:` inputs and the [CLI guide's workflow example](docs/src/content/docs/guides/cli-workflows.md#audit-links-in-ci) separately. Run `just workflows` and `just test tests/test_workflows.py`.
+Updates can cross major versions. Review `git diff -- .github/workflows` for breaking changes. Check tool versions in `with:` inputs and the [CLI guide's workflow example](docs/src/content/docs/guides/cli-workflows.md#audit-links-in-ci) separately. Run `just workflows` and `just test tests/test_github_workflows.py`.
 
 ## Checks before opening a PR
 
@@ -48,25 +48,23 @@ By default, each stage prints its result and elapsed time. Warnings and failed c
 
 `just docs-build` builds the site and validates links. The npm `postbuild` hook then tests the rendered diagrams and Markdown and LLM exports. To rerun those tests against the existing `docs/dist/` output, use `node --test docs/tests/exports.test.mjs`.
 
-`just test` checks generated docs and runs shared examples without Node.js. Use `just docs --check` for the freshness check alone. Edit the source that owns the change.
+`just test tests/docs tests/cli/e2e/test_documented_queries.py tests/cli/e2e/test_documented_workflows.py tests/cli/e2e/test_documented_skill.py` checks generated docs and runs shared examples without Node.js. Use `just docs --check` for the freshness check alone. Edit [docs-source](docs-source/) when a matching template exists. Its `README.md` generates the repository README, `skill/` generates packaged references and all other Markdown paths mirror `docs/src/content/docs/`. Edit pages without templates directly.
 
-- **CLI and MCP references** come from CLI help and MCP tool schemas.
-- **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Run `just docs` to refresh the packaged types for `describe` and the references. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
-- **CLI output formats** belong in [output-formats.yaml](dev-docs/output-formats.yaml). Keep the command matrix and defaults in sync with the CLI. Run `just docs` to rebuild the [format reference](docs/src/content/docs/reference/output-formats.md).
-- **Runnable workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. Pair `home/queries` with `readme/queries` for common queries. Use `start/…` for Getting Started, `paths/…` for virtual paths, `cli/…` for everyday edits, `query/…` for jq recipes and `advanced/…` for walkthroughs. Keep shell pipelines and one-off illustrations in Markdown.
-- **[Portable skill](src/mdrefit/skills/mdrefit/SKILL.md)**. Edit the entry point, CLI and editing guides directly. Link every reference from the step where an agent needs it. Run `just docs` to generate `mdrefit-jq.md`, `frontmatter.md`, `links.md` and `generation.md`. In [jq.yaml](dev-docs/jq.yaml), `reference` routes each query and helper to its guide and defaults to `jq`. Keep site-only detail in `detail`. Edit the [link updates](dev-docs/skill-links.md) and [content generation](dev-docs/skill-generation.md) workflows at their sources. Use examples that work without the tutorial workspace.
+- **CLI and MCP references** use Cyclopts help and the default server's tool schemas. Change option names, metavars, defaults and descriptions at their source. Keep page introductions, example links and navigation in the reference templates.
+- Keep **jq examples** with their [fields](docs-source/jq/types.yaml) or [helpers](docs-source/jq/functions.yaml). The first selector appears in the public reference and CLI help. Keep task recipes, samples and shared guidance in [queries.yaml](docs-source/jq/queries.yaml). Set `group` on the first query in each section. Single-quote selectors and record exact stdout from a wide terminal with `--color never`. Use `|` for multiline results and `''` for no output. Keep JSON quotes inside the output. Add `related` entries for useful links to other selectors or helpers. Run `just docs` to refresh `describe` types and offline `mdrefit help jq` topics.
+- Edit the [CLI output reference](docs/src/content/docs/reference/output-formats.md) directly. Keep exact output and exit-code expectations in [CLI tests](tests/cli/).
+- **Runnable workflows** belong in [cli-examples.yaml](docs-source/cli-examples.yaml). Each workflow runs on a fresh copy of Project Atlas. Put one placeholder such as `<!-- {example.heading-tree} -->` on its own line. Reuse an ID across pages. Keep shell pipelines and one-off illustrations in Markdown.
+- **[Portable skill](src/mdrefit/skills/mdrefit/SKILL.md)**. Edit the entry point, CLI and editing guides directly. Edit the [skill templates](docs-source/skill/) for layout and task-specific guidance. The generator fills each slot such as `<!-- {fields.node} -->` once per page and publishes clean Markdown. Keep extended helper guidance in `detail` and use examples that work without the tutorial workspace.
 
-Each workflow starts on a fresh copy of Project Atlas unless `workspace` names a sample in `workspaces`. Getting Started uses the same files for shell setup and replay. Use `before` to reference a shared starting state when readers need it to understand the result. List the steps in order.
+Start each workflow with a short `description` of the reader's goal. It appears above the example on every destination page. Put essential prerequisites in the description or the surrounding guide.
 
-Give every command its own step, including diff reviews. Use `note` for the action and an optional `effect` to explain the result. Use `only: [cli]` to limit a step to one guide or `excerpt` to display lines containing selected strings. Tests still execute every step and check both full streams. Record `command` and `stdout`, plus literal `stdin` and `stderr` when present, `exit_code` for nonzero exits and `after` when edit history changes.
+Give every `command` its own step. Add a `note` to introduce it or an `effect` to explain the result. Supply literal `stdin` when needed, `exit_code` for nonzero exits and `after` when edit history changes. Use `excerpt` to show only stdout lines containing selected strings.
 
-Write `EDIT_ID` wherever a step uses the full ID from `prepare`. Each workflow gets its own placeholder on the site, such as `RENAME_ID` for `rename`. Starlight shares a field’s value across all matching blocks on a page.
+Group workflows by task under the section comments. Use `-1` or `-1/path` after a successful preparation. In expected streams, `{edit_id}` matches the ID in that workflow’s history. In a diff, a line containing only `␠` represents a single space on a blank context line. Everything else is literal, including final newlines. Write empty stdout as `""` and omit empty stderr. Record the full streams even for excerpts.
 
-After an intentional CLI output change, run `just update-examples`. It replays the workflows, refreshes `stdout` and `stderr`, then regenerates the guides and references. Review the diff before committing. Normal tests only read the catalogue.
+Run `just update-examples rename` to refresh an intentional change to `rename`. Omit the names to refresh all workflows. Review the YAML diff before running `just docs`. Both `just docs` and `just docs --check` read saved output without running the examples. If you remove a template, remove its output or maintain it by hand.
 
-The refresh still checks exit codes, history and file contents. For a new workflow that applies an edit, describe its expected changes in [the Atlas checks](tests/cli/examples.py). Both tests and refresh compare the entire saved workspace with that expectation. Undo must restore the original files.
-
-To add a new slot such as `query/start`, place `<!-- examples:start -->` and `<!-- /examples -->` on separate lines in the jq guide, outside code fences. The generator fills that slot in catalogue order. Edit generated examples in YAML.
+CLI end-to-end tests check both streams, exit codes, history and file contents. For a new workflow that applies an edit, describe its expected changes in [the Atlas checks](tests/cli/e2e/replay.py). Undo must restore the original files.
 
 Regenerate the docs and include the changes in your commit.
 

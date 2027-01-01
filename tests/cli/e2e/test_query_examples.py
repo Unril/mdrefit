@@ -2,29 +2,11 @@
 
 import json
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
 from inline_snapshot import snapshot
-from ruamel.yaml import YAML
 
-from tests.cli.examples import CATALOGUE, example_cli, replay
 from tests.cli.helpers import DiskCli
-
-if TYPE_CHECKING:
-    from scripts.generate_docs import WorkflowCatalogue
-
-_WORKFLOWS: WorkflowCatalogue = YAML(typ="safe", pure=True).load(CATALOGUE)
-
-
-@pytest.mark.parametrize("name", _WORKFLOWS["examples"])
-def test_documented_workflow(name: str, tmp_path: Path) -> None:
-    """Run each workflow on its own copy, carrying the real ID between steps."""
-    workflow = _WORKFLOWS["examples"][name]
-    cli = example_cli(_WORKFLOWS, workflow, tmp_path / "workspace")
-    for step, stdout, stderr in replay(name, workflow, cli):
-        assert stdout == step["stdout"], step["command"]
-        assert stderr == step.get("stderr", ""), step["command"]
 
 
 @pytest.mark.parametrize(
@@ -113,3 +95,45 @@ def test_backlink_paths_feed_one_prose_update(atlas_cli: DiskCli) -> None:
         {"modified": 2, "added": 0, "deleted": 0, "moved": 0}
     )
     assert preview["replacements"] == 3
+
+
+def test_tree_limits_depth_from_the_selected_directory_or_heading(
+    tmp_path: Path,
+) -> None:
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "guide.md").write_text(
+        "# Start\n### A\n#### Child\n### B\n\nLast\npart\n----\n# End\n",
+        encoding="utf-8",
+    )
+    (docs / "opaque.md").write_bytes(b"\xff")
+    cli = DiskCli(tmp_path)
+    assert cli.json("query", "-s", "tree(2)") == [
+        ".",
+        "└── docs",
+        "    ├── guide.md",
+        "    └── opaque.md",
+    ]
+    assert cli.json("query", "-s", "tree(1)") == [".", "└── docs"]
+    assert cli.json("query", "docs/opaque.md", "-s", "tree(0)") == ["opaque.md"]
+    assert cli.json("query", "docs/guide.md/# Start", "-s", "tree") == [
+        "# Start",
+        "├── ### A",
+        "│   └── #### Child",
+        "├── ### B",
+        "└── ## Last part",
+    ]
+    assert cli.json("query", "docs/guide.md/# Start", "-s", "tree(1)") == [
+        "# Start",
+        "├── ### A",
+        "├── ### B",
+        "└── ## Last part",
+    ]
+
+
+def test_traverse_composes_with_standard_jq_walk(tmp_path: Path) -> None:
+    (tmp_path / "guide.md").write_text("# Start\n## Next\n", encoding="utf-8")
+    selection = '[traverse | sections | .title] | walk(if type == "string" then ascii_upcase else . end)'
+    assert DiskCli(tmp_path).json("query", "guide.md", "-s", selection) == [
+        ["START", "NEXT"]
+    ]

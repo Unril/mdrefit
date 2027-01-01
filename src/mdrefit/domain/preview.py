@@ -241,7 +241,10 @@ def _move_notes(
 
 
 def _collect_op_notes(
-    effects: ChangeSet, entries: Sequence[Entry], known: frozenset[VfsPath]
+    effects: ChangeSet,
+    entries: Sequence[Entry],
+    known: frozenset[VfsPath],
+    members: Mapping[VfsPath, set[VfsPath]],
 ) -> dict[Entry, list[str]]:
     """Keep the replacement's notes separate when undo moves the original back."""
     notes: defaultdict[VfsPath, list[str]] = defaultdict(list)
@@ -251,8 +254,6 @@ def _collect_op_notes(
         for entry in entries
         if entry.action is not EntryAction.ADD
     }
-    members = _move_members(entries, effects)
-    known = known.union(*members.values())
     counts: tuple[Counter[VfsPath], Counter[VfsPath], Counter[VfsPath]] = (
         Counter(),
         Counter(),
@@ -436,13 +437,29 @@ class Review:
         )
 
     @cached_property
+    def _members(self) -> dict[VfsPath, set[VfsPath]]:
+        """Cache intermediate moved member paths for both notes and derived attribution."""
+        return _move_members(self.entries, self.effects)
+
+    @cached_property
+    def _known_paths(self) -> frozenset[VfsPath]:
+        """Include endpoints and intermediate moved paths so selector-named dirs stay physical."""
+        return self._file_paths.union(*self._members.values())
+
+    @cached_property
     def notes(self) -> dict[Entry, list[str]]:
-        return _collect_op_notes(self.effects, self.entries, self._file_paths)
+        return _collect_op_notes(
+            self.effects, self.entries, self._known_paths, self._members
+        )
 
     @cached_property
     def derived(self) -> set[VfsPath]:
-        return _derived_files(self.effects, self._file_paths)
+        return _derived_files(self.effects, self._known_paths)
 
     def is_derived(self, entry: Entry) -> bool:
-        """A move is a direct operation even if all its text edits were automatic."""
-        return entry.source is None and entry.path in self.derived
+        """A move or directory entry is never attributed as automatic-only."""
+        return (
+            entry.source is None
+            and entry.directory_action is None
+            and entry.path in self.derived
+        )

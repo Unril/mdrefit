@@ -1,0 +1,172 @@
+samples:
+  guide.md:
+    description: Start with only this file in the workspace (UTF-8, LF, final newline).
+    content: |
+      ---
+      title: Guide
+      ---
+
+      [Help](missing.md#faq)
+
+      # FAQ
+
+      Answer.
+
+      ## Tips
+
+      Try the café.
+
+      # FAQ
+
+      More.
+
+      [first]: #faq
+      [tips]: #tips
+      [second]: #faq-1
+      [home]: guide.md
+  code.md:
+    description: 'Create `code.md` in a separate directory. From there, run `mdrefit query code.md -s ''.all_code_blocks[].code''`. The first block belongs to the document. The second belongs to the Demo section and starts with YAML. Return to the directory containing `guide.md` for the other examples.'
+    content: |
+      ```python
+      print(0)
+      ```
+
+      # Demo
+
+      ```Py title=demo
+      ---
+      title: Demo
+      ---
+      print(1)
+      ```
+
+defaults:
+  sample: guide.md
+  prepare: prepare move guide.md manual.md
+  root: guide.md
+  query_root: '.'
+  edit_root: &edit EDIT_ID
+
+guidance:
+  roots: 'Use `mdrefit query ROOT -s ''EXPR''` or MCP `query(root=..., select=...)`. A path selects a node. A bare ID selects a review. `ID/path` reads the draft, `ID/.` its workspace. Use `-1` for the latest edit and `./abc` to force a live path.'
+  projection: 'Use `keys` for names or `describe` for types. Whole records show only the summary fields below. Select other fields by name, such as `.title`. Missing keys read as `null`.'
+  streams: 'Emit records separately for paging. Use `[EXPR]` to collect a stream into one array result.'
+  arrays: 'Filter with `select(...)` before collecting. `unique` and `group_by(...)` take arrays. Use `[]` to emit individual results again.'
+
+queries:
+  children:
+    group: Explore a workspace
+    question: What is directly under this directory?
+    explanation: '`.children[]` emits one summary per immediate child. Use `traverse` for the input and all descendants.'
+    reference: mdrefit-jq
+    select: '.children[]'
+    expected: |
+      {"path": "guide.md", "kind": "document"}
+  files:
+    question: Which files are in the subtree?
+    reference: mdrefit-jq
+    select: 'traverse_fs | files | .path'
+    expected: |
+      guide.md
+  metadata:
+    question: Which documents have frontmatter and what keys do they use?
+    reference: frontmatter
+    select: |-
+      traverse_fs | documents
+      | select(.frontmatter != null)
+      | {path, keys: (.frontmatter | keys)}
+    expected: |
+      {"path": "guide.md", "keys": ["title"]}
+
+  headings:
+    group: Find headings and read sections
+    question: Where are the headings?
+    reference: mdrefit-jq
+    explanation: 'Project the fields you need to include the line and slug alongside the path.'
+    select: 'traverse | sections | {path, level, slug, line}'
+    expected: |
+      {"path": "guide.md/# FAQ[1]", "level": 1, "slug": "faq", "line": 7}
+      {"path": "guide.md/# FAQ[1]/## Tips", "level": 2, "slug": "tips", "line": 11}
+      {"path": "guide.md/# FAQ[2]", "level": 1, "slug": "faq-1", "line": 15}
+  repeated-headings:
+    question: Which sibling headings repeat?
+    reference: mdrefit-jq
+    select: 'traverse | sections | select(.occurrence != null) | .path'
+    expected: |
+      guide.md/# FAQ[1]
+      guide.md/# FAQ[2]
+  relative-depth:
+    question: Which headings are one step from this document?
+    root: guide.md
+    select: 'traverse(1) | sections | .path'
+    expected: |
+      guide.md/# FAQ[1]
+      guide.md/# FAQ[2]
+    explanation: 'The document is at relative depth zero. Tips is two steps away.'
+  section-text:
+    question: How do I distinguish direct text from the entire section?
+    root: 'guide.md/# FAQ[1]'
+    select: '{body, content}'
+    expected: |
+      {"body": "\nAnswer.\n\n", "content": "# FAQ\n\nAnswer.\n\n## Tips\n\nTry the café.\n\n"}
+  collect-results:
+    group: Understand result streams
+    question: How do I return all heading titles in one result?
+    select: '[traverse | sections | .title]'
+    expected: |
+      ["FAQ", "Tips", "FAQ"]
+  missing-field:
+    question: What does a missing field return?
+    root: 'guide.md/# FAQ[1]/## Tips'
+    select: '.occurrence'
+    expected: |
+      null
+    explanation: 'Only repeated sibling headings have an occurrence index.'
+  optional-iteration:
+    question: How can I skip nodes without links?
+    select: '.links[]? | .target'
+    expected: ''
+    explanation: 'The workspace directory has no links field. The optional iterator emits zero results.'
+
+  local-targets:
+    group: Inspect links and references
+    question: Which local targets exist even if a fragment is broken?
+    explanation: 'Collect the paths before applying `unique[]`. The optional iterator skips nodes without links.'
+    reference: links
+    select: |-
+      [traverse | .resolved_links[]?
+       | select(.status == "ok" or .status == "broken_fragment")
+       | .resolved] | unique[]
+    expected: |
+      guide.md
+  broken-links:
+    question: Which links are broken?
+    reference: links
+    select: '.audit.broken[] | {source, line, target, status}'
+    expected: |
+      {"source": "guide.md", "line": 5, "target": "missing.md#faq", "status": "broken_file"}
+  literal-targets:
+    question: How do written destinations compare with resolved paths?
+    root: guide.md/@references
+    select: '.resolved_links[] | {target, resolved}'
+    expected: |
+      {"target": "#faq", "resolved": "guide.md"}
+      {"target": "#tips", "resolved": "guide.md"}
+      {"target": "#faq-1", "resolved": "guide.md"}
+      {"target": "guide.md", "resolved": "guide.md"}
+  edit-diff:
+    group: Review prepared edits
+    question: Which link definitions changed in the preview?
+    root: *edit
+    select: '.diff | split("\n")[] | select(startswith("+[") or startswith("-["))'
+    expected: |
+      -[home]: guide.md
+      +[home]: manual.md
+    explanation: 'A bare ID opens the review. This filter extracts changed link definitions from the full diff.'
+  draft-files:
+    question: Which files would exist after applying the edit?
+    root: EDIT_ID/.
+    select: 'traverse_fs | files | .path'
+    expected: |
+      manual.md
+    explanation: 'Append `/.` to the edit ID to read the draft workspace.'

@@ -1,0 +1,13 @@
+{
+  "plugins": ["npm:dprint-plugin-yaml@0.6.0", "npm:@dprint/markdown@0.31.1", "npm:@dprint/json@0.28.3"],
+  "markdown": {
+    "textWrap": "never",
+    "table.cellPadding": "space",
+    "list.unorderedMarker": "dashes",
+    "emphasisKind": "underscores"
+  },
+  "lineWidth": 120,
+  "yaml": {
+    "quotes": "forceSingle"
+  }
+}

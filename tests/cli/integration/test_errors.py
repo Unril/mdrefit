@@ -13,6 +13,7 @@ from mdrefit.backend import EditBackend
 from mdrefit.cli import ExitCode, main
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import (
+    STORAGE_WARNINGS,
     CommitError,
     ConflictError,
     MdrefitError,
@@ -168,7 +169,7 @@ def test_command_typo_json() -> None:
         {
             "error": "InputError",
             "code": "INVALID_OPERATION",
-            "message": 'Unknown command "qury". Did you mean "query"? Available commands: prepare, query, apply, undo, status, gc, mcp.',
+            "message": 'Unknown command "qury". Did you mean "query"? Available commands: prepare, query, help, apply, undo, status, gc, mcp.',
         }
     )
 
@@ -200,12 +201,45 @@ def test_whole_section_update_requires_old_before_dispatch() -> None:
     assert not cli.calls
 
 
-def test_move_help_lists_input_flags() -> None:
+@pytest.mark.parametrize(
+    ("command", "guidance"),
+    [
+        ("", ("[GLOBAL OPTIONS] COMMAND", "DIR", "query", "help jq")),
+        (
+            "query",
+            (
+                "[ROOT] [OPTIONS]",
+                "NAME VALUE",
+                "NAME JSON",
+                "workspace root",
+                "mdrefit help jq",
+            ),
+        ),
+        ("help", ("mdrefit help jq [TOPIC]", ".path", "traverse")),
+        ("prepare", ("include_ignored_glob", "before_context", "after_context")),
+        (
+            "prepare move",
+            ("mdrefit prepare move SOURCE DESTINATION", "--from-json", "--from-lines"),
+        ),
+        ("prepare copy", ("query each source in order", "current draft")),
+        ("prepare insert", ("--from and --select", "piped text", "--content-file")),
+        (
+            "prepare update",
+            (
+                "--from and --select",
+                "piped text",
+                "--old-file",
+                "replace the whole fragment",
+            ),
+        ),
+    ],
+)
+def test_command_help_explains_inputs(command: str, guidance: tuple[str, ...]) -> None:
     cli = make_cli()
-    assert cli.run(["prepare", "move", "--help"]) == ExitCode.SUCCESS
-    assert "--to" in cli.out.getvalue()
-    assert "--from-json" in cli.out.getvalue()
-    assert "--from-lines" in cli.out.getvalue()
+    assert cli.run([*command.split(), "--help"]) == ExitCode.SUCCESS
+    help_text = " ".join(cli.out.getvalue().split())
+    for phrase in guidance:
+        assert phrase in help_text
     assert not cli.err.getvalue()
 
 
@@ -233,6 +267,29 @@ def test_workspace_open_failure(
     deps = replace(base.deps, open_workspace=fail)
     assert main(["query"], deps=deps) == expected_exit
     assert message in base.err.getvalue()
+
+
+def test_keyboard_interrupt_preserves_color_and_flushes_storage_warnings() -> None:
+    """KeyboardInterrupt keeps parsed --color and flushes captured storage_warnings first."""
+
+    def interrupt_with_warning(_root: str | None) -> VirtualWorkspace:
+        warnings = STORAGE_WARNINGS.get()
+        if warnings is not None:
+            warnings.append("buffered storage warning")
+        raise KeyboardInterrupt
+
+    base = make_cli()
+    deps = replace(base.deps, open_workspace=interrupt_with_warning)
+
+    code = main(["--color", "always", "--error-format", "json", "query"], deps=deps)
+
+    assert code is ExitCode.INTERRUPTED
+    err = base.err.getvalue()
+    assert "buffered storage warning" in err
+    assert "interrupted" in err
+    assert err.index("buffered storage warning") < err.index("interrupted")
+    interrupted_line = next(line for line in err.splitlines() if "interrupted" in line)
+    assert "\x1b[" in interrupted_line
 
 
 def test_patch_keeps_color_and_warnings_off_stdout() -> None:

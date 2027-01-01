@@ -1,6 +1,7 @@
-"""Generated from dev-docs/jq.yaml by just docs."""
+"""Generated from docs-source/jq/types.yaml by just docs."""
 
 NODE = {
+    "all_code_blocks": "code_block[]",
     "audit": "audit",
     "backlinks": "link[]",
     "body": "string",
@@ -8,6 +9,7 @@ NODE = {
     "body_start": "integer or null",
     "bom": "boolean",
     "children": "node[]",
+    "code_blocks": "code_block[]",
     "content": "string",
     "depth": "integer",
     "depth_fs": "integer",
@@ -35,6 +37,17 @@ NODE = {
     "stem": "string",
     "suffix": "string",
     "title": "string",
+}
+
+CODE_BLOCK = {
+    "body": "string",
+    "code": "string",
+    "end_line": "integer",
+    "frontmatter": "object or null",
+    "info": "string",
+    "lang": "string or null",
+    "line": "integer",
+    "path": "string",
 }
 
 LINK = {

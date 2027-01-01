@@ -1,5 +1,7 @@
 # Generate Markdown indexes and linked content
 
+<!-- {helpers.generation} -->
+
 ## Generate content
 
 Preview a TOC up to three steps below the document. `.changes[].after` shows the entire updated file, including unchanged text. Review the full edit using the ID on stderr.

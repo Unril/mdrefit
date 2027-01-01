@@ -155,6 +155,44 @@ async def test_edit_frontmatter_then_replace_only_the_parent_section_body(
     )
 
 
+async def test_fragment_destination_tracks_renamed_duplicate_in_draft(
+    mcp_client: Client[FastMCPTransport], workspace: Path
+) -> None:
+    guide = workspace / "guide.md"
+    original = b"# Guide\n\n## Group\n\n### Setup\n\n### Setup\n"
+    guide.write_bytes(original)
+    rename = {
+        "op": "update",
+        "paths": ["guide.md#setup-1"],
+        "scope": "heading",
+        "old": "Setup",
+        "new": "Install",
+    }
+    insert = {
+        "op": "insert",
+        "destination": "guide.md#install",
+        "content": "#### Run\n",
+    }
+    preview = await call_ok(
+        mcp_client, "prepare_edit", {"operations": [rename, insert]}
+    )
+    ref = {"edit_id": preview["edit_id"]}
+    projected = await call_ok(
+        mcp_client,
+        "query",
+        {"root": f"{preview['edit_id']}/guide.md#run", "select": ".path"},
+    )
+    assert projected["items"] == ["guide.md/# Guide/## Group/### Install/#### Run"]
+    assert guide.read_bytes() == original
+    await call_ok(mcp_client, "apply_edit", ref)
+    assert (
+        guide.read_bytes()
+        == b"# Guide\n\n## Group\n\n### Setup\n\n### Install\n#### Run\n"
+    )
+    await call_ok(mcp_client, "undo_edit", ref)
+    assert guide.read_bytes() == original
+
+
 async def test_insert_section_before_sibling_and_undo(
     mcp_client: Client[FastMCPTransport], workspace: Path, source_guide: Path
 ) -> None:

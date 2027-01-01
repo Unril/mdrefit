@@ -1733,3 +1733,113 @@ def test_verify_evidence_detects_deleted_case_aliased_replacement() -> None:
     )
     with raises_conflict(Reason.MODIFIED):
         committed.prepare_undo(removed_alias)
+
+
+@pytest.mark.parametrize(
+    ("base_files", "op", "occupied_bytes", "target"),
+    [
+        pytest.param(
+            {},
+            Insert(
+                content="# New\n\nBody.\n", destination=VfsDestination.parse("new.md")
+            ),
+            b"# Existing\n",
+            PurePosixPath("new.md"),
+            id="single-section-created-receiver",
+        ),
+        pytest.param(
+            {},
+            Insert(
+                content="---\ntitle: New\n---\n\nBody.\n",
+                destination=VfsDestination.parse("new.md"),
+            ),
+            b"# Existing\n",
+            PurePosixPath("new.md"),
+            id="full-document-insert",
+        ),
+        pytest.param(
+            {PurePosixPath("src.bin"): b"\x00\x01"},
+            Insert(
+                content=VfsPath.parse("src.bin"),
+                destination=VfsDestination.parse("dst.bin"),
+            ),
+            b"\xff\xfe",
+            PurePosixPath("dst.bin"),
+            id="binary-copy-restore-only",
+        ),
+    ],
+)
+def test_replay_rejects_occupied_literal_insert_and_restore_destinations(
+    base_files: dict[PurePosixPath, bytes],
+    op: Insert,
+    occupied_bytes: bytes,
+    target: PurePosixPath,
+) -> None:
+    """Occupied insert, created-receiver, and restore-only copy destinations fail replay as OCCUPIED."""
+    base = Snapshot(base_files)
+    tx, _ = plan(base, (op,))
+    occupied = Snapshot(dict(base_files) | {target: occupied_bytes})
+
+    with raises_conflict(Reason.OCCUPIED):
+        tx.revalidate(occupied)
+
+
+@pytest.mark.parametrize(
+    ("first_op", "expected_files"),
+    [
+        pytest.param(
+            Remove(target=VfsPath.parse("a.md")),
+            {PurePosixPath("a.md"): b"# New\n"},
+            id="remove-then-insert",
+        ),
+        pytest.param(
+            Move(
+                source=VfsPath.parse("a.md"),
+                destination=VfsDestination.parse("b.md"),
+            ),
+            {PurePosixPath("b.md"): b"# Old\n", PurePosixPath("a.md"): b"# New\n"},
+            id="move-then-insert",
+        ),
+    ],
+)
+def test_replay_preserves_ordered_name_reuse(
+    first_op: Remove | Move, expected_files: dict[PurePosixPath, bytes]
+) -> None:
+    """Step-draft vacancy checks preserve planned reuse and round-trip through apply and undo."""
+    base = Snapshot({PurePosixPath("a.md"): b"# Old\n"})
+    tx, _ = plan(
+        base,
+        (
+            first_op,
+            Insert(content="# New\n", destination=VfsDestination.parse("a.md")),
+        ),
+    )
+
+    tx.revalidate(base)
+    committed, applied = commit(base, tx)
+
+    assert applied.files == expected_files
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_replay_preserves_case_only_move_on_case_insensitive_workspace() -> None:
+    """Step-draft vacancy checks allow revalidating and undoing a case-only rename."""
+    source = PurePosixPath("a.md")
+    dest = PurePosixPath("A.md")
+    base = Snapshot({source: b"# A\n"}, case_insensitive=True)
+    tx, _ = plan(base, (move_file(source, dest),))
+
+    tx.revalidate(base)
+    committed, applied = commit(base, tx)
+
+    assert applied.files == {dest: b"# A\n"}
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_plan_rejects_cyclic_three_way_swap() -> None:
+    """A three-way swap through a temporary path remains rejected by physical relocation rules."""
+    a, b, tmp = PurePosixPath("a.md"), PurePosixPath("b.md"), PurePosixPath("tmp.md")
+    base = Snapshot({a: b"# A\n", b: b"# B\n"})
+
+    with raises_conflict(Reason.CONSTRAINT, match="occupied before publication"):
+        plan(base, (move_file(a, tmp), move_file(b, a), move_file(tmp, b)))

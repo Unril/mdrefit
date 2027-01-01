@@ -39,6 +39,7 @@ _ADDRESS_PART = re.compile(
     r"((?:\\[/\\\[\]]|[^/\\\[\]\x00\r\n])+)(?:\[([1-9][0-9]*)\])?(?=/|$)"
 )
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_DOCUMENT_FRAGMENT = re.compile(r"(.+\.md)(#.*)", re.IGNORECASE)
 _METADATA_NAMES = {fmt.name_in_document: fmt for fmt in FrontmatterFormat}
 
 
@@ -361,6 +362,18 @@ class VfsPath:
 
     parts: tuple[VfsPathPart, ...] = ()
 
+    def fragment_candidates(self) -> Iterator[tuple[VfsPath, VfsPath, str]]:
+        """Find potential document fragments in path order, before any workspace I/O."""
+        for index, part in enumerate(self.parts):
+            if not part.is_physical:
+                break
+            if "#" not in part.name:
+                continue
+            match = _DOCUMENT_FRAGMENT.fullmatch(part.name)
+            if match:
+                prefix = VfsPath(self.parts[: index + 1])
+                yield prefix, prefix.parent.child(match[1]), match[2]
+
     @classmethod
     def from_posix(cls, text: str) -> VfsPath:
         """Convert a relative POSIX path string, stripping '.' and empty segments while rejecting roots and '..'."""
@@ -623,6 +636,7 @@ class VfsDestination:
 
     path: VfsPath
     before: VfsPathPart | None = None
+    before_fragment: VfsPath | None = None
 
     @classmethod
     def parse(cls, path: str, *, before: str | None = None) -> VfsDestination:
@@ -630,6 +644,10 @@ class VfsDestination:
         target = VfsPath.parse_operation(path)
         if before is None:
             return cls(target)
+        if ".md#" in before.lower() and not before.startswith("#"):
+            candidate = VfsPath.parse_operation(before)
+            if any(candidate.fragment_candidates()):
+                return cls(target, before_fragment=candidate)
         parts = tuple(address_parts(before))
         if len(parts) != 1 or parts[0][0] in (".", ".."):
             raise InputError(

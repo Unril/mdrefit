@@ -310,7 +310,7 @@ class TextChange:
     excluded: tuple[Span, ...] = ()
     final_excluded: tuple[Span, ...] = ()
     derived_kind: DerivedKind | None = None
-    replay_mode: ReplayMode = ReplayMode.SCOPED
+    replay_mode: ReplayMode
     scope: UpdateScope | None = None
     context: UpdateContext | None = None
     retry_owner: VfsPath | None = None

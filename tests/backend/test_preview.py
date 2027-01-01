@@ -14,7 +14,18 @@ from dirty_equals import IsPartialDict
 from mdrefit._compat import freeze
 from mdrefit.backend import Backend, EditResult
 from mdrefit.common import MAX_FILE_BYTES, EditId, EditRef
-from mdrefit.domain.changes import BatchPreview, ChangeSet, FileChangeStats, FilePreview
+from mdrefit.domain.changes import (
+    BatchPreview,
+    ChangeSet,
+    DerivedKind,
+    FileChangeStats,
+    FilePreview,
+    FragmentSource,
+    ReplayMode,
+    TextChange,
+)
+from mdrefit.domain.documents import Fragment
+from mdrefit.domain.edits import CharOffset, Edit
 from mdrefit.domain.intents import (
     Insert,
     Move,
@@ -26,7 +37,7 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.domain.preview import PreviewMode, Review, diff_stats
+from mdrefit.domain.preview import EntryAction, PreviewMode, Review, diff_stats
 from mdrefit.engine import NoopResult
 from mdrefit.errors import InputErrorCode, StorageErrorCode
 from mdrefit.jq.edits import EditView, changes
@@ -43,9 +54,13 @@ from mdrefit.storage.batch import (
 )
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.projection import ProjectedWorkspace
-from tests.assertions import raises_input, raises_storage, snapshot_tree
+from tests.assertions import (
+    raises_input,
+    raises_storage,
+    snapshot_tree,
+)
 
-from .support import inspect_edit, move_file, prepare
+from .support import inspect_edit, move_file, plan, prepare
 
 
 def _review(batch: FileBatch) -> Review:
@@ -136,6 +151,37 @@ def test_ops_follow_updates_through_intermediate_names(
         "update (1)",
         f"move: {member(intermediate)} -> {member(target)}",
     ]
+
+
+def test_review_derived_tracks_non_root_selector_named_intermediate_dir() -> None:
+    """Direct updates via non-root selector-named intermediate directories stay non-derived."""
+    orig = PurePosixPath("dir/a.md")
+    other = PurePosixPath("other.md")
+    base = Snapshot(
+        {orig: b"# Title\n\nOld [ref](../other.md).\n", other: b"# Other\n"},
+        frozenset({PurePosixPath("p")}),
+    )
+    _, cand = plan(
+        base,
+        (
+            move_file(PurePosixPath("dir"), PurePosixPath("p/# stage/sub")),
+            Update(
+                target=VfsPath.parse("p/# stage/sub/a.md"),
+                scope=UpdateScope.PROSE,
+                old="Old",
+                new="New",
+            ),
+            move_file(PurePosixPath("p/# stage/sub"), PurePosixPath("dir")),
+            move_file(other, PurePosixPath("moved.md")),
+        ),
+    )
+
+    rev = cand.review(FileSystem(base).workspace)
+    entry = next(e for e in rev.entries if e.path == VfsPath.parse("dir/a.md"))
+
+    assert any(note.startswith("update (") for note in rev.notes[entry])
+    assert VfsPath.parse("dir/a.md") not in rev.derived
+    assert not rev.is_derived(entry)
 
 
 @pytest.mark.parametrize("suffix", ["", "/guide.md"], ids=["file", "directory"])
@@ -1240,6 +1286,7 @@ def test_preview_physical_change_files_are_direct_and_noted() -> None:
         PhysicalAction,
         PhysicalChange,
         RemovedFile,
+        ReplayMode,
         TextChange,
     )
     from mdrefit.domain.documents import Fragment
@@ -1262,6 +1309,7 @@ def test_preview_physical_change_files_are_direct_and_noted() -> None:
                     source=FragmentSource("x\n"),
                     edits=(Edit(start=CharOffset(0), end=CharOffset(1), text="y"),),
                     derived_kind=DerivedKind.LINK_REPAIR,
+                    replay_mode=ReplayMode.EXACT,
                 ),
             )
         ),
@@ -1271,3 +1319,39 @@ def test_preview_physical_change_files_are_direct_and_noted() -> None:
     (entry,) = review.entries
     assert not review.is_derived(entry)
     assert "remove: sub/a.md" in review.notes[entry]
+
+
+def test_review_is_derived_excludes_removed_directory_matching_repaired_heading() -> (
+    None
+):
+    """A removed directory entry is never flagged automatic-only even if its path is in derived."""
+    dir_path = VfsPath.parse("docs.md/# Notes")
+    review = Review(
+        effects=ChangeSet(
+            write_set=(
+                TextChange(
+                    owner=dir_path,
+                    final_owner=dir_path,
+                    fragment=Fragment.BODY,
+                    source=FragmentSource("See [Target](target.md).\n"),
+                    edits=(
+                        Edit(start=CharOffset(13), end=CharOffset(22), text="moved.md"),
+                    ),
+                    derived_kind=DerivedKind.LINK_REPAIR,
+                    replay_mode=ReplayMode.EXACT,
+                ),
+            )
+        ),
+        workspace=FileSystem(Snapshot({})).workspace,
+        batch=BatchPreview(
+            files=(FilePreview(path=dir_path, before="x\n", after="y\n"),),
+            removed_directories=(dir_path,),
+        ),
+    )
+
+    file_entry, dir_entry = review.entries
+
+    assert dir_entry.directory_action is EntryAction.DELETE
+    assert dir_entry.path in review.derived
+    assert review.is_derived(file_entry)
+    assert not review.is_derived(dir_entry)

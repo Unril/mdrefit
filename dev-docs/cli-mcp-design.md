@@ -1,6 +1,6 @@
 # CLI and MCP design
 
-Resolve `.` and `./` consistently across operations, including destinations and patch targets. Each endpoint must still have a valid kind. `before` accepts a single sibling such as `## Setup[2]`. See the [generated CLI reference](./cli-reference.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md).
+Resolve `.` and `./` consistently across operations, including destinations and patch targets. Each endpoint must still have a valid kind. CLI and MCP accept `guide.md#setup-1` for an existing section after checking literal names. Resolve each step against its current draft. Use a full heading path to create a section. `before` accepts a sibling segment such as `## Setup[2]` or a full fragment address that resolves to a sibling. See the [generated CLI reference](../docs/src/content/docs/reference/cli.md) and [MCP reference](../docs/src/content/docs/reference/mcp-tools.md).
 
 **Prepare once, inspect as often as needed.** CLI and MCP share one history per workspace. Keep the full ID for retries. See [query, jq and output formats](./query-and-preview.md), [tool signatures](#tool-signatures-and-response-types) and [exit codes](#error-formatting-and-exit-codes).
 
@@ -70,9 +70,9 @@ Positions use a minus sign followed by a positive decimal integer without leadin
 
 - `--workspace PATH` / `-W PATH`: Workspace root. Resolution precedence is `--workspace` / `-W` > `MCP_WORKSPACE_ROOT` > `cwd`.
 - `--error-format human|json`: Format diagnostics on stderr as human-readable prose (default) or structured JSON matching the shared MCP error schema (see [Error formatting and exit codes](#error-formatting-and-exit-codes)).
-- `--color auto|always|never` controls ANSI styling independently of layout. `auto` disables color on pipes and when [`NO_COLOR`](https://no-color.org/) is nonempty. `always` overrides both checks. `never` disables styling everywhere. Literal text, raw, patch and JSON errors always stay uncolored.
+- `--color auto|always|never` controls ANSI styling independently of layout. `auto` disables color on pipes and when [`NO_COLOR`](https://no-color.org/) is nonempty. `always` overrides both checks. `never` disables styling everywhere. Terminal text can highlight Markdown source, selected code and existing tree guides and captions. Keep these previews separate from exact string writes. Raw, patch and JSON errors always stay uncolored.
 
-**CLI output.** All six data commands honor an explicit supported `-F` or `--format`. Default to `text` for terminal stdout and `ndjson` for captured or redirected stdout, regardless of stdin. See the [format catalogue](./output-formats.yaml) for supported combinations and result shapes.
+**CLI output.** All six data commands honor an explicit supported `-F` or `--format`. Default to `text` for terminal stdout and `ndjson` for captured or redirected stdout, regardless of stdin. See the [output reference](../docs/src/content/docs/reference/output-formats.md) for supported combinations and result shapes.
 
 ### MCP `workspace` tool and per-call override
 
@@ -96,7 +96,7 @@ Both CLI `mdrefit query [ROOT]` and MCP `query(...)` expose one read-only surfac
 - [Views and scope](./query-and-preview.md#views-and-scope) covers root addressing, `./` disambiguation, exact spelling, ignored roots and external read sources.
 - [Running queries](./query-and-preview.md#running-queries) explains CLI flags, MCP paging (`skip`, `next_skip` and the 32 KiB page budget) and `.audit` diagnostics.
 - [Query output formats](./query-and-preview.md#query-output-formats) shows `-F`/`--format` modes, TTY and pipe defaults and which stream receives each result.
-- The [jq catalogue](./jq.yaml) defines types, fields, loading rules and functions with examples. The [query guide](./query-and-preview.md#query-record-reference) explains how the records interact.
+- The [jq catalogue](../docs-source/jq/) defines types, fields, loading rules and functions with examples. The [query guide](./query-and-preview.md#query-record-reference) explains how the records interact.
 
 ## Preparing and previewing edits
 
@@ -234,7 +234,7 @@ For generated text use `copy SOURCE --to DEST -s EXPR`, or supply `--from ROOT -
 
 For `update`, supply `--old TEXT` or `--old-file PATH` for a literal replacement. Omitting both replaces a whole fragment where supported. See [matching an update](#matching-an-update) for scope, context and uniqueness rules.
 
-For `move`, `copy` and `insert`, `--before PART` names a sibling (`VfsPathPart`). See [choosing an operation](#choosing-an-operation) for transfer destinations, donor metadata and link repair.
+For `move`, `copy` and `insert`, `--before` names a sibling by segment or document fragment. See [choosing an operation](#choosing-an-operation) for transfer destinations, donor metadata and link repair.
 
 **Only one input may read stdin across the whole command chain.** An explicit `-` reserves the stream for that argument. For example, `update --from-lines -` needs an explicit replacement from `--new` or a separate file. A later step that tries to read stdin again, even implicitly, fails with `ExitCode.INVALID_INPUT` (`2`) before preparation.
 
@@ -281,11 +281,11 @@ The second undo returns `noop`. The last apply rechecks the original review and 
 
 ### MCP `apply_edit` and `undo_edit` tools
 
-Call either tool with `edit_id` and an optional workspace. Both accept the same [references](#edit-references) as an edit-root query. Set `idempotent_hint=False` because a new edit or GC can change which edit a short reference selects. Retry with the full ID. See [a successful move and a conflict](./query-and-preview.md#mcp-request-and-response-for-a-move).
+Call either tool with `edit_id` and an optional workspace. Both accept the same [references](#edit-references) as an edit-root query. Set `idempotent_hint=False` because a new edit or GC can change which edit a short reference selects. Retry with the full ID. See [structured previews](./query-and-preview.md#structured-preview).
 
 ## Maintenance and server commands (CLI-only)
 
-`status` and `gc` use the selected workspace unless you pass `--all`. For flags, output and retention, see the [generated CLI reference](./cli-reference.md#mdrefit-status) and [current cleanup rules](../docs/src/content/docs/concepts/safety-and-transactions.md#manage-saved-edits).
+`status` and `gc` use the selected workspace unless you pass `--all`. For flags, output and retention, see the [generated CLI reference](../docs/src/content/docs/reference/cli.md#mdrefit-status) and [current cleanup rules](../docs/src/content/docs/concepts/safety-and-transactions.md#manage-saved-edits).
 
 ### Status output
 
@@ -350,7 +350,7 @@ MCP tool errors and CLI `--error-format json` share the diagnostic fields below.
 - `message`: human-readable description.
 - Optional fields: `reason` (`Reason`, always present on `ConflictError` and optionally on `TransactionError`), `path` and `cleanup_warnings` (on `CommitError`), and `uncertain_paths` (on `EDIT_INCOMPLETE`).
 
-During initial preparation, a logical conflict reports `ConflictError` directly. When checking a saved review, forward preview and apply report `FILE_CHANGED`. Inverse preview and undo report `UNDO_FILE_CHANGED`. See [a move that conflicts after review](./query-and-preview.md#mcp-request-and-response-for-a-move) for a JSON example.
+During initial preparation, a logical conflict reports `ConflictError` directly. When checking a saved review, forward preview and apply report `FILE_CHANGED`. Inverse preview and undo report `UNDO_FILE_CHANGED`. See [preview conflict handling](./query-and-preview.md#structured-preview).
 
 See the [CLI exit codes and query precedence](../docs/src/content/docs/reference/cli.md#exit-codes) for shell scripts. [`ExitCode.from_error`](../src/mdrefit/cli/context.py) maps backend errors by code. In particular, `PATH_OUTSIDE_WORKSPACE`, `PATH_RESERVED` and `INVALID_WORKSPACE` count as invalid input. Other storage errors count as failures. [`cmd_query`](../src/mdrefit/cli/commands.py) chooses the status of a completed query after emitting the result page.
 
@@ -382,7 +382,7 @@ fd -e md . docs \
 
 Inspect `mdrefit query EDIT_ID` without a path filter. Use `-s '.changes[].operations'` to understand each change. See [preview inspection and patch export](../docs/src/content/docs/guides/cli-workflows.md#inspect-previews-recent-edits-and-export-patches) for a file-by-file review.
 
-For complete examples, see [building operations from queries](./query-and-preview.md#using-query-results), [moving only H2 FAQ sections](./architecture-scenarios.md#s21-move-queried-sections-into-a-new-file), [editing frontmatter in sequence](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter) and [multi-path removal](./architecture-scenarios.md#s30-remove-vfs-entries-in-order).
+See [building operations from queries](./query-and-preview.md#using-query-results-as-edit-input), [moving only H2 FAQ sections](./architecture-scenarios.md#s21-move-queried-sections-into-a-new-file), [editing frontmatter in sequence](./architecture-scenarios.md#s25-create-update-and-remove-yaml-frontmatter) and [multi-path removal](./architecture-scenarios.md#s30-remove-vfs-entries-in-order).
 
 For `EDIT_INCOMPLETE`, follow [Incomplete edits](../docs/src/content/docs/concepts/safety-and-transactions.md#incomplete-edits).
 
@@ -448,6 +448,10 @@ Reuse the [architecture diagram](./architecture.md#layered-architecture) and the
 | Structured output | [Highlight](https://rich.readthedocs.io/en/latest/highlighting.html) JSON, NDJSON and edit summaries when color is enabled. |
 | Diagnostics | Disable markup, highlighting and emoji on stderr. Keep JSON errors and patch output uncolored. |
 
+Terminal highlighting may normalize tabs, control characters and line endings. Let the highlighter render its preview directly. Preserve bare source exactly in plain output. For selected text append LF only if missing. Preserve pipe, raw and patch contracts.
+
+Style direct `SourceString` table cells by language. Keep ordinary strings literal. Distinguish history statuses, IDs and timestamps and dim tree guides. In every format, `tree` and `tree(n)` use canonical section segments with heading levels, escaped titles and occurrence indexes.
+
 Share a [console](https://rich.readthedocs.io/en/latest/console.html) [theme](https://rich.readthedocs.io/en/latest/style.html#themes). Use standard colors 1-6, bold, dim and italic. Avoid bright slots and background padding.
 
 Use one adaptive formatter for terminal JSON and generic text values. Measure plain strings with `len` against the injected terminal width (fallback 100), accounting for indentation and punctuation. Expand containers that exceed the available space with two-space indentation. Keep long strings intact. Redirected JSON uses one compact document. NDJSON always writes one compact line per value. Preserve dedicated text renderers and existing envelopes.
@@ -459,11 +463,12 @@ Use original keys as bold table headers with light column separators and a heade
 #### Startup and checks
 
 - Defer heavy CLI imports with [lazy loading](https://peps.python.org/pep-0810/). Load MCP only for server work or schema generation. Use a fresh server instance for each, with the same tool registration rules.
-- Run `just docs` to refresh references and `just docs --check` to detect drift. [The generator](../scripts/generate_docs.py) uses [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) for both CLI references and the FastMCP tool list for the MCP reference. Shared step options appear once with their applicable operations. For example, `prepare --from-json` reads operations and `prepare move --from-json` reads paths, so the two entries stay separate.
-- [jq.yaml](./jq.yaml) defines the lookup data for the [skill reference](../src/mdrefit/skills/mdrefit/references/mdrefit-jq.md) and the marked blocks on the [query fields page](../docs/src/content/docs/reference/query-fields.md). [Catalogue tests](../tests/test_query_catalogue.py) check coverage and evaluate examples against the adapter.
-- [Workflow tags](./examples.yaml) route worked examples to the README, home page, Getting Started, virtual paths and workflow guides. The [marked sections](../CONTRIBUTING.md#checks-before-opening-a-pr) follow catalogue order.
-- Generate the jq, frontmatter, links and generation guides from the catalogue. The links and generation guides also include [link updates](skill-links.md) and [generated content](skill-generation.md). Edit the skill entry, CLI and [editing guide](../src/mdrefit/skills/mdrefit/references/editing.md) directly. Keep sample files and example results on the site.
-- Tutorial replay defaults to Project Atlas. A named workspace can supply literal sample files for both setup instructions and replay. Replay simulates a terminal with color disabled, checks every step, including steps omitted from a page, and compares complete output even when a guide shows only an excerpt.
+- Run `just docs` to refresh references and `just docs --check` to detect drift. [The generator](../scripts/docs/generate.py) uses [Cyclopts help](https://cyclopts.readthedocs.io/en/stable/api.html) for the [CLI reference](../docs/src/content/docs/reference/cli.md). Command summaries supply the index in page order. Each step lists its own flags. Global and preview options stay with their parent. For example, `prepare --from-json` reads operations and `prepare move --from-json` reads paths.
+- [MCP reference](../docs/src/content/docs/reference/mcp-tools.md) blocks use typed tools from the default server. Keep tool parameters and shared schema definitions generated. Edit examples, setup advice and result explanations in the source template.
+- [Field definitions](../docs-source/jq/types.yaml), [helpers](../docs-source/jq/functions.yaml) and [common queries](../docs-source/jq/queries.yaml) feed the [public reference](../docs/src/content/docs/reference/query-fields.md), offline `mdrefit help jq` and skill. A field without `kinds` applies to its whole record type. Set `root` to override the sample path. The first selector illustrates each field or helper. [CLI tests](../tests/cli/e2e/test_documented_queries.py) compare every selector’s terminal output with color disabled and a width of 10,000 columns, including the queries against the sample document and its prepared move. A query’s `group` starts a section on the site and `reference` selects its skill page.
+- Place [workflows](../docs-source/cli-examples.yaml) by ID in [source templates](../docs-source/) using one placeholder per line. Reuse an ID across pages. [Contributor guidance](../CONTRIBUTING.md#checks-before-opening-a-pr) explains how to add examples.
+- Edit the [jq](../docs-source/skill/mdrefit-jq.md), [frontmatter](../docs-source/skill/frontmatter.md), [links](../docs-source/skill/links.md) and [generation](../docs-source/skill/generation.md) templates for task-specific guidance. Generated skill pages omit template markers and sample results. Edit the skill entry, CLI and [editing guide](../src/mdrefit/skills/mdrefit/references/editing.md) directly.
+- Generation reads reviewed stdout and stderr from YAML. The CLI end-to-end suite runs each workflow on a fresh Project Atlas copy with separate history and terminal color disabled. It checks full streams even for excerpts, along with exit codes, files and edit states. `{edit_id}` represents the exact saved ID. A standalone `␠` in a diff records a one-space context line without leaving trailing whitespace in YAML.
 - Keep the entry point testable with controlled dependencies for [integration tests](../tests/cli/integration/). Use [end-to-end workflows](../tests/cli/e2e/test_workflows.py) and [query examples](../tests/cli/e2e/test_query_examples.py) for real workspaces.
 
 ### MCP implementation notes

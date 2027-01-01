@@ -56,7 +56,9 @@ def documents: select(.kind == "document");
 def sections: select(.kind == "section");
 def _one_line: gsub("[ \t]*\r?\n+[ \t]*"; " ");
 def tree($depth):
-    def caption: (if .kind == "section" then .title elif .name == "" then "." else .name end) | _one_line;
+    def caption:
+        if .kind == "section" then _mdrefit_section_caption
+        elif .name == "" then "." else .name | _one_line end;
     (.depth + $depth) as $limit |
     def branches($pad):
         (.kind == "directory") as $directory |
@@ -64,7 +66,7 @@ def tree($depth):
         .[-1].path as $last | .[] |
         if .path == $last then ($pad + "└── " + caption), branches($pad + "    ")
         else ($pad + "├── " + caption), branches($pad + "│   ") end;
-    caption, branches("");
+    (caption, branches("")) | _mdrefit_tree_line;
 def tree: tree(infinite);
 def frontmatter: documents | .frontmatter // empty;
 def broken: select(.status == "broken_file" or .status == "broken_fragment");
@@ -102,8 +104,8 @@ def _md_link($origin):
             else relative($target; ($origin // [])[:-1]) end
         end;
     select(.kind == "section" or .kind == "document" or .kind == "file") |
-    "[" + ((.title // .name) | escape_label) + "](" + href +
-        (if (.slug // "") != "" then "#" + .slug else "" end) + ")";
+    ("[" + ((.title // .name) | escape_label) + "](" + href +
+        (if (.slug // "") != "" then "#" + .slug else "" end) + ")") | _mdrefit_markdown;
 def md_link_from($origin):
     if $origin == "/" then _md_link("/")
     else

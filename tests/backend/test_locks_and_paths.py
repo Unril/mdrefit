@@ -25,6 +25,7 @@ from mdrefit.storage.roots import (
     lock_file_path,
 )
 from mdrefit.storage.workspace import (
+    require_unchanged_root,
     resolve_rename_path,
 )
 from tests.assertions import raises_storage, raises_transaction
@@ -232,6 +233,79 @@ def test_workspace_lock_releases_lock_when_cancelled_after_acquire(
     # Lock must have been released so a fresh acquisition succeeds immediately.
     with lock:
         pass
+
+
+def test_workspace_lock_rejects_regular_file_state_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WorkspaceLock translates a regular-file MDREFIT_STATE_DIR to INVALID_WORKSPACE."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_file = tmp_path / "state-file"
+    state_file.write_bytes(b"not a dir")
+    monkeypatch.setenv(STATE_DIR_ENV, str(state_file))
+
+    with (
+        raises_storage(StorageErrorCode.INVALID_WORKSPACE),
+        WorkspaceLock(ws, timeout=0),
+    ):
+        pass
+
+
+def test_workspace_lock_translates_acquire_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WorkspaceLock translates FileLock.acquire PermissionError to IO_ERROR."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state-dir"
+    state_dir.mkdir()
+    monkeypatch.setenv(STATE_DIR_ENV, str(state_dir))
+
+    def fail_acquire(self: FileLock, **_kwargs: object) -> None:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(FileLock, "acquire", fail_acquire)
+
+    with raises_storage(StorageErrorCode.IO_ERROR), WorkspaceLock(ws, timeout=0):
+        pass
+
+
+def test_workspace_lock_translates_lock_entry_lstat_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """WorkspaceLock translates unexpected lock-entry lstat OSError to IO_ERROR."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    lock_path = lock_file_path(ws)
+    real_lstat = Path.lstat
+
+    def fail_lock_lstat(self: Path) -> os.stat_result:
+        if self == lock_path:
+            raise PermissionError("cannot stat lock")
+        return real_lstat(self)
+
+    monkeypatch.setattr(Path, "lstat", fail_lock_lstat)
+
+    with raises_storage(StorageErrorCode.IO_ERROR), WorkspaceLock(ws, timeout=0):
+        pass
+
+
+def test_require_unchanged_root_translates_resolve_os_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """require_unchanged_root translates Path.resolve OSError to INVALID_WORKSPACE."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        del strict
+        raise OSError("unreadable root")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    with raises_storage(StorageErrorCode.INVALID_WORKSPACE):
+        require_unchanged_root(ws)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction test")

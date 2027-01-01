@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import shutil
 import sys
 import threading
@@ -129,9 +130,9 @@ def reference_text(name: str, mode: str) -> str:
     if mode not in OMIT or name != OMIT[mode][0]:
         return text
     (example,) = (
-        line
-        for line in text.splitlines(keepends=True)
-        if line.startswith("- Which ") and OMIT[mode][1] in line
+        block
+        for block in re.findall(r"^Which .*?\n\n```text\n[^`]+\n```\n\n", text, re.M)
+        if OMIT[mode][1] in block
     )
     return text.replace(example, "", 1)
 

@@ -14,6 +14,7 @@ __all__ = [
     "apply_edits",
     "compose",
     "inverse",
+    "normalize_edits",
     "shift_offset",
 ]
 
@@ -58,9 +59,42 @@ def _ordered(edits: Sequence[Edit]) -> list[Edit]:
     return sorted(edits, key=attrgetter("start", "end"))
 
 
+def normalize_edits(edits: Sequence[Edit], source: str) -> Edits:
+    """Sort edits in source order and drop identity no-ops."""
+    return tuple(
+        edit for edit in _ordered(edits) if source[edit.start : edit.end] != edit.text
+    )
+
+
 def shift_offset(edits: Edits, offset: CharOffset) -> CharOffset:
     """Map a surviving character past edits ending at or before it."""
     return CharOffset(offset + sum(e.delta for e in edits if e.end <= offset))
+
+
+def _append_inverse(
+    result: list[Edit],
+    start: CharOffset,
+    end: CharOffset,
+    original: CharOffset,
+    previous_origin: CharOffset | None,
+    removed: str,
+) -> None:
+    """Append one live-ordered inverse edit, merging same-gap deletions and rejecting overlaps."""
+    if not result:
+        result.append(Edit(start=start, end=end, text=removed))
+        return
+    prev = result[-1]
+    if prev.start == prev.end == start == end:
+        if previous_origin != original:
+            raise ConflictError(
+                Reason.AMBIGUOUS, "Distinct gaps now resolve to one position"
+            )
+        combined = result.pop().text + removed
+    elif prev.end > start:
+        raise ConflictError(Reason.AMBIGUOUS, "Reordered inverse edits overlap")
+    else:
+        combined = removed
+    result.append(Edit(start=start, end=end, text=combined))
 
 
 def inverse(
@@ -72,24 +106,22 @@ def inverse(
         raise ValueError(
             f"Expected {len(ordered)} inverse positions, got {len(positions)}"
         )
-    result: list[Edit] = []
+    items: list[tuple[CharOffset, CharOffset, CharOffset, int, str]] = []
     delta = 0
-    previous = None
     for i, edit in enumerate(ordered):
         original = CharOffset(edit.start + delta)
         start = original if positions is None else positions[i]
         end = CharOffset(start + len(edit.text))
         removed = before_text[edit.start : edit.end]
-        # Adjacent deletions collapse into a single insertion point.
-        if result and result[-1].start == result[-1].end == start == end:
-            if previous != original:
-                raise ConflictError(
-                    Reason.AMBIGUOUS, "Distinct gaps now resolve to one position"
-                )
-            removed = result.pop().text + removed
-        result.append(Edit(start=start, end=end, text=removed))
-        previous = original
+        items.append((start, end, original, i, removed))
         delta += edit.delta
+    # Sort by live coordinates so reordered prose produces ordered, disjoint inverse edits.
+    items.sort(key=lambda item: (item[0], item[1], item[3]))
+    result: list[Edit] = []
+    previous_origin: CharOffset | None = None
+    for start, end, original, _, removed in items:
+        _append_inverse(result, start, end, original, previous_origin, removed)
+        previous_origin = original
     return tuple(result)
 
 

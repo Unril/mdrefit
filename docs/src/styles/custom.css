@@ -1,3 +1,31 @@
+.sl-markdown-content {
+  --sl-text-code-sm: var(--sl-text-code);
+  --sl-color-bg-inline-code: color-mix(in srgb, currentColor 5%, transparent);
+}
+
+.sl-markdown-content code:not(:where(pre *, .not-content *)) {
+  padding: 0.08em 0.25em;
+  border-radius: 0.2em;
+  box-decoration-break: clone;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6, a) code {
+  padding: 0;
+  background: transparent;
+}
+
+.sl-markdown-content :is(h1, h2, h3, h4, h5, h6) code {
+  font-weight: 600;
+}
+
+.sl-markdown-content a:has(code) {
+  text-decoration-color: var(--sl-color-gray-3);
+}
+
+.sl-markdown-content a:has(code):is(:hover, :focus-visible) {
+  text-decoration-color: currentColor;
+}
+
 .hero > img {
   width: min(30%, 7rem);
   filter: drop-shadow(0 12px 28px rgb(18 17 17 / 0.16));
@@ -20,8 +48,41 @@
     padding-inline: 0.4rem;
   }
 
-  .expressive-code button.scb-shell-copy {
-    min-height: 2.5rem;
+  /* Keep the MCP description under its parameter instead of squeezing four columns. */
+  .sl-markdown-content:has(#mcpeditoperation) table:has(th:nth-child(4)) {
+    display: block;
+
+    :is(thead, tbody) {
+      display: block;
+    }
+
+    :is(tbody, tr, th, td) {
+      margin: 0;
+    }
+
+    tr {
+      display: grid;
+      grid-template-columns: 35% 38% 27%;
+      border-bottom: 1px solid var(--sl-color-gray-5);
+    }
+
+    :is(th, td) {
+      border: 0;
+    }
+
+    th:last-child {
+      position: absolute;
+      clip-path: inset(50%);
+    }
+
+    td:last-child {
+      grid-column: 1 / -1;
+      padding-top: 0;
+    }
+
+    td:empty {
+      display: none;
+    }
   }
 }
 

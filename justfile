@@ -212,16 +212,15 @@ audit: pyscn deadcode deps
 workflows *options:
     @{{ report }} workflows actionlint -- {{ args }}
 
-# Generate jq field types, references and shared workflow examples, or pass --check to verify.
+# Render references, reviewed examples and jq types. Pass --check to verify.
 [group('documentation')]
 docs *options:
-    @uv run --locked python -I scripts/generate_docs.py {{ args }}
+    @uv run --locked python -I scripts/docs/generate.py {{ args }}
 
-# Replay Atlas on fresh copies, update expected CLI output and regenerate docs.
+# Refresh expected streams for named Atlas workflows (default all). Review the YAML diff.
 [group('documentation')]
-update-examples:
-    @uv run --locked --group test python -m scripts.update_examples
-    @just docs
+update-examples *options:
+    @uv run --locked --group test python -m tests.cli.e2e.replay {{ args }}
 
 # Update only the site's npm dependencies within their declared version ranges.
 [group('documentation')]

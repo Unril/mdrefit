@@ -308,8 +308,51 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
         }
     )
     for check in (committed.verify_applied, committed.prepare_undo):
-        with raises_conflict(Reason.MODIFIED):
+        with raises_conflict(Reason.AMBIGUOUS):
             check(changed)
+
+
+def test_merge_donor_prose_into_unterminated_frontmatter_round_trips() -> None:
+    """Merging preamble prose into unterminated frontmatter adds at most one LF."""
+    receiver = PurePosixPath("receiver.md")
+    donor = PurePosixPath("donor.md")
+    base = Snapshot({receiver: b"---\ntitle: Hi\n---", donor: b"Preamble.\n"})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+
+    committed, applied = commit(base, tx)
+    committed.verify_applied(applied)
+
+    assert applied.files[receiver] == b"---\ntitle: Hi\n---\nPreamble.\n"
+    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_merge_appended_prose_undo_ignores_unrelated_substring() -> None:
+    """Appended donor prose replays exactly even when another edit repeats the text."""
+    receiver = PurePosixPath("receiver.md")
+    donor = PurePosixPath("donor.md")
+    base = Snapshot(
+        {
+            receiver: b"# Receiver\n\nOriginal.\n\n",
+            donor: b"Shared donor note.\n",
+        }
+    )
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    drifted = Snapshot(
+        {
+            receiver: applied.files[receiver].replace(
+                b"Original.\n", b"Mentions Shared donor note.\n\nOriginal.\n"
+            ),
+        }
+    )
+
+    committed.verify_applied(drifted)
+    undone = publish(drifted, committed.prepare_undo(drifted).inverse)
+
+    assert undone.files[receiver] == (
+        b"# Receiver\n\nMentions Shared donor note.\n\nOriginal.\n\n"
+    )
+    assert undone.files[donor] == b"Shared donor note.\n"
 
 
 def test_document_merge_rejects_deep_tree_exceeding_h6() -> None:

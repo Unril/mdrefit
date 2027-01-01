@@ -34,6 +34,11 @@ class LazyRecord(dict[str, object]):
             if key in self:
                 yield key, self[key]
 
+    @property
+    def field_types(self) -> Mapping[str, str]:
+        """Identify the original record schema before export discards loaders."""
+        return self._field_types
+
     def describe(self) -> Mapping[str, object]:
         """Report declared types for available fields without invoking loaders."""
         fields = {key: self._field_types[key] for key in sorted(self)}

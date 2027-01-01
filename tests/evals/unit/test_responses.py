@@ -36,13 +36,14 @@ USAGE = {
     ],
 )
 def test_omit_only_one_worked_example(mode: str, name: str, field: str) -> None:
-    full = reference_text(name, "full").splitlines()
-    variant = reference_text(name, mode).splitlines()
-    (removed,) = set(full) - set(variant)
-    assert removed.startswith("- Which ")
-    assert field in removed
-    assert variant == [line for line in full if line != removed]
-    assert any(f"`{field}`" in line for line in variant)
+    full = reference_text(name, "full").split("\n\n")
+    variant = reference_text(name, mode).split("\n\n")
+    question, selector = [part for part in full if part not in variant]
+    assert question.startswith("Which ")
+    assert selector.startswith("```text\n")
+    assert field in selector
+    assert variant == [part for part in full if part not in (question, selector)]
+    assert any(f"`{field}`" in part for part in variant)
 
 
 @pytest.mark.parametrize(

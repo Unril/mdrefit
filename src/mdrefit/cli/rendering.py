@@ -6,10 +6,12 @@ __lazy_modules__ = [
     "mdrefit.backend",
     "rich.highlighter",
     "rich.table",
+    "rich.syntax",
     "rich.text",
     "rich.box",
 ]
 
+import re
 from collections.abc import Mapping, Sequence
 from functools import cache
 from itertools import chain
@@ -17,6 +19,7 @@ from typing import ClassVar, cast
 
 from rich import box
 from rich.highlighter import Highlighter, JSONHighlighter, RegexHighlighter
+from rich.syntax import Syntax
 from rich.table import Table
 from rich.text import Text
 
@@ -29,6 +32,7 @@ from ..backend import (
     TransactionSummary,
 )
 from ..errors import InputError, InputErrorCode
+from ..source import SourceString
 
 __all__ = [
     "build_table",
@@ -37,10 +41,45 @@ __all__ = [
     "format_json",
     "format_status_json_rows",
     "format_status_table_rows",
+    "highlight_source",
+    "json_highlighter",
     "review_label",
     "review_totals",
     "summary_highlighter",
 ]
+
+
+def highlight_source(value: SourceString) -> Text:
+    """Keep Markdown delimiters and tree labels literal, even at narrow widths."""
+    if value.lang == "tree":
+        line = Text(str(value))
+        guide = re.match(r"(?:│   |    )*[├└]── ", value)
+        start = guide.end() if guide else 0
+        line.stylize("dim", 0, start)
+        if heading := re.match(r"#{1,6} ", value[start:]):
+            line.stylize("cyan", start, start + heading.end())
+            line.stylize("bold", start + heading.end())
+            if occurrence := re.search(r"(?<!\\)(?:\\\\)*(\[\d+\])$", value):
+                line.stylize("dim yellow not bold", occurrence.start(1))
+        return line
+    if value.lang == "text":
+        return Text(str(value))
+    syntax = Syntax(
+        str(value), value.lang, theme="ansi_dark", background_color="default"
+    )
+    if syntax.lexer is None:
+        return Text(str(value))
+    result = syntax.highlight(str(value))
+    # Pygments adds a final LF for line-oriented lexers.
+    if not value.endswith("\n") and result.plain.endswith("\n"):
+        result.remove_suffix("\n")
+    return result
+
+
+@cache
+def json_highlighter() -> JSONHighlighter:
+    """Share the stateless JSON styles across selected values and table cells."""
+    return JSONHighlighter()
 
 
 @cache
@@ -123,6 +162,15 @@ def format_status_json_rows(
     return [s.to_dict(ref=None if all_workspaces else f"-{idx}") for idx, s in selected]
 
 
+_STATUS_STYLES = {
+    "pending": "yellow",
+    "committed": "green",
+    "undone": "dim",
+    "busy": "yellow",
+    "incomplete": "bold red",
+}
+
+
 def format_status_table_rows(
     selected: Sequence[tuple[int, TransactionSummary]], *, all_workspaces: bool
 ) -> list[dict[str, object]]:
@@ -133,13 +181,16 @@ def format_status_table_rows(
         row: dict[str, object] = {}
         if not all_workspaces:
             row["ref"] = f"-{idx}"
-        row["edit_id"] = s.edit_id
+        row["edit_id"] = Text(s.edit_id, style="mdrefit.edit_id")
         if all_workspaces:
             row["workspace_root"] = s.workspace_root
-        row["status"] = s.status.value
+        status = s.status.value
         if s.busy:
-            row["status"] = "incomplete" if s.incomplete else "busy"
-        row["updated_at"] = s.updated_at.strftime("%Y-%m-%d %H:%M:%SZ")
+            status = "incomplete" if s.incomplete else "busy"
+        row["status"] = Text(status, style=_STATUS_STYLES[status])
+        row["updated_at"] = Text(
+            s.updated_at.strftime("%Y-%m-%d %H:%M:%SZ"), style="dim"
+        )
         row["changes"] = s.diff_stats
         if show_uncertain:
             row["uncertain_paths"] = list(s.uncertain_paths)
@@ -177,13 +228,18 @@ def format_json(value: object, *, width: int) -> str:
     return render(value, "", "", "")
 
 
-def _cell_text(value: object) -> Text:
+def _cell_text(value: object, *, color: bool) -> Text:
     """Keep literal strings separate from styled JSON values."""
+    if isinstance(value, Text):
+        return value
+    if color and isinstance(value, SourceString):
+        return highlight_source(value)
     if isinstance(value, str):
         return Text(value)
     if value is None:
         return Text("null", style="dim")
-    return JSONHighlighter()(dumps(value))
+    encoded = dumps(value)
+    return json_highlighter()(encoded) if color else Text(encoded)
 
 
 def _table_rows(rows: Sequence[object]) -> Sequence[Mapping[str, object]]:
@@ -212,13 +268,13 @@ def _numeric_column(rows: Sequence[Mapping[str, object]], key: str) -> bool:
     return found
 
 
-def build_table(rows: Sequence[object]) -> Table | None:
+def build_table(rows: Sequence[object], *, color: bool) -> Table | None:
     """Render columns in first-seen order and omit tables with no columns."""
     mappings = _table_rows(rows)
     columns = list(dict.fromkeys(chain.from_iterable(mappings)))
     if not columns:
         return None
-    table = Table(box=box.MINIMAL, show_edge=False, pad_edge=False)
+    table = Table(box=box.MINIMAL, show_edge=False, pad_edge=False, border_style="dim")
     for col in columns:
         numeric = _numeric_column(mappings, col)
         table.add_column(
@@ -226,6 +282,9 @@ def build_table(rows: Sequence[object]) -> Table | None:
         )
     for mapping in mappings:
         table.add_row(
-            *(_cell_text(mapping[col]) if col in mapping else "" for col in columns)
+            *(
+                _cell_text(mapping[col], color=color) if col in mapping else ""
+                for col in columns
+            )
         )
     return table

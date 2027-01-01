@@ -8,9 +8,9 @@ Check the destination before `move` or `copy`. Use `copy` to keep the source or 
 
 - Vacant file path → rename or create. Existing directory → keep each basename, or derive `<slug>.md` for an extracted section.
 - Existing Markdown document → append before closing definitions and merge frontmatter. Incoming top-level keys win. YAML and TOML cannot merge. Appended headings keep their levels, so check nesting.
-- Heading → place as a direct child. `--before` names a sibling segment under the destination. Levels may shift to fit.
+- Heading → place as a direct child. `--before` accepts a sibling segment or a full address like `guide.md#tests` under the destination. Levels may shift to fit.
 
-To extract a section, use its full path as the source and a vacant file as the destination, e.g. `mdrefit prepare move 'guide.md/# Guide/## Tests' tests.md`.
+To extract a section, use its current slug or full path as the source and a vacant file as the destination, e.g. `mdrefit prepare move 'guide.md#tests' tests.md`. A fragment must resolve to an existing section. If the destination is a new section, give its full heading path.
 
 Move two files into an existing directory, then rename a heading at its new path.
 

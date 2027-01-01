@@ -1,5 +1,6 @@
 """Register mdrefit's five FastMCP tools and serve them over stdio."""
 
+import logging
 from collections.abc import AsyncIterator, Callable
 from importlib.metadata import version
 from typing import Annotated, Literal, cast
@@ -11,9 +12,9 @@ from fastmcp.skills.provider import SkillCatalogProvider
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from ..backend import dispatch_query
+from ..backend import EditBackend, dispatch_query
 from ..common import EditRef
-from ..errors import InputError, InputErrorCode
+from ..errors import STORAGE_WARNINGS, InputError, InputErrorCode
 from ..operations import expand_steps
 from ..query import QueryRoot, VfsQuery
 from .operations import McpEditOperation
@@ -34,6 +35,7 @@ __all__ = [
     "run_server",
 ]
 
+_LOGGER = logging.getLogger(__name__)
 _PAGE_BYTES = 32 * 1024
 _DEFAULT_LIMIT = 100
 _SERVER_INSTRUCTIONS = (
@@ -130,7 +132,10 @@ def _register_query_tool(
     async def query(
         ctx: Context,
         root: Annotated[
-            str, Field(description="Path or ID[/path], ./ forces live")
+            str,
+            Field(
+                description="Path or ID[/path]. ./ forces live. guide.md#setup selects a heading unless a literal file exists."
+            ),
         ] = "",
         select: Annotated[
             str | None,
@@ -163,24 +168,61 @@ def _register_query_tool(
                 max_page_bytes=_PAGE_BYTES,
             )
 
-            result = dispatch_query(
-                address,
-                request,
-                workspace=deps.resolve_workspace(inputs),
-                open_workspace=deps.open_workspace,
-                open_backend=deps.open_backend,
-            )
-            payload = cast(QueryResponse, result.to_dict())
+            def _run() -> dict[str, object]:
+                return dispatch_query(
+                    address,
+                    request,
+                    workspace=deps.resolve_workspace(inputs),
+                    open_workspace=deps.open_workspace,
+                    open_backend=deps.open_backend,
+                ).to_dict()
+
+            raw = _capture_storage_warnings(_run) if address.ref is not None else _run()
+            payload = cast(QueryResponse, raw)
             sample_audit(payload["meta"])
             return payload
 
         return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
 
 
+def _capture_storage_warnings(
+    action: Callable[[], dict[str, object]],
+) -> dict[str, object]:
+    """Bind STORAGE_WARNINGS for one tool call, merging into warnings or logging on failure."""
+    captured: list[str] = []
+    token = STORAGE_WARNINGS.set(captured)
+    delivered = False
+    try:
+        payload = action()
+        if captured:
+            existing = payload.get("warnings")
+            rest = cast(list[object], existing) if isinstance(existing, list) else []
+            payload["warnings"] = [*captured, *rest]
+        delivered = True
+        return payload
+    finally:
+        STORAGE_WARNINGS.reset(token)
+        if not delivered:
+            for warning in captured:
+                _LOGGER.warning(warning)
+
+
 def _register_edit_tools(
     server: FastMCP, deps: McpDependencies, fallback_state: WorkspaceState
 ) -> None:
     """Register `prepare_edit`, `apply_edit`, and `undo_edit` lifecycle tools."""
+
+    async def _run_edit(
+        ctx: Context,
+        workspace: str | None,
+        call: Callable[[EditBackend], dict[str, object]],
+    ) -> dict[str, object]:
+        def _exec(inputs: McpWorkspace) -> dict[str, object]:
+            return _capture_storage_warnings(
+                lambda: call(deps.open_backend(deps.resolve_workspace(inputs)))
+            )
+
+        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
 
     @server.tool(annotations=_PREPARE_ANNOTATIONS)
     async def prepare_edit(
@@ -191,22 +233,22 @@ def _register_edit_tools(
         ] = None,
         workspace: _WorkspaceArg = None,
     ) -> PreviewResponse:
-        """Plan ordered operations. Select .changes[].diff for diffs or .changes[].trimmed for excerpts."""
+        """Plan ordered operations. Resolve guide.md#setup against each step's draft. Select .changes[].diff for diffs or .changes[].trimmed for excerpts."""
         with tool_errors():
             steps = expand_steps(operations)
 
-        def _exec(inputs: McpWorkspace) -> PreviewResponse:
-            backend = deps.open_backend(deps.resolve_workspace(inputs))
-            result = backend.prepare(
+        raw = await _run_edit(
+            ctx,
+            workspace,
+            lambda backend: backend.prepare(
                 steps,
                 select=select,
                 limit=_DEFAULT_LIMIT,
                 max_page_bytes=_PAGE_BYTES,
                 max_noop_examples=MAX_EXAMPLES,
-            )
-            return cast(PreviewResponse, result.to_dict())
-
-        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
+            ).to_dict(),
+        )
+        return cast(PreviewResponse, raw)
 
     async def _mutate(
         ctx: Context,
@@ -217,12 +259,14 @@ def _register_edit_tools(
         with tool_errors():
             ref = EditRef.parse(edit_id)
 
-        def _exec(inputs: McpWorkspace) -> ApplyResponse:
-            backend = deps.open_backend(deps.resolve_workspace(inputs))
-            result = backend.apply(ref) if action == "apply" else backend.undo(ref)
-            return cast(ApplyResponse, result.to_dict())
-
-        return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
+        raw = await _run_edit(
+            ctx,
+            workspace,
+            lambda backend: (
+                backend.apply(ref) if action == "apply" else backend.undo(ref)
+            ).to_dict(),
+        )
+        return cast(ApplyResponse, raw)
 
     @server.tool(annotations=_MUTATION_ANNOTATIONS)
     async def apply_edit(
@@ -230,7 +274,7 @@ def _register_edit_tools(
         edit_id: _EditRefArg,
         workspace: _WorkspaceArg = None,
     ) -> ApplyResponse:
-        """Apply a pending or undone edit, or verify a committed one. Retry by full ID."""
+        """Apply a pending or undone edit, or verify a committed one. Prefer full IDs for retries."""
         return await _mutate(ctx, workspace, edit_id, "apply")
 
     @server.tool(annotations=_MUTATION_ANNOTATIONS)

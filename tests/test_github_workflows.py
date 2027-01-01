@@ -74,7 +74,7 @@ def test_ci_builds_once_and_tests_the_same_distributions() -> None:
     assert download["with"]["path"] == "dist"
     build_commands = "\n".join(step.get("run", "") for step in build["steps"])
     assert (
-        "uv run --locked python -I scripts/generate_docs.py --check" in build_commands
+        "uv run --locked python -I scripts/docs/generate.py --check" in build_commands
     )
     assert "uv run --locked vulture" in build_commands
     assert "uv run --locked deptry src --github-output" in build_commands

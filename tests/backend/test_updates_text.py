@@ -1015,3 +1015,29 @@ def test_multiline_explicit_context_remains_required() -> None:
     )
     with raises_conflict(Reason.MISSING):
         tx.revalidate(guide_snapshot("## Installation\n\nChanged line.\nOld.\n"))
+
+
+def test_reordered_prose_undo_normalizes_inverse_edits() -> None:
+    """Reordering replaced prose lines with nonzero length delta still verifies and undoes cleanly."""
+    doc = PurePosixPath("guide.md")
+    base = Snapshot({doc: b"Alpha bar\nBeta bar\n"})
+    tx, _ = plan(
+        base,
+        (
+            Update(
+                target=path_to_vfs(doc),
+                scope=UpdateScope.PROSE,
+                old="bar",
+                new="quux",
+            ),
+        ),
+    )
+
+    committed, live = commit(base, tx)
+    assert live.files[doc] == b"Alpha quux\nBeta quux\n"
+
+    reordered = Snapshot({doc: b"Beta quux\nAlpha quux\n"})
+    committed.verify_applied(reordered)
+    undone = publish(reordered, committed.prepare_undo(reordered).inverse)
+
+    assert undone.files[doc] == b"Beta bar\nAlpha bar\n"

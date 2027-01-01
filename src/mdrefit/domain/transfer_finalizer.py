@@ -106,9 +106,12 @@ def _separator_edits(
     blank_before: bool,
 ) -> Iterator[tuple[Fragment, Edit]]:
     """Keep the heading terminator on the heading and any blank line in its body."""
-    suffix = (
-        "\n" if fragment == Fragment.FRONTMATTER else heading_separator(text, fence)
-    )
+    if fragment == Fragment.FRONTMATTER:
+        if not text.endswith("\n"):
+            end = CharOffset(len(text))
+            yield fragment, Edit(start=end, end=end, text="\n")
+        return
+    suffix = heading_separator(text, fence)
     if blank_before and fence is None and text.strip():
         suffix = missing_blank_separator(text)
     if not suffix:

@@ -63,7 +63,7 @@ def test_merged_review_options_reach_one_preparation() -> None:
     request = cli.prepared_call()
     assert request.select == ".diff"
     assert request.max_lines == 2
-    assert cli.out.getvalue().endswith("-old\n+new\n\n")
+    assert cli.out.getvalue().endswith("-old\n+new\n")
 
 
 def test_prepare_move_without_link_repair() -> None:

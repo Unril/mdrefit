@@ -31,7 +31,7 @@ For heading lookup, incoming links, broken-link audits (including drafts) and he
 
 Use `mdrefit query [ROOT]` or MCP `query(root=...)`. The root defaults to the workspace. A directory lists immediate children. A file or section returns its text. Add `-s 'EXPR'` or MCP `select` to run jq. A whole node (`.`) returns `path` and `kind`. Use `keys` to list fields or `describe` for the node and its field types. Request text with `{path, content, body}`.
 
-- Find headings with `mdrefit query guide.md -s 'traverse | sections | .path'`. Quote the exact path including case, parent headings, `/` separators and duplicate suffixes like `[2]`. CLI paths also accept `\`. For general traversal, node fields or review selectors, read the [mdrefit jq reference](references/mdrefit-jq.md).
+- List heading paths with `mdrefit query guide.md -s 'traverse | sections | .path'`. Select `{slug, path}` to compare `guide.md#setup-1` with its full heading path. An existing literal filename wins. Resolve each step against the current draft. CLI paths also accept `\`. For general traversal, node fields or review selectors, read the [mdrefit jq reference](references/mdrefit-jq.md).
 - Read `mdrefit query 'guide.md/# Setup' -F raw`. Add `-s '.body'` for direct text normalized to LF.
 - For incoming links to the exact node use `.backlinks[]`. Include links to its headings or other descendants with `-s 'traverse | .backlinks[] | {document, line, target}'`.
 - Audit with `mdrefit query -s '.audit.broken[]'`. Check stderr or MCP `meta.skipped` even on empty results. Report incomplete coverage. MCP shows up to five examples per list. Use `skipped_count` and `excluded_count` when present.

@@ -133,18 +133,28 @@ def _is_verified_non_destructive_failure(error: BaseException) -> bool:
     )
 
 
-def _parse_ts(raw: str) -> datetime:
+def _require_str(value: object, label: str) -> str:
+    if not isinstance(value, str):
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR, f"Corrupt {label} in state.db: {value!r}"
+        )
+    return value
+
+
+def _parse_ts(raw: object) -> datetime:
+    text = _require_str(raw, "timestamp")
     try:
-        return normalize_utc(datetime.fromisoformat(raw))
+        return normalize_utc(datetime.fromisoformat(text))
     except ValueError as exc:
         raise StorageError(
             StorageErrorCode.STORE_ERROR, f"Corrupt timestamp in state.db: {raw!r}"
         ) from exc
 
 
-def _parse_uncertain(raw: str) -> tuple[str, ...]:
+def _parse_uncertain(raw: object) -> tuple[str, ...]:
+    text = _require_str(raw, "uncertain_paths JSON")
     try:
-        parsed: object = loads(raw)
+        parsed: object = loads(text)
     except DECODE_ERRORS as exc:
         raise StorageError(
             StorageErrorCode.STORE_ERROR, "Corrupt uncertain_paths JSON in state.db"
@@ -156,6 +166,31 @@ def _parse_uncertain(raw: str) -> tuple[str, ...]:
             StorageErrorCode.STORE_ERROR, "uncertain_paths must be a list of strings"
         )
     return tuple(cast(list[str], parsed))
+
+
+def _parse_summary_row(row: tuple[object, ...]) -> TransactionSummary:
+    edit_id, ws, status, busy, diff_stats, created, updated, uncertain = row
+    try:
+        stored_id = EditId(_require_str(edit_id, "edit ID"))
+    except InputError as exc:
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR,
+            f"Corrupt edit ID in state.db: {edit_id!r}",
+        ) from exc
+    if type(busy) is not int or busy not in (0, 1):
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR, f"Corrupt busy flag in state.db: {busy!r}"
+        )
+    return TransactionSummary(
+        edit_id=stored_id,
+        workspace_root=_require_str(ws, "workspace_root"),
+        status=TransactionStatus.parse(_require_str(status, "status")),
+        busy=bool(busy),
+        created_at=_parse_ts(created),
+        updated_at=_parse_ts(updated),
+        uncertain_paths=_parse_uncertain(uncertain),
+        diff_stats=_require_str(diff_stats, "diff_stats"),
+    )
 
 
 def _edit_incomplete_error(
@@ -233,7 +268,12 @@ class SqliteTransactionStore:
     ) -> None:
         self._held_lock = held_lock
         self._workspace_root = canonical_workspace_key(workspace_root)
-        self._db_path = (db_path or state_db_path()).resolve()
+        try:
+            self._db_path = (db_path or state_db_path()).resolve()
+        except (OSError, ValueError) as exc:
+            raise StorageError(
+                StorageErrorCode.STORE_ERROR, f"Invalid state database path: {exc}"
+            ) from exc
         self._clock = clock
         self._id_generator = id_generator or _generate_edit_id
         self._ttl = ttl
@@ -265,7 +305,7 @@ class SqliteTransactionStore:
         try:
             with closing(self._connect(timeout_ms=timeout_ms)) as conn:
                 yield conn
-        except sqlite3.Error as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise StorageError(
                 StorageErrorCode.STORE_ERROR, f"SQLite error {action}: {exc}"
             ) from exc
@@ -583,28 +623,7 @@ class SqliteTransactionStore:
         sql += " ORDER BY created_at DESC, rowid DESC"
         with self._connection("listing records") as conn:
             rows = conn.execute(sql, params).fetchall()
-        summaries: list[TransactionSummary] = []
-        for edit_id, ws, status, busy, diff_stats, created, updated, uncertain in rows:
-            try:
-                stored_id = EditId(str(edit_id))
-            except InputError as exc:
-                raise StorageError(
-                    StorageErrorCode.STORE_ERROR,
-                    f"Corrupt edit ID in state.db: {edit_id!r}",
-                ) from exc
-            summaries.append(
-                TransactionSummary(
-                    edit_id=stored_id,
-                    workspace_root=str(ws),
-                    status=TransactionStatus.parse(str(status)),
-                    busy=bool(busy),
-                    created_at=_parse_ts(str(created)),
-                    updated_at=_parse_ts(str(updated)),
-                    uncertain_paths=_parse_uncertain(str(uncertain)),
-                    diff_stats=str(diff_stats),
-                )
-            )
-        return tuple(summaries)
+        return tuple(_parse_summary_row(row) for row in rows)
 
     def _cutoff(self, age: timedelta | None) -> str | None:
         if age is None:
@@ -712,8 +731,9 @@ class SqliteTransactionStore:
         try:
             with closing(self._connect(timeout_ms=_OPPORTUNISTIC_TIMEOUT_MS)) as conn:
                 self._collect_age(conn, self._workspace_root, cutoff)
-        except sqlite3.Error as exc:
-            if exc.sqlite_errorcode & 0xFF != sqlite3.SQLITE_BUSY:
+        except (sqlite3.Error, OSError) as exc:
+            errorcode = getattr(exc, "sqlite_errorcode", None)
+            if errorcode is None or errorcode & 0xFF != sqlite3.SQLITE_BUSY:
                 raise StorageError(
                     StorageErrorCode.STORE_ERROR, f"SQLite collection failed: {exc}"
                 ) from exc

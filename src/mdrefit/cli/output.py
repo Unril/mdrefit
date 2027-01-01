@@ -22,6 +22,7 @@ from ..backend import (
 from ..domain.changes import UNRESOLVED_REFERENCE_PREFIX
 from ..errors import InputError, InputErrorCode
 from ..query import QueryMeta, QueryPage
+from ..source import SourceString
 from .context import CliContext, ValueFormat
 from .rendering import (
     build_table,
@@ -46,7 +47,7 @@ __all__ = [
     "emit_status",
 ]
 
-FORMAT_DEFAULTS = "Defaults to text on a terminal and ndjson when redirected."
+FORMAT_DEFAULTS = "Defaults to `text` on a terminal and `ndjson` when redirected."
 StatusFormat = Literal[ValueFormat, "table"]
 QueryFormat = Literal[StatusFormat, "patch", "raw"]
 type _View = Literal["path", "selection", "review"]
@@ -164,6 +165,9 @@ def _emit_text(ctx: CliContext, page: QueryPage[object], *, view: _View) -> None
     if view == "selection":
         ctx.write_values(page.items, fmt="text")
         return
+    if page.items and isinstance(page.items[0], SourceString) and ctx.stdout_is_tty():
+        ctx.write_source(page.items[0])
+        return
     if page.items and isinstance(page.items[0], str):
         _emit_raw(ctx, page)
         return
@@ -259,7 +263,7 @@ def _emit_values(
 
 def _emit_table(ctx: CliContext, rows: Sequence[object]) -> None:
     """Validate all rows before rendering, suppressing the header for empty results."""
-    table = build_table(rows)
+    table = build_table(rows, color=ctx.use_color())
     if table is not None:
         ctx.write_renderable(table)
 

@@ -677,6 +677,7 @@ class TransferTracker:
                 return
             raise ConflictError(Reason.CONSTRAINT, _insert_section_error(parsed))
         node = parsed.children[0]
+        node.check_subtree()
         receiver, parent, slot_index = _destination(
             self._draft, target, slot.before, node.heading.level
         )

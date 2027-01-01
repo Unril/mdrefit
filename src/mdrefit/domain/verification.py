@@ -1,6 +1,7 @@
 """Verify reviewed sites before applying and committed effects on retry."""
 
 from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from functools import cache
 
 from ..errors import ConflictError, Reason
@@ -68,8 +69,33 @@ def _verify_reviewed_text_change(old: TextChange, new: TextChange) -> None:
             )
 
 
-def verify_vacant_destinations(draft: VfsDraft, effects: ChangeSet) -> None:
-    """Reject previously vacant move/extraction destinations that are now occupied."""
+def _require_vacant(draft: VfsDraft, path: VfsPath) -> None:
+    if (entry := draft.namespace.occupied_entry(path)) is not None:
+        raise ConflictError.occupied(str(path), str(entry.path))
+
+
+def _vacant_destinations(
+    effects: ChangeSet, created_receivers: Iterable[VfsPath]
+) -> Iterator[VfsPath]:
+    for change in effects.write_set:
+        if (
+            isinstance(change, PhysicalChange)
+            and change.action is PhysicalAction.RESTORE
+        ):
+            yield from change.paths()
+    for move in effects.resolved_moves:
+        if move.kind is MoveKind.EXTRACT_SECTION:
+            yield move.destination.path
+    yield from created_receivers
+
+
+def verify_vacant_destinations(
+    draft: VfsDraft,
+    effects: ChangeSet,
+    *,
+    created_receivers: Iterable[VfsPath] = (),
+) -> None:
+    """Reject previously vacant move, extraction, or creation destinations that are now occupied."""
     for change in effects.write_set:
         if (
             isinstance(change, Relocation)
@@ -80,11 +106,8 @@ def verify_vacant_destinations(draft: VfsDraft, effects: ChangeSet) -> None:
             and not draft.namespace.is_same_entry(change.source, occupied.path)
         ):
             raise ConflictError.occupied(str(change.destination), str(occupied.path))
-    for move in effects.resolved_moves:
-        if move.kind is MoveKind.EXTRACT_SECTION:
-            dest = move.destination.path
-            if (entry := draft.namespace.occupied_entry(dest)) is not None:
-                raise ConflictError.occupied(str(dest), str(entry.path))
+    for dest in _vacant_destinations(effects, created_receivers):
+        _require_vacant(draft, dest)
 
 
 def verify_reviewed_step(step: Step, preview: ChangeSet, effects: ChangeSet) -> None:

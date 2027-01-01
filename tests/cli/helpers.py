@@ -92,7 +92,11 @@ class DiskCli:
         out = StringIO()
         err = StringIO()
         deps = CliDependencies(
-            stdin=StringIO(stdin), stdout=out, stderr=err, is_tty=is_tty
+            stdin=StringIO(stdin),
+            stdout=out,
+            stderr=err,
+            is_tty=is_tty,
+            width=10_000 if is_tty else None,
         )
         code = main(["-W", str(self.root), *args], deps=deps)
         return code, out.getvalue(), err.getvalue()

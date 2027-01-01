@@ -840,7 +840,10 @@ def test_post_rollback_verification_failure_records_uncertain_path(
     monkeypatch.setattr(compensation, "read_optional_current", disrupt_verify)
     with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as exc_info:
         FileSystem(root).publish(batch)
+    assert rolled_back_first
     assert first_rel.as_posix() in exc_info.value.uncertain_paths
+    if verification_fault == "drift":
+        assert (root / first_rel).read_bytes() == b"late-drift\n"
 
 
 def test_compensation_rolls_back_earlier_write_when_move_resolution_fails(
@@ -962,7 +965,7 @@ def test_staged_file_create_records_unbuffered_bytes_and_post_chmod_mode(
 
         monkeypatch.setattr(os, "chmod", fail_after_chmod)
     with pytest.raises(OSError, match="boom after chmod"):
-        staged.create(root, target, FilePermissions(0o644))
+        staged.create(target, FilePermissions(0o644))
     assert staged.created_revision is not None
     assert staged.created_revision.raw == raw
     assert target.read_bytes() == raw

@@ -361,10 +361,61 @@ def test_codec_preserves_external_copy_and_query_sources(generated: bool) -> Non
     pending, _ = plan(base, (_body_update(),))
     donor = VfsPath.parse_read("../guide.md")
     destination = VfsDestination.parse("doc.md")
-    source = QuerySource(root=donor, select=".body") if generated else donor
-    step = Step(operation=Insert(content=source, destination=destination))
-    pending = replace(pending, steps=(replace(pending.steps[0], step=step),))
+    if generated:
+        source = QuerySource(root=donor, select=".body")
+        fp = replace(pending.steps[0].fingerprint, source=source)
+        pending = replace(pending, steps=(replace(pending.steps[0], fingerprint=fp),))
+    else:
+        step = Step(operation=Insert(content=donor, destination=destination))
+        pending = replace(pending, steps=(replace(pending.steps[0], step=step),))
     assert decode_record(*encode_record(pending)) == pending
+
+
+@pytest.mark.parametrize("kind", ["insert", "update"])
+def test_reviewed_step_rejects_unresolved_query_source(kind: str) -> None:
+    """ReviewedStep construction refuses unresolved QuerySource operations."""
+    base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
+    resolved_op = (
+        Insert(content="x", destination=VfsDestination.parse("new.md"))
+        if kind == "insert"
+        else _body_update()
+    )
+    pending, _ = plan(base, (resolved_op,))
+    source = QuerySource(root=VfsPath.parse("doc.md"), select=".body")
+    unresolved_op = (
+        Insert(content=source, destination=VfsDestination.parse("new.md"))
+        if kind == "insert"
+        else Update(target=VfsPath.parse("doc.md"), scope=UpdateScope.BODY, new=source)
+    )
+
+    with pytest.raises(ValueError, match="QuerySource"):
+        replace(pending.steps[0], step=Step(operation=unresolved_op))
+
+
+@pytest.mark.parametrize("kind", ["insert", "update"])
+def test_codec_rejects_unresolved_query_source_in_reviewed_step(kind: str) -> None:
+    """Tampered JSON placing QuerySource inside step.operation fails decode with STORE_ERROR."""
+    base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
+    resolved_op = (
+        Insert(content="x", destination=VfsDestination.parse("new.md"))
+        if kind == "insert"
+        else _body_update()
+    )
+    pending, _ = plan(base, (resolved_op,))
+    source = QuerySource(root=VfsPath.parse("doc.md"), select=".body")
+    fp = replace(pending.steps[0].fingerprint, source=source)
+    valid = replace(pending, steps=(replace(pending.steps[0], fingerprint=fp),))
+    encoded_json, blobs = encode_record(valid)
+    payload = _record(json.loads(encoded_json))
+    encoded_source = _fp(payload)["source"]
+    op_body = _record(_record(_step(payload)["operation"])["v"])
+    op_body["content" if kind == "insert" else "new"] = {
+        "t": "QuerySource",
+        "v": encoded_source,
+    }
+
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="QuerySource"):
+        decode_record(json.dumps(payload), blobs)
 
 
 @pytest.mark.parametrize("field", ["steps", "stats", "diff_stats"])

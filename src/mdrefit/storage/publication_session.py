@@ -31,10 +31,12 @@ from .workspace import (
     FileIdentity,
     FilePermissions,
     FileRevision,
+    is_symlink_or_junction,
     lstat_rename_endpoint,
     matches_disk_casing,
     read_current,
     read_optional_current,
+    require_unchanged_root,
     resolve_rename_path,
 )
 
@@ -345,25 +347,72 @@ class PublicationSession:
                 manual_message=f"Publication or recovery is uncertain for '{rel.as_posix()}'.",
             )
 
-    def _recover_creation(
+    def _verify_parent_dir(self, target: Path) -> None:
+        """Re-check workspace root and destination parent containment, kind, and casing."""
+        require_unchanged_root(self.root)
+        if target.parent == self.root:
+            return
+        parent_resolved = resolve_rename_path(self.root, target.parent)
+        try:
+            parent_is_dir = stat.S_ISDIR(parent_resolved.lstat().st_mode)
+        except FileNotFoundError, NotADirectoryError:
+            parent_is_dir = False
+        if (
+            not parent_is_dir
+            or parent_resolved.parts != target.parent.parts
+            or not matches_disk_casing(self.root, target.parent)
+        ):
+            raise StorageError(
+                StorageErrorCode.INVALID_WORKSPACE,
+                "Destination directory changed.",
+            )
+
+    def _check_foreign_creation_collision(
         self,
         target: Path,
         expected: FileRevision | None,
         error: BaseException,
-    ) -> bool:
-        """Unlink an owned newly created file and return True only when absence is verified."""
+    ) -> None:
+        """Raise FILE_CHANGED(OCCUPIED) when a pre-creation error collided with a foreign entry."""
+        if not isinstance(error, (FileExistsError, PermissionError, IsADirectoryError)):
+            return
+        self._verify_parent_dir(target)
         try:
-            actual = read_optional_current(self.root, target)
-            if isinstance(error, FileExistsError) and (
-                actual is None
-                or expected is None
-                or actual.identity != expected.identity
-            ):
+            info = target.lstat()
+        except FileNotFoundError, NotADirectoryError:
+            if isinstance(error, FileExistsError):
                 raise TransactionError(
                     TransactionCode.FILE_CHANGED,
                     "Destination changed before creation.",
                     reason=Reason.OCCUPIED,
                 ) from error
+            return
+        non_regular = not stat.S_ISREG(info.st_mode) or is_symlink_or_junction(target)
+        foreign_file = isinstance(error, (FileExistsError, PermissionError)) and (
+            expected is None or FileIdentity.from_stat(info) != expected.identity
+        )
+        if non_regular or foreign_file:
+            raise TransactionError(
+                TransactionCode.FILE_CHANGED,
+                "Destination changed before creation.",
+                reason=Reason.OCCUPIED,
+            ) from error
+
+    def _recover_creation(
+        self,
+        target: Path,
+        expected: FileRevision | None,
+        error: BaseException,
+        *,
+        created: bool,
+    ) -> bool:
+        """Classify pre-creation foreign collisions, leave unverified creations untouched, or unlink an owned creation."""
+        try:
+            if not created:
+                self._check_foreign_creation_collision(target, expected, error)
+            elif expected is None:
+                return False
+            actual = read_optional_current(self.root, target)
             if (
                 actual is not None
                 and expected is not None
@@ -377,6 +426,16 @@ class PublicationSession:
             raise
         except OSError, StorageError:
             return False
+
+    def _verify_create_target(self, rel: PurePosixPath, target: Path) -> None:
+        """Re-check root, parent containment/casing, and leaf vacancy immediately before create."""
+        self._verify_parent_dir(target)
+        if lstat_rename_endpoint(target) is not None:
+            raise TransactionError(
+                TransactionCode.FILE_CHANGED,
+                f"Destination '{rel.as_posix()}' changed before creation.",
+                reason=Reason.OCCUPIED,
+            )
 
     def _create_file(
         self,
@@ -392,18 +451,13 @@ class PublicationSession:
             with stage_file(
                 target, raw, mode, cleanup_warnings=self._cleanup_warnings
             ) as staged:
-                if read_optional_current(self.root, target) is not None:
-                    raise TransactionError(
-                        TransactionCode.FILE_CHANGED,
-                        f"Destination '{rel.as_posix()}' changed before creation.",
-                        reason=Reason.OCCUPIED,
-                    )
+                self._verify_create_target(rel, target)
                 if not staged.unchanged():
                     raise StorageError(
                         StorageErrorCode.INVALID_WORKSPACE,
                         "Staged file changed before creation.",
                     )
-                expected = staged.create(self.root, target, mode)
+                expected = staged.create(target, mode)
             return verify_publication(
                 self.root,
                 target,
@@ -413,10 +467,12 @@ class PublicationSession:
         except TransactionError:
             raise
         except BaseException as error:
+            created = staged is not None and staged.created
+            if isinstance(error, StorageError) and not created:
+                raise
+            expected = staged.created_revision if staged is not None else None
             absent = (
-                self._recover_creation(
-                    target, staged.created_revision if staged else None, error
-                )
+                self._recover_creation(target, expected, error, created=created)
                 if is_compensable(error)
                 else False
             )

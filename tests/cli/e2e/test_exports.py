@@ -8,6 +8,60 @@ from mdrefit.cli import ExitCode
 from tests.cli.helpers import DiskCli
 
 
+def test_raw_section_body_preserves_blank_lines_and_fences(tmp_path: Path) -> None:
+    body = "\n```md\n## Example\n```\n\n"
+    (tmp_path / "guide.md").write_bytes(f"# Guide\n{body}## Next\n".encode())
+    code, out, err = DiskCli(tmp_path).run(
+        "query", "guide.md/# Guide", "-s", ".body", "-F", "raw"
+    )
+    assert code is ExitCode.SUCCESS, err
+    assert out == body
+
+
+@pytest.mark.parametrize(
+    ("statement", "valid"), [("raise ValueError()", True), ("if :", False)]
+)
+def test_export_python_body_for_compilation_without_execution(
+    tmp_path: Path, statement: str, valid: bool
+) -> None:
+    source = f"```Python title\n---\ntitle: example\n---\n{statement}\n```\n"
+    (tmp_path / "guide.md").write_bytes(source.encode())
+    selector = '.all_code_blocks[] | select(.lang == "python") | .body'
+    code, body, err = DiskCli(tmp_path).run(
+        "query", "guide.md", "-s", selector, "-F", "raw"
+    )
+    assert code is ExitCode.SUCCESS, err
+    assert body == statement + "\n"
+    if valid:
+        compile(body, "<stdin>", "exec")
+    else:
+        with pytest.raises(SyntaxError):
+            compile(body, "<stdin>", "exec")
+
+
+@pytest.mark.parametrize("diagram", ["graph TD\n  A --> B", "graph TD\n  A -->"])
+def test_export_first_mermaid_block_with_configuration(
+    tmp_path: Path, diagram: str
+) -> None:
+    content = f"---\ntitle: Example\n---\n{diagram}\n"
+    source = f"~~~mermaid\n{content}~~~\n\n~~~mermaid\nother\n~~~\n"
+    (tmp_path / "guide.md").write_bytes(source.encode())
+    cli = DiskCli(tmp_path)
+    args = ["query", "guide.md", "-F", "raw", "-s"]
+    selector = '.all_code_blocks[] | select(.lang == "mermaid") | .code'
+    code, out, err = cli.run(*args, f"first({selector})")
+    assert code is ExitCode.SUCCESS, err
+    assert out == content
+    for selection in (
+        selector,
+        'first(.all_code_blocks[] | select(.lang == "py") | .code)',
+    ):
+        code, out, err = cli.run(*args, selection)
+        assert code is ExitCode.INVALID_INPUT
+        assert out == ""
+        assert "exactly one scalar" in err
+
+
 def test_large_raw_and_patch_exports_keep_the_entire_line(tmp_path: Path) -> None:
     line = "word " * 8000 + "end\n"
     (tmp_path / "long.md").write_bytes(line.encode())

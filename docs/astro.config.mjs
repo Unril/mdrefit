@@ -66,13 +66,13 @@ export default defineConfig({
       lastUpdated: true,
       plugins: [
         starlightGitHubAlerts(),
-        starlightCodeblocks({ placeholders: { storage: "none" } }),
+        starlightCodeblocks(),
         starlightThemeRapide(),
         starlightLinksValidator({ exclude: linksValidatorExclude }),
         starlightLlmsTxt({
           // Keep headings, lists and tables intact in the compact and per-topic exports.
           minify: { whitespace: false },
-          customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".scb-shell-copy", ".diagram"] },
+          customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".diagram"] },
           promote: ["index*", "guides/**", "concepts/**", "reference/query-fields", "reference/output-formats"],
           customSets: [
             {

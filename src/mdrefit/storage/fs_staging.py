@@ -36,7 +36,6 @@ from .workspace import (
     lstat_rename_endpoint,
     matches_disk_casing,
     read_current,
-    read_optional_current,
     read_revision,
     reject_symlink,
     require_unchanged_root,
@@ -103,39 +102,50 @@ def verify_publication(
 
 @dataclass(slots=True)
 class StagedFile:
-    """Keep staged bytes and the creation evidence needed even when write or close fails."""
+    """Keep staged bytes, creation provenance, and ownership evidence across link, write, or close failures."""
 
     path: Path
     revision: FileRevision
     created_revision: FileRevision | None = field(init=False, default=None)
+    created: bool = field(init=False, default=False)
 
     def unchanged(self) -> bool:
         """Compare the current full revision of the staged file."""
         return read_revision(self.path) == self.revision
 
-    def _try_link(self, root: Path, target: Path) -> bool:
+    def _try_link(self, target: Path) -> bool:
         """Return False only when hard links are unavailable and the target is vacant."""
         try:
             os.link(self.path, target)
         except OSError as error:
             if not _can_fallback_to_exclusive_open(error):
                 raise
-            actual = read_optional_current(root, target)
-            if actual is None:
+            info = lstat_rename_endpoint(target)
+            if info is None:
+                self.created_revision = None
                 return False
-            if actual.identity == self.revision.identity:
-                raise
-            raise FileExistsError(target) from error
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or is_symlink_or_junction(target)
+                or FileIdentity.from_stat(info) != self.revision.identity
+            ):
+                self.created_revision = None
+                raise FileExistsError(target) from error
+            # Target matches staged identity, so the link succeeded before the error.
+            self.created = True
+            raise
+        self.created = True
         return True
 
-    def create(
-        self, root: Path, target: Path, mode: FilePermissions | None
-    ) -> FileRevision:
-        """Publish without clobbering and retain ownership evidence across stream cleanup."""
+    def create(self, target: Path, mode: FilePermissions | None) -> FileRevision:
+        """Publish without clobbering, tracking creation provenance and ownership evidence across failures."""
+        self.created = False
         self.created_revision = self.revision
-        if self._try_link(root, target):
+        if self._try_link(target):
             return self.revision
         with exclusive_open(target, mode) as stream:
+            self.created = True
+            self.created_revision = None
             info = os.fstat(stream.fileno())
             self.created_revision = replace(
                 self.revision, identity=FileIdentity.from_stat(info)

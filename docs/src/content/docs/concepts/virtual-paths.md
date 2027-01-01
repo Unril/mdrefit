@@ -5,7 +5,7 @@ sidebar:
   order: 1
 ---
 
-A virtual path (`VfsPath`) lets you select a section inside a file just as you select a file inside a directory. Start at the workspace root and include each parent heading with its `#` markers.
+A virtual path (`VfsPath`) lets you select a section inside a document. If you have a Markdown link like `guide.md#quick-start`, use that address directly. You can also spell out the full path with each parent heading and its `#` markers.
 
 CLI paths accept both `/` and `\`. In PowerShell, you can complete a filename and append a heading, as in `mdrefit query '.\docs\operations.md/# Operations'`. Output always uses `/`. Use `/` in JSON, MCP and glob patterns.
 
@@ -38,11 +38,17 @@ treeView
 
 The highlighted section’s path is `docs/operations.md/# Operations/## Split a checklist/### Before`. The optional frontmatter and closing definitions sit directly under the file, outside all sections.
 
+Use the same fragment in the CLI and MCP. For example, `mdrefit query 'docs/operations.md#before-1'` and MCP `query(root="docs/operations.md#before-1")` read the highlighted section. To find the current addresses, run `mdrefit query docs/operations.md -s 'traverse | sections | {slug, path}'`. A heading's slug is unique within its document. A repeated title can acquire a different suffix when you reorder headings.
+
+An existing literal file named `guide.md#quick-start` wins. Otherwise mdrefit decodes the fragment, so `guide.md#caf%C3%A9` can address `Café`. Results use full heading paths.
+
+Use fragments for existing sections, including edit sources, destinations and generated inputs. For example, `--before 'docs/operations.md#before-1'` places a section just before the second Before under Split a checklist. The target must belong to the destination parent. To create a section, use its full path with heading markers. An unresolved fragment fails even when the document is missing.
+
+Each step reads the draft left by previous steps. After a rename, use the new slug in later steps and in `EDIT_ID/guide.md#new-slug`.
+
 The diagram shows part of the guide. Use `traverse` to see every node or `tree` for a [heading outline](/mdrefit/guides/querying-with-jq/#combine-an-outline-with-a-query) without metadata or definitions.
 
-<!-- examples:addresses -->
-
-**Before** — `docs/operations.md` contains nested headings, frontmatter and a closing link definition.
+**Find the full path of the second `Before` heading from its fragment.**
 
 List every address. Copy a full path into a CLI command or MCP argument.
 
@@ -67,7 +73,15 @@ docs/operations.md/# Operations/## Split a checklist/### After
 docs/operations.md/@references
 ```
 
-<!-- /examples -->
+Use the second Before heading’s link fragment to recover its full path. The first Before uses `#before`.
+
+```sh
+mdrefit query 'docs/operations.md#before-1' -s '.path'
+```
+
+```text title="stdout"
+docs/operations.md/# Operations/## Split a checklist/### Before
+```
 
 A section includes its heading and all descendants. To replace just its text before the first child, [update the body](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits).
 
@@ -92,9 +106,7 @@ Frontmatter paths select the text between the delimiters.
 
 `@references` selects the final group of top-level link definitions, including any blank lines between them. Definitions earlier in the document stay where they were written. Editing the last section leaves the closing block intact.
 
-<!-- examples:definitions -->
-
-**Before** — The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`.
+**Locate the closing reference block and resolve its target.**
 
 Read the closing definitions separately from the last section.
 
@@ -114,17 +126,8 @@ mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, tar
 
 <!-- dprint-ignore -->
 ```json title="stdout"
-[
-  {
-    "label": "inventory",
-    "target": "../notes/inventory.txt",
-    "resolved": "notes/inventory.txt",
-    "status": "ok"
-  }
-]
+[{"label": "inventory", "target": "../notes/inventory.txt", "resolved": "notes/inventory.txt", "status": "ok"}]
 ```
-
-<!-- /examples -->
 
 See how to [retarget, copy, merge or remove definitions](/mdrefit/guides/cli-workflows/#edit-closing-reference-definitions).
 

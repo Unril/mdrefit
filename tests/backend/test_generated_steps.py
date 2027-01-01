@@ -108,6 +108,24 @@ def test_generated_index_includes_explicitly_requested_ignored_entries() -> None
     assert applied.files[PurePosixPath("next.md")] == b"index.md\nother.md"
 
 
+def test_generated_tree_uses_canonical_section_segments_on_replay() -> None:
+    guide = PurePosixPath("guide.md")
+    base = Snapshot({guide: b"# Top\n### FAQ [x]/y\n### FAQ [x]/y\n"})
+    insert = Insert(
+        content=QuerySource(root=VfsPath.parse("guide.md/# Top"), select="tree(1)"),
+        destination=VfsDestination.parse("index.md"),
+    )
+    planned = plan(base, (Step(operation=insert),))
+    assert isinstance(planned, tuple)
+    _, applied = commit(base, planned[0])
+    assert applied.files[PurePosixPath("index.md")].decode() == (
+        "# Top\n"
+        r"├── ### FAQ \[x\]\/y[1]"
+        "\n"
+        r"└── ### FAQ \[x\]\/y[2]"
+    )
+
+
 def test_generated_index_needs_only_paths_even_on_replay() -> None:
     base = Snapshot({PurePosixPath("docs/legacy.md"): b"\xff"})
     index = Insert(

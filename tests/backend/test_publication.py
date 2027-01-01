@@ -7,7 +7,7 @@ import stat
 from collections.abc import Callable, Generator, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 import pytest
 
@@ -18,6 +18,7 @@ from mdrefit.errors import (
     StorageError,
     StorageErrorCode,
     TransactionCode,
+    TransactionError,
 )
 from mdrefit.storage import fs_staging
 from mdrefit.storage.batch import (
@@ -29,6 +30,7 @@ from mdrefit.storage.batch import (
     FsEntry,
     FsMove,
     PhysicalEvidence,
+    RestoredPublicationError,
 )
 from mdrefit.storage.evidence import verify_fs_relocation
 from mdrefit.storage.filesystem import FileSystem, Snapshot
@@ -44,7 +46,13 @@ from tests.assertions import (
     snapshot_tree,
 )
 
-from .pub_helpers import dir_entry, fail_replace_once, replacement_batch
+from .pub_helpers import (
+    create_symlink_or_skip,
+    dir_entry,
+    fail_replace_once,
+    patch_uncertain_creation,
+    replacement_batch,
+)
 from .pub_helpers import disable_hard_links as _disable_hard_links
 from .pub_helpers import file_entry as _file_entry
 from .pub_helpers import rev as _rev
@@ -298,7 +306,7 @@ def test_failed_creation_removes_only_the_owned_file(
     if replaced or phase == "unknown-offset":
         with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as error:
             FileSystem(root).publish(batch)
-        assert rel.as_posix() in error.value.uncertain_paths
+        assert error.value.uncertain_paths == (rel.as_posix(),)
         assert target.read_bytes() == (b"independent" if replaced else b"cre")
         if phase == "unknown-offset":
             assert error.value.__cause__ is not None
@@ -308,6 +316,331 @@ def test_failed_creation_removes_only_the_owned_file(
             FileSystem(root).publish(batch)
         assert error_owned.value.path == rel.as_posix()
         assert not target.exists()
+
+
+def _install_dir_creation_race(
+    monkeypatch: pytest.MonkeyPatch, target: Path, *, via_fallback: bool
+) -> None:
+    """Create a racing directory at target right before hard-link or exclusive-open creation."""
+    if via_fallback:
+        real_open = fs_staging.exclusive_open
+
+        def race_open(path: Path, mode: FilePermissions | None) -> BinaryIO:
+            if path == target:
+                target.mkdir()
+            return real_open(path, mode)
+
+        _disable_hard_links(monkeypatch)
+        monkeypatch.setattr(fs_staging, "exclusive_open", race_open)
+        return
+
+    real_link = os.link
+
+    def race_link(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(dst) == target:
+            target.mkdir()
+        real_link(src, dst)
+
+    monkeypatch.setattr(os, "link", race_link)
+
+
+@pytest.mark.parametrize(
+    "via_fallback", [False, True], ids=["os-link", "exclusive-open"]
+)
+def test_publish_single_creation_race_with_directory_raises_occupied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_fallback: bool
+) -> None:
+    """A racing directory at a single creation target fails OCCUPIED without removing the dir."""
+    root = tmp_path.resolve()
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    batch = FileBatch(
+        files=(FileChange(path=target_rel, before=None, after=b"# New\n"),),
+        guards={target_rel: None},
+    )
+    _install_dir_creation_race(monkeypatch, target, via_fallback=via_fallback)
+
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
+        FileSystem(root).publish(batch)
+
+    assert target.is_dir()
+
+
+@pytest.mark.parametrize(
+    "via_fallback", [False, True], ids=["os-link", "exclusive-open"]
+)
+def test_publish_multi_creation_race_with_directory_rolls_back_earlier_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, via_fallback: bool
+) -> None:
+    """A racing directory after an earlier write rolls back safely and reports OCCUPIED cause."""
+    root = tmp_path.resolve()
+    earlier_rel = PurePosixPath("a.md")
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    (root / earlier_rel).write_bytes(b"before\n")
+    batch = FileBatch(
+        files=(
+            FileChange(path=earlier_rel, before=b"before\n", after=b"after\n"),
+            FileChange(path=target_rel, before=None, after=b"# New\n"),
+        ),
+        guards={earlier_rel: _rev(root, earlier_rel), target_rel: None},
+    )
+    _install_dir_creation_race(monkeypatch, target, via_fallback=via_fallback)
+
+    with pytest.raises(RestoredPublicationError) as exc_info:
+        FileSystem(root).publish(batch)
+
+    assert exc_info.value.code is TransactionCode.WRITE_FAILED
+    assert exc_info.value.path == target_rel.as_posix()
+    cause = exc_info.value.__cause__
+    assert isinstance(cause, TransactionError)
+    assert cause.code is TransactionCode.FILE_CHANGED
+    assert cause.reason is Reason.OCCUPIED
+    assert (root / earlier_rel).read_bytes() == b"before\n"
+    assert target.is_dir()
+
+
+def test_publish_try_link_fallback_detects_racing_directory_as_occupied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An ENOTSUP fallback after a racing directory appears reports OCCUPIED without reading it."""
+    root = tmp_path.resolve()
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    batch = FileBatch(
+        files=(FileChange(path=target_rel, before=None, after=b"# New\n"),),
+        guards={target_rel: None},
+    )
+
+    def race_dir_and_enotsup(
+        _src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst) == target:
+            target.mkdir()
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", race_dir_and_enotsup)
+
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
+        FileSystem(root).publish(batch)
+
+    assert target.is_dir()
+
+
+def test_publish_try_link_eperm_with_genuine_foreign_file_reports_occupied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EPERM colliding with a genuine pre-existing foreign file reports OCCUPIED."""
+    root = tmp_path.resolve()
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    batch = FileBatch(
+        files=(FileChange(path=target_rel, before=None, after=b"# New\n"),),
+        guards={target_rel: None},
+    )
+
+    def foreign_file_and_eperm(
+        _src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst) == target:
+            target.write_bytes(b"foreign\n")
+        raise PermissionError(errno.EPERM, "access denied")
+
+    monkeypatch.setattr(os, "link", foreign_file_and_eperm)
+
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
+        FileSystem(root).publish(batch)
+
+    assert target.read_bytes() == b"foreign\n"
+
+
+def test_publish_creation_race_with_unreadable_foreign_file_reports_occupied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """FileExistsError colliding with an unreadable foreign regular file reports OCCUPIED."""
+    root = tmp_path.resolve()
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    batch = FileBatch(
+        files=(FileChange(path=target_rel, before=None, after=b"# New\n"),),
+        guards={target_rel: None},
+    )
+    real_link = os.link
+
+    def race_foreign_file(
+        src: str | os.PathLike[str], dst: str | os.PathLike[str]
+    ) -> None:
+        if Path(dst) == target:
+            target.write_bytes(b"foreign\n")
+        real_link(src, dst)
+
+    def unreadable(*_args: object, **_kwargs: object) -> FileRevision | None:
+        raise StorageError(StorageErrorCode.FILE_TOO_LARGE, "too big")
+
+    monkeypatch.setattr(os, "link", race_foreign_file)
+    monkeypatch.setattr(
+        "mdrefit.storage.publication_session.read_optional_current", unreadable
+    )
+
+    with raises_transaction(TransactionCode.FILE_CHANGED, reason=Reason.OCCUPIED):
+        FileSystem(root).publish(batch)
+
+    assert target.read_bytes() == b"foreign\n"
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_bytes"),
+    [
+        pytest.param("fstat-denied", b"", id="fstat-denied"),
+        pytest.param(
+            "write-denied-lseek-failed", b"# ", id="write-denied-lseek-failed"
+        ),
+    ],
+)
+def test_multi_file_uncertain_creation_rolls_back_earlier_write(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Literal["fstat-denied", "write-denied-lseek-failed"],
+    expected_bytes: bytes,
+) -> None:
+    """Post-creation uncertainty on a second file rolls back earlier writes and preserves the partial file."""
+    root = tmp_path.resolve()
+    earlier_rel = PurePosixPath("a.md")
+    target_rel = PurePosixPath("new.md")
+    target = root / target_rel
+    (root / earlier_rel).write_bytes(b"before\n")
+    batch = FileBatch(
+        files=(
+            FileChange(path=earlier_rel, before=b"before\n", after=b"after\n"),
+            FileChange(path=target_rel, before=None, after=b"# New\n"),
+        ),
+        guards={
+            earlier_rel: _rev(root, earlier_rel),
+            target_rel: None,
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
+        },
+    )
+    patch_uncertain_creation(monkeypatch, target, failure)
+
+    with raises_transaction(TransactionCode.EDIT_INCOMPLETE) as failed:
+        FileSystem(root).publish(batch)
+
+    assert failed.value.uncertain_paths == (target_rel.as_posix(),)
+    assert (root / earlier_rel).read_bytes() == b"before\n"
+    assert target.read_bytes() == expected_bytes
+
+
+def _patch_stage_file_once(
+    monkeypatch: pytest.MonkeyPatch,
+    target_path: Path,
+    on_staged: Callable[[], None],
+) -> None:
+    """Invoke on_staged once immediately after stage_file yields for target_path."""
+    real_stage = fs_staging.stage_file
+    triggered = False
+
+    @contextmanager
+    def wrapped_stage(
+        target: Path,
+        raw: bytes,
+        mode: FilePermissions | None,
+        *,
+        cleanup_warnings: list[str] | None = None,
+    ) -> Generator[fs_staging.StagedFile]:
+        nonlocal triggered
+        with real_stage(target, raw, mode, cleanup_warnings=cleanup_warnings) as staged:
+            if target == target_path and not triggered:
+                triggered = True
+                on_staged()
+            yield staged
+
+    monkeypatch.setattr("mdrefit.storage.publication_session.stage_file", wrapped_stage)
+
+
+def test_create_file_rejects_parent_swapped_for_symlink_during_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Swapping a destination parent to a symlink/junction during staging must not escape."""
+    root = (tmp_path / "ws").resolve()
+    outside = (tmp_path / "outside").resolve()
+    sub = root / "sub"
+    sub_old = root / "sub_old"
+    sub.mkdir(parents=True)
+    outside.mkdir()
+    rel = PurePosixPath("sub/escape.md")
+    batch = FileBatch(
+        files=(FileChange(path=rel, before=None, after=b"ESCAPED!\n"),),
+        guards={
+            rel: None,
+            PurePosixPath("sub"): dir_entry(root, PurePosixPath("sub")),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
+        },
+    )
+    link_kind: list[str] = []
+
+    def swap_parent() -> None:
+        sub.rename(sub_old)
+        link_kind.append(create_symlink_or_skip(sub, outside, is_dir=True))
+
+    _patch_stage_file_once(monkeypatch, root / rel, swap_parent)
+    try:
+        with pytest.raises(CommitError) as exc_info:
+            FileSystem(root).publish(batch)
+
+        assert exc_info.value.code is TransactionCode.WRITE_FAILED
+        assert exc_info.value.path == rel.as_posix()
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, StorageError)
+        assert cause.code is StorageErrorCode.SYMLINK_UNSUPPORTED
+        assert not (outside / "escape.md").exists()
+        assert list(outside.iterdir()) == []
+    finally:
+        if link_kind == ["junction"]:
+            sub.rmdir()
+        elif link_kind == ["symlink"]:
+            sub.unlink()
+        if sub_old.exists() and not sub.exists():
+            sub_old.rename(sub)
+
+
+def test_create_file_rejects_parent_replaced_by_regular_file_during_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replacing a destination parent with a regular file during staging fails with INVALID_WORKSPACE."""
+    root = tmp_path.resolve()
+    sub = root / "sub"
+    sub_old = root / "sub_old"
+    sub.mkdir()
+    rel = PurePosixPath("sub/new.md")
+    batch = FileBatch(
+        files=(FileChange(path=rel, before=None, after=b"# New\n"),),
+        guards={
+            rel: None,
+            PurePosixPath("sub"): dir_entry(root, PurePosixPath("sub")),
+            PurePosixPath(): dir_entry(root, PurePosixPath()),
+        },
+    )
+
+    def replace_parent() -> None:
+        sub.rename(sub_old)
+        sub.write_bytes(b"not a dir\n")
+
+    _patch_stage_file_once(monkeypatch, root / rel, replace_parent)
+    try:
+        with pytest.raises(CommitError) as exc_info:
+            FileSystem(root).publish(batch)
+
+        assert exc_info.value.code is TransactionCode.WRITE_FAILED
+        cause = exc_info.value.__cause__
+        assert isinstance(cause, StorageError)
+        assert cause.code is StorageErrorCode.INVALID_WORKSPACE
+        assert "Destination directory changed" in str(cause)
+        assert sub.read_bytes() == b"not a dir\n"
+    finally:
+        if sub.is_file():
+            sub.unlink()
+        if sub_old.exists() and not sub.exists():
+            sub_old.rename(sub)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows S_IWRITE read-only check")

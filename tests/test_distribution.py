@@ -166,6 +166,7 @@ def test_installed_entry_points(
         else:
             for command in (
                 b"query",
+                b"help jq",
                 b"prepare",
                 b"apply",
                 b"undo",
@@ -174,6 +175,12 @@ def test_installed_entry_points(
                 b"mcp",
             ):
                 assert command in console.stdout
+
+    reference = run_cli(
+        installed_executable, tmp_path, subprocess_env, "help", "jq", ".path"
+    )
+    assert b".path" in reference.stdout
+    assert reference.stderr == b""
 
 
 def test_installed_query_preserves_utf8_on_a_non_utf8_pipe(

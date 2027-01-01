@@ -1,0 +1,198 @@
+functions:
+  describe:
+    group: Inspection
+    input: any value
+    output: object or string
+    description: 'Nodes, edits and changes return their summary plus `fields`, a map of available names to declared types. Other objects return a type map, arrays return `{type, length}` and scalars return a type name.'
+    detail: 'Links, audits and stats use declared types. A jq object you build uses the actual types of its immediate values. Finite whole numbers report `integer`. Use `keys` for names alone or `type` for jq''s native type.'
+    root: '.'
+    examples:
+      '{name, depth} | describe': |
+        {"name": "string", "depth": "integer"}
+      '.children | describe': |
+        {"type": "array", "length": 1}
+      '.depth | describe': |
+        integer
+      'describe': |
+        {"path": "", "kind": "directory", "fields": {"audit": "audit", "backlinks": "link[]", "children": "node[]", "depth": "integer", "depth_fs": "integer", "depth_h": "integer", "kind": "string", "name": "string", "path": "string"}}
+  traverse_fs:
+    related: ['traverse', 'tree']
+    group: Traversal
+    input: node
+    output: nodes
+    description: Emit the input and descend through directories in child order. Stop at files and documents without reading their contents.
+    detail: With `.` as the root, the workspace directory comes first.
+    root: '.'
+    examples:
+      'traverse_fs | .kind': |
+        directory
+        document
+      'traverse_fs | .path': |2
+
+        guide.md
+  traverse_fs($depth):
+    input: node
+    output: nodes
+    description: Limit filesystem traversal to `$depth` steps from the input. Depth zero emits only the input.
+    root: '.'
+    examples:
+      'traverse_fs(1) | .kind': |
+        directory
+        document
+      '[traverse_fs(1) | .kind]': |
+        ["directory", "document"]
+  traverse:
+    related: ['traverse_fs', 'tree', '.children']
+    input: node
+    output: nodes
+    description: Emit the input and every descendant in child order, including headings and metadata blocks. Use `traverse_fs` to stop at files.
+    examples:
+      'traverse | .kind': |
+        document
+        frontmatter
+        section
+        section
+        section
+        references
+  traverse($depth):
+    input: node
+    output: nodes
+    description: Start at depth zero and stop after `$depth` parent-child steps. Each directory, document or heading adds one step, even across skipped heading levels.
+    examples:
+      'traverse(1) | sections | .slug': |
+        faq
+        faq-1
+      '[traverse(1) | sections | .slug]': |
+        ["faq", "faq-1"]
+  tree:
+    related: ['traverse', 'toc']
+    input: directory, document or section
+    output: strings
+    description: Print the input and its descendants as an outline. Section labels use canonical path segments with heading markers, escapes and occurrence indexes in every format. Skip metadata blocks.
+    detail: Use `-s tree` for a terminal outline, `[tree]` for an array or `[tree] | join("\n")` for a single string.
+    root: '.'
+    examples:
+      'tree': |
+        .
+        └── guide.md
+            ├── # FAQ[1]
+            │   └── ## Tips
+            └── # FAQ[2]
+      'traverse | sections | select(.slug == "faq") | tree': |
+        # FAQ[1]
+        └── ## Tips
+  tree($depth):
+    input: directory, document or section
+    output: strings
+    description: Limit the outline to `$depth` steps from the selected root. `tree(0)` prints the root alone. `tree(1)` adds its immediate children.
+    examples:
+      'tree(1)': |
+        guide.md
+        ├── # FAQ[1]
+        └── # FAQ[2]
+  files:
+    group: Filtering
+    input: node
+    output: node
+    description: Keep `file` and `document` nodes.
+    detail: Use `traverse_fs | files` to list files without reading their contents.
+    root: '.'
+    examples:
+      '.children[] | files | .name': |
+        guide.md
+      'traverse_fs | files | .kind': |
+        document
+  documents:
+    input: node
+    output: document
+    description: Keep Markdown documents. Only the `.md` extension counts, case-insensitively. Other files have `.kind == "file"`.
+    detail: Use `traverse_fs | documents` to filter documents before reading headings.
+    root: '.'
+    examples:
+      'traverse_fs | documents | .stem': |
+        guide
+  sections:
+    input: node
+    output: section
+    description: Keep heading sections. `traverse | sections` includes the input if it is a section.
+    examples:
+      'traverse | sections | .title': |
+        FAQ
+        Tips
+        FAQ
+      'traverse | sections | .path': |
+        guide.md/# FAQ[1]
+        guide.md/# FAQ[1]/## Tips
+        guide.md/# FAQ[2]
+  frontmatter:
+    reference: frontmatter
+    input: node
+    output: object
+    description: Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
+    examples:
+      'frontmatter | .title': |
+        Guide
+  broken:
+    reference: links
+    input: resolved link
+    output: resolved link
+    description: Keep links with status `broken_file` or `broken_fragment`.
+    examples:
+      '.resolved_links[] | broken | .target': |
+        missing.md#faq
+  md_link:
+    related: ['md_link_from($origin)', 'toc']
+    group: Markdown generation
+    reference: generation
+    input: section, document or file
+    output: string
+    description: Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
+    root: 'guide.md/# FAQ[1]'
+    examples:
+      'md_link': |
+        [FAQ](#faq)
+  md_link_from($origin):
+    reference: generation
+    input: section, document or file
+    output: string
+    description: 'Override the origin with a document, a directory ending in `/`, `"."` for workspace-relative paths or `"/"` for site-root paths.'
+    root: 'guide.md/# FAQ[1]'
+    examples:
+      'md_link_from("docs/index.md")': |
+        [FAQ](../guide.md#faq)
+      'md_link_from("guide.md")': |
+        [FAQ](#faq)
+      'md_link_from("docs/")': |
+        [FAQ](../guide.md#faq)
+      'md_link_from(".")': |
+        [FAQ](guide.md#faq)
+      'md_link_from("/")': |
+        [FAQ](/guide.md#faq)
+  toc:
+    related: ['md_link', 'md_link_from($origin)']
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: List all headings below the input as linked Markdown bullets. On a section, start with its children.
+    examples:
+      'toc': |
+        - [FAQ](#faq)
+          - [Tips](#tips)
+        - [FAQ](#faq-1)
+  toc($depth):
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: List headings within `$depth` steps of the input. A document's top headings are one step from the document and two from its directory.
+    examples:
+      'toc(1)': |
+        - [FAQ](#faq)
+        - [FAQ](#faq-1)
+  toc($from_depth; $to_depth):
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: Include headings at relative depths `$from_depth` through `$to_depth`, inclusive. Each listed ancestor adds two spaces of indentation.
+    examples:
+      'toc(2; 3)': |
+        - [Tips](#tips)

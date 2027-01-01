@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 
 import pytest
 
-from mdrefit.domain.changes import ChangeSet, Relocation
+from mdrefit.domain.changes import ChangeSet, Relocation, ReplayMode
 from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.frontmatter import FrontmatterFormat
 from mdrefit.domain.intents import (
@@ -455,4 +455,5 @@ def test_text_change_rejects_invalid_and_duplicate_insert_edits() -> None:
                 fragment=Fragment.BODY,
                 source=source,
                 edits=bad_edits,
+                replay_mode=ReplayMode.EXACT,
             )

@@ -42,7 +42,7 @@ from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.locks import WorkspaceLock
 from mdrefit.storage.roots import state_db_path
 from tests.assertions import raises_input, raises_storage, raises_transaction
-from tests.backend.support import inspect_edit, prepare
+from tests.backend.support import inspect_edit, plan, prepare
 
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
@@ -133,6 +133,7 @@ def test_schema_version_reset_and_fail_closed_when_busy(
     with caplog.at_level(logging.WARNING):
         reopened = _make_store(ws, db_path=db)
     assert reopened.list_records() == ()
+    assert _row_count(db, first.edit_id) == 0
     assert any("mismatch" in rec.message for rec in caplog.records)
 
     # A live writer blocks reset. Its stale flag alone does not.
@@ -151,7 +152,7 @@ def test_schema_version_reset_and_fail_closed_when_busy(
     with WorkspaceLock(ws) as held:
         reset = SqliteTransactionStore(ws, db_path=db, held_lock=held)
     assert reset.list_records() == ()
-    assert _row_count(db, first.edit_id) == 0
+    assert _row_count(db, second.edit_id) == 0
 
 
 def test_corrupt_jsonb_payload_raises_store_error(ws: Path) -> None:
@@ -173,6 +174,143 @@ def test_corrupt_jsonb_payload_raises_store_error(ws: Path) -> None:
         conn.commit()
     with raises_storage(StorageErrorCode.STORE_ERROR):
         store.require(res.edit_id)
+
+
+def _exec_sql(db_path: Path, sql: str, *params: object) -> None:
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute(sql, params)
+        conn.commit()
+
+
+@pytest.mark.parametrize(
+    ("sql", "checks_single_row"),
+    [
+        pytest.param(
+            "UPDATE transactions SET created_at = X'deadbeef' WHERE edit_id = ?",
+            False,
+            id="created_at",
+        ),
+        pytest.param(
+            "UPDATE transactions SET updated_at = X'deadbeef' WHERE edit_id = ?",
+            True,
+            id="updated_at",
+        ),
+    ],
+)
+def test_corrupt_blob_timestamp_raises_store_error(
+    ws: Path, sql: str, checks_single_row: bool
+) -> None:
+    """Corrupt BLOB timestamps fail closed with StorageError(STORE_ERROR)."""
+    store = _make_store(ws)
+    res = prepare(build_backend(ws, store), _body_update())
+    _exec_sql(store.db_path, sql, str(res.edit_id))
+
+    if checks_single_row:
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="timestamp"):
+            store.require(res.edit_id)
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="timestamp"):
+            store.begin_undo(res.edit_id)
+
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="timestamp"):
+        store.list_records()
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        pytest.param(
+            "UPDATE transactions SET busy = 1, uncertain_paths = X'5b5d' WHERE edit_id = ?",
+            id="uncertain-paths-blob",
+        ),
+        pytest.param(
+            "UPDATE transactions SET busy = 1, uncertain_paths = 123 WHERE edit_id = ?",
+            id="uncertain-paths-int",
+        ),
+    ],
+)
+def test_corrupt_uncertain_paths_raises_store_error(ws: Path, sql: str) -> None:
+    """Non-string uncertain_paths cells fail closed in both require (when busy) and list_records."""
+    store = _make_store(ws)
+    res = prepare(build_backend(ws, store), _body_update())
+    _exec_sql(store.db_path, sql, str(res.edit_id))
+
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="uncertain_paths"):
+        store.require(res.edit_id)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="uncertain_paths"):
+        store.list_records()
+
+
+@pytest.mark.parametrize(
+    ("sql", "match"),
+    [
+        pytest.param(
+            "UPDATE transactions SET workspace_root = X'dead' WHERE edit_id = ?",
+            "workspace_root",
+            id="workspace-root-blob",
+        ),
+        pytest.param(
+            "UPDATE transactions SET busy = 2 WHERE edit_id = ?",
+            "busy",
+            id="busy-non-bool-int",
+        ),
+        pytest.param(
+            "UPDATE transactions SET busy = 'yes' WHERE edit_id = ?",
+            "busy",
+            id="busy-string",
+        ),
+        pytest.param(
+            "UPDATE transactions SET diff_stats = X'dead' WHERE edit_id = ?",
+            "diff_stats",
+            id="diff-stats-blob",
+        ),
+    ],
+)
+def test_list_records_rejects_corrupt_summary_columns(
+    ws: Path, sql: str, match: str
+) -> None:
+    """list_records rejects non-string metadata columns and non-binary busy flags."""
+    store = _make_store(ws)
+    res = prepare(build_backend(ws, store), _body_update())
+    _exec_sql(store.db_path, sql, str(res.edit_id))
+
+    with raises_storage(StorageErrorCode.STORE_ERROR, match=match):
+        store.list_records()
+
+
+def test_store_init_translates_db_path_resolve_os_error(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """SqliteTransactionStore translates db_path resolution OSError to STORE_ERROR."""
+    db_path = ws / "custom-state.db"
+    real_resolve = Path.resolve
+
+    def fail_resolve(self: Path, strict: bool = False) -> Path:
+        if self == db_path:
+            raise OSError("symlink loop on state.db")
+        return real_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="Invalid state database"):
+        SqliteTransactionStore(ws, db_path=db_path)
+
+
+def test_store_connection_translates_permission_error(
+    ws: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Raw OSError from SQLite connect translates to StorageError(STORE_ERROR)."""
+    store = _make_store(ws)
+    pending, _ = plan(FileSystem(ws), (_body_update(),))
+
+    def fail_connect(*_args: object, **_kwargs: object) -> sqlite3.Connection:
+        raise PermissionError("state db denied")
+
+    monkeypatch.setattr(sqlite3, "connect", fail_connect)
+
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        store.list_records()
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        store.register(pending, diff_stats="+1 -1")
 
 
 def test_ttl_pure_reads_opportunistic_sweep_and_gc_guards(tmp_path: Path) -> None:

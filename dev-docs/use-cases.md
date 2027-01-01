@@ -1,6 +1,6 @@
 # Markdown refactoring use cases
 
-Authors and AI assistants use mdrefit to reorganize Markdown, keep links working and protect unrelated edits. See [generated CLI help](./cli-reference.md) for available commands.
+Authors and AI assistants use mdrefit to reorganize Markdown, keep links working and protect unrelated edits. See [generated CLI help](../docs/src/content/docs/reference/cli.md) for available commands.
 
 ## User stories
 

@@ -54,7 +54,7 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | - | - |
 | `query.py` | Resolve [query roots](./query-and-preview.md#views-and-scope) and evaluate VFS and review queries (`query_vfs`, `query_review`). `VfsQuery` validates options, compiles the filter and pages results. `GeneratedContent` reuses filters across steps while reading fresh draft data. |
 | `jq/selection.py` | Compile and evaluate one expression with bindings and shared Markdown helpers. |
-| `jq/records.py`, `jq/nodes.py`, `jq/links.py`, `jq/edits.py` | Expose records to jq. `jq/_field_types.py` supplies types generated from [jq.yaml](./jq.yaml). Keep purejq registration in `jq/_compat.py`. |
+| `jq/records.py`, `jq/nodes.py`, `jq/links.py`, `jq/edits.py` | Expose records to jq. `jq/_field_types.py` supplies types generated from [types.yaml](../docs-source/jq/types.yaml). Keep purejq registration in `jq/_compat.py`. |
 
 ### Physical storage and publication (`src/mdrefit/storage/`)
 
@@ -108,7 +108,7 @@ Both adapters use one query dispatcher. Live reads open only the workspace. Save
 | `mcp/workspace.py` | Request metadata, scoped overrides, workspace precedence and injected dependencies. Storage checks the winning directory. |
 | `mcp/operations.py` | `McpEditOperation` and the MCP-only patch request. Keep all hunks in one step. |
 | `mcp/responses.py` | Tool response schemas, audit samples and validation errors. |
-| `cli/__init__.py` | Re-exports `ExitCode`, `app`, and `main` for entry points (`pyproject.toml`, `scripts/generate_docs.py`, `__main__.py`) |
+| `cli/__init__.py` | Re-exports `ExitCode`, `app`, and `main` for entry points (`pyproject.toml`, `scripts/docs/cli.py`, `__main__.py`) |
 | `cli/context.py` | Stream I/O, console theme, configuration, `CliContext`, `ExitCode.from_error` and ownership of stdin |
 | `cli/inputs.py` | Parse CLI input independently of terminal streams and formatting |
 | `cli/rendering.py` | Rich layouts, summaries and tables |
@@ -116,6 +116,12 @@ Both adapters use one query dispatcher. Live reads open only the workspace. Save
 | `cli/commands.py` | Cyclopts app, dispatch, `query`, `apply`, `undo`, `status`, `gc` and `mcp`. |
 | `cli/prepare.py` | Split `prepare` on standalone `+`, parse all steps with their subcommands and submit once. |
 | `__main__.py` | Module entry point (`python -m mdrefit`) delegating to `cli.main()` |
+
+### Documentation tooling
+
+[Documentation sources](../docs-source/) contain the executable jq and workflow catalogues and templates for the README, public pages and portable skill. [Developer guides](./agent-reference.md) describe the contracts. [Starlight](../docs/src/content/docs/) publishes the public pages.
+
+[generate.py](../scripts/docs/generate.py) writes or checks all outputs. In [scripts/docs](../scripts/docs/), `cli.py` reads Cyclopts help, `mcp.py` reads the server schemas, `jq.py` renders the catalogue, skill, runtime field types and lazy `cli/_jq_help.py` topics, and `workflows.py` renders saved CLI examples. `markdown.py` fills single-line placeholders.
 
 ## Intra-package dependency graph
 
@@ -163,6 +169,8 @@ flowchart TD
 
 | Path | Scope |
 | - | - |
+| [Documentation checks](../tests/docs/) | Generation, references and portable skill checks. CLI end-to-end tests run [jq terminal examples](../tests/cli/e2e/test_documented_queries.py) on the reference samples, [skill commands](../tests/cli/e2e/test_documented_skill.py) in temporary workspaces and [workflows](../tests/cli/e2e/test_documented_workflows.py) on isolated copies of Atlas. |
+| [Site checks](../docs/tests/) | Built HTML, navigation, copy buttons and Markdown exports. |
 | [`tests/domain/`](../tests/domain) | Isolated value-type, `VfsPath`, `Frontmatter`, heading, text, and section-model invariants |
 | [`tests/backend/`](../tests/backend) | Virtual planning and immutable transactions with `FileSystem(Snapshot(...))`, plus real-disk publication, locking, identity, schema reset and `Backend` lifecycle. Covers ordered replay, late failure, frontmatter restoration, live and staged queries, retained history, reapplication and GC. |
 | [`tests/fixtures/markdown/`](../tests/fixtures/markdown) | Curated single-file Markdown edge-case corpus (BOM, CRLF, Setext, frontmatter, quotes, code fences, duplicates, list-owned headings, H6/H7, complex links, escapes) protected by `.gitattributes` and `.nofixmd` |
