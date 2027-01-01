@@ -83,6 +83,7 @@ packages = [
   "mdrefit.cli.inputs",
   "mdrefit.cli.operations",
   "mdrefit.cli.output",
+  "mdrefit.cli.prepare",
   "mdrefit.cli.rendering",
   "mdrefit.cli.commands",
   "mdrefit.mcp",
@@ -136,10 +137,12 @@ description = "Physical filesystem, relocations, locking, staging, compensation,
 packages = [
   "mdrefit.storage",
   "mdrefit.storage.filesystem",
+  "mdrefit.storage.evidence",
   "mdrefit.storage.compilation",
   "mdrefit.storage.publication",
   "mdrefit.storage.publication_session",
   "mdrefit.storage.locks",
+  "mdrefit.storage.signals",
   "mdrefit.storage.roots",
   "mdrefit.storage.ignores",
   "mdrefit.storage.fs_staging",
@@ -169,6 +172,8 @@ packages = [
   "mdrefit.domain.link_checks",
   "mdrefit.domain.references",
   "mdrefit.domain.virtual_overlay",
+  "mdrefit.domain.binding",
+  "mdrefit.domain.ledger",
   "mdrefit.domain.draft",
   "mdrefit.domain.updates",
   "mdrefit.domain.matching",
@@ -180,6 +185,7 @@ packages = [
   "mdrefit.domain.replay",
   "mdrefit.domain.verification",
   "mdrefit.domain.preview",
+  "mdrefit.domain.diff",
 ]
 
 [[architecture.layers]]

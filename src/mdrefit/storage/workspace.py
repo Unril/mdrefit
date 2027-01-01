@@ -8,7 +8,13 @@ from pathlib import Path, PurePath, PurePosixPath
 from typing import NewType
 
 from ..common import check_file_size
-from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix, reserved_disk_part
+from ..domain.paths import (
+    VfsPath,
+    VfsPathPart,
+    filename_key,
+    has_drive_prefix,
+    reserved_disk_part,
+)
 from ..errors import (
     ConflictError,
     Reason,
@@ -24,7 +30,6 @@ __all__ = [
     "directory_names",
     "disk_spelling",
     "ensure_real_directory",
-    "filename_key",
     "is_symlink_or_junction",
     "lstat_rename_endpoint",
     "matches_disk_casing",
@@ -216,13 +221,6 @@ def read_revision(path: Path) -> FileRevision:
             StorageErrorCode.IO_ERROR,
             f"Cannot read '{path.name}': {error}",
         ) from error
-
-
-def filename_key(name: str) -> str:
-    """Compare prospective names without expanding ligatures or ß into letters."""
-    if name.isascii():
-        return name.lower()
-    return "".join(lower if len(lower := char.lower()) == 1 else char for char in name)
 
 
 def case_only_name_change(source: PurePath, destination: PurePath) -> bool:

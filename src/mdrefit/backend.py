@@ -6,6 +6,7 @@ __lazy_modules__ = [
     "mdrefit.persistence.store",
     "mdrefit.storage.locks",
     "mdrefit.storage.projection",
+    "mdrefit.storage.signals",
 ]
 
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from .domain.paths import VfsPath
 from .domain.preview import PreviewMode
 from .domain.workspace import VirtualWorkspace
 from .engine import (
+    CommitCandidate,
     CommittedTransaction,
     NoopResult,
     PendingTransaction,
@@ -41,14 +43,14 @@ from .errors import (
     TransactionError,
 )
 from .jq.edits import EditView
-from .persistence import DEFAULT_TRANSACTION_TTL
-from .persistence.store import (
+from .persistence import (
+    DEFAULT_TRANSACTION_TTL,
     PublicationGuard,
-    SqliteTransactionStore,
     TransactionStatus,
     TransactionStore,
     TransactionSummary,
 )
+from .persistence.store import SqliteTransactionStore
 from .query import (
     QueryPage,
     QueryRoot,
@@ -58,12 +60,7 @@ from .query import (
 )
 from .storage.batch import RestoredPublicationError
 from .storage.filesystem import FileSystem
-from .storage.locks import (
-    WorkspaceLock,
-    check_cancellation,
-    defer_sigint,
-    try_workspace_lock,
-)
+from .storage.locks import WorkspaceLock, try_workspace_lock
 from .storage.projection import ProjectedWorkspace
 from .storage.roots import (
     WorkspaceInfo,
@@ -72,6 +69,7 @@ from .storage.roots import (
     explicit_workspace,
     resolve_cli_workspace,
 )
+from .storage.signals import check_cancellation, defer_sigint
 
 __all__ = [
     "ApplyResult",
@@ -307,6 +305,20 @@ def _publish_inverse(
     return warnings
 
 
+def _preview_warnings(candidate: CommitCandidate) -> tuple[str, ...]:
+    return (
+        candidate.effects.warnings
+        + tuple(
+            f"{path} has mixed line endings. Applying this edit converts them to LF. Undo keeps LF."
+            for path in candidate.batch.normalized
+        )
+        + tuple(
+            f"The source for {path} has mixed line endings. Applying this edit writes the copy with LF."
+            for path in candidate.normalized_copies
+        )
+    )
+
+
 def _noop_warnings(skipped: tuple[str, ...], limit: int | None) -> tuple[str, ...]:
     """Sample skipped steps before merging them with safety and review warnings."""
     if limit is None or len(skipped) <= limit:
@@ -432,7 +444,7 @@ class Backend:
             lines = review.line_totals()
             edit_id, collection = self._store.register(pending, diff_stats=lines)
             warnings = (
-                candidate.effects.warnings
+                _preview_warnings(candidate)
                 + _noop_warnings(skipped, max_noop_examples)
                 + collection
             )
@@ -485,7 +497,7 @@ class Backend:
                     workspace = ProjectedWorkspace(session.workspace, candidate.batch)
                     page = query_vfs(workspace, query, root=path)
                     return EditResult.from_page(
-                        page, edit_id, mode, candidate.effects.warnings
+                        page, edit_id, mode, _preview_warnings(candidate)
                     )
             elif path is not None:
                 _validate(tx.verify_applied, session)
@@ -505,7 +517,7 @@ class Backend:
                 status=status.value,
                 steps=lambda: review_inputs(tx),
                 stats=candidate.batch.file_change_counts,
-                warnings=candidate.effects.warnings,
+                warnings=_preview_warnings(candidate),
             )
             page, warnings = query_review(edit, query)
             return EditResult.from_page(

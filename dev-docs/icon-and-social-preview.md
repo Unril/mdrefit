@@ -12,7 +12,7 @@ Keep the silhouette centered and recognizable at 16 and 32 pixels. Match the [Ra
 
 Show one real query over the Markdown virtual filesystem (VFS). Draw the tree down to the headings and highlight the matches in mint. Use matching amber outlines for folders and files. Keep the command and labels editable as SVG text.
 
-Keep link repair, diff previews, multi-file transactions and rollback visible without adding extra panels. Run the card's command in the [sample workspace](../tests/fixtures/workspace/). The filter `walk | select(.level == 2) | .title` should return **Requirements** and **Install** from `docs/setup.md`.
+Keep link repair, diff previews, multi-file transactions and rollback visible without adding extra panels. Run the card's command in the [sample workspace](../tests/fixtures/workspace/). The filter `traverse | select(.level == 2) | .title` should return **Requirements** and **Install** from `docs/setup.md`.
 
 ## Regenerate and review
 

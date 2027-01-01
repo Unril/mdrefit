@@ -12,7 +12,7 @@ import posixpath
 import re
 from collections import Counter
 from collections.abc import Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from functools import cached_property
 from heapq import merge
@@ -30,7 +30,7 @@ from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edits
 from .markdown import LineNumber, ParsedSource
 from .paths import has_drive_prefix
-from .text import Span, contains_offset, is_escaped, merge_overlapping_spans
+from .text import Span, is_escaped, merge_overlapping_spans
 
 __all__ = [
     "Link",
@@ -47,8 +47,7 @@ __all__ = [
     "target_path",
 ]
 
-_INLINE_TOKEN = re.compile(r"!?\[|\]\(|\]|`+")
-_BRACKETS = re.compile(r"!?\[|\]\(?")
+_INLINE_TOKEN = re.compile(r"!?\[|\]\(?|`+")
 _LINK_SPACE = re.compile(r"[ \t]*(?:\r?\n[ \t>]*)?")
 _AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\x00-\x20]*>")
 _BACKTICKS = re.compile(r"`+")
@@ -83,28 +82,6 @@ def _skip_link_space(text: str, start: int, end: int) -> int:
     return gap.end() if gap else start
 
 
-def _destination_span(
-    text: str, bracket: re.Match[str], stack: list[tuple[int, bool]]
-) -> tuple[int, int] | None:
-    """Consume one closing bracket and protect the destination and title of a valid link."""
-    if not stack:
-        return None
-    _, image = stack.pop()
-    if bracket.group() != "](":
-        return None
-    end = bracket.endpos
-    start = _skip_link_space(text, bracket.end(), end)
-    destination = parseLinkDestination(text, start, end)
-    if not destination.ok:
-        return None
-    matched = _match_inline_close(text, destination.pos, end)
-    if matched is None:
-        return None
-    if not image:
-        _discard_outer_links(stack)
-    return start, matched[0]
-
-
 def _code_span(
     text: str, run: re.Match[str], end: int, last_end: dict[int, int]
 ) -> tuple[int, int] | None:
@@ -126,13 +103,9 @@ def _inline_markers(
     start: int,
     end: int,
     delimiter: re.Pattern[str],
-    *,
-    include_brackets: bool = False,
 ) -> Iterator[re.Match[str]]:
     """Interleave unescaped markup. Link and backtick runs handle partial escapes."""
     patterns = [delimiter]
-    if include_brackets:
-        patterns.append(_BRACKETS)
     if text.find("<", start, end) >= 0:
         patterns.extend((HTML_TAG_RE, _AUTOLINK))
     if len(patterns) == 1:
@@ -141,11 +114,7 @@ def _inline_markers(
     for match in merge(
         *(p.finditer(text, start, end) for p in patterns), key=methodcaller("start")
     ):
-        if (
-            match.re is delimiter
-            or match.group() == "!["
-            or not is_escaped(text, match.start())
-        ):
+        if match.re is delimiter or not is_escaped(text, match.start()):
             yield match
 
 
@@ -166,59 +135,6 @@ def _backtick_ends(text: str, start: int, end: int) -> dict[int, int]:
     }
 
 
-def _inline_exclusions(text: str, start: int, end: int, token: Token) -> Iterator[Span]:
-    """Consume markup in source order so delimiters inside it cannot open new spans."""
-    # Parsed titles omit list and quote prefixes. Use the source for their exact spans.
-    has_title = any(
-        child.attrGet("title") is not None for child in inline_link_tokens(token)
-    )
-    last_end = _backtick_ends(text, start, end)
-    cursor = start
-    stack: list[tuple[int, bool]] = []
-    for match in _inline_markers(
-        text, start, end, _BACKTICKS, include_brackets=has_title or bool(last_end)
-    ):
-        if match.start() < cursor:
-            continue
-        if match.re is _BACKTICKS:
-            span = _code_span(text, match, end, last_end)
-        elif match.re is not _BRACKETS:
-            span = match.span()
-        elif match.group().endswith("["):
-            _push_inline_opener(text, match, stack)
-            continue
-        else:
-            span = _destination_span(text, match, stack)
-        if span:
-            yield (CharOffset(span[0]), CharOffset(span[1]))
-            cursor = span[1]
-
-
-def _excluded_spans(
-    text: str, line_starts: Sequence[int], tokens: Sequence[Token]
-) -> list[Span]:
-    """Protect non-prose blocks and inline markup from prose edits."""
-    spans: list[Span] = []
-    for token in tokens:
-        if token.type not in (
-            "fence",
-            "code_block",
-            "front_matter",
-            "html_block",
-            "definition",
-            "inline",
-        ):
-            continue
-        first, last = token.require_map()
-        start = line_starts[first]
-        end = line_starts[last] if last < len(line_starts) else len(text)
-        if token.type == "inline":
-            spans.extend(_inline_exclusions(text, start, end, token))
-        else:
-            spans.append((CharOffset(start), CharOffset(end)))
-    return merge_overlapping_spans(spans)
-
-
 def _match_inline_close(
     text: str,
     dest_end: int,
@@ -235,37 +151,6 @@ def _match_inline_close(
         return None
     close = _skip_link_space(text, title.pos, limit)
     return (title.pos, close + 1) if text.startswith(")", close, limit) else None
-
-
-def _parse_inline_destination(
-    text: str, start: int, dest_prefix_end: int, limit: int, *, image: bool
-) -> tuple[_LinkMatch | None, int | None]:
-    """Parse an inline destination after `](`, returning `(match, close_end)`."""
-    dest_start = _skip_link_space(text, dest_prefix_end, limit)
-    if dest_start >= limit:
-        return None, None
-    if text[dest_start] == ")":
-        return None, dest_start + 1
-    dest = parseLinkDestination(text, dest_start, limit)
-    if not dest.ok:
-        return None, None
-    if text.find("\n", dest_start, dest.pos) != -1:
-        return None, None
-    matched = _match_inline_close(text, dest.pos, limit)
-    if matched is None:
-        return None, None
-    end = matched[1]
-    return (
-        _LinkMatch(
-            start=start,
-            end=end,
-            dest_start=dest_start,
-            dest_end=dest.pos,
-            kind=LinkKind.IMAGE if image else LinkKind.LINK,
-            label=text[start + 1 + int(image) : dest_prefix_end - 2],
-        ),
-        end,
-    )
 
 
 def _push_inline_opener(
@@ -289,64 +174,47 @@ def _discard_outer_links(stack: list[tuple[int, bool]]) -> None:
 
 def _resolve_inline_close(
     text: str, match: re.Match[str], stack: list[tuple[int, bool]]
-) -> tuple[_LinkMatch | None, int]:
-    """Attempt to match `](` against the top bracket opener and return the parsed link and cursor."""
-    if is_escaped(text, match.start()) or not stack:
-        return None, match.start() + 1
-    open_start, is_image = stack.pop()
-    parsed, close_end = _parse_inline_destination(
-        text, open_start, match.end(), match.endpos, image=is_image
-    )
-    if close_end is None:
-        return None, match.start() + 1
-    if not is_image:
+) -> tuple[_LinkMatch, int] | None:
+    """Consume a closing bracket. Even an empty link invalidates enclosing links."""
+    if not stack or is_escaped(text, match.start()):
+        return None
+    start, image = stack.pop()
+    if match.group() == "]":
+        return None
+    limit = match.endpos
+    dest_start = _skip_link_space(text, match.end(), limit)
+    if text.startswith(")", dest_start, limit):
+        if not image:
+            _discard_outer_links(stack)
+        return None
+    dest = parseLinkDestination(text, dest_start, limit)
+    if not dest.ok or text.find("\n", dest_start, dest.pos) >= 0:
+        return None
+    close = _match_inline_close(text, dest.pos, limit)
+    if close is None:
+        return None
+    if not image:
         _discard_outer_links(stack)
-    return parsed, close_end
-
-
-def _step_inline_token(
-    text: str,
-    match: re.Match[str],
-    stack: list[tuple[int, bool]],
-    last_end: dict[int, int],
-) -> tuple[_LinkMatch | None, int]:
-    """Advance the inline bracket scanner over one regex match."""
-    marker = match.group()
-    if marker.startswith("`"):
-        span = _code_span(text, match, match.endpos, last_end)
-        return None, span[1] if span is not None else match.end()
-    if marker.endswith("["):
-        _push_inline_opener(text, match, stack)
-        return None, match.end()
-    if marker == "]":
-        if not is_escaped(text, match.start()) and stack:
-            stack.pop()
-        return None, match.end()
-    return _resolve_inline_close(text, match, stack)
-
-
-def _inline_links(text: str, start: int, end: int) -> Iterator[_LinkMatch]:
-    """Scan one inline block in source coordinates. Each match carries the block end in endpos."""
-    if text.find("](", start, end) < 0:
-        return
-    last_end = _backtick_ends(text, start, end)
-    stack: list[tuple[int, bool]] = []
-    pos = start
-    for match in _inline_markers(text, start, end, _INLINE_TOKEN):
-        if match.start() < pos:
-            continue
-        if match.re is HTML_TAG_RE or match.re is _AUTOLINK:
-            pos = match.end()
-            continue
-        parsed, pos = _step_inline_token(text, match, stack, last_end)
-        if parsed is not None:
-            yield parsed
+    content_end, close_end = close
+    link = _LinkMatch(
+        start=start,
+        end=close_end,
+        dest_start=dest_start,
+        dest_end=dest.pos,
+        kind=LinkKind.IMAGE if image else LinkKind.LINK,
+        label=text[start + 1 + int(image) : match.start()],
+    )
+    return link, content_end
 
 
 def _definition_link(
-    source: ParsedSource, token: Token, binding: str | None
+    source: ParsedSource, token: Token, seen: set[str]
 ) -> _LinkMatch | None:
     """Locate a parsed definition's original spelling without normalizing its URL or title."""
+    # Only the first definition binds uses, even if its URL is external or empty.
+    identifier = token.meta["id"]
+    binding = None if identifier in seen else identifier
+    seen.add(identifier)
     first, last = token.require_map()
     text = source.text
     start, end = source.offsets[first], source.offsets[last]
@@ -377,21 +245,73 @@ def _definition_link(
     )
 
 
-def _block_links(source: ParsedSource) -> Iterator[_LinkMatch]:
-    """Scan inline blocks and definitions, including shadowed labels."""
+@dataclass(slots=True)
+class _Markup:
+    """Keep source ranges for both link repair and prose editing."""
+
+    links: list[_LinkMatch] = field(default_factory=list)
+    exclusions: list[Span] = field(default_factory=list)
+    literal_blocks: list[tuple[int, int]] = field(default_factory=list)
+
+    def scan_inline(
+        self, text: str, start: int, end: int, delimiter: re.Pattern[str]
+    ) -> None:
+        """Consume source markup once so its contents cannot open another span."""
+        last_end = _backtick_ends(text, start, end)
+        stack: list[tuple[int, bool]] = []
+        cursor = start
+        for match in _inline_markers(text, start, end, delimiter):
+            if match.start() < cursor:
+                continue
+            if match.re is not delimiter:
+                span = match.span()
+            elif match.group().startswith("`"):
+                span = _code_span(text, match, end, last_end)
+            elif match.group().endswith("["):
+                _push_inline_opener(text, match, stack)
+                continue
+            else:
+                if close := _resolve_inline_close(text, match, stack):
+                    link, content_end = close
+                    self.links.append(link)
+                    cursor = link.end
+                    self.exclusions.append(
+                        (CharOffset(link.dest_start), CharOffset(content_end))
+                    )
+                continue
+            if span:
+                left, cursor = span
+                self.exclusions.append((CharOffset(left), CharOffset(cursor)))
+
+
+def _scan_blocks(source: ParsedSource) -> _Markup:
+    """Read candidate links now, deferring link-free literals until prose is requested."""
+    markup = _Markup()
     seen: set[str] = set()
     for token in source.tokens:
+        if token.type not in (
+            "inline",
+            "definition",
+            "fence",
+            "code_block",
+            "front_matter",
+            "html_block",
+        ):
+            continue
+        first, last = token.require_map()
+        start, end = source.offsets[first], source.offsets[last]
         if token.type == "inline":
-            first, last = token.require_map()
-            start, end = source.offsets[first], source.offsets[last]
-            yield from _inline_links(source.text, start, end)
-        elif token.type == "definition":
-            # Only the first definition binds uses, even if its URL is external or empty.
-            label = token.meta["id"]
-            binding = None if label in seen else label
-            seen.add(label)
-            if (link := _definition_link(source, token, binding)) is not None:
-                yield link
+            if source.text.find("](", start, end) >= 0:
+                markup.scan_inline(source.text, start, end, _INLINE_TOKEN)
+            else:
+                markup.literal_blocks.append((start, end))
+            continue
+        markup.exclusions.append((CharOffset(start), CharOffset(end)))
+        if token.type == "definition" and (
+            link := _definition_link(source, token, seen)
+        ):
+            markup.links.append(link)
+    return markup
 
 
 def may_contain_links(text: str) -> bool:
@@ -490,12 +410,8 @@ class LinkScan:
     source: ParsedSource
 
     @cached_property
-    def _excluded(self) -> list[Span]:
-        if not self.source.inline:
-            raise ValueError("Link analysis requires inline parsing")
-        return _excluded_spans(
-            self.source.text, self.source.offsets, self.source.tokens
-        )
+    def _markup(self) -> _Markup:
+        return _scan_blocks(self.source)
 
     @cached_property
     def _candidates(self) -> list[_LinkMatch]:
@@ -503,16 +419,13 @@ class LinkScan:
         if not may_contain_links(text):
             return []
         matches = sorted(
-            _block_links(self.source),
+            self._markup.links,
             key=attrgetter("dest_start", "dest_end"),
         )
         candidates: list[_LinkMatch] = []
         last_end = 0
         for match in matches:
-            inline = match.kind is not LinkKind.DEFINITION
-            if match.dest_start < last_end or (
-                inline and contains_offset(self._excluded, match.start)
-            ):
+            if match.dest_start < last_end:
                 continue
             last_end = match.dest_end
             if not text.startswith("<>", match.dest_start, match.dest_end):
@@ -541,13 +454,11 @@ class LinkScan:
     @cached_property
     def prose_exclusions(self) -> tuple[Span, ...]:
         """Protect code and destination spelling, including in otherwise link-free text."""
-        spans = self._excluded.copy()
-        spans.extend(
-            (CharOffset(match.dest_start), CharOffset(match.dest_end))
-            for match in self._candidates
-            if match.kind is not LinkKind.DEFINITION
-        )
-        return tuple(merge_overlapping_spans(spans))
+        if not self.source.inline:
+            raise ValueError("Link analysis requires inline parsing")
+        for start, end in self._markup.literal_blocks:
+            self._markup.scan_inline(self.source.text, start, end, _BACKTICKS)
+        return tuple(merge_overlapping_spans(self._markup.exclusions))
 
 
 def relabeled_destinations(before: str, after: str) -> dict[CharOffset, CharOffset]:
@@ -595,37 +506,41 @@ def is_relative_spelling(path: str) -> bool:
     return is_safe_relative_posix(path) and ":" not in path.partition("/")[0]
 
 
-def is_backslash_relative_spelling(target: str) -> bool:
-    """Report whether a relative-looking link target contains literal or Markdown-unescaped backslashes (excluding percent-encoded %5c)."""
-    decoded = unescapeAll(target)
+def _decode_relative_target(target: str) -> str | None:
+    """Keep literal backslashes for audit, but reject encoded separators before decoding."""
+    target = unescapeAll(target)
     if (
-        not decoded
-        or decoded.startswith(("/", "\\"))
-        or ":" in decoded.partition("/")[0]
-        or re.search(r"%(?:00|2f|5c)", decoded, re.IGNORECASE)
+        target.startswith(("/", "\\"))
+        or ":" in target.partition("/")[0]
+        or re.search(r"%(?:00|2f|5c)", target, re.IGNORECASE)
     ):
-        return False
+        return None
     try:
-        decoded = unquote(decoded, errors="strict")
+        return unquote(target, errors="strict")
     except UnicodeDecodeError:
-        return False
-    return "\\" in decoded and not any(ch in decoded for ch in ("\x00", "\r", "\n"))
+        return None
+
+
+def is_backslash_relative_spelling(target: str) -> bool:
+    """Report relative-looking backslash paths separately from external links."""
+    decoded = _decode_relative_target(target)
+    return (
+        decoded is not None
+        and "\\" in decoded
+        and not any(ch in decoded for ch in ("\x00", "\r", "\n"))
+    )
 
 
 def target_path(target: str, parent: str) -> str | None:
     """Resolve a local relative URL target against parent, returning None for remote or unsafe forms."""
-    target = unescapeAll(target)
-    if re.search(r"%(?:00|2f|5c)", target, re.IGNORECASE):
+    decoded = _decode_relative_target(target)
+    if (
+        decoded is None
+        or not is_safe_relative_posix(decoded)
+        or has_drive_prefix(decoded)
+    ):
         return None
-    if ":" in target.partition("/")[0]:
-        return None
-    try:
-        target = unquote(target, errors="strict")
-    except UnicodeDecodeError:
-        return None
-    if not is_safe_relative_posix(target) or has_drive_prefix(target):
-        return None
-    joined = f"{parent}/{target}" if parent else target
+    joined = f"{parent}/{decoded}" if parent else decoded
     normalized = posixpath.normpath(joined)
     if normalized == ".":
         return ""

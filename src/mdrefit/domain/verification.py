@@ -79,14 +79,12 @@ def verify_vacant_destinations(draft: VfsDraft, effects: ChangeSet) -> None:
             and occupied.path != change.source
             and not draft.namespace.is_same_entry(change.source, occupied.path)
         ):
-            raise ConflictError(
-                Reason.OCCUPIED, f"Destination occupied: {change.destination}"
-            )
+            raise ConflictError.occupied(str(change.destination), str(occupied.path))
     for move in effects.resolved_moves:
         if move.kind is MoveKind.EXTRACT_SECTION:
             dest = move.destination.path
-            if draft.namespace.occupied_entry(dest) is not None:
-                raise ConflictError(Reason.OCCUPIED, f"Destination occupied: {dest}")
+            if (entry := draft.namespace.occupied_entry(dest)) is not None:
+                raise ConflictError.occupied(str(dest), str(entry.path))
 
 
 def verify_reviewed_step(step: Step, preview: ChangeSet, effects: ChangeSet) -> None:
@@ -176,7 +174,7 @@ def indexed_paths(
     """Bind indexed references to staged inputs or their surviving published files."""
     referenced = changes.referenced_paths(phase)
     owners = dict.fromkeys(
-        draft.physical_file(path) for path in referenced if path.has_occurrence
+        draft.bindings.physical_file(path) for path in referenced if path.has_occurrence
     )
     if phase is ReferencePhase.APPLY:
         return tuple(owners)
@@ -184,14 +182,14 @@ def indexed_paths(
     return tuple(
         origin
         for path in owners
-        if path not in draft.namespace.created
+        if not draft.namespace.is_created(path)
         and (origin := draft.namespace.origin_of(path)) is not None
     )
 
 
 def verify_created_entry(live: VfsDraft, path: VfsPath, kind: VfsEntryKind) -> None:
     """Require a created physical entry to retain its reviewed kind on retry or undo."""
-    entry = live.resolve(path)
+    entry = live.bindings.resolve(path)
     if entry is None or entry.kind is not kind:
         label = "directory" if kind is VfsEntryKind.DIRECTORY else "file"
         raise ConflictError(
@@ -208,8 +206,10 @@ def _verify_physical_change(live: VfsDraft, change: PhysicalChange) -> None:
             verify_created_entry(live, item.path, VfsEntryKind.for_file(item.path))
         return
     for path in change.paths():
-        if live.namespace.occupied_entry(path) is not None:
-            raise ConflictError(Reason.OCCUPIED, f"Removed entry was recreated: {path}")
+        if (entry := live.namespace.occupied_entry(path)) is not None:
+            raise ConflictError.occupied(
+                str(path), str(entry.path), role="Removed path"
+            )
 
 
 def _verify_text_changes(
@@ -223,14 +223,14 @@ def _verify_text_changes(
     links: list[tuple[TextSlice, CharOffset]] = []
     prose = cache(Document.prose_exclusions)
     for (path, fragment), group in groups.items():
-        owner = draft.resolve_owner(path)
+        bound = draft.bindings.bind_owner(path)
+        owner = bound.owner
         current = fragment.read(owner)
         while group:
             change = group.pop()
             excluded = ()
             if change.scope is UpdateScope.PROSE:
-                doc = draft.documents[draft.physical_file(path)]
-                excluded = prose(doc).get((owner, fragment), ())
+                excluded = prose(bound.document).get((owner, fragment), ())
             edits, endpoints = resolve_inverse(change, current, excluded, retry=True)
             links.extend(endpoints)
             if group:
@@ -240,38 +240,37 @@ def _verify_text_changes(
 
 def verify_committed_step(draft: VfsDraft, effects: ChangeSet) -> None:
     """Check one postimage before reconstructing the preceding step."""
-    draft.load_documents(
-        draft.resolve_operand_files(effects.referenced_paths(ReferencePhase.RETRY)),
+    draft.bindings.load_documents(
+        draft.bindings.resolve_operand_files(
+            effects.referenced_paths(ReferencePhase.RETRY)
+        ),
         discover_links=False,
     )
-    merged = any(isinstance(change, ConsumedDocument) for change in effects.write_set)
     frontmatter_images: dict[VfsPath, Frontmatter | None] = {}
     for change in reversed(effects.write_set):
         if isinstance(change, ConsumedDocument):
             draft.namespace.verify_vacant_file(change.path)
-            draft.resolve_owner(change.receiver)
+            draft.bindings.resolve_owner(change.receiver)
             verify_anchor_slugs(
-                draft.reference_documents(),
+                draft.bindings.reference_documents(),
                 (item.after for item in change.merged_anchors),
             )
         elif isinstance(change, FrontmatterChange):
             if change.document in frontmatter_images:
                 current = frontmatter_images[change.document]
             else:
-                doc = draft.resolve_owner(change.document)
+                doc = draft.bindings.resolve_owner(change.document)
                 assert isinstance(doc, Document)
                 current = doc.frontmatter
             frontmatter_images[change.document] = change.inverse().apply(current)
-        elif (
-            isinstance(change, SubtreeChange)
-            and isinstance(change.after, PlacedSection)
-            and not merged
+        elif isinstance(change, SubtreeChange) and isinstance(
+            change.after, PlacedSection
         ):
             resolve_owned(draft, change.after)
         elif isinstance(change, PhysicalChange):
             _verify_physical_change(draft, change)
     links = _verify_text_changes(draft, effects)
-    documents = draft.reference_documents()
+    documents = draft.bindings.reference_documents()
     verify_link_destinations(documents, links)
     verify_anchor_slugs(
         documents,

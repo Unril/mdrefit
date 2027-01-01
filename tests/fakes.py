@@ -17,7 +17,7 @@ from mdrefit.common import EditId, EditRef
 from mdrefit.domain.intents import Patch, Step, Update
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import InputError, InputErrorCode, MdrefitError
-from mdrefit.persistence.store import TransactionStatus, TransactionSummary
+from mdrefit.persistence import TransactionStatus, TransactionSummary
 from mdrefit.query import QueryPage, QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 

@@ -7,7 +7,7 @@ from enum import StrEnum
 from ..common import check_file_size
 from ..errors import ConflictError, Reason
 from .changes import Relocation, net_relocations
-from .paths import VfsPath, VirtualTail
+from .paths import VfsPath
 from .text import FileTextFormat
 from .workspace import (
     DEFAULT_LISTING,
@@ -77,8 +77,12 @@ class VirtualOverlay:
 
     @property
     def created(self) -> frozenset[VfsPath]:
-        """Read-only view of files created in this draft."""
+        """Snapshot the files created in this draft for batch compilation."""
         return frozenset(self._created)
+
+    def is_created(self, path: VfsPath) -> bool:
+        """Check one file without copying the entire set."""
+        return path in self._created
 
     @property
     def removed(self) -> frozenset[VfsPath]:
@@ -440,7 +444,7 @@ class VirtualOverlay:
         if occupied is not None and (
             source_file is None or occupied.path != source_file
         ):
-            raise ConflictError(Reason.OCCUPIED, "Destination aliases an existing path")
+            raise ConflictError.occupied(str(physical), str(occupied.path))
         return self._nearest_directory(physical.parent)
 
     def _nearest_directory(self, ancestor: VfsPath) -> VfsPath:
@@ -449,8 +453,8 @@ class VirtualOverlay:
             if entry is not None:
                 if entry.kind == VfsEntryKind.DIRECTORY and entry.path == ancestor:
                     return ancestor
-                raise ConflictError(
-                    Reason.OCCUPIED, "Destination ancestor is a file or alias"
+                raise ConflictError.occupied(
+                    str(ancestor), str(entry.path), role="Required directory"
                 )
             if not ancestor.parts:
                 break
@@ -458,22 +462,6 @@ class VirtualOverlay:
         raise ConflictError(
             Reason.MISSING, "Destination has no observed workspace ancestor"
         )
-
-    def split_path(self, path: VfsPath) -> tuple[VfsPath, VfsEntry | None, VirtualTail]:
-        """Split path at the first file or missing prefix, rejecting invalid or indexed segments."""
-        current = VfsPath()
-        for index, part in enumerate(path.parts):
-            if not part.is_physical:
-                raise ConflictError(Reason.CONSTRAINT, f"Invalid virtual path: {path}")
-            candidate = current.child(part)
-            entry = self.resolve_physical(candidate)
-            if entry is None:
-                physical, inner = path.split_virtual(start=index + 1)
-                return physical, None, inner
-            if entry.kind != VfsEntryKind.DIRECTORY or index + 1 == len(path.parts):
-                return candidate, entry, VirtualTail(path.parts[index + 1 :])
-            current = candidate
-        return current, self.resolve_physical(current), VirtualTail()
 
     def is_same_entry(self, first: VfsPath, second: VfsPath) -> bool:
         """Report whether two existing physical paths refer to the same tracked entry."""
@@ -508,8 +496,8 @@ class VirtualOverlay:
     def verify_vacant_file(self, path: VfsPath) -> None:
         """Require a path to be unoccupied with an observed ancestor directory."""
         path.physical_parts()
-        if self.occupied_entry(path) is not None:
-            raise ConflictError(Reason.OCCUPIED, f"Target path was recreated: {path}")
+        if (entry := self.occupied_entry(path)) is not None:
+            raise ConflictError.occupied(str(path), str(entry.path))
         self._nearest_directory(path.parent)
 
     def read_bytes(self, physical: VfsPath) -> bytes:
@@ -549,6 +537,19 @@ class DraftFile:
 
     content: str | bytes
     format_source: VfsPath | None = None
+    mixed_copy: bytes | None = None
+
+    def rewritten(self, text: str) -> DraftFile:
+        """Recover copied bytes if later edits cancel the first rewrite."""
+        raw = self.mixed_copy
+        if (
+            isinstance(self.content, bytes)
+            and FileTextFormat.detect_newline(self.content) == "mixed"
+        ):
+            raw = self.content
+        elif raw is not None and FileTextFormat.decode(raw)[0] == text:
+            return DraftFile(raw, self.format_source)
+        return DraftFile(text, self.format_source, raw)
 
     def as_text(self) -> str:
         if isinstance(self.content, bytes):
@@ -568,11 +569,10 @@ class DraftWorkspace:
         self,
         overlay: VirtualOverlay,
         files: Mapping[VfsPath, DraftFile],
-        include_ignored_glob: str | None = None,
     ) -> None:
         self.overlay = overlay
         self.files = files
-        self.include_ignored_glob = include_ignored_glob
+        self.include_ignored_glob: str | None = None
         self._base: EditWorkspace | None = None
         self._base_version = -1
         self._ignored_cache: dict[VfsPath, bool] = {}

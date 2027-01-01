@@ -11,8 +11,8 @@ from mdrefit.cli.operations import (
     CliMoveOp,
     CliUpdateOp,
 )
-from mdrefit.domain.intents import Insert, QuerySource, UpdateScope
-from mdrefit.domain.paths import VfsPath
+from mdrefit.domain.intents import Insert, QuerySource, Step, UpdateScope
+from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import InputError, InputErrorCode
 from mdrefit.operations import ContentQuery, expand_steps
 from tests.assertions import raises_input
@@ -29,7 +29,7 @@ _CLI_OP_ADAPTER: TypeAdapter[CliEditOperation] = TypeAdapter(CliEditOperation)
             "typo",
             "extra_forbidden",
         ),
-        ({"op": "copy", "paths": "a.md", "destination": "b.md"}, "paths", "list_type"),
+        ({"op": "copy", "paths": "a.md", "destination": "b.md"}, "paths", "tuple_type"),
     ],
 )
 def test_cli_operation_rejects_extra_fields_and_scalar_paths(
@@ -42,19 +42,36 @@ def test_cli_operation_rejects_extra_fields_and_scalar_paths(
     assert issue["type"] == error
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"op": "move", "paths": ["a.md"], "destination": "b.md"},
+        {"op": "copy", "paths": ["a.md"], "destination": "b.md"},
+        {"op": "insert", "destination": "b.md", "content": "text"},
+        {"op": "remove", "paths": ["a.md"]},
+        {"op": "update", "paths": ["a.md"], "scope": "prose", "old": "a", "new": "b"},
+    ],
+    ids=["move", "copy", "insert", "remove", "update"],
+)
+def test_cli_operations_apply_ignore_overrides(payload: dict[str, object]) -> None:
+    model = _CLI_OP_ADAPTER.validate_python({**payload, "include_ignored_glob": "*.md"})
+    (step,) = expand_steps([model])
+    assert step.include_ignored_glob == "*.md"
+
+
 def test_expand_steps_rejects_nested_anchor() -> None:
     with raises_input(InputErrorCode.INVALID_PATH):
         expand_steps(
             [
                 CliCopyOp(
-                    op="copy", paths=["a.md"], destination="b.md", before="# A/## X"
+                    op="copy", paths=("a.md",), destination="b.md", before="# A/## X"
                 )
             ]
         )
 
 
 def test_copy_and_generated_content_can_read_external_sources() -> None:
-    copy = CliCopyOp(op="copy", paths=["../donor.md"], destination="local.md")
+    copy = CliCopyOp(op="copy", paths=("../donor.md",), destination="local.md")
     insert = CliInsertOp(
         op="insert",
         destination="local.md",
@@ -72,9 +89,9 @@ def test_copy_and_generated_content_can_read_external_sources() -> None:
 @pytest.mark.parametrize(
     "operation",
     [
-        CliMoveOp(op="move", paths=["../donor.md"], destination="local.md"),
-        CliMoveOp(op="move", paths=["local.md"], destination="/donor.md"),
-        CliCopyOp(op="copy", paths=["local.md"], destination="C:/docs"),
+        CliMoveOp(op="move", paths=("../donor.md",), destination="local.md"),
+        CliMoveOp(op="move", paths=("local.md",), destination="/donor.md"),
+        CliCopyOp(op="copy", paths=("local.md",), destination="C:/docs"),
     ],
     ids=["move-source", "move-destination", "copy-destination"],
 )
@@ -85,9 +102,49 @@ def test_transfers_reject_external_write_paths(
         expand_steps([operation])
 
 
-def test_expand_steps_rejects_empty_paths() -> None:
+def test_selected_copy_expands_one_query_per_source_in_order() -> None:
+    copy = CliCopyOp(
+        op="copy", paths=("b.md", "a.md"), destination="out.md", select=".body"
+    )
+    target = VfsDestination.parse("out.md")
+    assert expand_steps([copy]) == tuple(
+        Step(
+            operation=Insert(
+                content=QuerySource(root=VfsPath.parse(path), select=".body"),
+                destination=target,
+            )
+        )
+        for path in ("b.md", "a.md")
+    )
+
+
+def test_selected_copy_rejects_empty_expression() -> None:
+    with pytest.raises(ValidationError) as error:
+        CliCopyOp(op="copy", paths=("a.md",), destination="out.md", select="")
+    (issue,) = error.value.errors()
+    assert issue["loc"] == ("select",)
+    assert issue["type"] == "string_too_short"
+
+
+def test_operation_rejects_empty_paths() -> None:
     with pytest.raises(ValidationError, match="at least 1"):
-        CliMoveOp(op="move", paths=[], destination="b.md")
+        CliMoveOp(op="move", paths=(), destination="b.md")
+
+
+@pytest.mark.parametrize(
+    ("field", "replacement"), [("paths", ("c.md",)), ("select", ".title")]
+)
+def test_operation_and_nested_query_are_frozen(field: str, replacement: object) -> None:
+    operation = CliUpdateOp(
+        op="update",
+        paths=("a.md",),
+        scope=UpdateScope.BODY,
+        new=ContentQuery(root="b.md", select=".body"),
+    )
+    assert isinstance(operation.new, ContentQuery)
+    model = operation if field == "paths" else operation.new
+    with pytest.raises(ValidationError, match="frozen_instance"):
+        setattr(model, field, replacement)
 
 
 @pytest.mark.parametrize(
@@ -95,7 +152,7 @@ def test_expand_steps_rejects_empty_paths() -> None:
     [
         CliUpdateOp(
             op="update",
-            paths=["a.md"],
+            paths=("a.md",),
             scope=UpdateScope.FILE_LINK,
             old="x.md",
             new="y.md",
@@ -103,14 +160,14 @@ def test_expand_steps_rejects_empty_paths() -> None:
         ),
         CliUpdateOp(
             op="update",
-            paths=["a.md"],
+            paths=("a.md",),
             scope=UpdateScope.FILE_LINK,
             old="",
             new="y.md",
         ),
         CliUpdateOp(
             op="update",
-            paths=["a.md"],
+            paths=("a.md",),
             scope=UpdateScope.PROSE,
             old="",
             new="y",
@@ -129,7 +186,8 @@ def test_expand_steps_rejects_invalid_updates(bad_update: CliUpdateOp) -> None:
 def test_remove_parses_paths_in_order() -> None:
     model = _CLI_OP_ADAPTER.validate_python({"op": "remove", "paths": ["a.md", "b.md"]})
     assert model.op == "remove"
-    assert model.paths == ["a.md", "b.md"]
+    assert model.paths == ("a.md", "b.md")
+    assert model.model_dump(mode="json")["paths"] == ["a.md", "b.md"]
 
 
 @given(payload=cli_op_payloads())

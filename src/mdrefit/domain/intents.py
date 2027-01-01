@@ -207,7 +207,42 @@ class Update:
             object.__setattr__(self, "new", normalize_input(self.new))
         if self.old is not None:
             object.__setattr__(self, "old", normalize_input(self.old))
+        self._validate_scope()
         self._validate_selector()
+        if self.scope is UpdateScope.FILE_LINK:
+            assert self.old
+            _validate_file_link_endpoint(self.old)
+            if isinstance(self.new, str):
+                _validate_file_link_endpoint(self.new)
+
+    def _validate_scope(self) -> None:
+        """Check target spelling before staging resolves ambiguous document and section names."""
+        target = self.target
+        if self.scope is UpdateScope.HEADING and (
+            len(target.parts) < 2 or target.parts[-1].heading_key is None
+        ):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                f"A heading update requires a section: {target}",
+            )
+        if target.is_metadata or target.is_references:
+            if self.scope is UpdateScope.PROSE or (
+                target.is_metadata and self.scope is UpdateScope.FILE_LINK
+            ):
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    f"Scope {self.scope.value!r} cannot target {target.name}. Use body or all.",
+                )
+            return
+        if (
+            self.scope is UpdateScope.ALL
+            and self.old is None
+            and not (target.is_markdown and target.has_physical_spelling)
+        ):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "Omitting 'old' with scope='all' requires a document target",
+            )
 
     def _validate_selector(self) -> None:
         """Distinguish whole-fragment replacements, literal matches and anchored insertions."""
@@ -259,6 +294,18 @@ class Update:
         )
 
 
+def _validate_file_link_endpoint(text: str) -> None:
+    """Validate a literal endpoint before resolving links in the workspace."""
+    path = VfsPath.parse(text)
+    if not path.parts:
+        raise InputError(
+            InputErrorCode.INVALID_OPERATION,
+            "FILE_LINK needs workspace-relative file paths",
+        )
+    if not path.has_physical_spelling:
+        raise InputError(InputErrorCode.INVALID_PATH, f"Not a physical path: {path}")
+
+
 @dataclass(frozen=True, slots=True)
 class PatchHunk:
     """One line-oriented V4A patch hunk with optional anchors and EOF pin."""
@@ -271,10 +318,10 @@ class PatchHunk:
     def __post_init__(self) -> None:
         """Validate that the hunk is nonempty and contains complete LF-terminated lines."""
         if not self.old and not self.new:
-            raise ConflictError(Reason.CONSTRAINT, "Empty V4A hunk")
+            raise InputError(InputErrorCode.INVALID_OPERATION, "Empty V4A hunk")
         if any(value and not value.endswith("\n") for value in (self.old, self.new)):
-            raise ConflictError(
-                Reason.CONSTRAINT, "V4A hunk must contain complete lines"
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION, "V4A hunk must contain complete lines"
             )
 
 
@@ -288,17 +335,17 @@ class Patch:
     def __post_init__(self) -> None:
         """Require a nonempty hunk sequence with EOF only at the end."""
         if not self.hunks:
-            raise ConflictError(
-                Reason.CONSTRAINT, "A patch requires a nonempty sequence of hunks"
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                "A patch requires a nonempty sequence of hunks",
             )
         if self.target.is_metadata:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
                 "Patch the body or @references, not frontmatter",
             )
-        for index, hunk in enumerate(self.hunks):
-            if hunk.eof and index != len(self.hunks) - 1:
-                raise ConflictError(Reason.CONSTRAINT, "V4A hunk follows EOF")
+        if any(hunk.eof for hunk in self.hunks[:-1]):
+            raise InputError(InputErrorCode.INVALID_OPERATION, "V4A hunk follows EOF")
 
 
 type Operation = Move | Insert | Remove | Update | Patch
@@ -315,10 +362,23 @@ class Step:
     def __post_init__(self) -> None:
         """Validate requests and restored history before either can reach staging."""
         validate_glob(self.include_ignored_glob)
+        match self.operation:
+            case (
+                Remove(target=VfsPath(parts=()))
+                | Move(source=VfsPath(parts=()))
+                | Insert(content=VfsPath(parts=()))
+            ):
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    "Cannot move, copy or remove the workspace root",
+                )
+            case _:
+                pass
         for target in operation_targets(self.operation, writes_only=True):
             if target.is_external:
-                raise ConflictError(
-                    Reason.CONSTRAINT, f"Write outside workspace: {target}"
+                raise InputError(
+                    InputErrorCode.INVALID_OPERATION,
+                    f"Write outside workspace: {target}",
                 )
 
     @property

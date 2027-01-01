@@ -9,7 +9,8 @@ from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
 from mdrefit.storage.batch import WriteDependency
-from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, commit_validated, plan, publish
@@ -236,14 +237,23 @@ def test_split_undo_recovers_crlf_when_donor_has_no_lines_left() -> None:
     }
 
 
-def test_insert_after_unclosed_fence_refuses_with_line_number() -> None:
-    original = b"# Guide\n\n~~~text\nexample"
+@pytest.mark.parametrize(
+    ("original", "line"),
+    [
+        (b"# Guide\n\n~~~text\nexample", 3),
+        (b"---\na: 1\n---\n# Guide\n\n~~~text\nexample", 6),
+        (b"---\na: 1\n---\n~~~text\nexample", 4),
+    ],
+)
+def test_insert_after_unclosed_fence_refuses_with_line_number(
+    original: bytes, line: int
+) -> None:
     base = Snapshot({OPS: original})
     insert = Insert(
         content="## Notes\n\nKeep this.\n",
         destination=VfsDestination(path_to_vfs(OPS)),
     )
-    with raises_conflict(Reason.CONSTRAINT, match=r"line 3"):
+    with raises_conflict(Reason.CONSTRAINT, match=rf"line {line}\)"):
         plan(base, (insert,))
 
 

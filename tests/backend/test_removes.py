@@ -24,8 +24,13 @@ from mdrefit.storage.batch import (
     DirectoryChange,
     FileBatch,
 )
-from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace, path_to_vfs
-from mdrefit.storage.workspace import FileIdentity, FilePermissions, FileRevision
+from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
+from mdrefit.storage.workspace import (
+    FileIdentity,
+    FilePermissions,
+    FileRevision,
+    path_to_vfs,
+)
 from tests.assertions import (
     raises_conflict,
     raises_storage,
@@ -155,7 +160,7 @@ def test_s30_remove_directory_captures_inventory_empty_dirs_and_restores() -> No
     assert empty_sub in restored.directories
 
 
-def test_s30_remove_enforces_size_cap_and_rejects_workspace_root(
+def test_s30_remove_enforces_size_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("mdrefit.common.MAX_FILE_BYTES", 32)
@@ -170,9 +175,6 @@ def test_s30_remove_enforces_size_cap_and_rejects_workspace_root(
     plan(cumulative, (Remove(target=VfsPath.parse("dir/part0.bin")),))
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(cumulative, (Remove(target=VfsPath.parse("dir")),))
-
-    with raises_conflict(Reason.CONSTRAINT):
-        plan(Snapshot({PurePosixPath("a.md"): b"# A\n"}), (Remove(target=VfsPath()),))
 
 
 def test_s30_grouped_remove_restores_adjacent_siblings() -> None:

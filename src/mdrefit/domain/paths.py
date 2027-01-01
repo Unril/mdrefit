@@ -23,6 +23,7 @@ __all__ = [
     "address_parts",
     "addressed_headings",
     "escape_part",
+    "filename_key",
     "glob_matches_parts",
     "glob_may_match_under_parts",
     "has_drive_prefix",
@@ -70,6 +71,13 @@ def addressed_headings(
             ),
             index,
         )
+
+
+def filename_key(name: str) -> str:
+    """Compare prospective names without expanding ligatures or ß into letters."""
+    if name.isascii():
+        return name.lower()
+    return "".join(lower if len(lower := char.lower()) == 1 else char for char in name)
 
 
 def has_drive_prefix(text: str) -> bool:
@@ -561,6 +569,12 @@ class VfsPath:
         normalized = text.removeprefix("./")
         if normalized == ".":
             return cls()
+        if normalized != text and (
+            normalized.startswith("/") or has_drive_prefix(normalized)
+        ):
+            raise InputError(
+                InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
+            )
         return cls.parse_read(normalized) if read_only else cls.parse(normalized)
 
     @classmethod

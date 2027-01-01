@@ -26,7 +26,7 @@ from .fs_staging import (
     stage_file,
     verify_publication,
 )
-from .locks import is_compensable
+from .signals import is_compensable
 from .workspace import (
     FileIdentity,
     FilePermissions,

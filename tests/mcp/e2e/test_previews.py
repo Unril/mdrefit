@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from dirty_equals import IsStr
+from dirty_equals import IsPartialDict, IsStr
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import Is, snapshot
@@ -227,7 +227,7 @@ async def test_bulk_preview_includes_the_last_query_page(
         (workspace / path).write_text("Legacy text.\n", encoding="utf-8")
 
     query: dict[str, object] = {
-        "select": "walk_fs | documents | .path",
+        "select": "traverse_fs | documents | .path",
     }
     first = await call_ok(mcp_client, "query", query)
     assert first["truncated"] is True
@@ -248,12 +248,12 @@ async def test_bulk_preview_includes_the_last_query_page(
         "new": "Current",
     }
     preview = await call_ok(mcp_client, "prepare_edit", {"operations": [update]})
-    assert preview["stats"]["modified"] == 101
-    assert preview["replacements"] == 101
-    assert preview["next_skip"] == 100
-    assert preview["warnings"] == [
-        "Showing 100 of 101 files. Applying this edit changes all 101."
-    ]
+    assert preview == IsPartialDict(
+        stats=IsPartialDict(modified=101),
+        replacements=101,
+        next_skip=100,
+        warnings=["Showing 100 of 101 files. Applying this edit changes all 101."],
+    )
 
     projected = await call_ok(
         mcp_client, "query", {"root": preview["edit_id"], "select": "1, 2", "limit": 1}

@@ -71,7 +71,7 @@ Preparing a new edit can collect old history. Near the approximate 1 GiB target 
 
 ## Size limits
 
-Budget about 5 MiB per file read, edited or deleted and 20 MiB of retained data for the whole edit. Undoing a copy needs proof of ownership. Undoing a deletion needs the original bytes. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `-s 'walk_fs | files | .path'` and move them unchanged. Review the size warning before applying.
+Budget about 5 MiB per file read, edited or deleted and 20 MiB of retained data for the whole edit. Undoing a copy needs proof of ownership. Undoing a deletion needs the original bytes. Oversized inputs raise `FILE_TOO_LARGE`. You can still list larger files with `-s 'traverse_fs | files | .path'` and move them unchanged. Review the size warning before applying.
 
 ## Conflict checks and independent undo
 
@@ -89,7 +89,8 @@ Inspect the current files and prepare a new edit for the changes you still want.
 
 ## Formatting fidelity and link repair guarantees
 
-- **Formatting.** mdrefit rewrites only touched spans. Untouched prose, hard line breaks, fenced code blocks, indentation, list formatting, UTF-8 BOM and `CRLF`/`LF` line endings stay intact. New files default to `LF` or inherit the source file's line ending on single-source extraction or copy.
+- **Formatting.** mdrefit rewrites only touched spans. Untouched prose, hard line breaks, fenced code blocks, indentation, list formatting, UTF-8 BOM and uniform `CRLF`/`LF` line endings stay intact. New files default to `LF` or inherit the source file's uniform line ending on single-source extraction or copy.
+- **Mixed line endings.** A preview warns once per file that a rewrite will convert to LF, including link repairs. A move without a rewrite preserves the original bytes. Undo keeps LF on surviving files and restores deleted files byte for byte. If another file needs conversion after review, prepare a fresh edit.
 - **Markdown.** Moves, merges and updates must keep headings within H1-H6. Documents can have YAML (`---`) or TOML (`+++`) frontmatter.
 - **Local links.** mdrefit checks workspace paths and `#fragment` anchors in links, images and reference definitions. It reports web URLs as `"external"` without fetching them and leaves `[[wikilinks]]` and site-root URLs (`/docs/...`) untouched.
 - **Automatic repairs.** Moves, copies, inserts and heading updates repair links by default. To skip repairs, use `--no-repair-links` in the CLI or `"repair_links": false` in MCP. For `update`, mdrefit accepts either setting only with `--scope heading` in the CLI or `"scope": "heading"` in MCP.

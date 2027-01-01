@@ -11,6 +11,7 @@ from .changes import (
     DerivedKind,
     Relocation,
     ReplayMode,
+    SubtreeChange,
 )
 from .documents import (
     Document,
@@ -45,7 +46,7 @@ from .references import (
     reference_uses,
 )
 from .transfers import Transfer, TransferTracker, remove_entry
-from .updates import apply_update, file_link_endpoints, join_empty_body, review_update
+from .updates import apply_update, join_empty_body, review_update
 from .v4a import resolve_hunks, without_final_lf
 from .workspace import ResolvedDestination, VacantDestination, VfsEntry, VfsEntryKind
 
@@ -57,12 +58,12 @@ def _bind_endpoints(
 ) -> Transfer | ResolvedDestination | None:
     """Resolve structural endpoints afresh on each attempt."""
     if isinstance(op, Insert) and isinstance(op.content, str):
-        return draft.resolve_destination(op.destination.path)
+        return draft.bindings.resolve_destination(op.destination.path)
     if isinstance(op, (Insert, Move)):
         return Transfer.bind(draft, op)
     if isinstance(op, Remove):
         try:
-            return draft.resolve(op.target)
+            return draft.bindings.resolve(op.target)
         except ConflictError as exc:
             if exc.reason != Reason.MISSING:
                 raise
@@ -142,7 +143,9 @@ def _repair_plan(
         )
     # Text edits mutate the selected documents in place. Removal can drop owners.
     documents = (
-        draft.reference_documents() if isinstance(operation, Remove) else sources
+        draft.bindings.reference_documents()
+        if isinstance(operation, Remove)
+        else sources
     )
     return RepairPlan(documents=documents, splices=draft.step.splices)
 
@@ -161,7 +164,7 @@ def _repair_references(
     )
     if index is not None:
         repairs = index.evaluate(
-            draft.resolve_physical, plan, repair_links=repair_links
+            draft.bindings.resolve_physical, plan, repair_links=repair_links
         )
         if repairs.edits:
             draft.splice_links(repairs.edits, derived_kind=DerivedKind.LINK_REPAIR)
@@ -191,9 +194,9 @@ def _operands(
     elif bound is not None:
         endpoints = (bound,)
     else:
-        return draft.resolve_operand_files(operation_targets(step.operation))
+        return draft.bindings.resolve_operand_files(operation_targets(step.operation))
     return tuple(
-        entry if entry.kind.is_physical else draft.physical_file(entry.path)
+        entry if entry.kind.is_physical else draft.bindings.physical_file(entry.path)
         for entry in endpoints
     )
 
@@ -211,7 +214,7 @@ def _has_ignored_target(
             and draft.view.is_ignored(path)
             and (
                 isinstance(operand, VfsEntry)
-                or draft.resolve_physical(path) is not None
+                or draft.bindings.resolve_physical(path) is not None
             )
         ):
             return True
@@ -261,11 +264,11 @@ def _bind_step_references(
         and isinstance(bound.target, VfsEntry)
         and bound.target.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION)
     )
-    loaded = draft.load_documents(operands, discover_links=discover)
+    loaded = draft.bindings.load_documents(operands, discover_links=discover)
     if not discover and not _needs_reference_index(step):
         return operands, None
-    draft.load_fragment_targets(loaded)
-    return operands, ReferenceIndex(draft.resolve_physical, loaded)
+    draft.bindings.load_fragment_targets(loaded)
+    return operands, ReferenceIndex(draft.bindings.resolve_physical, loaded)
 
 
 def _text_operands(
@@ -286,19 +289,39 @@ def _text_operands(
     }
 
 
+def _record_undo_links(
+    effects: ChangeSet,
+    index: ReferenceIndex,
+    moves: tuple[Relocation, ...],
+    uses: Mapping[Owner, set[str]],
+    documents: ReferenceDocuments,
+    *,
+    repair_links: bool,
+) -> ChangeSet:
+    """Keep only the evidence needed by this step's inverse checks."""
+    if moves and repair_links:
+        return replace(effects, dangling_links=index.relocation_links(moves))
+    if repair_links and (removed := effects.removed_section()) is not None:
+        dangling, labels = index.removed_section_links(removed, uses)
+        return replace(effects, dangling_links=dangling, working_labels=labels)
+    if any(isinstance(change, SubtreeChange) for change in effects.write_set):
+        return replace(effects, dangling_links=index.dangling_backlinks(documents))
+    return effects
+
+
 def _stage_attempt(
     draft: VfsDraft, step: Step, *, discover_links: bool
 ) -> ChangeSet | None:
     """Run one staging attempt; return None when an anchor shift requires link discovery."""
     op = step.operation
     for target in operation_targets(op, writes_only=True):
-        draft.namespace.occupied_entry(draft.physical_file(target))
+        draft.namespace.occupied_entry(draft.bindings.physical_file(target))
     bound = _bind_endpoints(draft, op)
     if isinstance(op, Remove) and bound is None:
         return ChangeSet(write_set=())
     discover = discover_links or needs_backlinks(op)
     operands, index = _bind_step_references(draft, step, bound, discover_links=discover)
-    sources = draft.reference_documents()
+    sources = draft.bindings.reference_documents()
     uses = reference_uses(sources)
     before = _snapshot_anchors(sources, bound)
     original = (
@@ -313,24 +336,23 @@ def _stage_attempt(
     _repair_references(draft, index, uses, plan, repair_links=step.repair_links)
     if transfers is not None:
         transfers.finalize(index)
-    documents = draft.reference_documents()
+    documents = draft.bindings.reference_documents()
     shifts = _diff_anchor_snapshots(before, documents)
     verify_anchor_slugs(documents, (change.after for change in shifts))
     changes = draft.changes()
-    prior = (
-        index.prior_links(moves, removed=changes.removed_section(), uses=uses)
-        if index and step.repair_links
-        else ()
-    )
-    effects = replace(changes, anchor_changes=shifts, prior_links=prior)
+    effects = replace(changes, anchor_changes=shifts)
+    if index is not None:
+        effects = _record_undo_links(
+            effects, index, moves, uses, documents, repair_links=step.repair_links
+        )
     if isinstance(op, Patch):
         return effects.with_direct_replacements()
     return review_update(draft, op, effects) if isinstance(op, Update) else effects
 
 
-def stage(draft: VfsDraft, step: Step) -> ChangeSet:
+def stage(draft: VfsDraft, step: Step, *, discover_links: bool = False) -> ChangeSet:
     """Apply the step after the engine has opened its scope and inspected the inputs."""
-    result = _stage_attempt(draft, step, discover_links=False)
+    result = _stage_attempt(draft, step, discover_links=discover_links)
     if result is not None:
         return result
     retried = _stage_attempt(draft, step, discover_links=True)
@@ -342,12 +364,12 @@ def _patch_body(draft: VfsDraft, patch: Patch) -> None:
     """Apply exact-offset V4A hunks to a section body or whole post-frontmatter document."""
     target = patch.target
     if target.is_references:
-        bound = draft.bind_block(target)
+        bound = draft.bindings.bind_block(target)
         body = bound.document.references
         target = bound.physical
         fragment = Fragment.REFERENCES
     else:
-        bound = draft.bind_owner(target)
+        bound = draft.bindings.bind_owner(target)
         fragment = (
             Fragment.DOCUMENT if isinstance(bound.owner, Document) else Fragment.BODY
         )
@@ -372,17 +394,17 @@ def _execute(
         return None
     if isinstance(operation, Update) and operation.scope == UpdateScope.FILE_LINK:
         assert index is not None
-        owner = draft.resolve_owner(
+        owner = draft.bindings.resolve_owner(
             operation.target.parent
             if operation.target.is_references
             else operation.target
         )
-        old, new = file_link_endpoints(operation)
+        assert operation.old
         edits = index.explicit(
             sources,
             owner,
-            old,
-            new,
+            VfsPath.parse(operation.old),
+            VfsPath.parse(operation.replacement),
             target_is_references=operation.target.is_references,
         )
         if not edits:

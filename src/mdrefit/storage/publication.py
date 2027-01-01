@@ -25,8 +25,8 @@ from .fs_staging import (
     verify_guards,
     verify_publication,
 )
-from .locks import check_cancellation, defer_sigint, is_compensable
 from .publication_session import PublicationSession
+from .signals import check_cancellation, defer_sigint, is_compensable
 from .workspace import (
     FileIdentity,
     FileRevision,

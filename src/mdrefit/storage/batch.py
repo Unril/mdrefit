@@ -91,6 +91,7 @@ class BatchSpec:
     format_sources: frozendict[VfsPath, VfsPath]
     removals: frozendict[VfsPath, FileDigest | None]
     restores: frozendict[VfsPath, bytes]
+    created_files: frozenset[VfsPath] = frozenset()
     relocations: tuple[Relocation, ...] = ()
     created_directories: tuple[VfsPath, ...] = ()
     removed_directories: tuple[VfsPath, ...] = ()
@@ -625,6 +626,7 @@ class FileBatch:
     cleanup: CreatedDirectories = field(default_factory=frozendict)
     vacate: tuple[PurePosixPath, ...] = ()
     unchanged: Mapping[PurePosixPath, FileGuard] = field(default_factory=frozendict)
+    normalized: frozendict[VfsPath, bytes] = field(default_factory=frozendict)
     path_key: InitVar[PathKey] = PurePosixPath
     order: tuple[_Action, ...] = field(init=False, repr=False)
 

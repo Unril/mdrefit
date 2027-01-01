@@ -17,7 +17,7 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.engine import plan
 from mdrefit.errors import InputErrorCode, Reason, StorageError, StorageErrorCode
-from mdrefit.query import VfsQuery, query_vfs
+from mdrefit.query import QueryRoot, VfsQuery, query_vfs
 from mdrefit.storage.batch import FsEntry
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from mdrefit.storage.projection import ProjectedWorkspace
@@ -30,7 +30,7 @@ def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
     base = Snapshot(
         {PurePosixPath("a.md"): b"# A", PurePosixPath("b.md"): b"[A](a.md)"}
     )
-    selection = "walk_fs | documents | .path"
+    selection = "traverse_fs | documents | .path"
     insert = Insert(
         content=QuerySource(root=VfsPath(), select=selection),
         destination=VfsDestination.parse("index.md"),
@@ -86,14 +86,26 @@ def test_generated_index_includes_explicitly_requested_ignored_entries() -> None
             PurePosixPath("other.md"): b"other",
         }
     )
-    index = Insert(
-        content=QuerySource(root=VfsPath(), select="walk_fs | documents | .path"),
-        destination=VfsDestination.parse("index.md"),
+    source = QuerySource(root=VfsPath(), select="traverse_fs | documents | .path")
+    steps = (
+        Step(
+            operation=Insert(
+                content=source, destination=VfsDestination.parse("index.md")
+            ),
+            include_ignored_glob="old.md",
+        ),
+        Step(
+            operation=Insert(
+                content=source, destination=VfsDestination.parse("next.md")
+            ),
+            include_ignored_glob="other.md",
+        ),
     )
-    planned = plan(base, (Step(operation=index, include_ignored_glob="old.md"),))
+    planned = plan(base, steps)
     assert isinstance(planned, tuple)
     _, applied = commit(base, planned[0])
     assert applied.files[PurePosixPath("index.md")] == b"old.md"
+    assert applied.files[PurePosixPath("next.md")] == b"index.md\nother.md"
 
 
 def test_generated_index_needs_only_paths_even_on_replay() -> None:
@@ -101,7 +113,7 @@ def test_generated_index_needs_only_paths_even_on_replay() -> None:
     index = Insert(
         content=QuerySource(
             root=VfsPath.parse("docs"),
-            select="walk_fs | documents | md_link",
+            select="traverse_fs | documents | md_link",
         ),
         destination=VfsDestination.parse("index.md"),
     )
@@ -116,7 +128,7 @@ def test_reused_filter_binds_the_receiving_document_for_each_step_and_replay() -
     base = Snapshot({guide: b"# Guide\n## Index\nOld\n## Start\n"})
     source = QuerySource(
         root=VfsPath.parse("docs/guide.md"),
-        select='walk | sections | select(.title == "Start") | md_link, md_link_from("/")',
+        select='traverse | sections | select(.title == "Start") | md_link, md_link_from("/")',
     )
     steps = (
         Step(
@@ -163,15 +175,17 @@ def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
         ),
         Insert(
             content=QuerySource(
-                root=VfsPath.parse_read(guide.as_posix()), select="walk | toc"
+                root=VfsPath.parse_read(guide.as_posix()), select="toc"
             ),
             destination=VfsDestination.parse("lists/index.md"),
         ),
     )
+    root = QueryRoot.parse(f"{review.edit_id}/{guide.parent.as_posix()}")
+    assert root.ref == review.edit_id
     projected = backend.query(
         review.edit_id,
-        path=VfsPath.parse_read(guide.parent.as_posix()),
-        query=VfsQuery(select="walk | sections | [.document, .title]"),
+        path=root.path,
+        query=VfsQuery(select="traverse | sections | [.document, .title]"),
     )
     assert projected.items == ([guide.as_posix(), "Install"],)
     assert guide.read_bytes() == b"# Start\n"
@@ -250,7 +264,7 @@ def test_generated_index_observes_destination_ignores_and_live_order(
         }
     )
     source = QuerySource(
-        root=VfsPath.parse("new"), select="walk_fs | documents | .path"
+        root=VfsPath.parse("new"), select="traverse_fs | documents | .path"
     )
     planned = plan(
         base,
@@ -288,7 +302,7 @@ def test_moving_rules_alone_changes_visibility_of_existing_files(filename: str) 
         }
     )
     source = QuerySource(
-        root=VfsPath.parse("new"), select="walk_fs | documents | .path"
+        root=VfsPath.parse("new"), select="traverse_fs | documents | .path"
     )
     planned = plan(
         base,
@@ -351,7 +365,7 @@ def test_repeated_selection_reads_current_entries_and_replays_each_step() -> Non
     )
     source = QuerySource(
         root=VfsPath.parse("new"),
-        select='walk_fs | documents | .path + " " + (.n_bytes | tostring)',
+        select='traverse_fs | documents | .path + " " + (.n_bytes | tostring)',
     )
     first = VfsDestination.parse("first.md")
     second = VfsDestination.parse("second.md")

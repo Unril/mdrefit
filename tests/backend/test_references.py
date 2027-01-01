@@ -15,10 +15,11 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import PendingTransaction
 from mdrefit.errors import InputErrorCode, Reason
-from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_input
 
-from .support import CountingReader, commit, move_file, plan, publish
+from .support import CountingReader, commit, commit_validated, move_file, plan, publish
 
 
 def test_empty_fragment_stays_with_file_when_empty_slug_heading_moves() -> None:
@@ -896,7 +897,7 @@ def test_merge_plain_link_preserves_unencoded_unicode_slug_consistently() -> Non
 
 
 @pytest.mark.parametrize("destination", ["guide.md", "guide.md/# Guide"])
-def test_literal_insert_without_anchor_shift_reads_only_receiver(
+def test_literal_insert_without_anchor_shift_reads_only_receiver_for_preview(
     destination: str,
 ) -> None:
     guide, unrelated = PurePosixPath("guide.md"), PurePosixPath("unrelated.md")
@@ -906,9 +907,16 @@ def test_literal_insert_without_anchor_shift_reads_only_receiver(
 
     pending, candidate = plan(reader, (insert,))
 
-    assert unrelated not in reader.read
+    assert set(reader.read) == {guide}
     assert not candidate.effects.warnings
-    _, live = commit(base, pending)
+    preview = CountingReader(base)
+    pending.replay(preview)
+    assert set(preview.read) == {guide}
+
+    applying = CountingReader(base)
+    validated = pending.revalidate(applying)
+    assert set(applying.read) == {guide, unrelated}
+    _, live = commit_validated(base, validated)
     assert live.files[guide].endswith(b"## Added\n")
 
 

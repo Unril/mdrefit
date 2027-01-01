@@ -1,11 +1,12 @@
 """CLI edit models add ignore overrides and contextual matching to shared operations."""
 
+from collections.abc import Iterator
 from typing import Annotated, override
 
 from pydantic import Field
 
-from ..domain.intents import UpdateContext
-from ..operations import CopyOp, EditOperation, InsertOp, MoveOp, RemoveOp, UpdateOp
+from ..domain.intents import Step, UpdateContext
+from ..operations import CopyOp, InsertOp, MoveOp, RemoveOp, UpdateOp
 
 __all__ = [
     "CliCopyOp",
@@ -17,49 +18,50 @@ __all__ = [
 ]
 
 
-class _CliIgnoreOp(EditOperation):
-    include_ignored_glob: str | None = None
-
-    @property
-    @override
-    def ignored_glob(self) -> str | None:
-        return self.include_ignored_glob
-
-
-class CliMoveOp(_CliIgnoreOp, MoveOp):
+class CliMoveOp(MoveOp):
     """Move paths in argument order with a per-step ignore override."""
 
+    include_ignored_glob: str | None = None
 
-class CliCopyOp(_CliIgnoreOp, CopyOp):
+
+class CliCopyOp(CopyOp):
     """Copy readable paths or selected text into a workspace destination."""
 
+    include_ignored_glob: str | None = None
 
-class CliInsertOp(_CliIgnoreOp, InsertOp):
+
+class CliInsertOp(InsertOp):
     """Insert literal or generated content into the current draft."""
 
+    include_ignored_glob: str | None = None
 
-class CliRemoveOp(_CliIgnoreOp, RemoveOp):
+
+class CliRemoveOp(RemoveOp):
     """Remove paths in order with a per-step ignore override."""
 
+    include_ignored_glob: str | None = None
 
-class CliUpdateOp(_CliIgnoreOp, UpdateOp):
+
+class CliUpdateOp(UpdateOp):
     """Support insertion points and unique replacement through surrounding text."""
 
+    include_ignored_glob: str | None = None
     before_context: str | None = None
     after_context: str | None = None
     unique: bool = False
 
     @override
-    def _context(self) -> UpdateContext | None:
+    def to_steps(self) -> Iterator[Step]:
+        context = None
         if (
-            not self.unique
-            and self.before_context is None
-            and self.after_context is None
+            self.unique
+            or self.before_context is not None
+            or self.after_context is not None
         ):
-            return None
-        return UpdateContext(
-            before=self.before_context or "", after=self.after_context or ""
-        )
+            context = UpdateContext(
+                before=self.before_context or "", after=self.after_context or ""
+            )
+        return self._update_steps(context=context)
 
 
 type CliEditOperation = Annotated[

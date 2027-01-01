@@ -1,15 +1,35 @@
 """Edit document content and verify the resulting files across MCP sessions."""
 
+import json
+import re
 from pathlib import Path
 
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import snapshot
+from mcp.types import TextResourceContents
 
 from mdrefit.mcp import create_server
 from tests.assertions import snapshot_tree
 from tests.mcp.helpers import call_ok
+
+
+async def test_skill_appends_a_separated_section(workspace: Path) -> None:
+    (workspace / "guide.md").write_bytes(b"# Guide\n\n## Tests\n\nRun tests.\n")
+    async with Client(create_server(skill=True)) as client:
+        (resource,) = await client.read_resource(
+            "skill://mdrefit/references/editing.md"
+        )
+        assert isinstance(resource, TextResourceContents)
+        (example,) = re.findall(r"```json\n(.*?)\n```", resource.text, re.DOTALL)
+        preview = await call_ok(client, "prepare_edit", json.loads(example))
+        result = await call_ok(
+            client, "query", {"root": f"{preview['edit_id']}/guide.md"}
+        )
+    assert result["items"] == [
+        "# Guide\n\n## Tests\n\nRun tests.\n\n## Release\n\nShip it.\n"
+    ]
 
 
 async def test_v4a_patch_apply_and_undo(

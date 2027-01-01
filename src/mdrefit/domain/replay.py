@@ -8,6 +8,7 @@ from .changes import (
     Change,
     ChangeSet,
     ConsumedDocument,
+    DanglingLink,
     DerivedKind,
     FrontmatterChange,
     PhysicalAction,
@@ -58,12 +59,11 @@ __all__ = [
 def _reverse_prose(draft: VfsDraft, changes: list[TextChange]) -> None:
     """Check all bodies in a prose operation before changing any of them."""
     first = changes[0]
-    doc = draft.resolve_owner(draft.physical_file(first.final_owner))
-    assert isinstance(doc, Document)
+    doc = draft.bindings.bind_owner(first.final_owner).document
     before = doc.prose_exclusions()
     splices: list[TextSplice] = []
     for change in changes:
-        owner = draft.resolve_owner(change.final_owner)
+        owner = draft.bindings.resolve_owner(change.final_owner)
         fragment = change.fragment
         text = fragment.read(owner)
         edits, _ = resolve_inverse(change, text, before.get((owner, fragment), ()))
@@ -73,7 +73,7 @@ def _reverse_prose(draft: VfsDraft, changes: list[TextChange]) -> None:
 
 def _reverse_splice(draft: VfsDraft, change: TextChange) -> None:
     """Replay a sequential splice at its own revision boundary."""
-    owner = draft.resolve_owner(change.final_owner)
+    owner = draft.bindings.resolve_owner(change.final_owner)
     if (
         change.derived_kind == DerivedKind.SEPARATOR
         and change.fragment == Fragment.FRONTMATTER
@@ -83,7 +83,7 @@ def _reverse_splice(draft: VfsDraft, change: TextChange) -> None:
         return
     edits, links = resolve_inverse(change, change.fragment.read(owner))
     if links:
-        verify_link_destinations(draft.reference_documents(), links)
+        verify_link_destinations(draft.bindings.reference_documents(), links)
     draft.splice(
         change.final_owner,
         change.fragment,
@@ -103,17 +103,21 @@ def _check_receiver_cleanup(
     absent_paths: Iterable[VfsPath],
     *,
     retired_sections: set[Section],
+    dangling_links: tuple[DanglingLink, ...],
     repair_links: bool,
 ) -> None:
     """Mark emptied absent directories removed, warn on dangling links, and reject unreviewed repairs."""
     draft.view.cleanup_empty_removed_dirs(absent_paths)
     plan = RepairPlan(
-        documents=draft.reference_documents(),
+        documents=draft.bindings.reference_documents(),
         splices=draft.step.splices,
         retired_sections=tuple(retired_sections),
+        dangling_links=dangling_links,
         inverse=True,
     )
-    repairs = index.evaluate(draft.resolve_physical, plan, repair_links=repair_links)
+    repairs = index.evaluate(
+        draft.bindings.resolve_physical, plan, repair_links=repair_links
+    )
     if repairs.edits:
         raise ConflictError(Reason.MODIFIED, "Undo requires unreviewed link repairs")
     draft.step.warnings.extend(repairs.warnings)
@@ -138,7 +142,7 @@ def _reverse_physical_change(draft: VfsDraft, change: PhysicalChange) -> None:
     """Verify vacancy and restore removed entries, or remove verified created entries."""
     if change.action is PhysicalAction.RESTORE:
         for removed in change.files:
-            draft.remove_physical_file(draft.physical_file(removed.path))
+            draft.remove_physical_file(draft.bindings.physical_file(removed.path))
             draft.namespace.cancel_removed_move(removed.path)
         if change.is_directory:
             _remove_created_directories(draft, change.directories)
@@ -161,9 +165,13 @@ def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
     """Restore a consumed donor only at a vacant address."""
     if change.action is PhysicalAction.REMOVE:
         draft.namespace.verify_vacant_file(change.path)
-        draft.create_document(change.path, change.text)
+        if (raw := change.mixed_bytes) is not None:
+            draft.restore_physical_file(change.path, raw)
+            draft.bindings.resolve_owner(change.path)
+        else:
+            draft.create_document(change.path, change.text)
     else:
-        if draft.read_text(change.path) != change.text:
+        if draft.bindings.read_text(change.path) != change.logical_text:
             raise ConflictError(
                 Reason.MODIFIED, f"Restored donor changed: {change.path}"
             )
@@ -174,7 +182,7 @@ def _reverse_consumed(draft: VfsDraft, change: ConsumedDocument) -> None:
 
 def _reverse_frontmatter(draft: VfsDraft, change: FrontmatterChange) -> None:
     """Revert reviewed keys while preserving independent changes in the receiver."""
-    doc = draft.resolve_owner(change.document)
+    doc = draft.bindings.resolve_owner(change.document)
     assert isinstance(doc, Document)
     inverse = change.inverse()
     doc.frontmatter = inverse.apply(doc.frontmatter)
@@ -188,7 +196,7 @@ def _inverse_order(
     for key, group in groupby(
         reversed(changes),
         key=lambda c: (
-            (True, draft.physical_file(c.final_owner))
+            (True, draft.bindings.physical_file(c.final_owner))
             if isinstance(c, TextChange) and c.scope == UpdateScope.PROSE
             else (False, None)
         ),
@@ -224,14 +232,17 @@ def _reverse_changes(
             _reverse_consumed(draft, change)
         elif isinstance(change, FrontmatterChange):
             _reverse_frontmatter(draft, change)
-        elif isinstance(change, SubtreeChange):
-            restored = reverse_subtree(
+        else:
+            assert isinstance(change, SubtreeChange)  # Relocations reverse separately.
+            section = reverse_subtree(
                 draft,
                 change,
                 owned.get(change),
                 created_receivers=created_receivers,
                 retired_sections=retired,
             )
+            if section is not None:
+                restored = section
             draft.step.record_change(change.inverse())
     return retired, restored
 
@@ -240,7 +251,7 @@ def _verify_restored_links(draft: VfsDraft, effects: ChangeSet, root: Section) -
     """Check links in the restored subtree, including definitions elsewhere in its file."""
     removed = effects.removed_section()
     assert removed is not None
-    path = draft.physical_file(removed)
+    path = draft.bindings.physical_file(removed)
     documents = {path: draft.documents[path]}
     uses = reference_uses(documents)
     owners = set(root.walk())
@@ -251,9 +262,9 @@ def _verify_restored_links(draft: VfsDraft, effects: ChangeSet, root: Section) -
         if occurrence.link.fragment
         and (occurrence.owner in owners or occurrence.link.binding in labels)
     }
-    draft.load_targets(documents, targets)
-    index = ReferenceIndex(draft.resolve_physical, documents)
-    index.verify_restored_section(root, removed, uses, effects.prior_links)
+    draft.bindings.load_targets(documents, targets)
+    index = ReferenceIndex(draft.bindings.resolve_physical, documents)
+    index.verify_restored_section(root, removed, uses, effects)
 
 
 def _reverse_relocation(
@@ -270,15 +281,17 @@ def _reverse_relocation(
         draft.view.mark_empty_created_dirs_removed(cleanup_dirs)
         return
     # Repairs inside a newly ignored directory still belong to this move.
-    repaired = draft.resolve_operand_files(
+    repaired = draft.bindings.resolve_operand_files(
         effects.referenced_paths(ReferencePhase.UNDO)
     )
-    documents = draft.load_documents((move.destination, *repaired), discover_links=True)
-    index = ReferenceIndex(draft.resolve_physical, documents)
+    documents = draft.bindings.load_documents(
+        (move.destination, *repaired), discover_links=True
+    )
+    index = ReferenceIndex(draft.bindings.resolve_physical, documents)
     splices: list[TextSplice] = []
     links: list[tuple[TextSlice, CharOffset]] = []
     for change in effects.text_changes():
-        owner = draft.resolve_owner(change.retry_owner or change.final_owner)
+        owner = draft.bindings.resolve_owner(change.retry_owner or change.final_owner)
         text = change.fragment.read(owner)
         edits, endpoints = resolve_inverse(change, text, retry=True)
         splices.append(TextSplice(owner, change.fragment, edits))
@@ -287,7 +300,7 @@ def _reverse_relocation(
         verify_link_destinations(documents, links)
         draft.splice_links(splices, derived_kind=DerivedKind.LINK_REPAIR)
     plan = RepairPlan.relocated(
-        draft.reference_documents(),
+        draft.bindings.reference_documents(),
         {move.destination: move.source},
         splices=draft.step.splices,
         inverse=True,
@@ -295,7 +308,9 @@ def _reverse_relocation(
     draft.relocate(move.destination, move.source)
     draft.view.mark_empty_created_dirs_removed(cleanup_dirs)
     draft.step.warnings.extend(
-        index.check_relocation_undo(draft.resolve_physical, plan, effects.prior_links)
+        index.check_relocation_undo(
+            draft.bindings.resolve_physical, plan, effects.dangling_links
+        )
     )
 
 
@@ -354,19 +369,20 @@ def stage_inverse(
             repair_links=repair_links,
         )
         return
-    operands = draft.resolve_operand_files(
+    operands = draft.bindings.resolve_operand_files(
         effects.referenced_paths(ReferencePhase.UNDO)
     )
     discover = _needs_inverse_discovery(effects)
     index = ReferenceIndex(
-        draft.resolve_physical, draft.load_documents(operands, discover_links=discover)
+        draft.bindings.resolve_physical,
+        draft.bindings.load_documents(operands, discover_links=discover),
     )
     verify_anchor_slugs(
-        draft.reference_documents(),
+        draft.bindings.reference_documents(),
         (change.after for change in effects.anchor_changes),
     )
     verify_anchor_slugs(
-        draft.reference_documents(),
+        draft.bindings.reference_documents(),
         (
             anchor.after
             for item in effects.write_set
@@ -382,10 +398,10 @@ def stage_inverse(
     if repair_links and restored is not None:
         _verify_restored_links(draft, effects, restored)
     verify_anchor_slugs(
-        draft.reference_documents(),
+        draft.bindings.reference_documents(),
         (change.before for change in effects.anchor_changes),
     )
-    if not discover and index.has_anchor_changes(draft.reference_documents()):
+    if not discover and index.has_anchor_changes(draft.bindings.reference_documents()):
         raise ConflictError(
             Reason.MODIFIED, "Undo would change unreviewed heading anchors"
         )
@@ -394,5 +410,6 @@ def stage_inverse(
         index,
         scope.absent_paths,
         retired_sections=retired_sections,
+        dangling_links=effects.dangling_links,
         repair_links=repair_links,
     )

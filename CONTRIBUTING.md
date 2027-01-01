@@ -38,7 +38,9 @@ just format
 just check-all
 ```
 
-`just check-all` runs `just check` (workflows, static checks, tests and site validation), Markdown lint and link checks for the root guides and `dev-docs/`. Use the exit-code summary to rerun failed components directly during repairs. Finish with `just check-all`.
+`just check-all` runs `just check` (workflows, static checks, tests and site validation), Markdown lint and link checks for the root guides and `dev-docs/`. If a stage in `just check` fails, the remaining Markdown and link checks still run. Rerun failed stages directly during repairs, then finish with `just check-all`.
+
+By default, each stage prints its result and elapsed time. Warnings and failed checks show diagnostics. Use `just check-all --verbose`, `just check -v` or `just lint -v` for live output. `just test` and `just test-evals` summarize counts when you supply only paths. Any pytest flag, including `-n 0` or `-k`, shows pytest's own output.
 
 - Run `just types` for Python or `just docs-check` to sync Astro content and check TypeScript and JavaScript marked with `// @ts-check`. If you add `.astro` components, add a component checker too. Plain `tsc` skips them.
 - Run `just test -n 0 tests/backend/` for a focused serial test run.
@@ -49,16 +51,18 @@ just check-all
 `just test` checks generated docs and runs shared examples without Node.js. Use `just docs --check` for the freshness check alone. Edit the source that owns the change.
 
 - **CLI and MCP references** come from CLI help and MCP tool schemas.
-- **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
-- **Runnable workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. Keep `home/queries`, `readme/queries` and `skill/queries` together for common queries. The home page shows terminal sessions, the README separates commands from output and the skill lists commands only. Use `start/…` for Getting Started, `paths/…` for virtual paths, `cli/…` for everyday edits, `query/…` for jq recipes and `advanced/…` for walkthroughs. Keep shell pipelines and one-off illustrations in Markdown.
+- **jq fields and functions** belong in [jq.yaml](dev-docs/jq.yaml) with their example results. Run `just docs` to refresh the packaged types for `describe` and the references. Keep explanations outside the generated blocks on the [query fields page](docs/src/content/docs/reference/query-fields.md).
+- **CLI output formats** belong in [output-formats.yaml](dev-docs/output-formats.yaml). Keep the command matrix and defaults in sync with the CLI. Run `just docs` to rebuild the [format reference](docs/src/content/docs/reference/output-formats.md).
+- **Runnable workflows** belong in [examples.yaml](dev-docs/examples.yaml). Use `tags` to choose a page and slot. Pair `home/queries` with `readme/queries` for common queries. Use `start/…` for Getting Started, `paths/…` for virtual paths, `cli/…` for everyday edits, `query/…` for jq recipes and `advanced/…` for walkthroughs. Keep shell pipelines and one-off illustrations in Markdown.
+- **[Portable skill](src/mdrefit/skills/mdrefit/SKILL.md)**. Edit the entry point, CLI and editing guides directly. Link every reference from the step where an agent needs it. Run `just docs` to generate `mdrefit-jq.md`, `frontmatter.md`, `links.md` and `generation.md`. In [jq.yaml](dev-docs/jq.yaml), `reference` routes each query and helper to its guide and defaults to `jq`. Keep site-only detail in `detail`. Edit the [link updates](dev-docs/skill-links.md) and [content generation](dev-docs/skill-generation.md) workflows at their sources. Use examples that work without the tutorial workspace.
 
-Each workflow starts on a fresh copy of Project Atlas unless `workspace` names a sample in `workspaces`. Getting Started uses the same files for shell setup and replay. Reference a shared starting state in `before`, then list the steps in order.
+Each workflow starts on a fresh copy of Project Atlas unless `workspace` names a sample in `workspaces`. Getting Started uses the same files for shell setup and replay. Use `before` to reference a shared starting state when readers need it to understand the result. List the steps in order.
 
 Give every command its own step, including diff reviews. Use `note` for the action and an optional `effect` to explain the result. Use `only: [cli]` to limit a step to one guide or `excerpt` to display lines containing selected strings. Tests still execute every step and check both full streams. Record `command` and `stdout`, plus literal `stdin` and `stderr` when present, `exit_code` for nonzero exits and `after` when edit history changes.
 
 Write `EDIT_ID` wherever a step uses the full ID from `prepare`. Each workflow gets its own placeholder on the site, such as `RENAME_ID` for `rename`. Starlight shares a field’s value across all matching blocks on a page.
 
-After an intentional CLI output change, run `just update-examples`. It replays the workflows, refreshes `stdout` and `stderr`, then regenerates the guides and skill. Review the diff before committing. Normal tests only read the catalogue.
+After an intentional CLI output change, run `just update-examples`. It replays the workflows, refreshes `stdout` and `stderr`, then regenerates the guides and references. Review the diff before committing. Normal tests only read the catalogue.
 
 The refresh still checks exit codes, history and file contents. For a new workflow that applies an edit, describe its expected changes in [the Atlas checks](tests/cli/examples.py). Both tests and refresh compare the entire saved workspace with that expectation. Undo must restore the original files.
 
@@ -69,6 +73,12 @@ Regenerate the docs and include the changes in your commit.
 ```sh
 just docs
 ```
+
+## Testing the skill
+
+Use the `testing` group for offline tests. `just test-evals` tests the runners and graders without calling a model. These tests also run in `just check-all`. The `evals` group runs our live Atlas harness. The `nvidia` group runs SkillEvaluator separately.
+
+Start with `just eval -k preflight` to check Codex setup without a model call. Live runs require approval. See [evaluation strategy](dev-docs/evals.md) for Atlas cases, paid commands, budgets and trace analysis.
 
 ## Pull requests
 

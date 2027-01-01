@@ -10,14 +10,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import yaml
+from dirty_equals import IsPartialDict
+from ruamel.yaml import YAML
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def _workflow(name: str) -> dict[str, Any]:
     path = ROOT / ".github" / "workflows" / f"{name}.yml"
-    return yaml.safe_load(path.read_text(encoding="utf-8"))
+    return YAML(typ="safe", pure=True).load(path)
 
 
 def _assert_read_only_workflow(workflow: dict[str, Any], paths: list[str]) -> None:
@@ -185,7 +186,7 @@ def test_scorecard_publishes_sarif_with_least_privilege_and_pinned_actions() -> 
 
 def test_dependabot_tracks_uv_docs_npm_and_workflow_pins() -> None:
     config = ROOT / ".github" / "dependabot.yml"
-    updates = yaml.safe_load(config.read_text(encoding="utf-8"))["updates"]
+    updates = YAML(typ="safe", pure=True).load(config)["updates"]
     by_ecosystem = {item["package-ecosystem"]: item for item in updates}
     assert set(by_ecosystem) == {"uv", "npm", "github-actions"}
     assert by_ecosystem["uv"]["directory"] == "/"
@@ -224,9 +225,9 @@ def test_release_defaults_to_read_only_rehearsal_on_main() -> None:
     release = _workflow("release")
     assert set(release["on"]) == {"workflow_dispatch"}
     mode = release["on"]["workflow_dispatch"]["inputs"]["mode"]
-    assert mode["type"] == "choice"
-    assert mode["default"] == "rehearse"
-    assert mode["options"] == ["rehearse", "verify", "publish"]
+    assert mode == IsPartialDict(
+        type="choice", default="rehearse", options=["rehearse", "verify", "publish"]
+    )
     assert release["permissions"] == {"contents": "read"}
     assert set(release["jobs"]) == {"rehearse", "pypi"}
     assert release["jobs"]["rehearse"] == {
@@ -340,7 +341,9 @@ def test_registry_matches_package_and_stdio_entry_point() -> None:
     (package,) = server["packages"]
     assert server["version"] == package["version"] == project["version"]
     assert package["identifier"] == project["name"] == "mdrefit"
-    assert package["registryType"] == "pypi"
-    assert package["runtimeHint"] == "uvx"
-    assert package["transport"] == {"type": "stdio"}
-    assert package["packageArguments"] == [{"type": "positional", "value": "mcp"}]
+    assert package == IsPartialDict(
+        registryType="pypi",
+        runtimeHint="uvx",
+        transport={"type": "stdio"},
+        packageArguments=[{"type": "positional", "value": "mcp"}],
+    )

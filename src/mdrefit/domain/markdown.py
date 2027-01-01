@@ -14,7 +14,6 @@ from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from functools import cache, cached_property
-from operator import attrgetter
 from typing import Literal, NamedTuple, NewType
 
 from attrs import field, frozen
@@ -351,7 +350,7 @@ class ParsedSource:
 
     def heading_at(self, start: LineIndex) -> ParsedHeading | None:
         """Find a heading starting on this exact line."""
-        index = bisect_left(self.headings, start, key=attrgetter("start"))
+        index = bisect_left(self._heading_starts, start)
         if index < len(self.headings) and self.headings[index].start == start:
             return self.headings[index]
         return None
@@ -432,16 +431,9 @@ class ParsedSource:
         """Preserve the heading's Markdown syntax and final newline, if present."""
         return self.slice(heading.start, heading.body_start)
 
-    def body_text(
-        self, heading: ParsedHeading, *, final_end: LineIndex | None = None
-    ) -> str:
+    def body_text(self, heading: ParsedHeading, *, end: LineIndex | None = None) -> str:
         """Use the ordinary direct body or a saved subtree's explicit final boundary."""
-        end = (
-            final_end
-            if final_end is not None and heading is self.headings[-1]
-            else heading.body_end
-        )
-        return self.slice(heading.body_start, end)
+        return self.slice(heading.body_start, heading.body_end if end is None else end)
 
     def section_text(self, heading: ParsedHeading) -> str:
         """Include the original heading, body and all descendants."""

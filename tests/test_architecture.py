@@ -17,20 +17,14 @@ def test_virtual_preview_verification_and_engine_never_import_pathlib() -> None:
         if name in physical or relative.parts[0] in physical:
             continue
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=name)
-        offenders.extend(
-            f"{name}:{node.lineno}"
-            for node in ast.walk(tree)
-            if (
-                isinstance(node, ast.Import)
-                and any(
-                    alias.name == "pathlib" or alias.name.startswith("pathlib.")
-                    for alias in node.names
-                )
-            )
-            or (
-                isinstance(node, ast.ImportFrom)
-                and node.module is not None
-                and (node.module == "pathlib" or node.module.startswith("pathlib."))
-            )
-        )
+        for node in ast.walk(tree):
+            match node:
+                case ast.Import(names=aliases):
+                    modules = [alias.name for alias in aliases]
+                case ast.ImportFrom(module=str(module)):
+                    modules = [module]
+                case _:
+                    continue
+            if any(module.partition(".")[0] == "pathlib" for module in modules):
+                offenders.append(f"{name}:{node.lineno}")
     assert offenders == []

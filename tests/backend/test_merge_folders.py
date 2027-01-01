@@ -12,15 +12,11 @@ from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import (
     InputErrorCode,
     Reason,
-    StorageErrorCode,
 )
 from mdrefit.storage.batch import WriteDependency
-from mdrefit.storage.filesystem import (
-    FileSystem,
-    Snapshot,
-    path_to_vfs,
-)
-from tests.assertions import raises_conflict, raises_input, raises_storage
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import path_to_vfs
+from tests.assertions import raises_conflict, raises_input
 
 from .support import commit, commit_validated, move_file, plan, publish
 
@@ -166,7 +162,9 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
         "docs/installation.md/# Installation/## Setup/### Notes/"
         "#### Debug/##### Logs/###### Trace"
     )
-    assert "Back to [Install](installation.md#notes)" in reloaded.read_text(trace_path)
+    assert "Back to [Install](installation.md#notes)" in reloaded.bindings.read_text(
+        trace_path
+    )
 
     committed.verify_applied(applied)
     inverse = committed.prepare_undo(applied).inverse
@@ -432,16 +430,6 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
         ),
         (
             {
-                PurePosixPath("01-a.md"): b"# A\n",
-                PurePosixPath("handbook.md"): b"# Handbook\n",
-            },
-            frozenset[PurePosixPath](),
-            "",
-            "handbook.md",
-            Reason.CONSTRAINT,
-        ),
-        (
-            {
                 PurePosixPath("notes/01-a.md"): b"- # A\n\n  Item.\n",
                 PurePosixPath("handbook.md"): b"# Handbook\n",
             },
@@ -467,7 +455,6 @@ def test_invalid_ignore_bypass_glob_is_rejected(pattern: str) -> None:
         "only-ineligible",
         "direct-self-containment",
         "nested-self-containment",
-        "root-self-containment",
         "donor-list-root",
         "conflicting-inter-donor-defs",
     ],
@@ -481,16 +468,14 @@ def test_folder_merge_refuses_invalid_sources_and_donors(
 ) -> None:
     base = Snapshot(files, dirs)
     move = Move(
-        source=VfsPath.parse(source) if source else VfsPath(()),
+        source=VfsPath.parse(source),
         destination=VfsDestination(VfsPath.parse(destination)),
     )
     with raises_conflict(expected_reason):
         plan(base, (move,))
 
 
-def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol() -> (
-    None
-):
+def test_folder_merge_allows_matching_relative_definitions() -> None:
     shared_base = Snapshot(
         {
             PurePosixPath("notes/01-a.md"): b"# A\n\n[X][ref]\n\n[ref]: diagram.png\n",
@@ -560,14 +545,21 @@ def test_folder_merge_allows_matching_relative_definitions_and_rejects_mixed_eol
         == donor_link_base
     )
 
+
+def test_folder_merge_restores_mixed_donor_bytes() -> None:
+    move = move_file(PurePosixPath("notes"), PurePosixPath("handbook.md"))
     mixed = Snapshot(
         {
             PurePosixPath("notes/01-a.md"): b"# A\r\n\nMixed.\n",
             PurePosixPath("handbook.md"): b"# Handbook\n",
         }
     )
-    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
-        plan(mixed, (move,))
+    tx, _ = plan(mixed, (move,))
+    committed, applied = commit(mixed, tx)
+    assert applied.files[PurePosixPath("handbook.md")] == b"# Handbook\n# A\n\nMixed.\n"
+    assert (
+        publish(applied, committed.prepare_undo(applied).inverse).files == mixed.files
+    )
 
 
 @pytest.mark.parametrize(

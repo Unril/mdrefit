@@ -9,10 +9,8 @@ from pathlib import Path
 from mdrefit.backend import Backend, EditId, TransactionStore
 from mdrefit.domain.intents import Update, UpdateScope
 from mdrefit.domain.paths import VfsPath
-from mdrefit.persistence.store import (
-    DEFAULT_TRANSACTION_TTL,
-    SqliteTransactionStore,
-)
+from mdrefit.persistence import DEFAULT_TRANSACTION_TTL
+from mdrefit.persistence.store import SqliteTransactionStore
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.locks import WorkspaceLock
 

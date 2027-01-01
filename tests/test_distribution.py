@@ -180,7 +180,7 @@ def test_installed_query_preserves_utf8_on_a_non_utf8_pipe(
     installed_executable: Path, tmp_path: Path, subprocess_env: dict[str, str]
 ) -> None:
     guide = tmp_path / "my guide.md"
-    guide.write_bytes("# Café\n\n## Child\nBody\n".encode())
+    guide.write_bytes("\ufeff# Café\r\n\n## Child\nBody".encode())
     env = subprocess_env | {"PYTHONIOENCODING": "cp1252"}
     output = run_cli(
         installed_executable,
@@ -189,8 +189,13 @@ def test_installed_query_preserves_utf8_on_a_non_utf8_pipe(
         "query",
         guide.name,
     )
-    assert output.stdout == guide.read_bytes()
+    (line,) = output.stdout.splitlines()
+    assert json.loads(line) == guide.read_bytes().decode()
+    assert "Café".encode() in line
+    raw = run_cli(installed_executable, tmp_path, env, "query", guide.name, "-F", "raw")
+    assert raw.stdout == guide.read_bytes()
     assert not output.stderr
+    assert not raw.stderr
 
 
 def test_installed_move_apply_undo_and_json(

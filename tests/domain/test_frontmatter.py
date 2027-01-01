@@ -11,17 +11,33 @@ from mdrefit.errors import Reason
 from tests.assertions import raises_conflict
 
 
-def test_extract_after_bom() -> None:
-    source = "---\ntitle: Guide\n---\n"
-    assert Frontmatter.extract("\ufeff" + source + "Body") == (
-        Frontmatter.parse(source),
-        "Body",
-    )
+@pytest.mark.parametrize("suffix", ["", "\nBody"])
+def test_extract_preserves_leading_text_after_file_decoding(suffix: str) -> None:
+    source = "\ufeff---\ntitle: Guide\n---" + suffix
+    assert Frontmatter.extract(source) == (None, source)
 
 
 @pytest.mark.parametrize(
     ("fmt", "base", "donor", "expected"),
     [
+        (
+            FrontmatterFormat.YAML,
+            'title: # keep\n  "old"\n',
+            'title: "new"\n',
+            'title: "new" # keep\n',
+        ),
+        (
+            FrontmatterFormat.YAML,
+            "title: # keep\nother: 1\n",
+            "title: new\n",
+            "title: new # keep\nother: 1\n",
+        ),
+        (
+            FrontmatterFormat.YAML,
+            "title: # keep\n  old\n",
+            "title:\n  new\n",
+            "title: # keep\n  new\n",
+        ),
         (
             FrontmatterFormat.YAML,
             "a: old\n",
@@ -56,6 +72,40 @@ def test_merge_preserves_receiver_comments_and_replaces_keys(
 ) -> None:
     merged = Frontmatter.create(fmt, donor).merge_into(Frontmatter.create(fmt, base))
     assert merged.block.interior == expected
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        ('title:\n  "old" # keep\n', "title: new # keep\n"),
+        ("title: # keep\n  old\n", "title: new # keep\n"),
+        ("title: # key\n  old # value\n", "title: # key\n  new # value\n"),
+    ],
+)
+def test_yaml_next_line_scalar_comments_survive_merge_and_undo(
+    before: str, expected: str
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, before)
+    merged = base.with_interior("title: new\n").merge_into(base)
+    assert merged.block.interior == expected
+    live = merged.block.with_interior(expected + "other: 1\n")
+    restored = live.restore_keys(reviewed=merged.block, original=base, keys=merged.keys)
+    assert restored.interior == before + "other: 1\n"
+
+
+@pytest.mark.parametrize(
+    "incoming", ["title:\n  new", "title: |\n  new", "title:\n  nested: new"]
+)
+def test_yaml_restore_preserves_both_comments_after_multiline_merge(
+    incoming: str,
+) -> None:
+    base = Frontmatter.create(FrontmatterFormat.YAML, "title: # key\n  old # value")
+    merged = base.with_interior(incoming).merge_into(base)
+    assert "# key" in merged.block.interior
+    assert "# value" in merged.block.interior
+    live = merged.block.with_interior(merged.block.interior + "other: 1\n")
+    restored = live.restore_keys(reviewed=merged.block, original=base, keys=merged.keys)
+    assert restored.interior == base.interior + "other: 1\n"
 
 
 def test_yaml_data_uses_yaml_12_and_freezes_nested_structures() -> None:

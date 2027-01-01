@@ -8,36 +8,31 @@ editUrl: false
 
 Start the stdio server with `mdrefit mcp`. [Connect your client](/mdrefit/guides/mcp-setup/), [walk through an edit](/mdrefit/guides/mcp-setup/#typical-agent-workflow) or look up [results and errors](#results-and-errors).
 
-For every tool except `workspace`, an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) selects the project for that call.
-
-## `workspace`
-
-Inspect, set, or reset the active workspace root.
-
-| Parameter | Description |
-| - | - |
-| `path` | Optional · `string` or `null` · Default `null` · Absolute workspace path or ~/dir |
-| `reset` | Optional · `boolean` · Default `false` · Clear override |
+Each tool accepts an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) for that call.
 
 ## `query`
 
-Read immediate children, exact text or edit summaries. Use ID/. for the projected workspace.
+Read children, text or reviews. Set root to ID/. for the draft workspace.
 
-Use .backlinks[] for exact incoming links or .audit.broken[] for a scan. Check meta.skipped.
+Read frontmatter across Markdown files in one query with `traverse_fs | documents | select(.frontmatter != null) | {path, frontmatter}`.
+
+Use `traverse | sections | {path, slug}` for repeated headings. Reuse .path verbatim for edits. .backlinks[] targets one node. `traverse | .backlinks[]` includes descendants. Audit with .audit.broken[] and check meta.skipped.
+
+For links and images under a directory or document, use `traverse | .resolved_links[]?`. A `.status` of `ok` or `broken_fragment` means the local target exists at `.resolved`.
 
 Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same selection.
 
 | Parameter | Description |
 | - | - |
 | `root` | Optional · `string` · Default `""` · Path or ID[/path], ./ forces live |
-| `select` | Optional · `string` or `null` · Default `null` · jq filter on one node or edit |
+| `select` | Optional · `string` or `null` · Default `null` · jq on one node or edit. Use keys for field names or describe for a summary and field types. |
 | `skip` | Optional · `integer` (>= 0) · Default `0` |
 | `limit` | Optional · `integer` (1 to 1000) · Default `100` |
-| `workspace` | Optional · `string` or `null` · Default `null` |
+| `workspace` | Optional · `string` or `null` · Default `null` · Workspace override |
 
 A bare ID such as `2e50d8e9` previews apply for a pending or undone edit (`preview`) and undo for a committed edit (`undo_preview`). Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. These paths read the proposed or already applied result (`preview`).
 
-Use `walk_fs` for the file tree or `walk` to include headings and metadata blocks. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.
+See [query fields and jq helpers](/mdrefit/reference/query-fields/) for `select` expressions. Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp).
 
 ## `prepare_edit`
 
@@ -47,7 +42,7 @@ Plan ordered operations. Select .changes[].diff for diffs or .changes[].trimmed 
 | - | - |
 | `operations` | **Required** · nonempty array of [`McpEditOperation`](#mcpeditoperation) |
 | `select` | Optional · `string` or `null` · Default `null` · jq filter on the edit |
-| `workspace` | Optional · `string` or `null` · Default `null` |
+| `workspace` | Optional · `string` or `null` · Default `null` · Workspace override |
 
 For example, rename a file to a vacant path and return file counts. Use the returned `edit_id` as the `query` root to inspect the diff before applying.
 
@@ -171,9 +166,9 @@ Replace matching text or a complete fragment in the selected scope.
 | `paths` | **Required** · nonempty array of `string` |
 | `op` | **Required** · `"update"` |
 | `scope` | **Required** · [`UpdateScope`](#updatescope) |
-| `old` | Optional · `string` or `null` · Default `null` · Required for prose and `file_link`. Omit for a whole fragment. |
+| `old` | Optional · `string` or `null` · Default `null` · Required for prose and file_link. For file_link use workspace-relative old and new paths. From docs/a.md, pass img/a.png for ../img/a.png. Omit old for a whole fragment. |
 | `new` | **Required** · `string` or [`ContentQuery`](#contentquery) |
-| `repair_links` | Optional · `boolean` or `null` · Default `null` |
+| `repair_links` | Optional · `boolean` or `null` · Default `null` · Only for heading. Defaults to true. |
 
 ### `UpdateScope`
 
@@ -187,7 +182,6 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 
 | Tool | Successful result |
 | - | - |
-| `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
 | `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
 | `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If all steps skip or their effects cancel, only `status: "noop"` and `warnings` are returned. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
@@ -196,5 +190,3 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 **Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
 
 **Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
-
-**Workspace.** `scope` identifies the default or the client conversation. `source` is one of `override`, `server`, `env`, `client`, `client_cwd`, `cwd` or `unresolved`. If inspection or reset cannot find a workspace, the tool returns a null `workspace`, `source: "unresolved"` and an `error` message.

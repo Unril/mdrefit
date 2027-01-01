@@ -1,16 +1,16 @@
 """Compile jq with Markdown helpers and evaluate it against a single object."""
 
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
-__lazy_modules__ = ["purejq", "purejq.errors"]
+__lazy_modules__ = ["mdrefit.jq._compat", "purejq.errors"]
 
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-import purejq
 from purejq.errors import Halt, JqError, JqParseError
 
 from ..errors import InputError, InputErrorCode
+from ._compat import purejq
 
 if TYPE_CHECKING:
     # Dataclass creation inspects annotations before a query needs the interpreter.
@@ -35,25 +35,37 @@ def string_values(items: Iterable[object], *, hint: str) -> Iterator[str]:
         yield item
 
 
-# Keep these filters local to the compiled program so jq bindings and user
-# definitions compose normally, without modifying purejq's process-wide builtins.
+# Public helpers are local to the compiled program so user definitions compose normally.
 _MARKDOWN = r"""
-def walk_fs: recurse(if .kind == "directory" then .children[] else empty end);
-def walk: recurse(.children[]);
+def describe:
+    def value_type:
+        if type == "number" and ((isnan or isinfinite) | not) and . == floor
+        then "integer" else type end;
+    if type == "object" then _mdrefit_record_description // map_values(value_type)
+    elif type == "array" then {type: type, length: length}
+    else value_type end;
+def _children($limit): select(.depth + 1 <= $limit) | .children[];
+def traverse($depth):
+    (.depth + $depth) as $limit | recurse(_children($limit));
+def traverse: traverse(infinite);
+def traverse_fs($depth):
+    (.depth + $depth) as $limit | recurse(select(.kind == "directory") | _children($limit));
+def traverse_fs: traverse_fs(infinite);
 def files: select(.kind == "file" or .kind == "document");
 def documents: select(.kind == "document");
 def sections: select(.kind == "section");
 def _one_line: gsub("[ \t]*\r?\n+[ \t]*"; " ");
-def tree:
+def tree($depth):
     def caption: (if .kind == "section" then .title elif .name == "" then "." else .name end) | _one_line;
-    def branches($pad; $files_only):
-        (if .kind == "directory" then .children
-         elif $files_only then []
-         else [.children[] | sections] end) |
+    (.depth + $depth) as $limit |
+    def branches($pad):
+        (.kind == "directory") as $directory |
+        [_children($limit) | select($directory or .kind == "section")] |
         .[-1].path as $last | .[] |
-        if .path == $last then ($pad + "└── " + caption), branches($pad + "    "; $files_only)
-        else ($pad + "├── " + caption), branches($pad + "│   "; $files_only) end;
-    caption, branches(""; .kind == "directory");
+        if .path == $last then ($pad + "└── " + caption), branches($pad + "    ")
+        else ($pad + "├── " + caption), branches($pad + "│   ") end;
+    caption, branches("");
+def tree: tree(infinite);
 def frontmatter: documents | .frontmatter // empty;
 def broken: select(.status == "broken_file" or .status == "broken_fragment");
 def _path_parts:
@@ -104,10 +116,17 @@ def md_link_from($origin):
         else _md_link($parts) end
     end;
 def md_link: _md_link($__mdrefit.output);
-def toc($level):
-    select(.kind == "section" and .level <= $level) |
-    ("  " * ([0, .depth_h - $__mdrefit.depth_h - 1] | max) // "") + "- " + md_link;
-def toc: toc(6);
+def toc($from_depth; $to_depth):
+    (.depth + $from_depth) as $first |
+    (.depth + $to_depth) as $limit |
+    def bullets($indent):
+        _children($limit) |
+        if .kind == "section" and .depth >= $first
+        then ($indent + "- " + md_link), bullets($indent + "  ")
+        else bullets($indent) end;
+    bullets("");
+def toc($depth): toc(1; $depth);
+def toc: toc(infinite);
 """
 
 
@@ -125,18 +144,24 @@ class Selection:
         *,
         variables: Mapping[str, object] | None = None,
     ) -> Selection:
-        """Compile once, without inspecting the interpreter's syntax tree."""
+        """Compile with Markdown helpers and report syntax errors in the user's source."""
         if variables and "__mdrefit" in variables:
             raise InputError(
                 InputErrorCode.INVALID_QUERY,
                 "Variable __mdrefit is reserved for Markdown helpers.",
             )
         try:
-            program = purejq.compile(_MARKDOWN + expression)
+            try:
+                program = purejq.compile(_MARKDOWN + expression)
+            except JqParseError:
+                # Only reparse failures. PureJQ embeds offsets in free-form messages.
+                purejq.compile(expression)
+                raise
             return cls(program=program, variables=variables or {})
         except (JqParseError, JqError, RecursionError) as err:
             raise InputError(
-                InputErrorCode.INVALID_QUERY, f"Invalid jq query {expression!r}: {err}"
+                InputErrorCode.INVALID_QUERY,
+                f"Invalid jq query {expression!r}: {err}",
             ) from err
 
     def run(
@@ -147,12 +172,11 @@ class Selection:
         source: str | None = None,
         relative: str | None = None,
     ) -> Iterator[object]:
-        """Bind the origin and TOC indentation for this invocation of the filter."""
+        """Bind link paths for this invocation of the filter."""
         context = {
             "output": [part.name for part in output.parts]
             if output is not None
             else None,
-            "depth_h": record.get("depth_h", 0),
             "source": source.rstrip("/") if source is not None else None,
             "relative": relative,
         }

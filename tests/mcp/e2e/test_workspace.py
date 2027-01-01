@@ -47,7 +47,7 @@ async def test_codex_paths_and_file_uris_select_only_the_current_request(
 
 
 async def test_server_pin_beats_client_metadata_until_overridden(
-    mcp_client: Client[FastMCPTransport],
+    scoped_client: Client[FastMCPTransport],
     cwd_and_project: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -57,11 +57,13 @@ async def test_server_pin_beats_client_metadata_until_overridden(
     meta: dict[str, object] = {
         "x-codex-turn-metadata": {"workspaces": {str(project): {}}}
     }
-    fallback = await call_ok(mcp_client, "workspace", meta=meta)
+    fallback = await call_ok(scoped_client, "workspace", meta=meta)
     assert fallback["source"] == "client"
     assert fallback["workspace"] == str(project.resolve())
 
-    server = create_server(McpDependencies(default_workspace=str(pinned)))
+    server = create_server(
+        McpDependencies(default_workspace=str(pinned)), workspace_tool=True
+    )
     async with Client(server) as client:
         info = await call_ok(client, "workspace", meta=meta)
         assert info == snapshot(
@@ -89,7 +91,7 @@ async def test_server_pin_beats_client_metadata_until_overridden(
 
 
 async def test_environment_resolves_ambiguous_codex_workspaces(
-    mcp_client: Client[FastMCPTransport],
+    scoped_client: Client[FastMCPTransport],
     cwd_and_project: tuple[Path, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -101,17 +103,17 @@ async def test_environment_resolves_ambiguous_codex_workspaces(
     roots: dict[str, object] = {str(first): {}, str(second): {}}
     meta = {"x-codex-turn-metadata": {"workspaces": roots}}
 
-    storage_err = await call_error_payload(mcp_client, "query", {}, meta=meta)
+    storage_err = await call_error_payload(scoped_client, "query", {}, meta=meta)
     assert storage_err["error"] == "StorageError"
     assert storage_err["code"] == "INVALID_WORKSPACE"
 
-    unresolved = await call_ok(mcp_client, "workspace", meta=meta)
+    unresolved = await call_ok(scoped_client, "workspace", meta=meta)
     assert unresolved["workspace"] is None
     assert unresolved["source"] == "unresolved"
     assert unresolved["error"] is not None
 
     monkeypatch.setenv(WORKSPACE_ROOT_ENV, str(second))
-    env_wins = await call_ok(mcp_client, "workspace", meta=meta)
+    env_wins = await call_ok(scoped_client, "workspace", meta=meta)
     assert env_wins["workspace"] == str(second.resolve())
     assert env_wins["source"] == "env"
 
@@ -125,13 +127,13 @@ async def test_read_only_queries_leave_workspace_and_global_state_absent(
 
     await call_ok(mcp_client, "query", {})
     await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
-    await call_ok(mcp_client, "query", {"select": "walk | .links[]?"})
+    await call_ok(mcp_client, "query", {"select": "traverse | .links[]?"})
     assert not state_dir.exists()
     assert not global_db.exists()
 
 
 async def test_workspace_override_is_private_to_a_conversation_until_reset(
-    mcp_client: Client[FastMCPTransport],
+    scoped_client: Client[FastMCPTransport],
     cwd_and_project: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
@@ -146,13 +148,13 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
     # A rejected override must leave this conversation able to choose a valid root.
     for bad in ("", "   ", "relative/dir", str(tmp_path / "missing")):
         err = await call_error_payload(
-            mcp_client, "workspace", {"path": bad}, meta=meta_b
+            scoped_client, "workspace", {"path": bad}, meta=meta_b
         )
         assert err["error"] == "StorageError", bad
         assert err["code"] == "INVALID_WORKSPACE", bad
 
     selected = await call_ok(
-        mcp_client, "workspace", {"path": str(project)}, meta=meta_b
+        scoped_client, "workspace", {"path": str(project)}, meta=meta_b
     )
     assert selected == snapshot(
         {
@@ -165,8 +167,8 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
     )
 
     paths: dict[str, object] = {"select": ".children[].path"}
-    from_project = await call_ok(mcp_client, "query", paths, meta=meta_b)
-    from_cwd = await call_ok(mcp_client, "query", paths, meta=meta_a)
+    from_project = await call_ok(scoped_client, "query", paths, meta=meta_b)
+    from_cwd = await call_ok(scoped_client, "query", paths, meta=meta_a)
     assert from_project["items"] == ["beta.md"]
     assert from_cwd["items"] == ["alpha.md"]
 
@@ -178,26 +180,26 @@ async def test_workspace_override_is_private_to_a_conversation_until_reset(
         "new": "Updated B.",
     }
     preview = await call_ok(
-        mcp_client, "prepare_edit", {"operations": [update]}, meta=meta_b
+        scoped_client, "prepare_edit", {"operations": [update]}, meta=meta_b
     )
     assert preview["mode"] == "preview"
     ref = {"edit_id": preview["edit_id"]}
-    applied = await call_ok(mcp_client, "apply_edit", ref, meta=meta_b)
+    applied = await call_ok(scoped_client, "apply_edit", ref, meta=meta_b)
     assert applied["status"] == "applied"
     assert beta.read_text(encoding="utf-8") == "# Beta\n\nUpdated B.\n"
 
     one_call = await call_ok(
-        mcp_client, "query", {**paths, "workspace": str(cwd)}, meta=meta_b
+        scoped_client, "query", {**paths, "workspace": str(cwd)}, meta=meta_b
     )
     assert one_call["items"] == ["alpha.md"]
-    retained = await call_ok(mcp_client, "workspace", meta=meta_b)
+    retained = await call_ok(scoped_client, "workspace", meta=meta_b)
     assert retained["workspace"] == str(project.resolve())
 
-    undone = await call_ok(mcp_client, "undo_edit", ref, meta=meta_b)
+    undone = await call_ok(scoped_client, "undo_edit", ref, meta=meta_b)
     assert undone["status"] == "undone"
     assert beta.read_text(encoding="utf-8") == "# Beta\n\nBody B.\n"
 
-    reset_b = await call_ok(mcp_client, "workspace", {"reset": True}, meta=meta_b)
+    reset_b = await call_ok(scoped_client, "workspace", {"reset": True}, meta=meta_b)
     assert reset_b == snapshot(
         {
             "workspace": Is(str(cwd.resolve())),

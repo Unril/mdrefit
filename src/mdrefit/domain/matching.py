@@ -282,23 +282,22 @@ def resolve_inverse(
     retry: bool = False,
 ) -> tuple[Edits, list[tuple[TextSlice, CharOffset]]]:
     """Rebind a whole splice against one live revision for retry or undo."""
+    result = change.result
+    if change.fragment == Fragment.REFERENCES and text and not result:
+        raise ConflictError(
+            Reason.MODIFIED, "Removed closing definitions were replaced"
+        )
+    exact = text == result or change.replay_mode is ReplayMode.EXACT
+    relabeled = (
+        relabeled_destinations(result, text)
+        if change.derived_kind == DerivedKind.LINK_REPAIR
+        else {}
+    )
     locate = scoped_locator(text, excluded)
     positions: list[CharOffset] = []
     links: list[tuple[TextSlice, CharOffset]] = []
-    relabeled: dict[CharOffset, CharOffset] = {}
-    for edit, after in change.after_slices(retry=retry):
-        if (
-            not positions
-            and change.fragment == Fragment.REFERENCES
-            and text
-            and not after.source
-        ):
-            raise ConflictError(
-                Reason.MODIFIED, "Removed closing definitions were replaced"
-            )
-        if not positions and change.derived_kind == DerivedKind.LINK_REPAIR:
-            relabeled = relabeled_destinations(after.source, text)
-        if text == after.source or change.replay_mode is ReplayMode.EXACT:
+    for edit, after in change.after_slices(result, retry=retry):
+        if exact:
             start = exact_position(text, after, change.context, relabeled=relabeled)
         else:
             original = change.source[edit.start : edit.end]

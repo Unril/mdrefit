@@ -1,6 +1,7 @@
 """Read a compiled batch as a workspace without publishing or copying untouched files."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 
 from ..common import check_file_size
 from ..domain.paths import VfsPath
@@ -120,21 +121,32 @@ class ProjectedWorkspace:
     def is_ignored(self, path: VfsPath) -> bool:
         return projected_is_ignored(self.base, self.resolve(path))
 
-    def _source(self, path: VfsPath) -> VfsPath:
-        if path in self._removed and path not in self._sources:
-            raise StorageError(
-                StorageErrorCode.IO_ERROR, f"Path does not exist: {path}"
-            )
-        return self._sources.get(path, path)
+    @contextmanager
+    def _read_source(self, path: VfsPath) -> Generator[bytes | VfsPath]:
+        """Report staged and relocated read failures at the requested path."""
+        try:
+            if path in self._data:
+                yield self._data[path]
+            elif path in self._removed and path not in self._sources:
+                raise StorageError(
+                    StorageErrorCode.IO_ERROR, f"Path does not exist: {path}"
+                )
+            else:
+                yield self._sources.get(path, path)
+        except StorageError as err:
+            if err.path is None and path not in self._data:
+                raise
+            raise StorageError(err.code, err.detail, path=str(path)) from err
 
     def read_bytes(self, path: VfsPath) -> bytes:
-        if path in self._data:
-            raw = self._data[path]
-            check_file_size(len(raw))
-            return raw
-        return self.base.read_bytes(self._source(path))
+        with self._read_source(path) as source:
+            if isinstance(source, bytes):
+                check_file_size(len(source))
+                return source
+            return self.base.read_bytes(source)
 
     def read_text(self, path: VfsPath) -> str:
-        if (raw := self._data.get(path)) is not None:
-            return FileTextFormat.decode(raw)[0]
-        return self.base.read_text(self._source(path))
+        with self._read_source(path) as source:
+            if isinstance(source, bytes):
+                return FileTextFormat.decode(source)[0]
+            return self.base.read_text(source)

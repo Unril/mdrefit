@@ -36,7 +36,7 @@ def test_link_from_a_document_directory_or_root(origin: str, href: str) -> None:
     result = query_vfs(
         workspace,
         VfsQuery(
-            select="walk | sections | md_link_from($origin)",
+            select="traverse | sections | md_link_from($origin)",
             vars={"origin": origin},
         ),
     )
@@ -83,7 +83,7 @@ def test_links_escape_labels_and_paths_and_skip_empty_fragments() -> None:
     ).workspace
     page = query_vfs(
         workspace,
-        VfsQuery(select=r'walk | "See \(md_link)"'),
+        VfsQuery(select=r'traverse | "See \(md_link)"'),
         root=VfsPath.parse("docs"),
     )
     assert page.items == (
@@ -117,7 +117,7 @@ def test_absolute_tree_keeps_its_address_but_links_from_the_workspace(
     page = query_vfs(
         FileSystem(tmp_path).workspace,
         VfsQuery(
-            select='walk | sections | [.document, md_link_from("lists/"), md_link_from("/")]'
+            select='traverse | sections | [.document, md_link_from("lists/"), md_link_from("/")]'
         ),
         root=VfsPath.parse_read(docs.as_posix()),
     )
@@ -176,7 +176,7 @@ def test_helper_context_cannot_silently_hide_a_user_variable() -> None:
         VfsQuery(select="$__mdrefit", vars={"__mdrefit": "my own value"})
 
 
-def test_toc_limits_heading_levels_without_resolving_link_targets() -> None:
+def test_toc_limits_depth_without_resolving_link_targets() -> None:
     guide = PurePosixPath("docs/guide.md")
     reader = CountingReader(
         Snapshot(
@@ -188,7 +188,7 @@ def test_toc_limits_heading_levels_without_resolving_link_targets() -> None:
     )
     result = query_vfs(
         reader.workspace,
-        VfsQuery(select="walk | toc(2)"),
+        VfsQuery(select="toc(2)"),
         root=VfsPath.parse("docs/guide.md"),
     )
     assert result.items == (
@@ -199,7 +199,43 @@ def test_toc_limits_heading_levels_without_resolving_link_targets() -> None:
     assert reader.read == [guide]
 
 
-def test_subsection_toc_indents_from_the_selected_section_across_level_gaps() -> None:
+def test_toc_applies_each_maximum_emitted_by_a_single_filter() -> None:
+    workspace = FileSystem(
+        Snapshot({PurePosixPath("guide.md"): b"# Guide\n## Intro\n# FAQ\n"})
+    ).workspace
+    page = query_vfs(workspace, VfsQuery(select="toc(range(2; 4))"))
+    assert page.items == (
+        "- [Guide](#guide)",
+        "- [FAQ](#faq)",
+        "- [Guide](#guide)",
+        "  - [Intro](#intro)",
+        "- [FAQ](#faq)",
+    )
+
+
+def test_toc_range_indents_only_included_ancestors() -> None:
+    guide = PurePosixPath("guide.md")
+    text = (
+        b"## Start\n### First\n"
+        b"# Title /## Example\n### Direct\n## Next\n### Last\n#### Deep\n"
+    )
+    page = query_vfs(
+        FileSystem(Snapshot({guide: text})).workspace,
+        VfsQuery(select="toc($lo; $hi)", vars={"lo": 2, "hi": 3}),
+        root=VfsPath.parse("guide.md"),
+    )
+    assert page.items == (
+        "- [First](#first)",
+        "- [Direct](#direct)",
+        "- [Next](#next)",
+        "  - [Last](#last)",
+    )
+
+
+@pytest.mark.parametrize("helper", ["toc", "toc(1; 2)"])
+def test_subsection_toc_indents_from_the_selected_section_across_level_gaps(
+    helper: str,
+) -> None:
     workspace = FileSystem(
         Snapshot(
             {
@@ -211,7 +247,7 @@ def test_subsection_toc_indents_from_the_selected_section_across_level_gaps() ->
     ).workspace
     page = query_vfs(
         workspace,
-        VfsQuery(select=".children[] | walk | toc"),
+        VfsQuery(select=helper),
         root=VfsPath.parse("guide.md/# Guide/## Setup"),
     )
     assert page.items == ("- [Install](#install)", "  - [Windows](#windows)")

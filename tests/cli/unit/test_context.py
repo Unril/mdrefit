@@ -11,14 +11,19 @@ from mdrefit.cli.context import CLI_CONTEXT, CliDependencies
 def test_default_serve_mcp_delegates(monkeypatch: pytest.MonkeyPatch) -> None:
     import mdrefit.mcp as mcp_mod
 
-    served: list[str | None] = []
+    served: list[tuple[str | None, bool, bool]] = []
 
-    def fake_serve(*, workspace: str | None = None) -> None:
-        served.append(workspace)
+    def fake_serve(
+        *,
+        workspace: str | None = None,
+        workspace_tool: bool = False,
+        skill: bool = False,
+    ) -> None:
+        served.append((workspace, workspace_tool, skill))
 
     monkeypatch.setattr(mcp_mod, "run_server", fake_serve)
-    CliDependencies().serve_mcp("/proj")
-    assert served == ["/proj"]
+    CliDependencies().serve_mcp("/proj", False, True)
+    assert served == [("/proj", False, True)]
 
 
 def test_direct_meta_invocation_resets_cli_context() -> None:

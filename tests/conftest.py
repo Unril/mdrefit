@@ -1,7 +1,9 @@
 import os
 import shutil
+from collections.abc import Iterator
 from importlib.util import find_spec
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 import pytest
@@ -86,8 +88,10 @@ def atlas_dir(tmp_path: Path, atlas_source: Path) -> Path:
 
 
 @pytest.fixture(scope="session")
-def _state_parent(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return tmp_path_factory.mktemp("mdrefit-state")
+def _state_parent() -> Iterator[Path]:
+    """HypoFuzz runs fixtures after pytest releases its temporary path factory."""
+    with TemporaryDirectory(prefix="mdrefit-state-") as directory:
+        yield Path(directory)
 
 
 @pytest.fixture(autouse=True)

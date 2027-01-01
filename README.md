@@ -29,14 +29,16 @@ From a local checkout, use `uv run --locked mdrefit`. Run `mdrefit --help` for a
 
 ## Query Markdown
 
-Run `mdrefit query` from your workspace root to list the top-level entries. These read-only examples use the [Project Atlas files](https://github.com/Unril/mdrefit/tree/main/tests/fixtures/workspace). Substitute your own paths or follow along with [a copy of Atlas][sample].
+Run `mdrefit query` from your workspace root to list the top-level entries. Pick a Markdown file and run `mdrefit query FILE -s 'traverse | sections | .path'` with its path. Each result names a section you can read or edit directly.
+
+The examples below use the [Project Atlas files](https://github.com/Unril/mdrefit/tree/main/tests/fixtures/workspace). Substitute your own paths or follow along with [a copy of Atlas][sample].
 
 <!-- examples:queries -->
 
 Print a document’s heading tree.
 
 ```sh
-mdrefit query docs/setup.md -s tree -F plain
+mdrefit query docs/setup.md -s tree
 ```
 
 ```text title="stdout"
@@ -46,12 +48,10 @@ setup.md
     └── Install
 ```
 
-Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
-
-List the exact path to each heading.
+Use `traverse | sections` to visit each heading and `.path` to read its exact address.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
+mdrefit query docs/setup.md -s 'traverse | sections | .path'
 ```
 
 ```text title="stdout"
@@ -81,7 +81,7 @@ uv sync
 Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]'
 ```
 
 ```text title="stdout"
@@ -94,7 +94,7 @@ The brackets collect the filenames into a list. `sort[]` sorts it and emits one 
 Read just the `status` field from a document’s frontmatter.
 
 ```sh
-mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+mdrefit query docs/operations.md -s '.frontmatter.status'
 ```
 
 ```text title="stdout"
@@ -229,19 +229,11 @@ Moves, copies, inserts and heading renames repair local links by default. Use `-
 
 ## CLI results
 
+The CLI uses `text` in a terminal and `ndjson` when you pipe or redirect stdout. Use `-F text` for unquoted lines in a pipeline and `-F raw` to export one scalar without adding a newline. See [output formats][formats].
+
 Results go to stdout. Errors and link audit diagnostics go to stderr. JSON edit results include `warnings`. For a complete patch, use [`-F patch` on a saved edit][patch].
 
-| Exit code | Meaning |
-| - | - |
-| `0` | Success |
-| `1` | File, storage or symlink error, or `EDIT_INCOMPLETE` |
-| `2` | Invalid input |
-| `3` | Conflict, expired edit, ambiguous reference, lock timeout or no matches with `-e` |
-| `4` | `--fail-if-any` found a match, even if the audit skipped paths |
-| `5` | The audit skipped paths and exit code `4` didn't apply |
-| `130` | Interrupted |
-
-For [link audits in CI][audit], check the scan counts as well as the exit code. A scan that excludes every Markdown file can report zero broken links.
+For [link audits in CI][audit], check the [exit code][exit-codes] and the scan counts. A scan that excludes every Markdown file can report zero broken links.
 
 ## MCP server
 
@@ -253,24 +245,24 @@ claude mcp add --scope user mdrefit -- uvx --python 3.15 --from git+https://gith
 
 After publication, use the [PyPI setup instructions](https://unril.github.io/mdrefit/guides/mcp-setup/#after-the-pypi-release).
 
-Call `workspace()` to confirm the project root. To set a default, define `MCP_WORKSPACE_ROOT` in the server's environment. Use `query` to inspect files, `prepare_edit` to preview a change, and `apply_edit` or `undo_edit` to act on its ID. With the same workspace and state directory, you can [review an agent's edit in the CLI][agent-review].
+Use `query` to inspect files, `prepare_edit` to preview a change, and `apply_edit` or `undo_edit` to act on its ID. With the same workspace and state directory, you can [review an agent's edit in the CLI][agent-review].
 
-The [mdrefit agent skill](https://github.com/Unril/mdrefit/blob/main/src/mdrefit/skills/mdrefit/SKILL.md) covers common CLI and MCP workflows, jq fields and functions, and CLI options. [Load it from the server or copy the folder][agent-skill] to give an agent the references on demand.
+The [mdrefit agent skill](https://github.com/Unril/mdrefit/blob/main/src/mdrefit/skills/mdrefit/SKILL.md) covers common CLI and MCP workflows, jq fields and functions, and CLI options. Start the server with `mdrefit mcp --skill` to [publish the skill over MCP][agent-skill] or copy the folder into your agent's local skills directory.
 
 See [MCP setup][mcp-setup] for other clients and the [tool reference][mcp-tools] for inputs and results.
 
 ## Platform and safety notes
 
 - **File access.** Scans respect `.gitignore` by default. Queries and copies can read outside the workspace, including through symlinks. Writes stay inside the workspace and never follow symlinks or junctions.
-- **Formatting.** Edits preserve untouched text, fenced code, indentation, the UTF-8 BOM and line endings.
+- **Formatting.** Edits preserve untouched text, fenced code, indentation, the UTF-8 BOM and uniform line endings. A preview warns before converting a mixed-ending file to LF. Undo keeps LF on surviving files.
 - **History.** The CLI and MCP server share `~/.mdrefit/state.db` by default. Set `MDREFIT_STATE_DIR` to choose another directory. Undo requires [retained history][history].
 - **Recovery.** If you see `EDIT_INCOMPLETE`, [check the affected files][recovery] before continuing.
 
 ## Documentation
 
 - [Documentation site][docs] and [`llms.txt`](https://unril.github.io/mdrefit/llms.txt)
-- [CLI workflows][workflows] and [command reference][cli]
-- [Virtual paths][paths], [query fields and output formats][fields], and [querying with jq][jq]
+- [CLI workflows][workflows], [command reference][cli] and [output formats][formats]
+- [Virtual paths][paths], [query fields][fields] and [querying with jq][jq]
 - [Safety, transactions and recovery][safety]
 
 ### Contributor guide
@@ -312,12 +304,14 @@ Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTIN
 [patch]: https://unril.github.io/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches
 [audit]: https://unril.github.io/mdrefit/guides/cli-workflows/#audit-links-in-ci
 [cli]: https://unril.github.io/mdrefit/reference/cli/
+[exit-codes]: https://unril.github.io/mdrefit/reference/cli/#exit-codes
 [mcp-setup]: https://unril.github.io/mdrefit/guides/mcp-setup/
 [agent-skill]: https://unril.github.io/mdrefit/guides/mcp-setup/#give-an-agent-the-mdrefit-skill
 [mcp-tools]: https://unril.github.io/mdrefit/reference/mcp-tools/
 [agent-review]: https://unril.github.io/mdrefit/guides/mcp-setup/#review-an-agents-edit-in-the-cli
 [paths]: https://unril.github.io/mdrefit/concepts/virtual-paths/
 [fields]: https://unril.github.io/mdrefit/reference/query-fields/
+[formats]: https://unril.github.io/mdrefit/reference/output-formats/
 [safety]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/
 [upgrade]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history
 [history]: https://unril.github.io/mdrefit/concepts/safety-and-transactions/#manage-saved-edits

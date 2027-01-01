@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 from .._compat import freeze
 from ..domain.changes import FileDigest
-from ..domain.paths import VfsPath
+from ..domain.paths import VfsPath, filename_key
 from ..domain.text import FileTextFormat
 from ..domain.workspace import VfsEntryKind
 from ..errors import ConflictError, Reason, StorageError
@@ -20,6 +20,7 @@ from .batch import (
     DirectoryChange,
     FileBatch,
     FileChange,
+    FileGuard,
     FsEntry,
     FsMove,
     PhysicalEvidence,
@@ -30,7 +31,6 @@ from .batch import (
 from .relocations import compile_relocations
 from .workspace import (
     FileIdentity,
-    filename_key,
     path_to_vfs,
     vfs_to_path,
 )
@@ -38,7 +38,37 @@ from .workspace import (
 if TYPE_CHECKING:
     from .filesystem import FileSystem
 
-__all__ = ["compile_batch"]
+__all__ = ["compile_batch", "guard_unchanged"]
+
+
+def guard_unchanged(
+    fs: FileSystem,
+    batch: FileBatch,
+    originals: Mapping[VfsPath, VfsPath],
+    *,
+    restored: Iterable[VfsPath] = (),
+) -> FileBatch:
+    """Keep indexed or restored postimages when edits cancel without scheduling a rewrite."""
+    guards = dict(batch.guards)
+    unchanged: dict[PurePosixPath, FileGuard] = {}
+    written = {item.path for item in batch.files}
+    targets: dict[PurePosixPath, PurePosixPath] = {
+        vfs_to_path(path): vfs_to_path(origin) for path, origin in originals.items()
+    }
+    for path in restored:
+        dest = vfs_to_path(path)
+        if dest in written or dest in targets:
+            continue
+        origin = physical_origin(dest, batch.relocations)
+        if origin is not None:
+            targets[dest] = origin
+    if not targets:
+        return batch
+    for dest, source in targets.items():
+        revision = fs.guard_file(source)
+        guards[source] = revision
+        unchanged[dest] = FileGuard.from_revision(revision)
+    return replace(batch, guards=guards, unchanged=unchanged, path_key=fs.path_key)
 
 
 def compile_batch(
@@ -83,6 +113,16 @@ def compile_batch(
         dependencies,
         fs.guards(relevant),
         directories=directories,
+        normalized=freeze(
+            {
+                path: file.before
+                for file in files
+                if file.before is not None
+                and (path := path_to_vfs(file.path)) in spec.writes
+                and path not in spec.created_files
+                and FileTextFormat.detect_newline(file.before) == "mixed"
+            }
+        ),
         cleanup=cleanup,
         vacate=vacate,
         path_key=fs.path_key,
@@ -378,7 +418,7 @@ def _encode_spec_file(
     if path in spec.writes:
         fmt = restore_format or (
             fs.text_format(origin)
-            if before is not None
+            if before is not None and path not in spec.created_files
             else fs.donor_text_format(spec.format_sources.get(path))
         )
         return fmt.encode(spec.writes[path]), fmt

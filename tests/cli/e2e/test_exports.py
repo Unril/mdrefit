@@ -17,6 +17,34 @@ def test_large_raw_and_patch_exports_keep_the_entire_line(tmp_path: Path) -> Non
     assert patch.endswith("-" + line)
 
 
+def test_mixed_ending_warning_stays_out_of_patch_and_projected_raw(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_bytes(b"# Guide\r\n\nOld")
+    cli = DiskCli(tmp_path)
+    code, patch, err = cli.run(
+        "prepare",
+        "update",
+        "a.md",
+        "--scope",
+        "prose",
+        "--old",
+        "Old",
+        "--new",
+        "New",
+        "-F",
+        "patch",
+    )
+    assert code is ExitCode.SUCCESS
+    assert err.count("mixed line endings") == 1
+    assert "mixed line endings" not in patch
+    assert "+New\n" in patch
+    code, raw, err = cli.run("query", "-1/a.md", "-F", "raw")
+    assert code is ExitCode.SUCCESS
+    assert raw == "# Guide\n\nNew"
+    assert err.count("mixed line endings") == 1
+
+
 @pytest.mark.parametrize("command", ["prepare", "query"])
 def test_raw_export_refuses_multiple_strings(tmp_path: Path, command: str) -> None:
     (tmp_path / "a.md").write_bytes(b"# A\n")
@@ -31,7 +59,7 @@ def test_raw_export_refuses_multiple_strings(tmp_path: Path, command: str) -> No
     code, out, err = DiskCli(tmp_path).run(*args, flag, '"a", "b"', "-F", "raw")
     assert code is ExitCode.INVALID_INPUT
     assert out == ""
-    assert "exactly one string" in err
+    assert "exactly one scalar" in err
     if command == "prepare":
         assert DiskCli(tmp_path).json("status")[0]["edit_id"] in err
 

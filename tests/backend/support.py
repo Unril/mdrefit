@@ -36,12 +36,9 @@ from mdrefit.storage.batch import (
     FsMove,
     LiveInventory,
 )
-from mdrefit.storage.filesystem import (
-    FileSystem,
-    Snapshot,
-    path_to_vfs,
-)
-from mdrefit.storage.workspace import FileIdentity
+from mdrefit.storage.evidence import verify_physical_guards
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import FileIdentity, path_to_vfs
 
 
 def _steps(
@@ -261,7 +258,7 @@ def publish(
 ) -> Snapshot:
     """Simulate publication. Supply fresh inode numbers for atomic writes across edits."""
     __tracebackhide__ = True
-    FileSystem(base).verify_physical_guards(changes.batch.guards, all_strict=True)
+    verify_physical_guards(FileSystem(base), changes.batch.guards, all_strict=True)
     files = dict(base.files)
     directories = set(base.directories)
     identities = dict(base.identities)

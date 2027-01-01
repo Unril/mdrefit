@@ -42,7 +42,6 @@ __all__ = [
     "collect_addresses",
     "heading_separator",
     "paths",
-    "walk",
 ]
 
 
@@ -168,7 +167,7 @@ class Heading:
                 if ending and not replacement.endswith("\n")
                 else replacement
             )
-        if "\n" in text:
+        if self.style == "setext":
             if not replacement.strip(" \t"):
                 raise ConflictError(Reason.CONSTRAINT, "Heading title must be nonempty")
             _, _, underline = text.rpartition("\n")
@@ -219,7 +218,8 @@ class Heading:
         text = self.source.removesuffix("\n")
         ending = self.source[len(text) :]
         title = self.title
-        if "\n" in text and level <= 2:
+        style = self.style
+        if style == "setext" and level <= 2:
             title_source, _, underline = text.rpartition("\n")
             marker = "=" if level == 1 else "-"
             text = (
@@ -227,7 +227,7 @@ class Heading:
                 + "\n"
                 + re.sub(r"[=-]+", lambda m: marker * len(m[0]), underline, count=1)
             )
-        elif "\n" in text:
+        elif style == "setext":
             title = heading_key(title, level)[0]
             text = f"{'#' * level} {title}{_trailing_hash_closer(title)}"
         else:
@@ -268,13 +268,14 @@ class Sections:
         for heading, parent_index in zip(
             parsed.headings, parsed.parent_indices(), strict=True
         ):
+            end = final_end if len(sections) + 1 == len(parsed.headings) else None
             node = Section(
                 Heading(
                     source=parsed.heading_text(heading),
                     title=heading.title,
                     level=heading.level,
                 ),
-                parsed.body_text(heading, final_end=final_end),
+                parsed.body_text(heading, end=end),
                 in_list=bool(heading.list_items),
             )
             siblings = (
@@ -502,9 +503,14 @@ class Document:
             if node.heading.level <= 2
         )
 
+    def walk(self) -> Iterator[Owner]:
+        """Yield this document followed by all sections in preorder."""
+        yield self
+        yield from self.children.walk()
+
     def parent(self, section: Section) -> Owner:
         """Find the current parent by identity when an earlier address may have shifted."""
-        for owner in walk(self):
+        for owner in self.walk():
             if section in owner.children:
                 return owner
         raise LookupError("Section is not attached to its document")
@@ -612,10 +618,15 @@ class Document:
         return self.frontmatter.format if self.frontmatter is not None else None
 
     def open_fence(self, prefix_end: CharOffset | None = None) -> OpenFence | None:
-        """Return any unclosed code fence active at `prefix_end`, or at end of Markdown."""
+        """Use Markdown offsets for the prefix and file lines for diagnostics."""
         parsed = self.analysis().source
         end = CharOffset(len(parsed.text)) if prefix_end is None else prefix_end
-        return parsed.open_fence_at(end)
+        fence = parsed.open_fence_at(end)
+        if fence is not None and self.frontmatter is not None:
+            return fence._replace(
+                line=LineNumber(fence.line + self.frontmatter.line_count)
+            )
+        return fence
 
     @classmethod
     def from_markdown(
@@ -673,7 +684,7 @@ class Document:
     def starts_file(self, owner: Owner, fragment: Fragment) -> bool:
         """Check the file boundary without rendering the document or walking its tree."""
         if self.frontmatter is not None:
-            return False
+            return owner is self and fragment == Fragment.FRONTMATTER
         if fragment in (Fragment.DOCUMENT, Fragment.PREAMBLE):
             return True
         if self.body:
@@ -719,7 +730,7 @@ class Document:
     def open_fence_after(self, owner: Owner) -> OpenFence | None:
         """Check the body before an insertion, preserving document-relative diagnostics."""
         if isinstance(owner, Document):
-            return OpenFence.at_end(owner.body)
+            return self.open_fence(CharOffset(len(owner.body)))
         # A heading starts a fresh block. Only list indentation or an open
         # fence needing a line number requires the preceding Markdown.
         if not owner.in_list and OpenFence.at_end(owner.body) is None:
@@ -806,19 +817,10 @@ class TextSplice(NamedTuple):
 type ProseExclusions = dict[tuple[Owner, Fragment], tuple[Span, ...]]
 
 
-def walk(owner: Owner) -> Iterator[Owner]:
-    """Yield an owner node followed by all descendant sections in preorder."""
-    if isinstance(owner, Section):
-        yield from owner.walk()
-        return
-    yield owner
-    yield from owner.children.walk()
-
-
 def clone_for_transfer[T: Owner](source: T, clones: dict[Owner, Owner]) -> T:
     """Keep every copied link owner paired with its source before placement."""
     cloned = source.clone()
-    clones.update(zip(walk(cloned), walk(source), strict=True))
+    clones.update(zip(cloned.walk(), source.walk(), strict=True))
     return cloned
 
 

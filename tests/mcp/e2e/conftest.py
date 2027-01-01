@@ -47,3 +47,10 @@ async def mcp_client() -> AsyncGenerator[Client[FastMCPTransport]]:
     """Open an in-process FastMCP client connected to the mdrefit server."""
     async with Client(create_server()) as client:
         yield client
+
+
+@pytest.fixture
+async def scoped_client() -> AsyncGenerator[Client[FastMCPTransport]]:
+    """Enable scoped workspace overrides for clients that need them."""
+    async with Client(create_server(workspace_tool=True)) as client:
+        yield client

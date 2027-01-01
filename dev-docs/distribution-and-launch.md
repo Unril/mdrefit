@@ -7,11 +7,11 @@ The CLI and local MCP server share one Python package and one `mdrefit` entry po
 - **Before publication**, install from Git with `uv tool install --python 3.15 git+https://github.com/Unril/mdrefit`. In a checkout, use `uv run --locked mdrefit --version`.
 - **After publication**, verify the exact release with `uvx --python 3.15 mdrefit@0.1.0 --version`. Expect `0.1.0`. Then check the default install with `uv tool install --python 3.15 mdrefit` in a clean environment.
 
-Run `mdrefit query README.md -F text` from the checkout to check the installation. If the shell cannot find the executable, run `uv tool update-shell` and restart the shell.
+Run `mdrefit query README.md` from the checkout to check the installation. If the shell cannot find the executable, run `uv tool update-shell` and restart the shell.
 
 ## MCP discovery and installation
 
-Configure the client to launch `mdrefit mcp` over stdio. Use the executable's full path if the graphical client has a different `PATH`. Set `MCP_WORKSPACE_ROOT` to the intended workspace and check it with `workspace()`. After publication, repeat with `uvx --python 3.15 mdrefit@0.1.0 mcp` using the [client setup guide](https://unril.github.io/mdrefit/guides/mcp-setup/#after-the-pypi-release).
+Configure the client to launch `mdrefit mcp` over stdio. Use the executable's full path if the graphical client has a different `PATH`. Set `MCP_WORKSPACE_ROOT` to the intended workspace and check the top-level paths with `query(select=".children[].path")`. After publication, repeat with `uvx --python 3.15 mdrefit@0.1.0 mcp` using the [client setup guide](https://unril.github.io/mdrefit/guides/mcp-setup/#after-the-pypi-release).
 
 ## Public launch sequence
 

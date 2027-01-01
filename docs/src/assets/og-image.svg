@@ -58,7 +58,7 @@
   </g>
 
   <rect x="65" y="406" width="1150" height="92" rx="18" fill="#1f1c1c" stroke="#413c3c" stroke-width="2"/>
-  <text x="640" y="460" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> query <tspan class="amber">docs/setup.md</tspan> -s <tspan class="mint">'walk | select(.level == 2) | .title'</tspan></text>
+  <text x="640" y="460" class="mono" text-anchor="middle" xml:space="preserve"><tspan class="mint">$ </tspan><tspan font-weight="bold">mdrefit</tspan> query <tspan class="amber">docs/setup.md</tspan> -s <tspan class="mint">'traverse | select(.level == 2) | .title'</tspan></text>
 
   <g fill="none" stroke="#6bd6a9" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
     <path d="M67 565Q90 531 113 565Q90 599 67 565Z"/>

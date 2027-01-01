@@ -2,20 +2,25 @@
 
 # Defer heavy optional imports with PEP 810 until first use.
 __lazy_modules__ = [
+    "mdrefit._json",
     "mdrefit.backend",
     "rich.highlighter",
     "rich.table",
+    "rich.text",
+    "rich.box",
 ]
 
-import json
 from collections.abc import Mapping, Sequence
 from functools import cache
 from itertools import chain
 from typing import ClassVar, cast
 
-from rich.highlighter import Highlighter, RegexHighlighter
+from rich import box
+from rich.highlighter import Highlighter, JSONHighlighter, RegexHighlighter
 from rich.table import Table
+from rich.text import Text
 
+from .._json import dumps
 from ..backend import (
     ApplyResult,
     EditResult,
@@ -29,6 +34,7 @@ __all__ = [
     "build_table",
     "edit_summary",
     "file_summary",
+    "format_json",
     "format_status_json_rows",
     "format_status_table_rows",
     "review_label",
@@ -141,29 +147,85 @@ def format_status_table_rows(
     return rows
 
 
-def _cell_text(value: object) -> str:
-    """Format one table cell value, encoding nested containers as compact JSON."""
+def format_json(value: object, *, width: int) -> str:
+    """Render children once, keeping a container inline when its contents fit."""
+
+    def render(item: object, indent: str, prefix: str, comma: str) -> str:
+        if isinstance(item, dict):
+            left, right = "{", "}"
+            entries = [
+                (dumps(key) + ": ", child)
+                for key, child in cast(dict[str, object], item).items()
+            ]
+        elif isinstance(item, (list, tuple)):
+            left, right = "[", "]"
+            entries = [("", child) for child in cast(Sequence[object], item)]
+        else:
+            return prefix + dumps(item) + comma
+
+        child_indent = indent + "  "
+        parts = [
+            render(child, child_indent, key, "," if i + 1 < len(entries) else "")
+            for i, (key, child) in enumerate(entries)
+        ]
+        line = prefix + left + " ".join(parts) + right + comma
+        if not parts or (len(indent) + len(line) <= width and "\n" not in line):
+            return line
+        body = "\n".join(child_indent + part for part in parts)
+        return f"{prefix}{left}\n{body}\n{indent}{right}{comma}"
+
+    return render(value, "", "", "")
+
+
+def _cell_text(value: object) -> Text:
+    """Keep literal strings separate from styled JSON values."""
+    if isinstance(value, str):
+        return Text(value)
     if value is None:
-        return ""
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False)
-    return str(value)
+        return Text("null", style="dim")
+    return JSONHighlighter()(dumps(value))
 
 
-def build_table(rows: Sequence[object]) -> Table | None:
-    """Build a Rich Table from flat mapping records, returning None when empty."""
-    if not rows:
-        return None
+def _table_rows(rows: Sequence[object]) -> Sequence[Mapping[str, object]]:
+    """Accept an object stream or one array of objects."""
+    if len(rows) == 1 and isinstance(rows[0], list):
+        rows = cast(list[object], rows[0])
     if not all(isinstance(row, Mapping) for row in rows):
         raise InputError(
             InputErrorCode.INVALID_QUERY,
-            "Table format requires object records. Use -F json or -F ndjson for scalars.",
+            "Table format requires a stream of objects or a single array of objects. "
+            "Pipe arrays of objects through .[] or use -F json for other values.",
         )
-    mappings = cast(Sequence[Mapping[str, object]], rows)
+    return cast(Sequence[Mapping[str, object]], rows)
+
+
+def _numeric_column(rows: Sequence[Mapping[str, object]], key: str) -> bool:
+    """Ignore missing and null cells, but keep booleans distinct from numbers."""
+    found = False
+    for row in rows:
+        value = row.get(key)
+        if value is None:
+            continue
+        if type(value) not in (int, float):
+            return False
+        found = True
+    return found
+
+
+def build_table(rows: Sequence[object]) -> Table | None:
+    """Render columns in first-seen order and omit tables with no columns."""
+    mappings = _table_rows(rows)
     columns = list(dict.fromkeys(chain.from_iterable(mappings)))
-    table = Table(show_header=True, box=None, pad_edge=False)
+    if not columns:
+        return None
+    table = Table(box=box.MINIMAL, show_edge=False, pad_edge=False)
     for col in columns:
-        table.add_column(col, no_wrap=False, overflow="fold")
+        numeric = _numeric_column(mappings, col)
+        table.add_column(
+            Text(col), justify="right" if numeric else "left", overflow="fold"
+        )
     for mapping in mappings:
-        table.add_row(*(_cell_text(mapping.get(col)) for col in columns))
+        table.add_row(
+            *(_cell_text(mapping[col]) if col in mapping else "" for col in columns)
+        )
     return table

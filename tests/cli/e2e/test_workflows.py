@@ -2,17 +2,22 @@
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
+from dirty_equals import IsPartialDict
 from fastmcp import Client
 from inline_snapshot import Is, snapshot
 
 from mdrefit.cli import ExitCode
 from mdrefit.mcp import create_server
-from mdrefit.storage.roots import WORKSPACE_ROOT_ENV
+from mdrefit.storage.roots import STATE_DIR_ENV, WORKSPACE_ROOT_ENV
+from mdrefit.storage.workspace import read_revision
 from tests.assertions import snapshot_tree
 from tests.cli.helpers import DiskCli
 from tests.mcp.helpers import call_ok
@@ -51,6 +56,45 @@ def test_live_query_with_unusable_state_dir(
     assert "Intro line." in guide_cli.text("query", "docs/guide.md")
 
 
+def test_describe_reads_only_the_file_needed_to_locate_a_heading(
+    guide_cli: DiskCli,
+) -> None:
+    (guide_cli.root / "other.md").write_bytes(b"[Guide](docs/guide.md#guide)\n")
+    with patch("mdrefit.storage.filesystem.read_revision", wraps=read_revision) as read:
+        rows = guide_cli.json("query", "-s", "traverse_fs | describe")
+        fields = {row["path"]: row["fields"] for row in rows}
+        assert fields[""]["audit"] == "audit"
+        assert fields["docs/guide.md"] == IsPartialDict(
+            body="string", frontmatter="object or null", resolved_links="link[]"
+        )
+        read.assert_not_called()
+
+        (heading,) = guide_cli.json("query", "docs/guide.md/# Guide", "-s", "describe")
+        assert heading["kind"] == "section"
+        assert heading["fields"]["backlinks"] == "link[]"
+        read.assert_called_once_with(guide_cli.root / "docs/guide.md")
+
+
+@pytest.mark.parametrize("options", [(), ("--no-repair-links",)])
+def test_insert_preview_reads_only_receiver_until_apply_checks_undo_links(
+    guide_cli: DiskCli, options: tuple[str, ...]
+) -> None:
+    guide = guide_cli.root / "docs/guide.md"
+    original = guide.read_bytes()
+    (guide_cli.root / "other.md").write_bytes(b"\xff")
+    with patch("mdrefit.storage.filesystem.read_revision", wraps=read_revision) as read:
+        edit = guide_cli.json(
+            "prepare", "insert", "docs/guide.md/# Guide", *options, stdin="## Added\n"
+        )
+        assert "Added" in guide_cli.text("query", edit["edit_id"], "-s", ".diff")
+        assert {call.args[0] for call in read.call_args_list} == {guide}
+
+    code, _, error = guide_cli.run("apply", edit["edit_id"])
+    assert code is ExitCode.FAILURE
+    assert "DECODE_ERROR: other.md" in error
+    assert guide.read_bytes() == original
+
+
 def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> None:
     """Queries and link checks leave both local and global state absent."""
     state_dir = atlas_cli.root / ".mdrefit"
@@ -69,7 +113,7 @@ def test_read_only_cli_commands_never_create_state_dir(atlas_cli: DiskCli) -> No
         "query", ".", "-s", ".audit.broken[]", "--fail-if-any", "-F", "json"
     ) == (code, out, err)
 
-    counts = atlas_cli.text("query", "-s", "[walk | .links[]?] | length")
+    counts = atlas_cli.text("query", "-s", "[traverse | .links[]?] | length")
     assert json.loads(counts) > 0
 
     assert not state_dir.exists()
@@ -120,6 +164,8 @@ def test_text_review_summarizes_unresolved_links_and_keeps_other_warnings(
         "+",
         "remove",
         "absent.md",
+        "-F",
+        "text",
     )
     assert code == ExitCode.SUCCESS, err
     review = guide_cli.json("query", "-1")
@@ -131,7 +177,7 @@ def test_text_review_summarizes_unresolved_links_and_keeps_other_warnings(
     assert "3 more unresolved references" in err
     assert f"query {review['edit_id']} -F json" in err
     assert "absent.md (noop)" in err
-    code, _, applied = guide_cli.run("apply", "-1")
+    code, _, applied = guide_cli.run("apply", "-1", "-F", "text")
     assert code == ExitCode.SUCCESS, applied
     assert "3 more unresolved references" in applied
 
@@ -234,10 +280,12 @@ def test_bare_review_totals_follow_direction_and_label_partial_pages(
     (tmp_path / "b.md").write_bytes(b"# B\n")
     cli = DiskCli(tmp_path)
     cli.text("prepare", "remove", "a.md", "b.md")
-    assert cli.text("query", "-1").endswith("Total · 2 files · +0 -3\n")
-    assert cli.text("query", "-1", "--limit", "1").endswith("Shown · 1 file · +0 -2\n")
+    assert cli.text("query", "-1", "-F", "text").endswith("Total · 2 files · +0 -3\n")
+    assert cli.text("query", "-1", "-F", "text", "--limit", "1").endswith(
+        "Shown · 1 file · +0 -2\n"
+    )
     cli.text("apply", "-1")
-    assert cli.text("query", "-1").endswith("Total · 2 files · +3 -0\n")
+    assert cli.text("query", "-1", "-F", "text").endswith("Total · 2 files · +3 -0\n")
 
 
 def test_pipe_query_results_into_prepare_move_then_apply_and_undo(
@@ -261,7 +309,7 @@ def test_pipe_query_results_into_prepare_move_then_apply_and_undo(
     move_id = preview["edit_id"]
     assert guide_cli.text("query", "-1/archive", "-F", "text") == "archive/guide.md\n"
     moved = guide_cli.text("query", "-1/archive/guide.md")
-    assert moved == original.decode()
+    assert json.loads(moved) == original.decode()
     assert guide.read_bytes() == original
 
     guide_cli.text("apply", move_id)
@@ -301,6 +349,42 @@ def test_expired_edit_json_error(tmp_path: Path) -> None:
             "code": "EDIT_EXPIRED",
         }
     )
+
+
+def test_schema_reset_warning_keeps_json_error_parseable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv(STATE_DIR_ENV, str(state))
+    cli = DiskCli(workspace)
+    cli.text("status")
+    with closing(sqlite3.connect(state / "state.db")) as db:
+        db.execute("PRAGMA user_version = 1")
+    result = run_cli_process(
+        Path(sys.executable),
+        workspace,
+        os.environ | {WORKSPACE_ROOT_ENV: str(workspace)},
+        "-m",
+        "mdrefit",
+        "--error-format",
+        "json",
+        "apply",
+        "deadbeef",
+        expected=ExitCode.CONFLICT,
+    )
+    assert result.stdout == b""
+    error = json.loads(result.stderr)
+    assert error["code"] == "EDIT_EXPIRED"
+    assert "schema version mismatch" in error["warnings"][0]
+
+    with closing(sqlite3.connect(state / "state.db")) as db:
+        db.execute("PRAGMA user_version = 1")
+    code, _, err = cli.run("--error-format", "json", "status")
+    assert code is ExitCode.SUCCESS
+    assert "schema version mismatch" in err
+    assert cli.run("--error-format", "json", "status")[2] == ""
 
 
 def test_gc_zero_duration_removes_pending_edit(tmp_path: Path) -> None:
@@ -365,13 +449,15 @@ async def test_cli_and_mcp_retry_undo_across_client_sessions(
 
 
 def test_python_module_entry_point_smoke(tmp_path: Path) -> None:
-    """The module reports missing commands and writes UTF-8 source to pipes."""
+    """The module reports missing commands and emits a UTF-8 JSON string to a pipe."""
     python = Path(sys.executable)
     env = os.environ | {WORKSPACE_ROOT_ENV: str(tmp_path)}
     missing = run_cli_process(python, tmp_path, env, "-m", "mdrefit", expected=2)
     assert b"missing command" in missing.stderr
 
-    (tmp_path / "guide.md").write_text("# Café\n\nBody.\n", encoding="utf-8")
+    guide = tmp_path / "guide.md"
+    guide.write_bytes("# Café\r\n\nBody.".encode())
+    env["PYTHONIOENCODING"] = "cp1252"
     ok = run_cli_process(
         python,
         tmp_path,
@@ -383,7 +469,51 @@ def test_python_module_entry_point_smoke(tmp_path: Path) -> None:
         "query",
         "guide.md",
     )
-    assert ok.stdout == (tmp_path / "guide.md").read_bytes()
+    (line,) = ok.stdout.splitlines()
+    assert json.loads(line) == guide.read_bytes().decode()
+    assert "Café".encode() in line
+    assert (
+        run_cli_process(
+            python, tmp_path, env, "-m", "mdrefit", "query", guide.name, "-F", "raw"
+        ).stdout
+        == guide.read_bytes()
+    )
+
+
+@pytest.mark.parametrize(
+    "selection", ["traverse", "traverse | sections", "traverse | sections | .path"]
+)
+def test_explore_whole_sections_in_terminal_and_redirect(
+    tmp_path: Path, selection: str
+) -> None:
+    (tmp_path / "AGENTS.md").write_bytes(b"# Root\r\nBody\n## Child\n")
+    (tmp_path / "unrelated.md").write_bytes(b"\xff")
+    args = ["query", "./AGENTS.md", "-s", selection]
+    cli = DiskCli(tmp_path)
+    code, out, err = cli.run("--color", "never", *args, is_tty=True)
+    assert code is ExitCode.SUCCESS
+    assert not err
+    assert out == cli.text(*args, "-F", "text")
+
+    destination = tmp_path / "traverse.ndjson"
+    with destination.open("wb") as stream:
+        subprocess.run(
+            [sys.executable, "-m", "mdrefit", "-W", str(tmp_path), *args],
+            stdout=stream,
+            check=True,
+            timeout=30,
+        )
+    rows = [json.loads(line) for line in destination.read_bytes().splitlines()]
+    paths = ["AGENTS.md/# Root", "AGENTS.md/# Root/## Child"]
+    if selection.endswith(".path"):
+        assert rows == paths
+        assert out == "".join(path + "\n" for path in paths)
+    else:
+        assert [row["path"] for row in rows] == (
+            ["AGENTS.md", *paths] if selection == "traverse" else paths
+        )
+        assert all("children" not in row and "backlinks" not in row for row in rows)
+        assert [json.loads(line) for line in out.splitlines()] == rows
 
 
 def test_latest_reference_survives_apply_undo_and_retry(atlas_cli: DiskCli) -> None:
@@ -392,32 +522,47 @@ def test_latest_reference_survives_apply_undo_and_retry(atlas_cli: DiskCli) -> N
     edit_id = preview["edit_id"]
 
     (row,) = atlas_cli.json("status")
-    assert row["ref"] == "-1"
+    assert row == IsPartialDict(ref="-1", status="pending", diff_stats="+16 -16")
     assert row["edit_id"] == edit_id
-    assert row["status"] == "pending"
-    assert row["diff_stats"] == "+16 -16"
     assert atlas_cli.json("query", "-1", "-s", ".diff")["edit_id"] == edit_id
 
     assert atlas_cli.json("apply", "-1")["status"] == "applied"
     assert not (atlas_cli.root / "docs/tutorials").exists()
     assert (atlas_cli.root / "guides/tutorials/index.md").exists()
     assert atlas_cli.json("status")[0]["status"] == "committed"
-    assert atlas_cli.text("apply", "-1") == f"Verified {edit_id} · 0 files\n"
+    assert (
+        atlas_cli.text("apply", "-1", "-F", "text") == f"Verified {edit_id} · 0 files\n"
+    )
 
     assert atlas_cli.json("undo", "-1")["status"] == "undone"
     assert snapshot_tree(atlas_cli.root) == before
     assert atlas_cli.json("status")[0]["status"] == "undone"
     assert atlas_cli.json("undo", "-1")["status"] == "noop"
-    assert atlas_cli.text("undo", "-1") == f"Noop {edit_id} · 0 files\n"
+    assert atlas_cli.text("undo", "-1", "-F", "text") == f"Noop {edit_id} · 0 files\n"
 
 
-def test_noop_reports_skipped_path_only_on_stderr(guide_cli: DiskCli) -> None:
-    assert guide_cli.run("prepare", "remove", "missing.md") == (
-        ExitCode.SUCCESS,
-        "",
-        "warning: missing.md (noop)\n",
-    )
+def test_noop_reports_skips_once_without_an_id(guide_cli: DiskCli) -> None:
+    args = ("prepare", "remove", "missing.md")
+    code, out, err = guide_cli.run(*args)
+    assert (code, err) == (ExitCode.SUCCESS, "")
+    assert json.loads(out) == {"status": "noop", "warnings": ["missing.md (noop)"]}
+    for options in (("-F", "text"), ("--result", ".changes[]")):
+        assert guide_cli.run(*args, *options) == (
+            ExitCode.SUCCESS,
+            "",
+            "warning: missing.md (noop)\n",
+        )
     assert guide_cli.json("status") == []
+
+
+def test_projected_json_keeps_audit_diagnostics(guide_cli: DiskCli) -> None:
+    edit = guide_cli.json("prepare", "copy", "docs", "backup")
+    code, out, err = guide_cli.run(
+        "query", "-1/backup", "-s", ".audit.broken[]", "-F", "json"
+    )
+    assert code == ExitCode.SUCCESS, err
+    assert json.loads(out)["edit_id"] == edit["edit_id"]
+    assert "meta: scanned=1" in err
 
 
 def test_version_and_live_query_load_only_their_dependencies(tmp_path: Path) -> None:
@@ -426,7 +571,7 @@ def test_version_and_live_query_load_only_their_dependencies(tmp_path: Path) -> 
 import sys
 from mdrefit.cli import main
 assert main(["--version"]) == 0
-assert not {"mdrefit.backend", "mdrefit.operations"} & sys.modules.keys()
+assert not {"mdrefit.backend", "mdrefit.operations", "jsonyx"} & sys.modules.keys()
 assert main(["--workspace", sys.argv[1], "query", "guide.md"]) == 0
 unneeded = {
     "mdrefit.engine", "mdrefit.persistence.store", "mdrefit.persistence.codec",

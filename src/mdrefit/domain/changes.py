@@ -18,7 +18,7 @@ from .intents import (
     UpdateScope,
 )
 from .paths import VfsPath, VfsPathPart
-from .text import Span
+from .text import FileTextFormat, Span
 
 __all__ = [
     "UNRESOLVED_REFERENCE_PREFIX",
@@ -29,6 +29,7 @@ __all__ = [
     "ChangeSet",
     "ConsumedDocument",
     "CreatedFile",
+    "DanglingLink",
     "DerivedKind",
     "DraftOutputs",
     "FileChangeStats",
@@ -37,6 +38,7 @@ __all__ = [
     "FragmentSource",
     "FrontmatterChange",
     "GapEvidence",
+    "NormalizedInputs",
     "PhysicalAction",
     "PhysicalChange",
     "PlacedSection",
@@ -101,8 +103,8 @@ class FilePreview:
     """Pure virtual diff input for one file transition."""
 
     path: VfsPath
-    before: str | None = None
-    after: str | None = None
+    before: str | None = field(default=None, hash=False)
+    after: str | None = field(default=None, hash=False)
     before_binary_bytes: int | None = None
     after_binary_bytes: int | None = None
 
@@ -340,9 +342,10 @@ class TextChange:
             excluded=self.excluded,
         )
 
-    def after_slices(self, *, retry: bool = False) -> Iterator[tuple[Edit, TextSlice]]:
-        """Pair each edit with its resulting site, preserving adjacent deletion gaps."""
-        result = self.result
+    def after_slices(
+        self, result: str, *, retry: bool = False
+    ) -> Iterator[tuple[Edit, TextSlice]]:
+        """Locate edits in the materialized result, preserving adjacent deletion gaps."""
         owner = (
             self.retry_owner
             if retry and self.retry_owner is not None
@@ -455,13 +458,24 @@ class PlacedSection:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ConsumedDocument:
-    """Remove or restore a donor independently of the shape of the appended text."""
+    """Keep LF text for uniform donors and verbatim UTF-8 text (including BOM) for mixed donors."""
 
     action: PhysicalAction
     path: VfsPath
     text: str
     receiver: VfsPath
     merged_anchors: tuple[AnchorChange, ...] = ()
+
+    @property
+    def mixed_bytes(self) -> bytes | None:
+        """Only verbatim mixed donors can contain a carriage return."""
+        return self.text.encode() if "\r" in self.text else None
+
+    @property
+    def logical_text(self) -> str:
+        if (raw := self.mixed_bytes) is not None:
+            return FileTextFormat.decode(raw)[0]
+        return self.text
 
     def inverse(self) -> ConsumedDocument:
         """Reverse the donor action while preserving its merge evidence."""
@@ -652,6 +666,15 @@ def _effect_warnings(effects: tuple[ChangeSet, ...]) -> Iterator[str]:
         yield warning
 
 
+@dataclass(frozen=True, slots=True)
+class DanglingLink:
+    """One originally unresolved occurrence, counted separately for repeated links."""
+
+    owner: VfsPath
+    fragment: Fragment
+    signature: str
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ChangeSet:
     """Immutable logical transition with exact reversal evidence."""
@@ -661,7 +684,8 @@ class ChangeSet:
     resolved_moves: tuple[ResolvedMove, ...] = ()
     target_counts: Mapping[VfsPath, int] = field(default_factory=frozendict)
     exposed_definitions: tuple[tuple[VfsPath, str], ...] = ()
-    prior_links: tuple[tuple[VfsPath, Fragment, str], ...] = ()
+    dangling_links: tuple[DanglingLink, ...] = ()
+    working_labels: tuple[str, ...] = ()
     replacements: int | None = None
     anchor_changes: tuple[AnchorChange, ...] = ()
 
@@ -682,8 +706,11 @@ class ChangeSet:
             exposed_definitions=tuple(
                 chain.from_iterable(effect.exposed_definitions for effect in effects)
             ),
-            prior_links=tuple(
-                chain.from_iterable(effect.prior_links for effect in effects)
+            dangling_links=tuple(
+                chain.from_iterable(effect.dangling_links for effect in effects)
+            ),
+            working_labels=tuple(
+                chain.from_iterable(effect.working_labels for effect in effects)
             ),
             warnings=tuple(_effect_warnings(effects)),
             resolved_moves=tuple(
@@ -750,9 +777,7 @@ class ChangeSet:
 
     def undo_bytes(self) -> int:
         """Count stored payload bytes, charging shared text and metadata only once."""
-        total = sum(
-            len(signature.encode("utf-8")) for _, _, signature in self.prior_links
-        )
+        total = 0
         sources = {prefix for _, prefix in self.exposed_definitions}
         for change in self.write_set:
             if isinstance(change, TextChange):
@@ -765,7 +790,9 @@ class ChangeSet:
                 )
             elif isinstance(change, (PhysicalChange, ConsumedDocument, SubtreeChange)):
                 total += change.undo_bytes()
-        return total + sum(len(text.encode("utf-8")) for text in sources)
+        signatures = (link.signature for link in self.dangling_links)
+        texts = chain(sources, signatures, self.working_labels)
+        return total + sum(len(text.encode("utf-8")) for text in texts)
 
     def text_changes(self) -> Iterator[TextChange]:
         """Yield direct and derived splices in their recorded order."""
@@ -806,6 +833,64 @@ class ChangeSet:
                 case _:
                     assert_never(change)
         return result
+
+
+class NormalizedInputs:
+    """Follow approved mixed inputs through the steps that will run again after undo."""
+
+    def __init__(self, originals: dict[VfsPath, bytes]) -> None:
+        self._originals = originals
+
+    @staticmethod
+    def _lf(raw: bytes) -> bytes:
+        text, fmt = FileTextFormat.decode(raw)
+        return fmt.encode(text)
+
+    def digests(
+        self, guards: Mapping[VfsPath, FileDigest]
+    ) -> dict[VfsPath, FileDigest]:
+        """Only change a guard pinned to the original bytes, never a later revision."""
+        updated = dict(guards)
+        for path in self._originals.keys() & guards.keys():
+            raw = self._originals[path]
+            if guards[path] == FileDigest.of(raw):
+                updated[path] = FileDigest.of(self._lf(raw))
+        return updated
+
+    def _file(
+        self, item: CreatedFile | RemovedFile, root: VfsPath, source: VfsPath | None
+    ) -> CreatedFile | RemovedFile:
+        if isinstance(item, RemovedFile):
+            if self._originals.pop(item.path, None) == item.raw:
+                return replace(item, raw=self._lf(item.raw))
+        elif source is not None:
+            donor = item.path.rebased(root, onto=source)
+            raw = self._originals.get(donor)
+            if raw is not None and item.digest == FileDigest.of(raw):
+                self._originals[item.path] = raw
+                return replace(item, digest=FileDigest.of(self._lf(raw)))
+        return item
+
+    def advance(self, effects: ChangeSet, source: VfsPath | None) -> ChangeSet:
+        """Carry the changed byte identity across moves, copies and their consumers."""
+        changes = list(effects.write_set)
+        for i, change in enumerate(changes):
+            if isinstance(change, Relocation):
+                self._originals = {
+                    change.apply(p): raw for p, raw in self._originals.items()
+                }
+            elif isinstance(change, PhysicalChange):
+                files = tuple(
+                    self._file(item, change.path, source) for item in change.files
+                )
+                changes[i] = replace(change, files=files)
+            elif (
+                isinstance(change, ConsumedDocument)
+                and (original := self._originals.pop(change.path, None)) is not None
+                and original == change.mixed_bytes
+            ):
+                changes[i] = replace(change, text=change.logical_text)
+        return replace(effects, write_set=tuple(changes))
 
 
 def _update_physical_creations(restored: set[VfsPath], change: Change) -> set[VfsPath]:

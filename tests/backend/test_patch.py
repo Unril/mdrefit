@@ -17,7 +17,8 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsPath, VfsPathPart
 from mdrefit.domain.v4a import parse_v4a
 from mdrefit.errors import InputErrorCode, Reason, TransactionCode
-from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_input, raises_transaction
 from tests.op_strategies import PLAIN_WORD
 
@@ -39,7 +40,7 @@ SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInsta
     ids=["empty", "after-eof"],
 )
 def test_patch_rejects_invalid_construction(hunks: tuple[PatchHunk, ...]) -> None:
-    with raises_conflict(Reason.CONSTRAINT):
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         Patch(target=INSTALL, hunks=hunks)
 
 
@@ -54,7 +55,7 @@ def test_patch_refuses_frontmatter() -> None:
     ids=["empty", "partial-old", "partial-new"],
 )
 def test_patch_hunk_rejects_invalid_lines(old: str, new: str) -> None:
-    with raises_conflict(Reason.CONSTRAINT):
+    with raises_input(InputErrorCode.INVALID_OPERATION):
         PatchHunk(old, new)
 
 
@@ -156,6 +157,7 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
         ),
         ("A\nB\n", "@@ A\n+Middle", "A\nMiddle\nB\n"),
         ("A\nB\n", "-B\n+C", "A\nC\n"),
+        ("a\n", "@@\n-a\r+b\n", "b\n"),
         ("A\nB", "@@\n-B\n@@\n+C\n*** End of File", "A\nC"),
         (
             "Anchor\nFirst\nAnchor\nTail\n",
@@ -175,6 +177,7 @@ def test_stale_second_hunk_rejects_the_entire_patch() -> None:
         "multi-anchor-sequence",
         "insert-before-anchor",
         "bare-replace-no-header",
+        "mixed-endings",
         "delete-then-insert-eof",
         "repeated-anchor-split",
     ],
@@ -192,7 +195,7 @@ def test_line_boundaries(body: str, patch: str, expected: str) -> None:
     [
         ("", None),
         ("@@\n", None),
-        ("@@\n-a\r+b\n", None),
+        ("@@\r-a\r+b\r", "Bare CR"),
         ("@@\n-B\n+new\n*** Update File: other.md", None),
         ("@@\n+new\n*** End of File\n@@\n+again\n*** End of File", None),
         ("@@\n-B\n+new\n*** End Patch", None),

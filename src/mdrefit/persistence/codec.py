@@ -1,24 +1,24 @@
 """Compact type-introspected JSONB serializer/deserializer for TransactionRecord."""
 
-import json
-import types
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
-from enum import Enum
+from enum import StrEnum
 from functools import cache
 from pathlib import PurePosixPath
 from typing import (
     Any,
     Literal,
     TypeAliasType,
-    Union,
     cast,
     get_args,
     get_origin,
     get_type_hints,
 )
 
+from typing_inspection.typing_objects import is_union
+
 from .._compat import freeze
+from .._json import DECODE_ERRORS, dumps, loads
 from ..domain.changes import FragmentSource, RemovedFile
 from ..domain.intents import Insert, QuerySource
 from ..domain.paths import (
@@ -136,16 +136,12 @@ def _is_dc_type(tp: Any) -> bool:
     return isinstance(tp, type) and is_dataclass(tp)
 
 
-def _is_union(origin: Any) -> bool:
-    return origin is Union or origin is types.UnionType
-
-
 def _union_members(args: tuple[Any, ...]) -> tuple[tuple[Any, ...], bool]:
     """Flatten named unions and separate nullable branches before tagging."""
     members: list[Any] = []
     for arg in args:
         unwrapped = _unwrap_type(arg)
-        if _is_union(get_origin(unwrapped)):
+        if is_union(get_origin(unwrapped)):
             members.extend(get_args(unwrapped))
         else:
             members.append(arg)
@@ -221,7 +217,7 @@ class _Encoder:
             return self._intern_source(value)
         tp = _unwrap_type(tp)
         origin = get_origin(tp)
-        if _is_union(origin):
+        if is_union(origin):
             return self._encode_union(value, get_args(tp))
         if value is None or (isinstance(tp, type) and tp is type(None)):
             return None
@@ -230,14 +226,14 @@ class _Encoder:
             return leaf
         if origin is Literal or tp in (bool, int, str):
             return value
-        if isinstance(tp, type) and issubclass(tp, Enum):
+        if isinstance(tp, type) and issubclass(tp, StrEnum):
             return value.value
         return self._encode_container(value, tp, origin)
 
     def _encode_container(self, value: Any, tp: Any, origin: Any) -> object:
         if origin is tuple:
             return self._encode_tuple(value, get_args(tp))
-        if origin is Mapping:
+        if origin in (Mapping, frozendict):
             k_tp, v_tp = get_args(tp)
             return [
                 [self.encode_value(k, k_tp), self.encode_value(v, v_tp)]
@@ -293,7 +289,7 @@ class _Encoder:
             "tx": self.encode_value(tx, type(tx)),
             "sources": self._sources,
         }
-        return json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+        return dumps(payload)
 
 
 class _Decoder:
@@ -312,7 +308,7 @@ class _Decoder:
         if tp is VfsPath:
             return _validate_vfs_path(raw, read_source=read_source)
         origin = get_origin(tp)
-        if _is_union(origin):
+        if is_union(origin):
             return self._decode_union(raw, get_args(tp), label, read_source=read_source)
         scalar = self._decode_scalar_or_leaf(raw, tp, origin, label)
         if scalar is not _MISSING:
@@ -336,14 +332,14 @@ class _Decoder:
             return _expect_int(raw, label)
         if tp is str:
             return _expect_str(raw, label)
-        if isinstance(tp, type) and issubclass(tp, Enum):
+        if isinstance(tp, type) and issubclass(tp, StrEnum):
             return self._decode_enum(raw, tp, label)
         return self._decode_leaf(raw, tp, label)
 
     def _decode_container(self, raw: object, tp: Any, origin: Any, label: str) -> Any:
         if origin is tuple:
             return self._decode_tuple(raw, get_args(tp), label)
-        if origin is Mapping:
+        if origin in (Mapping, frozendict):
             return self._decode_mapping(raw, get_args(tp), label)
         if _is_dc_type(tp):
             return self._decode_dataclass(raw, cast(type[Any], tp), label)
@@ -368,7 +364,7 @@ class _Decoder:
                 return raw
         raise _corrupt(f"invalid literal for {label}: {raw!r}")
 
-    def _decode_enum(self, raw: object, cls: type[Enum], label: str) -> Enum:
+    def _decode_enum(self, raw: object, cls: type[StrEnum], label: str) -> StrEnum:
         text = _expect_str(raw, label)
         try:
             return cls(text)
@@ -456,8 +452,8 @@ def encode_record(tx: TransactionRecord) -> tuple[str, list[bytes]]:
 def decode_record(json_text: str, blobs: Sequence[bytes]) -> TransactionRecord:
     """Strictly decode and validate `(json_text, binary_blobs)` into a TransactionRecord."""
     try:
-        parsed: object = json.loads(json_text)
-    except ValueError as exc:
+        parsed: object = loads(json_text)
+    except DECODE_ERRORS as exc:
         raise _corrupt(f"invalid JSON: {exc}") from exc
     root = _expect_dict(parsed, _ROOT_KEYS, "TransactionRecord")
     kind = _expect_str(root["k"], "k")

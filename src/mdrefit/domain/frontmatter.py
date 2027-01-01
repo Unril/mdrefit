@@ -169,8 +169,7 @@ class Frontmatter:
 
     @classmethod
     def extract(cls, source: str) -> tuple[Frontmatter | None, str]:
-        """Split optional leading YAML or TOML frontmatter from Markdown body text."""
-        source = source.removeprefix("\ufeff")
+        """Split already decoded Markdown without consuming any further U+FEFF."""
         block = cls.leading(source)
         if block is None:
             return None, source
@@ -189,7 +188,6 @@ class Frontmatter:
     @classmethod
     def leading(cls, source: str) -> Frontmatter | None:
         """Read the leading block without decoding metadata or copying the body."""
-        source = source.removeprefix("\ufeff")
         if not source.startswith(("---", "+++")):
             return None
         start = source.find("\n") + 1
@@ -234,12 +232,12 @@ class Frontmatter:
 
     def _parse_edit(
         self,
-    ) -> tuple[frozendict[str, object], _YamlSource | tomlkit.TOMLDocument]:
+    ) -> tuple[frozendict[str, object], _EditSource]:
         """Keep editable source local to one operation, alongside its frozen values."""
         try:
             if self.format == FrontmatterFormat.TOML:
                 document = tomlkit.parse(self.interior)
-                return _mapping(document.unwrap()), document
+                return _mapping(document.unwrap()), _TomlSource(document)
             return _parse_yaml(self.interior)
         except (TypeError, ValueError, YAMLError, TOMLKitError) as exc:
             raise ConflictError(
@@ -255,7 +253,7 @@ class Frontmatter:
         if self.format != receiver.format:
             raise ConflictError(Reason.CONSTRAINT, "Frontmatter formats must match")
         current, target = receiver._parse_edit()
-        block = receiver.with_interior(_replace_keys(target, source, keys))
+        block = receiver.with_interior(target.replace_keys(source, keys))
         _verify_values(block.data(), {**current, **donor})
         return FrontmatterMerge(
             block=block,
@@ -286,18 +284,14 @@ class Frontmatter:
                 live[key] = prior[key]
             else:
                 live.pop(key, None)
-        annotations = _annotations(target, keys)
-        added = annotations and annotations - _annotations(before, keys)
-        result = self.with_interior(_replace_keys(target, source, keys))
-        # TOML edits mutate the parsed target. YAML edits splice text into a new source.
-        values, target = (
-            result._parse_edit()
-            if isinstance(target, _YamlSource)
-            else (result.data(), target)
-        )
-        _verify_values(values, live)
-        lost = added and annotations - _annotations(target, keys)
-        if discarded := added & lost:
+        annotations = target.annotations(keys)
+        added = annotations and annotations - before.annotations(keys)
+        result = self.with_interior(target.replace_keys(source, keys))
+        _verify_values(result.data(), live)
+        if not added:
+            return result
+        _, rendered = result._parse_edit()
+        if discarded := added & (annotations - rendered.annotations(keys)):
             key, _ = next(iter(discarded))
             raise ConflictError(
                 Reason.MODIFIED,
@@ -332,14 +326,22 @@ def _verify_values(actual: object, expected: Mapping[str, object]) -> None:
         )
 
 
-# A lazy alias keeps dataclass annotation inspection from importing ruamel at startup.
+# Lazy aliases keep dataclass annotation inspection from importing parsers at startup.
 type _YamlRoot = MappingNode | None
+type _TomlDocument = tomlkit.TOMLDocument
+type _EditSource = _YamlSource | _TomlSource
 
 
 @dataclass(frozen=True, slots=True)
 class _YamlSource:
     text: str
     root: _YamlRoot
+
+    def annotations(self, keys: tuple[str, ...]) -> Counter[tuple[str | None, str]]:
+        owned = set(keys)
+        return Counter(
+            pair for pair in self.comments() if pair[0] is None or pair[0] in owned
+        )
 
     def comments(self) -> Iterator[tuple[str | None, str]]:
         """Associate inline comments with their top-level keys, excluding flow suffixes."""
@@ -394,8 +396,11 @@ class _YamlSource:
             prev_end = _end(value)
         return entries
 
-    def replace_keys(self, source: _YamlSource, keys: tuple[str, ...]) -> str:
+    def replace_keys(self, source: _EditSource | None, keys: tuple[str, ...]) -> str:
         """Splice only incoming values into block mappings, leaving untouched source verbatim."""
+        assert source is None or isinstance(source, _YamlSource)
+        if source is None:
+            source = _YamlSource("", None)
         base = self.text
         incoming = source.text
         if self.root and self.root.flow_style:
@@ -461,21 +466,39 @@ def _read_yaml(text: str) -> tuple[frozendict[str, object], _YamlRoot]:
     return _mapping(raw), root
 
 
-def _annotations(
-    source: _YamlSource | tomlkit.TOMLDocument, keys: tuple[str, ...]
-) -> Counter[tuple[str | None, str]]:
-    """Compare comments and TOML array spelling only within the keys being restored."""
-    owned = set(keys)
-    if isinstance(source, _YamlSource):
+@dataclass(frozen=True, slots=True)
+class _TomlSource:
+    document: _TomlDocument
+
+    def annotations(self, keys: tuple[str, ...]) -> Counter[tuple[str | None, str]]:
+        """Track comments and array spelling within the keys being restored."""
+        owned = set(keys)
         return Counter(
-            pair for pair in source.comments() if pair[0] is None or pair[0] in owned
+            (key.key, text)
+            for key, item in self.document.body
+            if key is not None and key.key in owned
+            for text in _toml_annotations(item)
         )
-    return Counter(
-        (key.key, text)
-        for key, item in source.body
-        if key is not None and key.key in owned
-        for text in _toml_annotations(item)
-    )
+
+    def replace_keys(self, source: _EditSource | None, keys: tuple[str, ...]) -> str:
+        """Edit the operation-local document and preserve existing table indentation."""
+        assert source is None or isinstance(source, _TomlSource)
+        target = self.document
+        # tomlkit inserts a blank line before a table when a new scalar precedes it.
+        indents = {
+            key: table.trivia.indent
+            for key in target
+            if isinstance(table := target.item(key), Table)
+        }
+        for key in keys:
+            if source is not None and key in source.document:
+                target[key] = source.document.item(key)
+            elif key in target:
+                del target[key]
+        for key, indent in indents.items():
+            if key in target and isinstance(item := target.item(key), Table):
+                item.trivia.indent = indent
+        return target.as_string()
 
 
 def _yaml_comment_tokens(text: str) -> Iterator[tuple[int | None, str]]:
@@ -513,43 +536,6 @@ def _toml_annotations(item: Item) -> Iterator[str]:
             yield from _toml_annotations(child)
 
 
-def _replace_keys(
-    target: _YamlSource | tomlkit.TOMLDocument,
-    donor: _YamlSource | tomlkit.TOMLDocument | None,
-    keys: tuple[str, ...],
-) -> str:
-    if isinstance(target, _YamlSource):
-        assert donor is None or isinstance(donor, _YamlSource)
-        return target.replace_keys(
-            donor if donor is not None else _YamlSource("", None), keys
-        )
-    assert donor is None or isinstance(donor, tomlkit.TOMLDocument)
-    return _replace_toml(target, donor, keys)
-
-
-def _replace_toml(
-    target: tomlkit.TOMLDocument,
-    donor: tomlkit.TOMLDocument | None,
-    keys: tuple[str, ...],
-) -> str:
-    # tomlkit inserts an extra blank line before a table when a new scalar precedes it,
-    # and may place the scalar after a trailing table header comment (preserved as-is).
-    indents = {
-        key: table.trivia.indent
-        for key in target
-        if isinstance(table := target.item(key), Table)
-    }
-    for key in keys:
-        if donor is not None and key in donor:
-            target[key] = donor.item(key)
-        elif key in target:
-            del target[key]
-    for key, indent in indents.items():
-        if key in target and isinstance(item := target.item(key), Table):
-            item.trivia.indent = indent
-    return target.as_string()
-
-
 @dataclass(frozen=True, slots=True)
 class _YamlEntry:
     """Source range of a key and value, excluding its final line separator."""
@@ -562,8 +548,9 @@ class _YamlEntry:
     def value_parts(self, source: str) -> tuple[str, str, str]:
         """Split at the comment site, on the header for a block value."""
         value = source[self.colon + 1 : self.end]
-        if not self.block:
-            return value, source[self.end : source.index("\n", self.end)], ""
+        suffix = source[self.end : source.index("\n", self.end)]
+        if not self.block or suffix.strip():
+            return value, suffix, ""
         header, newline, body = value.partition("\n")
         prefix = re.split(r"[ \t]#", header, maxsplit=1)[0].rstrip()
         return prefix, header[len(prefix) :], newline + body
@@ -573,8 +560,17 @@ class _YamlEntry:
         end = base.index("\n", self.end)
         if new is None:
             return Edit(start=CharOffset(self.start), end=CharOffset(end + 1), text="")
-        _, comment, _ = self.value_parts(base)
+        old_head, comment, _ = self.value_parts(base)
         head, donor_comment, body = new.value_parts(incoming)
+        if comment and head.startswith(comment + "\n"):
+            # Restoring a two-line value already puts the key comment back.
+            comment = ""
+        # A scalar on the next line can have both a key comment and a value comment.
+        if self.block and "\n" in old_head:
+            header, _, scalar = old_head.partition("\n")
+            if "#" in header and not head.startswith(header + "\n"):
+                indent = scalar[: len(scalar) - len(scalar.lstrip())]
+                head = header + "\n" + indent + head.lstrip()
         return Edit(
             start=CharOffset(self.colon + 1),
             end=CharOffset(end),
@@ -656,9 +652,8 @@ def _yaml_entry(source: str, start: int, colon: int, value: Node) -> _YamlEntry:
         block = value.style in ("|", ">")
     else:
         end = _collection_end(source, value)
-        block = (
-            isinstance(value, (MappingNode, SequenceNode)) and not value.flow_style
-        ) or "\n" in source[colon + 1 : value_start]
+        block = isinstance(value, (MappingNode, SequenceNode)) and not value.flow_style
+    block = block or "\n" in source[colon + 1 : min(value_start, end)]
     return _YamlEntry(start, colon, end - int(source[end - 1] == "\n"), block)
 
 

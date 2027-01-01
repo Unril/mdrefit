@@ -5,6 +5,7 @@ from dataclasses import replace
 from operator import attrgetter
 
 from ..errors import ConflictError, Reason
+from .binding import BoundOwner
 from .changes import ConsumedDocument, FrontmatterChange, PhysicalAction, ReplayMode
 from .documents import (
     Document,
@@ -15,7 +16,7 @@ from .documents import (
     collect_addresses,
     paths,
 )
-from .draft import BoundOwner, VfsDraft
+from .draft import VfsDraft
 from .edits import CharOffset, Edit, Edits, compose
 from .frontmatter import Frontmatter
 from .intents import MoveKind, ResolvedMove
@@ -29,7 +30,7 @@ from .link_checks import (
 from .markdown import HeadingStyle
 from .paths import REFERENCES_NAME, VfsDestination, VfsPath, VfsPathPart
 from .references import AppendedFragment, ReferenceIndex
-from .text import missing_blank_separator
+from .text import FileTextFormat, missing_blank_separator
 from .transfer_finalizer import TransferFinalizer, section_placement
 from .workspace import ListingOptions, VfsEntry, VfsEntryKind, explicit_root
 
@@ -59,7 +60,7 @@ def _validate_merge_donor(
 ) -> Document:
     """Reject aliases and list-owned headings before mutating any donor."""
     _check_merge_target_alias(draft, donor_path, target_file)
-    donor = draft.bind_owner(donor_path).document
+    donor = draft.bindings.bind_owner(donor_path).document
     for section in donor.children:
         section.check_subtree()
     return donor
@@ -70,7 +71,9 @@ def directory_donors(
 ) -> tuple[VfsEntry, ...]:
     """Bind the same direct Markdown children for link resolution and placement."""
     source.physical_parts()
-    draft.namespace.ensure_not_self_contained(source, draft.physical_file(target))
+    draft.namespace.ensure_not_self_contained(
+        source, draft.bindings.physical_file(target)
+    )
     pattern = draft.view.include_ignored_glob
     entries = draft.view.list_physical(
         source,
@@ -167,7 +170,7 @@ class DocumentMerger:
 
     def merge_frontmatter(self, target: VfsPath, incoming: Frontmatter) -> None:
         """Share shallow metadata ownership between documents and direct transfers."""
-        receiver = self._draft.bind_owner(target).document
+        receiver = self._draft.bindings.bind_owner(target).document
         base = receiver.frontmatter
         merged = incoming.merge_into(base)
         block = merged.block
@@ -267,7 +270,7 @@ class DocumentMerger:
             raise ConflictError(
                 Reason.CONSTRAINT, "Insert only closing definitions into @references"
             )
-        receiver = self._draft.bind_owner(target).document
+        receiver = self._draft.bindings.bind_owner(target).document
         origin = source or target
         shared, omissions = shared_merge_definitions(
             ((origin, block),), target, receiver
@@ -284,10 +287,11 @@ class DocumentMerger:
         """Move or copy one standalone closing run, even if the receiver has all its labels."""
         _check_merge_target_alias(self._draft, source, target)
         refs_path = source.child(REFERENCES_NAME)
-        incoming = self._draft.read_text(refs_path)
+        bound = self._draft.bindings.bind_block(refs_path)
+        incoming = bound.document.references
         self.append_references(target, incoming, source=source)
         if remove_source:
-            self._draft.write_references(refs_path, "")
+            self._draft.replace_block(bound, Fragment.REFERENCES, "")
 
     def _merge_one_donor(
         self,
@@ -318,6 +322,9 @@ class DocumentMerger:
                 addresses=receiver.addresses,
             )
         if text is not None:
+            raw = self._draft.step_input_bytes(source)
+            if FileTextFormat.detect_newline(raw) == "mixed":
+                text = raw.decode()
             self._draft.remove_physical_file(source)
             self.merged[source] = MergedDocument(
                 file=receiver.file, parent=receiver.parent
@@ -341,7 +348,7 @@ class DocumentMerger:
         keep_source: bool,
     ) -> None:
         """Validate all donors before moving them or placing copies in the receiver."""
-        receiver = self._draft.bind_owner(destination.path)
+        receiver = self._draft.bindings.bind_owner(destination.path)
         target_file = receiver.physical
         loaded = [
             (path, _validate_merge_donor(self._draft, path, target_file))

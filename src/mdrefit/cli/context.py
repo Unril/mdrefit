@@ -2,14 +2,15 @@
 
 # Defer heavy optional imports with PEP 810 until first use.
 __lazy_modules__ = [
+    "mdrefit._json",
     "mdrefit.backend",
+    "mdrefit.cli.rendering",
     "rich.console",
     "rich.highlighter",
     "rich.text",
     "rich.theme",
 ]
 
-import json
 import os
 import sys
 from collections.abc import Callable, Iterable
@@ -26,6 +27,7 @@ from rich.highlighter import Highlighter, JSONHighlighter
 from rich.text import Text
 from rich.theme import Theme
 
+from .._json import dumps
 from ..backend import (
     Backend,
     EditBackend,
@@ -43,6 +45,7 @@ from ..errors import (
     TransactionCode,
     TransactionError,
 )
+from .rendering import format_json
 
 __all__ = [
     "CLI_CONTEXT",
@@ -51,10 +54,14 @@ __all__ = [
     "ColorMode",
     "ErrorFormat",
     "ExitCode",
+    "ValueFormat",
     "active_context",
     "read_file_text",
     "validate_single_stdin",
 ]
+
+
+ValueFormat = Literal["text", "ndjson", "json"]
 
 
 class ExitCode(IntEnum):
@@ -67,6 +74,15 @@ class ExitCode(IntEnum):
     MATCH_FOUND = 4
     INCOMPLETE_SCAN = 5
     INTERRUPTED = 130
+
+    @classmethod
+    def from_result(cls, result: object) -> ExitCode:
+        """Validate that a Cyclopts command returned ExitCode or None."""
+        if result is None:
+            return cls.SUCCESS
+        if isinstance(result, cls):
+            return result
+        raise TypeError(f"Unexpected command result: {type(result).__name__}")
 
     @classmethod
     def _from_storage_code(cls, code: StorageErrorCode) -> ExitCode:
@@ -141,11 +157,11 @@ def _default_open_backend(root: str | None) -> EditBackend:
     return Backend.for_workspace(resolve_cli_workspace(root).root)
 
 
-def _default_serve_mcp(root: str | None) -> None:
+def _default_serve_mcp(root: str | None, workspace_tool: bool, skill: bool) -> None:
     """Start the FastMCP stdio server lazily to keep fastmcp unloaded in CLI runs."""
     from ..mcp import run_server
 
-    run_server(workspace=root)
+    run_server(workspace=root, workspace_tool=workspace_tool, skill=skill)
 
 
 # Keep the backend lazy when dataclasses evaluate annotations for --help.
@@ -161,11 +177,27 @@ class CliDependencies:
 
     open_workspace: Callable[[str | None], VirtualWorkspace] = _default_open_workspace
     open_backend: _OpenBackend = _default_open_backend
-    serve_mcp: Callable[[str | None], None] = _default_serve_mcp
+    serve_mcp: Callable[[str | None, bool, bool], None] = _default_serve_mcp
     stdin: TextIO | None = None
     stdout: TextIO | None = None
     stderr: TextIO | None = None
     is_tty: bool | None = None
+    width: int | None = None
+
+
+def _format_value(
+    value: object, fmt: ValueFormat, width: int | None
+) -> tuple[str, bool]:
+    """Return display text and whether to apply JSON highlighting."""
+    if fmt == "text":
+        if isinstance(value, str):
+            return value, False
+        if width is not None and isinstance(value, (dict, list, tuple)):
+            return format_json(cast(object, value), width=width), True
+        return dumps(value), False
+    if fmt == "json" and width is not None:
+        return format_json(value, width=width), True
+    return dumps(value), True
 
 
 def _write_utf8_pipe(stream: TextIO, text: str) -> None:
@@ -195,8 +227,11 @@ def _cli_theme() -> Theme:
 
 
 def _stream_width(stream: TextIO) -> int:
-    """Measure stream width in columns with a minimum fallback of 80."""
-    return max(80, Console(file=stream).width)
+    """Use the destination terminal's width when available."""
+    try:
+        return os.get_terminal_size(stream.fileno()).columns or 100
+    except AttributeError, OSError, ValueError:
+        return 100
 
 
 def _validate_stdin_consumers(consumers: list[str]) -> None:
@@ -224,6 +259,7 @@ class CliContext:
     color: ColorMode = ColorMode.AUTO
     deps: CliDependencies = CliDependencies()
     _stdin_consumers: list[str] = field(default_factory=list)
+    storage_warnings: list[str] = field(default_factory=list)
 
     def stdout_stream(self) -> TextIO:
         """Return the configured stdout stream."""
@@ -291,9 +327,7 @@ class CliContext:
             markup=markup,
             highlight=False,
             emoji=False,
-            width=width
-            if width is not None
-            else (_stream_width(stream) if file is not None else None),
+            width=width or self.deps.width or _stream_width(stream),
         )
 
     def _pipe_console(
@@ -306,7 +340,7 @@ class CliContext:
             for_stderr=for_stderr,
             file=buf,
             force_terminal=force_terminal,
-            width=_stream_width(stream),
+            width=self.deps.width or _stream_width(stream),
         )
         return stream, buf, console
 
@@ -352,27 +386,32 @@ class CliContext:
             return
         self.write_renderable(text, end="", soft_wrap=True)
 
-    def write_stdout_json(self, value: object) -> None:
-        """Write a single UTF-8 JSON document terminated by LF to stdout."""
-        self.write_stdout_ndjson((value,))
+    def _layout_width(self, fmt: ValueFormat, *, tty: bool) -> int | None:
+        """Only text and terminal JSON use adaptive spacing."""
+        if fmt == "text" or (fmt == "json" and tty):
+            return self.deps.width or _stream_width(self.stdout_stream())
+        return None
 
-    def write_stdout_ndjson(self, items: Iterable[object]) -> None:
-        """Stream items as UTF-8 newline-delimited JSON records to stdout."""
+    def write_values(self, items: Iterable[object], *, fmt: ValueFormat) -> None:
+        """Stream selected text or JSON with one trailing LF per value."""
         stream = self.stdout_stream()
-        lines = (json.dumps(item, ensure_ascii=False) for item in items)
-        if not self.use_color():
-            for line in lines:
+        buf = None
+        console = None
+        tty = self.stdout_is_tty()
+        highlighter = JSONHighlighter() if self.use_color() else None
+        if highlighter is not None:
+            if tty:
+                console = self.make_console(force_terminal=True)
+            else:
+                stream, buf, console = self._pipe_console(
+                    for_stderr=False, force_terminal=True
+                )
+        width = self._layout_width(fmt, tty=tty)
+        for item in items:
+            line, highlight = _format_value(item, fmt, width)
+            if highlighter is None or console is None or not highlight:
                 _write_utf8_pipe(stream, line + "\n")
-            return
-        highlighter = JSONHighlighter()
-        if self.stdout_is_tty():
-            console = self.make_console(force_terminal=True)
-            buf = None
-        else:
-            stream, buf, console = self._pipe_console(
-                for_stderr=False, force_terminal=True
-            )
-        for line in lines:
+                continue
             console.print(highlighter(line), soft_wrap=True)
             if buf is not None:
                 _write_utf8_pipe(stream, buf.getvalue())
@@ -388,29 +427,28 @@ class CliContext:
             return
         self.write_renderable(message, for_stderr=True, end="\n", soft_wrap=True)
 
-    def report_error(self, error: MdrefitError) -> ExitCode:
-        """Emit a structured JSON or human diagnostic for an MdrefitError and return ExitCode."""
+    def report_error(self, error: MdrefitError | str) -> ExitCode:
+        """Report a domain error or a CLI parser message without adding a code prefix."""
         if self.error_format is ErrorFormat.JSON:
-            self.write_diagnostic(error.to_json())
+            payload: dict[str, object] = (
+                error.to_dict()
+                if isinstance(error, MdrefitError)
+                else {
+                    "error": "InputError",
+                    "code": InputErrorCode.INVALID_OPERATION,
+                    "message": error,
+                }
+            )
+            if self.storage_warnings:
+                payload["warnings"] = self.storage_warnings
+            self.write_diagnostic(dumps(payload))
         else:
             self.write_diagnostic(f"mdrefit: {error}", style="mdrefit.error")
-        return ExitCode.from_error(error)
-
-    def report_message_error(
-        self,
-        message: str,
-        *,
-        code: str,
-        error_name: str,
-        exit_code: ExitCode,
-    ) -> ExitCode:
-        """Emit a structured JSON or human diagnostic for a CLI-level error."""
-        if self.error_format is ErrorFormat.JSON:
-            payload = {"error": error_name, "code": code, "message": message}
-            self.write_diagnostic(json.dumps(payload, ensure_ascii=False))
-        else:
-            self.write_diagnostic(f"mdrefit: {message}", style="mdrefit.error")
-        return exit_code
+        return (
+            ExitCode.from_error(error)
+            if isinstance(error, MdrefitError)
+            else ExitCode.INVALID_INPUT
+        )
 
     @overload
     def resolve_text_arg(

@@ -1,14 +1,20 @@
 """Evaluate a single address against a workspace or supplied edit object."""
 
-__lazy_modules__ = ["mdrefit.domain.preview", "mdrefit.jq.edits"]
+__lazy_modules__ = [
+    "mdrefit._json",
+    "mdrefit.domain.preview",
+    "mdrefit.jq.edits",
+    "mdrefit.jq.records",
+]
 
-import json
 import re
+import sys
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from math import isfinite
 from typing import cast
 
+from ._json import dumps
 from .common import MAX_TRIMMED_LINES, EditRef
 from .domain.intents import QuerySource, Step, Update, operation_targets
 from .domain.paths import VfsPath, validate_glob
@@ -18,6 +24,7 @@ from .errors import InputError, InputErrorCode
 from .jq.edits import EditView, summaries
 from .jq.links import LinkStatus, QueryMeta
 from .jq.nodes import NodeTree
+from .jq.records import LazyRecord
 from .jq.selection import Selection, string_values
 
 __all__ = [
@@ -163,6 +170,18 @@ def _json_text(text: str) -> str:
 
 def _export_value(value: object) -> object:
     """Detach selected objects and check JSON scalars only after jq has run."""
+    if (
+        isinstance(value, int)
+        and value.bit_length() > sys.int_info.str_digits_check_threshold
+    ):
+        # jq arithmetic can exceed the decimal conversion limit even with small inputs.
+        try:
+            str(value)
+        except ValueError as err:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "Query result exceeds the integer digit limit. Select a smaller number.",
+            ) from err
     if isinstance(value, float) and not isfinite(value):
         raise InputError(
             InputErrorCode.INVALID_QUERY,
@@ -171,10 +190,14 @@ def _export_value(value: object) -> object:
     if isinstance(value, str):
         return _json_text(value)
     if isinstance(value, dict):
-        return {
-            _json_text(key): _export_value(child)
-            for key, child in cast(dict[str, object], value).items()
-        }
+        # Directory summaries are plain dicts and need no jq interpreter.
+        record = cast(dict[str, object], value)
+        items = (
+            record.summary_items()
+            if type(record) is not dict and isinstance(record, LazyRecord)
+            else record.items()
+        )
+        return {_json_text(key): _export_value(child) for key, child in items}
     if isinstance(value, list):
         return [_export_value(child) for child in cast(list[object], value)]
     return value
@@ -182,7 +205,7 @@ def _export_value(value: object) -> object:
 
 def _page_bytes_with(item: object, *, used: int, limit: int) -> int:
     """Measure the next record once. An oversized first record cannot be paged."""
-    size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")).encode())
+    size = len(dumps(item).encode())
     if used:
         return used + 1 + size  # Comma before subsequent records.
     size += 2  # Array brackets.

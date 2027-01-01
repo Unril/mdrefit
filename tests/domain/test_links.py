@@ -10,6 +10,7 @@ from mdrefit.domain.link_checks import (
 )
 from mdrefit.domain.links import (
     LinkKind,
+    is_backslash_relative_spelling,
     rebase_spelling,
     relabeled_destinations,
     target_path,
@@ -18,7 +19,8 @@ from mdrefit.domain.markdown import ParsedSource
 from mdrefit.domain.paths import VfsPath
 from mdrefit.domain.references import ReferenceIndex, RepairPlan
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import FileSystem, Snapshot, vfs_to_path
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import vfs_to_path
 from tests.assertions import raises_conflict
 from tests.domain.support import scan_links
 
@@ -32,6 +34,9 @@ from tests.domain.support import scan_links
         ("a%0Ab.md", None),
         ("%2e%2e/C:/a.md", None),
         ("a%20b.md", "docs/a b.md"),
+        ("", "docs"),
+        ("a%2520b.md", "docs/a%20b.md"),
+        ("a%23b.md", "docs/a#b.md"),
         ("../sibling.md", "sibling.md"),
         ("../../outside.md", "../outside.md"),
         ("%43%3A/file.md", None),
@@ -217,6 +222,47 @@ def test_link_free_source_keeps_line_coordinates() -> None:
     assert ParsedSource(text + "\n").line_at(len(text) + 1) == 3
 
 
+def test_link_and_prose_spans_share_literal_boundaries() -> None:
+    source = (
+        r'\![label](<a b.md> "literal [fake](bad.md)") '
+        '<span title="[fake](skip.md)"> '
+        "<https://example.org/[fake](x.md)> "
+        "[outer ![icon](image.png)](ok.md)\n\n"
+        "Plain `[ignored](code.md)` and <b>text</b>.\n"
+    )
+    scan = Document.parse(source).analysis()
+    assert [source[a:b] for a, b in scan.prose_exclusions] == [
+        '<a b.md> "literal [fake](bad.md)"',
+        '<span title="[fake](skip.md)">',
+        "<https://example.org/[fake](x.md)>",
+        "image.png",
+        "ok.md",
+        "`[ignored](code.md)`",
+        "<b>",
+        "</b>",
+    ]
+    assert [(link.kind, source[link.start : link.end]) for link in scan.links] == [
+        (LinkKind.LINK, "<a b.md>"),
+        (LinkKind.IMAGE, "image.png"),
+        (LinkKind.LINK, "ok.md"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ('> [text](page.md "title"\n> )\n', 'page.md "title"'),
+        ("[empty](<>)", "<>"),
+        ("[example](`a`/file.md)", "`a`/file.md"),
+    ],
+)
+def test_link_exclusion_protects_the_destination_and_title_only(
+    source: str, expected: str
+) -> None:
+    scan = Document.parse(source).analysis()
+    assert [source[a:b] for a, b in scan.prose_exclusions] == [expected]
+
+
 def test_invalid_outer_link_leaves_its_literal_title_editable() -> None:
     body = '[outer [inner](a.md "t") ](b.md "secret")\n'
     assert [body[a:b] for a, b in Document.parse(body).analysis().prose_exclusions] == [
@@ -270,22 +316,28 @@ def test_reference_index_binds_only_the_supplied_virtual_documents() -> None:
             )
         ).workspace
     )
-    owner = draft.resolve_owner(guide)
-    referrer = draft.resolve_owner(index)
-    draft.resolve_owner(hidden)  # A prior unrelated query must not add bindings.
+    owner = draft.bindings.resolve_owner(guide)
+    referrer = draft.bindings.resolve_owner(index)
+    draft.bindings.resolve_owner(
+        hidden
+    )  # A prior unrelated query must not add bindings.
     assert isinstance(owner, Document)
     assert isinstance(referrer, Document)
     documents = {guide: owner, index: referrer}
-    bindings = ReferenceIndex(draft.resolve_physical, documents)
+    bindings = ReferenceIndex(draft.bindings.resolve_physical, documents)
     section = owner.children[0]
     section.set_heading(section.heading.with_source("# Details\n"))
     plan = RepairPlan(documents=documents)
-    repairs = bindings.evaluate(draft.resolve_physical, plan, repair_links=True)
+    repairs = bindings.evaluate(
+        draft.bindings.resolve_physical, plan, repair_links=True
+    )
     assert len(repairs.edits) == 1
     assert repairs.edits[0].owner is referrer
     assert referrer.render() == "[Guide](guide.md#topic)\n"
     # A safety-only pass cannot make the unapplied repair look verified.
-    assert not bindings.evaluate(draft.resolve_physical, plan, repair_links=False).edits
+    assert not bindings.evaluate(
+        draft.bindings.resolve_physical, plan, repair_links=False
+    ).edits
     with raises_conflict(Reason.CONSTRAINT):
         repairs.verify(documents)
     draft.splice_links(repairs.edits)
@@ -311,13 +363,27 @@ def test_same_document_angle_bracketed_fragment_keeps_angle_brackets() -> None:
 
 def test_backslash_spelling_rejected_from_target_path_and_flagged_for_audit() -> None:
     """Escaped/literal backslashes stay out of target_path but remain detectable for audit."""
-    from mdrefit.domain.links import is_backslash_relative_spelling
-
     assert target_path(r"a\\b.md", "") is None
     assert is_backslash_relative_spelling(r"a\\b.md") is True
     assert is_backslash_relative_spelling(r"dir\file.md") is True
     assert is_backslash_relative_spelling("https://example.com/a\\b") is False
     assert is_backslash_relative_spelling(r"\abs\path.md") is False
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        r"dir%2Fsub\a",
+        r"dir%5Csub\a",
+        r"dir%00\a",
+        r"dir%ff\a",
+        r"dir%0A\a",
+        r"&#47;dir\a",
+    ],
+)
+def test_unsafe_targets_are_not_relative_backslash_links(target: str) -> None:
+    assert target_path(target, "docs") is None
+    assert not is_backslash_relative_spelling(target)
 
 
 def test_relabeled_destinations_rejects_nested_image_link() -> None:

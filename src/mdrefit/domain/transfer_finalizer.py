@@ -186,7 +186,7 @@ class TransferFinalizer:
                 derived_kind=DerivedKind.SEPARATOR,
             )
             if change is not None:
-                ((_, after),) = change.after_slices()
+                ((_, after),) = change.after_slices(change.result)
                 self._move_separators.append((after, previous, len(draft.step.splices)))
         return previous
 
@@ -220,7 +220,7 @@ class TransferFinalizer:
             parent,
             index,
             addresses,
-            blank_before="\n" in node.heading.source.removesuffix("\n"),
+            blank_before=node.heading.style == "setext",
             incoming=node,
         )
         parent.children.insert(index, node)

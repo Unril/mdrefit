@@ -1,5 +1,6 @@
 """Replay documented CLI workflows against isolated sample files."""
 
+import json
 import re
 import shlex
 import shutil
@@ -80,6 +81,14 @@ def _applied_files(name: str, original: dict[str, bytes]) -> dict[str, bytes]:
     return files
 
 
+def _prepared_id(stdout: str, stderr: str) -> str | None:
+    """Structured reviews carry their own ID. Selections identify the edit on stderr."""
+    if stdout.startswith("{") and not stderr:
+        return json.loads(stdout).get("edit_id")
+    match = re.search(r"^Prepared (\S+)", stderr + "\n" + stdout, re.MULTILINE)
+    return match[1] if match else None
+
+
 def replay(
     name: str, workflow: Workflow, cli: DiskCli
 ) -> Iterator[tuple[WorkflowStep, str, str]]:
@@ -89,13 +98,16 @@ def replay(
     state = None
     for step in workflow["steps"]:
         command = step["command"].replace("\\\n", "")
-        if "EDIT_ID" in command:
-            assert edit_id, f"{name}: prepare an edit before {command}"
-            command = command.replace("EDIT_ID", edit_id)
+        assert edit_id or "EDIT_ID" not in command, (
+            f"{name}: prepare an edit before {command}"
+        )
+        command = command.replace("EDIT_ID", edit_id)
         executable, action, *args = shlex.split(command)
         assert executable == "mdrefit", name
         assert action in {"query", "prepare", "apply", "undo"}, name
-        code, stdout, stderr = cli.run(action, *args, stdin=step.get("stdin", ""))
+        code, stdout, stderr = cli.run(
+            "--color", "never", action, *args, stdin=step.get("stdin", ""), is_tty=True
+        )
         assert code.value == step.get("exit_code", 0), (command, stderr)
 
         if "after" in step:
@@ -109,9 +121,8 @@ def replay(
             assert history == [], command
         else:
             (row,) = history
-            if not edit_id:
-                edit_id = row["edit_id"]
-                assert edit_id in stdout.split() or edit_id in stderr.split(), command
+            edit_id = edit_id or _prepared_id(stdout, stderr)
+            assert edit_id, command
             assert row["edit_id"] == edit_id, command
             assert row["status"] == state, command
             stdout = stdout.replace(edit_id, "EDIT_ID")

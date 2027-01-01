@@ -1,4 +1,4 @@
-"""Generate references and shared workflow examples for the docs and skill."""
+"""Generate public guides, references and the packaged jq field types."""
 
 import argparse
 import asyncio
@@ -96,8 +96,8 @@ def render_dev_cli_markdown(markdown: str) -> str:
         )
     )
     return (
-        text
-        + "\nSee [CLI results](../README.md#cli-results) for output streams and exit codes.\n"
+        text + "\nSee [output streams](../README.md#cli-results) and "
+        "[exit codes](../docs/src/content/docs/reference/cli.md#exit-codes).\n"
     )
 
 
@@ -118,19 +118,21 @@ _CLI_EXAMPLES = {
     "mcp": "/mdrefit/guides/mcp-setup/",
 }
 
-_MCP_TOOL_ORDER = ("workspace", "query", "prepare_edit", "apply_edit", "undo_edit")
+_MCP_TOOL_ORDER = ("query", "prepare_edit", "apply_edit", "undo_edit")
 
 _CLI_EXIT_CODES_MD = """## Exit codes
 
 | Exit | Meaning |
 | -: | - |
-| `0` | Success (or committed `apply` retry verified) |
-| `1` | File, storage, store, symlink, or `EDIT_INCOMPLETE` failure |
-| `2` | Invalid input, CLI flag, glob, or `VfsPath` |
-| `3` | Conflict (including ambiguous edit ID prefixes, `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED` and `WORKSPACE_BUSY`) or zero matches with `-e` |
-| `4` | `--fail-if-any` found a match (takes precedence over exit `5`) |
-| `5` | The audit skipped paths. This takes precedence over `-e` unless `--fail-if-any` returned `4`. |
-| `130` | Interrupted (`SIGINT`) |
+| `0` | Success, including a no-op or a verified `apply` retry |
+| `1` | File, symlink or storage failure, including `WRITE_FAILED` and `EDIT_INCOMPLETE` |
+| `2` | Invalid input, such as a bad flag, JSON value, glob, path or workspace root |
+| `3` | Conflict (including an ambiguous edit ID, `FILE_CHANGED` or `UNDO_FILE_CHANGED`), `EDIT_EXPIRED`, `WORKSPACE_BUSY` or no results with `-e` |
+| `4` | `--fail-if-any` found at least one result |
+| `5` | The link audit skipped paths |
+| `130` | Interrupted by Ctrl+C (`SIGINT`) |
+
+For a completed query, a match with `--fail-if-any` takes precedence over skipped paths. Skipped paths take precedence over an empty result with `-e`.
 """
 
 _MCP_RETURN_SHAPES_MD = """## Results and errors
@@ -139,7 +141,6 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 
 | Tool | Successful result |
 | - | - |
-| `workspace` | Absolute `workspace`, `source`, `scope`, `override_active` and `error: null` |
 | `query` | A page of results. An edit ID, with or without a path suffix, adds `edit_id`, `mode` and `warnings`. |
 | `prepare_edit` | A preview page with `edit_id`, `mode: "preview"`, `warnings`, whole-edit `stats`, `diff_stats` and `replacements`. If all steps skip or their effects cancel, only `status: "noop"` and `warnings` are returned. |
 | `apply_edit` | `edit_id`, `status` (`"applied"` or `"verified"`), `stats`, `replacements` and `warnings` |
@@ -148,8 +149,6 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 **Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
 
 **Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
-
-**Workspace.** `scope` identifies the default or the client conversation. `source` is one of `override`, `server`, `env`, `client`, `client_cwd`, `cwd` or `unresolved`. If inspection or reset cannot find a workspace, the tool returns a null `workspace`, `source: "unresolved"` and an `error` message.
 """
 
 
@@ -237,10 +236,8 @@ def render_cli_markdown(markdown: str) -> str:
         links = f"[Guide to `{command}`]({url})"
         if command.startswith("prepare "):
             links += " · [Shared options](#shared-step-options)"
-        elif command in {"prepare", "query"}:
-            links += (
-                " · [Output formats](/mdrefit/reference/query-fields/#output-formats)"
-            )
+        elif command != "mcp":
+            links += " · [Output formats](/mdrefit/reference/output-formats/)"
         extra = ""
         if command == "prepare":
             extra = (
@@ -278,45 +275,109 @@ def render_cli_markdown(markdown: str) -> str:
     )
 
 
-class Field(TypedDict):
-    type: str
-    lazy: bool | list[str]
-    kinds: NotRequired[list[str]]
+class OutputCatalogue(TypedDict):
+    defaults: dict[str, str]
+    commands: dict[str, list[str]]
+    formats: dict[str, str]
+    results: dict[str, list[str]]
+    sections: dict[str, str]
+
+
+def render_output_formats() -> str:
+    """Render the CLI output reference from the developer catalogue."""
+    data: OutputCatalogue = YAML(typ="safe", pure=True).load(
+        ROOT / "dev-docs/output-formats.yaml"
+    )
+    terminal = data["defaults"]["terminal"]
+    redirected = data["defaults"]["redirected"]
+    lines = [
+        "---",
+        "title: Output Formats",
+        "description: Choose a CLI output format for the terminal, shell pipelines and file exports.",
+        "editUrl: false",
+        "---",
+        "",
+        "<!-- Generated by scripts/generate_docs.py from dev-docs/output-formats.yaml. -->",
+        "",
+        f"mdrefit uses `{terminal}` when stdout goes to a terminal and `{redirected}` when you pipe or redirect it. "
+        "Use `-F` or `--format` to override the default. Piping input alone leaves the default unchanged.",
+        "",
+        "## Supported formats",
+        "",
+        "| Command | Accepted formats |",
+        "| - | - |",
+    ]
+    for command, names in data["commands"].items():
+        link = f"[`{command}`](/mdrefit/reference/cli/#mdrefit-{command})"
+        formats = ", ".join(f"`{name}`" for name in names)
+        lines.append(f"| {link} | {formats} |")
+    lines.extend(["", "| Format | Output |", "| - | - |"])
+    for name, description in data["formats"].items():
+        lines.append(f"| `{name}` | {description} |")
+    lines.extend(
+        [
+            "",
+            "## Default results",
+            "",
+            f"| Request | `{terminal}` | `{redirected}` |",
+            "| - | - | - |",
+        ]
+    )
+    for request, (text, stream) in data["results"].items():
+        lines.append(f"| {request} | {text} | {stream} |")
+    for title, body in data["sections"].items():
+        lines.extend(["", f"## {title}", "", body.rstrip()])
+    return "\n".join(lines) + "\n"
+
+
+class Description(TypedDict):
     description: str
+    detail: NotRequired[str]
+
+
+class Field(Description):
+    skill_notes: NotRequired[str]
+    type: str
+    kinds: NotRequired[list[str]]
     examples: dict[str, object]
 
 
-class RecordType(TypedDict):
-    description: str
+class RecordType(Description):
     fields: dict[str, Field]
     sample: NotRequired[str]
     notes: NotRequired[str]
+    skill_notes: NotRequired[str]
 
 
-class Helper(TypedDict):
+class Helper(Description):
+    reference: NotRequired[str]
     input: str
     output: str
-    description: str
     example_root: NotRequired[str]
     examples: dict[str, object]
 
 
+class CommonQuery(TypedDict):
+    reference: NotRequired[str]
+    select: str
+    expected: list[object]
+
+
 class Catalogue(TypedDict):
+    queries: dict[str, CommonQuery]
     types: dict[str, RecordType]
     functions: dict[str, Helper]
 
 
-def _loading(field: Field, *, node: bool) -> str:
-    """Distinguish fields already known for a section from deferred document reads."""
-    kinds = field.get("kinds", [])
-    lazy = field["lazy"]
-    if isinstance(lazy, bool):
-        label = "L" if lazy else "E"
-        if not node:
-            return label
-        return f"{label} · {', '.join(kinds) or 'all nodes'}"
-    eager = [kind for kind in kinds if kind not in lazy]
-    return f"E · {', '.join(eager)} / L · {', '.join(lazy)}"
+def _field_types(data: Catalogue) -> str:
+    """Keep record descriptions available without shipping or parsing the YAML catalogue."""
+    lines = ['"""Generated from dev-docs/jq.yaml by just docs."""']
+    for name, record in data["types"].items():
+        lines.extend(["", f"{name.upper()} = {{"])
+        for key, field in sorted(record["fields"].items()):
+            lines.append(f"    {json.dumps(key)}: {json.dumps(field['type'])},")
+        lines.append("}")
+    return "\n".join(lines) + "\n"
 
 
 def _examples(examples: dict[str, object], *, root: str, helper: bool = False) -> str:
@@ -341,8 +402,13 @@ def _examples(examples: dict[str, object], *, root: str, helper: bool = False) -
     return "\n".join(lines).strip()
 
 
-def _record_reference(name: str, record: RecordType, *, site: bool) -> str:
-    """Give each site entry an anchor and keep the same examples compact in the skill."""
+def _site_description(entry: Description) -> str:
+    if detail := entry.get("detail"):
+        return f"{entry['description']} {detail}"
+    return entry["description"]
+
+
+def _record_reference(name: str, record: RecordType) -> str:
     prefix = {
         "audit": ".audit",
         "link": ".resolved_links[]",
@@ -350,44 +416,67 @@ def _record_reference(name: str, record: RecordType, *, site: bool) -> str:
         "change": ".changes[]",
     }.get(name, "")
     root = "EDIT_ID" if name in {"edit", "stats", "change"} else "guide.md"
-    lines = [record["description"]]
+    lines = [_site_description(record)]
     for key, field in record["fields"].items():
         title = f"`{prefix}.{key}`"
-        detail = f"`{field['type']}` · {_loading(field, node=name == 'node')}"
-        if site:
-            lines.extend(["", f"### {title}", "", detail, "", field["description"]])
-        else:
-            lines.extend(["", f"**{title}** ({detail}). {field['description']}"])
+        detail = f"`{field['type']}`"
+        if name == "node":
+            detail += " · " + ", ".join(field.get("kinds", ["all nodes"]))
+        lines.extend(["", f"### {title}", "", detail, "", _site_description(field)])
         lines.extend(["", _examples(field["examples"], root=root)])
     if notes := record.get("notes"):
         lines.extend(["", notes])
     return "\n".join(lines)
 
 
-def _jq_sections(data: Catalogue, *, site: bool) -> dict[str, str]:
-    """Build the same checked examples for the public site and the packaged skill."""
+def _common_queries(data: Catalogue, reference: str | None = None) -> str:
+    examples = "\n".join(
+        f"- {question} `{query['select']}`"
+        for question, query in data["queries"].items()
+        if reference is None or query.get("reference", "jq") == reference
+    )
+    if reference in {"frontmatter", "links"}:
+        return examples
+    return (
+        "Filter the stream with `select(...)` before collecting it. "
+        "`unique` and `group_by(...)` take arrays. Wrap the stream in `[...]` first, "
+        "then use `[]` to emit individual results.\n\n"
+        f"{examples}"
+    )
+
+
+_RECORD_SUMMARIES = (
+    "Use `keys` for field names or `describe` for types. "
+    "Returning a whole node (`.`, `traverse`, `.children[]`) gives `path` and `kind`. "
+    "A whole edit gives `edit_id`, `status`, `mode` and `warnings`. "
+    "A change gives `path`, `action` and, for moves, `old_path`. "
+    "Project other values explicitly, for example `traverse | sections | {path, title}`. Missing keys read as `null`."
+)
+
+
+def _jq_sections(data: Catalogue) -> dict[str, str]:
+    """Build the public lookup page with runnable examples and their results."""
     sample = data["types"]["node"].get("sample", "").rstrip()
     sections = {
+        "queries": _common_queries(data),
         "example": (
-            "Fields marked **E** are ready when the record is built. **L** means computed on first access. "
-            "For example, `.audit` is lazy. Once the audit finishes, its counts are ready.\n\n"
+            f"{_RECORD_SUMMARIES}\n\n"
             "Each example shows one jq result for this input. On other files, `.links[]` can emit many results. "
             "Use `[.links[].target]` to collect them in one array. Start with only `guide.md` "
             "(UTF-8, LF, final newline) in the workspace.\n\n"
             f"```text\n{sample}\n```\n\n"
             "Run `mdrefit query ROOT -s 'EXPR' -F ndjson`. Choose the root separately from the expression.\n\n"
             "- For nodes, links and audits, use `guide.md`.\n"
-            "- For helpers, use the path shown with the example. For instance, `mdrefit query . -s 'walk_fs | files | .name' -F ndjson` starts at the workspace root.\n"
+            "- For helpers, use the path shown with the example. For instance, `mdrefit query . -s 'traverse_fs | files | .name' -F ndjson` starts at the workspace root.\n"
             "- For edits, file counts and changes, run `mdrefit prepare move guide.md manual.md` and use the returned ID. Leave the move unapplied."
-        )
+        ),
     }
     for name, record in data["types"].items():
-        sections[name] = _record_reference(name, record, site=site)
+        sections[name] = _record_reference(name, record)
     helpers: list[str] = []
     for signature, helper in data["functions"].items():
-        title = f"### `{signature}`\n\n" if site else f"**`{signature}`** "
         helpers.append(
-            f"{title}({helper['input']} → {helper['output']}). {helper['description']}\n"
+            f"### `{signature}`\n\n({helper['input']} → {helper['output']}). {_site_description(helper)}\n"
         )
         root = helper.get("example_root", "guide.md")
         helpers.append(_examples(helper["examples"], root=root, helper=True))
@@ -432,7 +521,7 @@ class WorkflowStep(TypedDict):
 class Workflow(TypedDict):
     workspace: NotRequired[str]
     tags: list[str]
-    before: str
+    before: NotRequired[str]
     steps: list[WorkflowStep]
 
 
@@ -540,7 +629,6 @@ def _workflow_guides() -> dict[Path, str]:
         "paths": SITE_DOCS / "concepts/virtual-paths.md",
         "readme": ROOT / "README.md",
         "home": SITE_DOCS / "index.md",
-        "skill": SKILL_REFS / "workflows.md",
         "cli": SITE_DOCS / "guides/cli-workflows.md",
         "query": SITE_DOCS / "guides/querying-with-jq.md",
         "advanced": SITE_DOCS / "guides/advanced-workflows.md",
@@ -564,46 +652,98 @@ def _workflow_guides() -> dict[Path, str]:
             blocks = groups[guide].setdefault(section, [])
             if tag == "home/queries":
                 blocks.extend(_query_transcript(step) for step in steps)
-            elif guide == "skill":
-                blocks.extend(f"- {step['note']} `{step['command']}`" for step in steps)
             else:
-                before = f"**Before** — {states[example['before']]}"
-                if section != "queries" and before not in blocks:
-                    blocks.append(before)
+                if section != "queries" and "before" in example:
+                    before = f"**Before** — {states[example['before']]}"
+                    if before not in blocks:
+                        blocks.append(before)
                 blocks.extend(_guide_step(step, edit_id) for step in steps)
 
     guides: dict[Path, str] = {}
     for guide, path in paths.items():
-        separator = "\n" if guide == "skill" else "\n\n"
-        sections = {key: separator.join(items) for key, items in groups[guide].items()}
+        sections = {key: "\n\n".join(items) for key, items in groups[guide].items()}
         guides[path] = _fill_sections(path, "examples", sections)
     return guides
 
 
-def render_skill_jq_markdown(sections: dict[str, str]) -> str:
-    """Keep the skill self-contained and omit site navigation and CLI tutorials."""
-    titles = {
-        "node": "Node fields",
-        "functions": "Built-in jq helpers",
-        "link": "Link fields",
-        "audit": "Audit fields",
-        "edit": "Edit fields",
-        "stats": "File counts",
-        "change": "File change fields",
-    }
-    blocks = [
+def _skill_fields(key: str, record: RecordType) -> str:
+    """Group keys by where they apply, independent of how they are loaded."""
+    default = "All nodes" if key == "node" else key.title()
+    groups: dict[str, list[str]] = {}
+    for name, field in record["fields"].items():
+        kinds = ", ".join(sorted(field.get("kinds", [])))
+        groups.setdefault(kinds or default, []).append(f"`.{name}`")
+    return "\n".join(
+        f"- **{label}** {' '.join(fields)}" for label, fields in groups.items()
+    )
+
+
+def _skill_helpers(data: Catalogue, reference: str) -> str:
+    return "\n".join(
+        f"- `{signature}` {helper['description']}"
+        for signature, helper in data["functions"].items()
+        if helper.get("reference", "jq") == reference
+    )
+
+
+def skill_references(data: Catalogue) -> dict[Path, str]:
+    """Keep task-specific lookups beside the workflows that use them."""
+    records = data["types"]
+    jq = [
         "# mdrefit jq reference",
-        "Pass the jq expression in CLI `-s` or MCP `select`. The query root supplies its input. "
-        "A path or `ID/path` selects one node. A bare ID selects one edit. "
-        "Use `ID/.` for the projected workspace and `./abc` to force a live path. "
-        "Omitted keys read as `null`. Select specific fields since returning `.` can load the entire tree.",
-        "[Nodes](#node-fields) · [Functions](#built-in-jq-helpers) · [Links](#link-fields) · "
-        "[Audits](#audit-fields) · [Edits](#edit-fields) · [Stats](#file-counts) · [Changes](#file-change-fields)",
-        sections["example"],
+        "Use `mdrefit query ROOT -s 'EXPR'` or MCP `query(root=..., select=...)`. "
+        "A path selects one node. A bare edit ID selects one review. `ID/path` reads the result, "
+        "`ID/.` its workspace. `-1` selects the latest edit. `./abc` forces a live path.",
+        _RECORD_SUMMARIES,
+        "Emit records separately for paging. "
+        "`[EXPR]` collects the stream into one item.",
+        "## Common queries",
+        "Start at the workspace or a directory. Project only the fields you need.",
+        _common_queries(data, "jq"),
+        "## Helpers",
+        _skill_helpers(data, "jq"),
+        "## Nodes",
     ]
-    for key, title in titles.items():
-        blocks.extend((f"## {title}", sections[key]))
-    return "\n\n".join(blocks) + "\n"
+    links = [
+        "Pass the selector to MCP `query(root=..., select=...)` or `mdrefit query ROOT -s 'EXPR'`. "
+        "`traverse | .resolved_links[]?` emits one record per link, including images and definitions, "
+        "from the entire input directory, document or section.",
+        _common_queries(data, "links"),
+        _skill_helpers(data, "links"),
+        records["link"]["description"],
+    ]
+    for key, record in records.items():
+        blocks = links if key in {"link", "audit"} else jq
+        if key == "edit":
+            blocks.append("## Edit reviews")
+        blocks.extend(
+            (
+                _skill_fields(key, record),
+                record.get("skill_notes", record["description"]),
+            )
+        )
+    field = records["node"]["fields"]["frontmatter"]
+    frontmatter = [
+        "# Query frontmatter",
+        _common_queries(data, "frontmatter"),
+        _skill_helpers(data, "frontmatter"),
+        field.get("skill_notes", field["description"]),
+    ]
+    generation = [_skill_helpers(data, "generation")]
+    for name, blocks in (("links", links), ("generation", generation)):
+        source = ROOT / f"dev-docs/skill-{name}.md"
+        title, _, workflow = source.read_text(encoding="utf-8").partition("\n")
+        blocks.insert(0, title)
+        blocks.append(workflow.strip())
+    return {
+        SKILL_REFS / f"{name}.md": "\n\n".join(parts) + "\n"
+        for name, parts in (
+            ("mdrefit-jq", jq),
+            ("frontmatter", frontmatter),
+            ("links", links),
+            ("generation", generation),
+        )
+    }
 
 
 async def _get_mcp_tools() -> list[dict[str, object]]:
@@ -769,7 +909,7 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
         "[walk through an edit](/mdrefit/guides/mcp-setup/#typical-agent-workflow) "
         "or look up [results and errors](#results-and-errors).",
         "",
-        "For every tool except `workspace`, an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) selects the project for that call.",
+        "Each tool accepts an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) for that call.",
         "",
     ]
     sorted_tools = sorted(
@@ -785,9 +925,8 @@ def render_mcp_markdown(tools: list[dict[str, object]]) -> str:
                     "Use `2e50d8e9/.` for the workspace or `2e50d8e9/docs/install.md` for a file. "
                     "These paths read the proposed or already applied result (`preview`).",
                     "",
-                    "Use `walk_fs` for the file tree or `walk` to include headings and metadata blocks. "
-                    "Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp). "
-                    "See [query fields](/mdrefit/reference/query-fields/) for values available to `select`.",
+                    "See [query fields and jq helpers](/mdrefit/reference/query-fields/) for `select` expressions. "
+                    "Use `skip` and `limit` to [page through results](/mdrefit/guides/querying-with-jq/#query-from-mcp).",
                     "",
                 ]
             )
@@ -824,7 +963,7 @@ def main() -> None:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Fail if generated docs are missing or stale.",
+        help="Fail if generated docs or jq field types are missing or stale.",
     )
     args = parser.parse_args()
 
@@ -832,12 +971,12 @@ def main() -> None:
     cli = _cli_markdown()
     jq: Catalogue = YAML(typ="safe", pure=True).load(ROOT / "dev-docs/jq.yaml")
     outputs = {
+        ROOT / "src/mdrefit/jq/_field_types.py": _field_types(jq),
         DEV_CLI_DOC_PATH: render_dev_cli_markdown(cli),
-        SKILL_REFS / "jq.md": render_skill_jq_markdown(_jq_sections(jq, site=False)),
-        QUERY_DOC_PATH: _fill_sections(
-            QUERY_DOC_PATH, "jq", _jq_sections(jq, site=True)
-        ),
+        **skill_references(jq),
+        QUERY_DOC_PATH: _fill_sections(QUERY_DOC_PATH, "jq", _jq_sections(jq)),
         CLI_DOC_PATH: render_cli_markdown(cli),
+        REF_DIR / "output-formats.md": render_output_formats(),
         MCP_DOC_PATH: render_mcp_markdown(tools),
         **_workflow_guides(),
     }
@@ -849,7 +988,7 @@ def main() -> None:
         ]
         if stale:
             raise SystemExit(
-                f"Generated docs are missing or stale: {', '.join(stale)}. Run 'just docs'."
+                f"Generated files are missing or stale: {', '.join(stale)}. Run 'just docs'."
             )
         return
 

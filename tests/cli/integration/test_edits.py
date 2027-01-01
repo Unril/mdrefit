@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict
 from inline_snapshot import snapshot
 
 from mdrefit.cli import ExitCode
@@ -23,8 +24,8 @@ from tests.cli.helpers import make_cli
 @pytest.mark.parametrize(
     ("options", "message"),
     [
-        (["-F", "raw"], "Select strings"),
-        (["-F", "plain"], "Select strings"),
+        (["-F", "raw"], "Select a scalar"),
+        (["-F", "plain"], "plain"),
         (["-F", "patch", "--max-lines", "2"], "untrimmed"),
         (["-F", "text", "+", "remove", "y.md", "-F", "json"], "only once"),
     ],
@@ -54,7 +55,7 @@ def test_merged_review_options_reach_one_preparation() -> None:
                 "--max-lines",
                 "2",
                 "-F",
-                "plain",
+                "text",
             ]
         )
         is ExitCode.SUCCESS
@@ -72,8 +73,8 @@ def test_prepare_move_without_link_repair() -> None:
             [
                 "prepare",
                 "move",
-                "docs/guide.md",
-                "archive/guide.md",
+                r".\docs\guide.md",
+                r"archive\guide.md",
                 "--no-repair-links",
                 "-F",
                 "json",
@@ -113,6 +114,7 @@ def test_prepare_json_shows_the_file_summary() -> None:
         )
         is ExitCode.SUCCESS
     )
+    assert cli.out.getvalue().count("\n") == 1
     assert json.loads(cli.out.getvalue()) == snapshot(
         {
             "edit_id": "0123abcd",
@@ -151,7 +153,7 @@ def test_prepare_move_stream_shares_destination() -> None:
 
 
 def test_prepare_copy_from_lines() -> None:
-    copy_cli = make_cli(stdin="docs/guide.md/# Guide\n\n")
+    copy_cli = make_cli(stdin="docs\\guide.md/# Guide\n\n")
     assert (
         copy_cli.run(["prepare", "copy", "--from-lines", "-", "--to", "out.md"])
         == ExitCode.SUCCESS
@@ -163,6 +165,35 @@ def test_prepare_copy_from_lines() -> None:
                 destination=VfsDestination(VfsPath.parse("out.md")),
             )
         ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("scope", "old", "new"),
+    [
+        (UpdateScope.FILE_LINK, "docs/old.md", "docs/new.md"),
+        (UpdateScope.BODY, r".\docs\old.md", r"docs\new.md"),
+    ],
+)
+def test_only_file_link_treats_update_values_as_paths(
+    scope: UpdateScope, old: str, new: str
+) -> None:
+    cli = make_cli()
+    args = [
+        "prepare",
+        "update",
+        r".\docs\guide.md",
+        "--scope",
+        scope.value,
+        "--old",
+        r".\docs\old.md",
+        "--new",
+        r"docs\new.md",
+    ]
+    assert cli.run(args) == ExitCode.SUCCESS, cli.err.getvalue()
+    (step,) = cli.prepared_call().steps
+    assert step.operation == Update(
+        target=VfsPath.parse("docs/guide.md"), scope=scope, old=old, new=new
     )
 
 
@@ -388,10 +419,77 @@ def test_chain_rejects_repeated_stdin_before_review(content_args: list[str]) -> 
     assert not cli.calls
 
 
-def test_mcp_forwards_workspace() -> None:
+@pytest.mark.parametrize(
+    ("args", "workspace_tool", "skill"),
+    [
+        ([], False, False),
+        (["--workspace-tool"], True, False),
+        (["--skill"], False, True),
+        (["--workspace-tool", "--skill"], True, True),
+    ],
+)
+def test_mcp_forwards_server_options(
+    args: list[str], workspace_tool: bool, skill: bool
+) -> None:
     mcp_cli = make_cli()
-    assert mcp_cli.run(["-W", "/proj", "mcp"]) == ExitCode.SUCCESS
-    assert mcp_cli.calls == [("mcp", "/proj", None)]
+    assert mcp_cli.run(["-W", "/proj", "mcp", *args]) == ExitCode.SUCCESS
+    assert mcp_cli.calls == [("mcp", "/proj", (workspace_tool, skill))]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["prepare", "remove", "docs/guide.md"],
+        ["query", "0123abcd"],
+    ],
+)
+def test_captured_review_keeps_warnings_in_one_record(args: list[str]) -> None:
+    cli = make_cli()
+    assert cli.run(args) is ExitCode.SUCCESS
+    [line] = cli.out.getvalue().splitlines()
+    review = json.loads(line)
+    assert review == IsPartialDict(edit_id="0123abcd", warnings=["heads-up"])
+    assert review["items"][0]["path"] == "docs/guide.md"
+    assert cli.err.getvalue() == ""
+
+
+def test_selected_preparation_keeps_id_and_warnings_in_json() -> None:
+    cli = make_cli()
+    args = ["prepare", "remove", "a.md", "--result", "42", "-F", "json"]
+    assert cli.run(args) is ExitCode.SUCCESS
+    [line] = cli.out.getvalue().splitlines()
+    assert json.loads(line) == IsPartialDict(
+        edit_id="0123abcd",
+        items=[42],
+        warnings=["heads-up", "Applying this edit changes 1 file."],
+    )
+    assert cli.err.getvalue() == ""
+
+
+@pytest.mark.parametrize("options", [[], ["-F", "text"]])
+@pytest.mark.parametrize("selection", ["empty", "42"])
+def test_selected_preparation_reports_id_on_stderr(
+    options: list[str], selection: str
+) -> None:
+    cli = make_cli()
+    assert (
+        cli.run(["prepare", "remove", "a.md", "--result", selection, *options])
+        is ExitCode.SUCCESS
+    )
+    assert cli.out.getvalue() == ("42\n" if selection == "42" else "")
+    assert "0123abcd" in cli.err.getvalue()
+    assert "heads-up" in cli.err.getvalue()
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_projected_file_routes_edit_identity_to_stderr(tty: bool) -> None:
+    cli = make_cli(is_tty=tty)
+    assert (
+        cli.run(["--color", "never", "query", "0123abcd/guide.md"]) is ExitCode.SUCCESS
+    )
+    assert cli.out.getvalue() == ("new\n" if tty else '"new\\n"\n')
+    assert "0123abcd" in cli.err.getvalue()
+    assert "heads-up" in cli.err.getvalue()
 
 
 def test_prepare_text_summarizes_the_review() -> None:
@@ -421,7 +519,7 @@ Total · 1 file · +1 -1
 def test_colored_prepare_preview_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
 
-    preview_cli = make_cli()
+    preview_cli = make_cli(is_tty=True)
     assert (
         preview_cli.run(
             [
@@ -442,7 +540,7 @@ def test_colored_prepare_preview_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> 
 
 def test_colored_apply_emits_ansi(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("NO_COLOR", raising=False)
-    apply_cli = make_cli()
+    apply_cli = make_cli(is_tty=True)
     assert apply_cli.run(["--color", "always", "apply", "0123abcd"]) == ExitCode.SUCCESS
     assert "\x1b[" in apply_cli.out.getvalue()
     assert "1 replacement" in apply_cli.out.getvalue()

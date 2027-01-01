@@ -2,6 +2,7 @@
 
 import re
 from collections.abc import Sequence
+from typing import Self
 
 from .errors import (
     ConflictError,
@@ -52,6 +53,14 @@ class EditRef(str):
 
     __slots__ = ()
 
+    def __new__(cls, text: str) -> Self:
+        if not cls.is_valid(text):
+            raise InputError(
+                InputErrorCode.INVALID_OPERATION,
+                f"Invalid edit ID {text!r}. Expected an 8-hex EDIT_ID (or 3+ hex prefix) or recent index (e.g. -1).",
+            )
+        return super().__new__(cls, text)
+
     @staticmethod
     def is_valid(text: str) -> bool:
         """Recognize full IDs, prefixes and recent positions without reading history."""
@@ -62,17 +71,10 @@ class EditRef(str):
         """Preserve full IDs so only short references need a locked history lookup."""
         if EditId.is_valid(text):
             return EditId(text)
-        if cls.is_valid(text):
-            return cls(text)
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            f"Invalid edit ID {text!r}. Expected an 8-hex EDIT_ID (or 3+ hex prefix) or recent index (e.g. -1).",
-        )
+        return cls(text)
 
     def resolve(self, ids: Sequence[EditId]) -> EditId:
-        """Resolve a prefix or recent position against newest-first history."""
-        if isinstance(self, EditId):
-            return self
+        """Resolve a full ID, prefix or recent position against newest-first history."""
         if self.startswith("-"):
             count = len(ids)
             digits = self[1:]
@@ -106,15 +108,13 @@ class EditId(EditRef):
 
     __slots__ = ()
 
-    @classmethod
-    def parse(cls, text: str) -> EditId:
-        """Require a complete ID at the storage boundary."""
+    def __new__(cls, text: str) -> Self:
         if not cls.is_valid(text):
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
                 f"Malformed edit ID '{text}'. Expected 8 lowercase hexadecimal characters.",
             )
-        return cls(text)
+        return str.__new__(cls, text)
 
     @staticmethod
     def is_valid(text: str) -> bool:

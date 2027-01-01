@@ -1,6 +1,4 @@
-# Run just docs to update the website and portable skill.
-# Lazy means computed on first access to this record. For mixed fields,
-# lazy lists the node kinds that defer loading. Other applicable kinds are eager.
+# Run just docs to update the runtime field types, website and portable skill.
 # Without kinds, a field applies to the whole type. Optional keys can be absent.
 # Each quoted key under examples is a complete jq filter. Its value is the one
 # result on this sample. On other inputs, [] can emit several results. Wrap
@@ -10,9 +8,47 @@
 # For node, link, audit and functions, ROOT defaults to guide.md. A helper's
 # example_root supplies the query path. Pass only the filter to -s.
 # For edit, stats and change, use the ID from mdrefit prepare move guide.md manual.md.
+# Common queries run from the workspace root. expected lists the entire result stream.
+queries:
+  What is directly under this directory?:
+    select: ".children[]"
+    expected: [{ path: guide.md, kind: document }]
+  Which files are in the subtree?:
+    select: "traverse_fs | files | .path"
+    expected: [guide.md]
+  Which documents have frontmatter and what keys do they use?:
+    reference: frontmatter
+    select: "traverse_fs | documents | select(.frontmatter != null) | {path, keys: (.frontmatter | keys)}"
+    expected: [{ path: guide.md, keys: [title] }]
+  Where are the headings?:
+    select: "traverse | sections | {path, level, slug, line}"
+    expected:
+      - { path: "guide.md/# FAQ[1]", level: 1, slug: faq, line: 7 }
+      - { path: "guide.md/# FAQ[1]/## Tips", level: 2, slug: tips, line: 11 }
+      - { path: "guide.md/# FAQ[2]", level: 1, slug: faq-1, line: 15 }
+  Which sibling headings repeat?:
+    select: "traverse | sections | select(.occurrence != null) | .path"
+    expected: ["guide.md/# FAQ[1]", "guide.md/# FAQ[2]"]
+  Which local targets exist even if a fragment is broken?:
+    reference: links
+    select: '[traverse | .resolved_links[]? | select(.status == "ok" or .status == "broken_fragment") | .resolved] | unique[]'
+    expected: [guide.md]
+  Which links are broken?:
+    reference: links
+    select: ".audit.broken[] | {source, line, target, status}"
+    expected:
+      - { source: guide.md, line: 5, target: "missing.md#faq", status: broken_file }
+
 types:
   node:
     description: A path or `ID/path` selects one directory, file, document, section, frontmatter block or closing reference block.
+    skill_notes: |-
+      `.kind` is `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`. Use `.path` as returned. `.parent` is a path, absent at the workspace root. `.document` is the owning file path.
+
+      `.depth` = `.depth_fs` + `.depth_h`. Siblings with the same level and title get a one-based `.occurrence` in paths and distinct slugs in links. Unique headings omit `.occurrence`.
+
+      `.raw` preserves line endings and, for whole files, the BOM. `.content` includes descendants. `.body` is the document preamble, direct section text or block interior. Both use LF without BOM. To locate original body lines in the file, use `.body_start` through `.body_end` (one-based, inclusive, null or absent if empty). `.newline` is `lf`, `crlf`, `cr`, `mixed` or null for no breaks.
+
     sample: |
       ---
       title: Guide
@@ -39,51 +75,44 @@ types:
     fields:
       path:
         type: string
-        lazy: false
         description: 'Escaped address. The workspace root is `""`. Absolute and external reads retain their supplied prefix.'
         examples:
           ".path": "guide.md"
       kind:
         type: string
-        lazy: false
         description: One of `directory`, `document`, `file` (non-Markdown), `section`, `frontmatter` or `references`.
         examples:
           ".kind": "document"
       name:
         type: string
-        lazy: false
         description: Last path component, including heading markers for a section. Empty at the workspace root.
         examples:
           ".name": "guide.md"
       parent:
         type: string
-        lazy: false
         description: Actual parent path even for a subtree query. Omitted at the workspace root.
         examples:
           ".parent": ""
       depth_fs:
         type: integer
-        lazy: false
         description: Filesystem steps from the workspace. An absolute or external root starts at 0. Blocks and headings inherit their file's depth.
         examples:
           ".depth_fs": 1
       depth_h:
         type: integer
-        lazy: false
         description: Steps inside a document. Physical nodes have 0, top-level sections and blocks have 1. Each subsection adds 1.
         examples:
           ".depth_h": 0
-          "[walk | sections | .depth_h]": [1, 2, 1]
+          "[traverse | sections | .depth_h]": [1, 2, 1]
       depth:
         type: integer
-        lazy: false
         description: Total depth, `depth_fs + depth_h`.
         examples:
           ".depth": 1
       children:
         type: node[]
-        lazy: true
-        description: Direct children in traversal order. Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
+        description: Direct children in traversal order.
+        detail: Directories list entries. Documents list present frontmatter, top-level sections and closing definitions in source order. Sections list subsections. Leaves return `[]`.
         examples:
           '[.children[].kind] | join("\n")': |-
             frontmatter
@@ -92,20 +121,19 @@ types:
             references
       backlinks:
         type: link[]
-        lazy: true
-        description: Resolved links from the workspace targeting exactly this node. Traverse children to include their incoming links.
+        description: Resolved links from the workspace targeting exactly this node.
+        detail: Use `traverse | .backlinks[]` to include links to descendants. Repeated links count separately.
         examples:
           ".backlinks[].source": "guide.md/@references"
+          "[traverse | .backlinks[] | .target]": ["guide.md", "#faq", "#tips", "#faq-1"]
       audit:
         type: audit
-        lazy: true
         description: Complete outgoing link audit of this node and its subtree, before filtering or paging.
         examples:
           ".audit.total": 1
       raw:
         type: string
         kinds: [document, file, section, frontmatter, references]
-        lazy: true
         description: Original text and line endings. Whole files retain the BOM. Sections start at the heading. Frontmatter excludes delimiters.
         examples:
           '.raw | startswith("---\n")': true
@@ -114,59 +142,53 @@ types:
       stem:
         type: string
         kinds: [file, document]
-        lazy: false
         description: Filename without its last extension.
         examples:
           ".stem": "guide"
       suffix:
         type: string
         kinds: [file, document]
-        lazy: false
         description: Last extension, including the dot if present.
         examples:
           ".suffix": ".md"
       n_bytes:
         type: integer
         kinds: [file, document]
-        lazy: false
-        description: File size in bytes including the BOM and original line endings. Uses metadata for live files.
+        description: File size in bytes including the BOM and original line endings.
+        detail: Uses metadata for live files.
         examples:
           ".n_bytes": 163
           "select(.n_bytes < 1000) | .path": "guide.md"
       n_chars:
         type: integer
         kinds: [file, document]
-        lazy: true
         description: Unicode code points in normalized text. CRLF counts as one character and the BOM counts as zero.
         examples:
           ".n_chars": 162
       n_lines:
         type: integer
         kinds: [file, document]
-        lazy: true
         description: Logical lines, including a final unterminated line. A trailing break adds no extra line. Empty text has 0.
         examples:
           ".n_lines": 22
       bom:
         type: boolean
         kinds: [file, document]
-        lazy: true
         description: Whether the file starts with a UTF-8 byte order mark.
         examples:
           ".bom": false
       newline:
         type: string or null
         kinds: [file, document]
-        lazy: true
-        description: 'Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks.'
+        description: 'Line endings detected from bytes. Values are `"lf"`, `"crlf"`, `"cr"`, `"mixed"` or `null` for no breaks. Normalized text uses LF for mixed endings.'
         examples:
           ".newline": "lf"
           '.newline == "crlf"': false
       final_newline:
         type: boolean
         kinds: [file, document]
-        lazy: true
-        description: Whether the file ends in a line break. False for an empty file.
+        description: Whether the file ends in a line break.
+        detail: False for an empty file.
         examples:
           ".final_newline": true
 
@@ -174,49 +196,42 @@ types:
       document:
         type: string
         kinds: [document, section, frontmatter, references]
-        lazy: false
         description: Path of the owning Markdown file.
         examples:
           ".document": "guide.md"
       line:
         type: integer
         kinds: [document, section, frontmatter, references]
-        lazy: false
         description: First line of the node, starting at 1 for the document.
         examples:
           ".line": 1
       end_line:
         type: integer
         kinds: [section, frontmatter, references, document]
-        lazy: [document]
         description: Last line of the node including descendants, one-based and inclusive.
         examples:
           ".end_line": 22
       body_start:
         type: integer or null
         kinds: [section, frontmatter, references, document]
-        lazy: [document]
         description: First line of direct text. An empty document preamble gives null. Empty sections and blocks omit the field.
         examples:
           ".body_start": 4
       body_end:
         type: integer or null
         kinds: [section, frontmatter, references, document]
-        lazy: [document]
         description: Last line of direct text, inclusive. Same empty-body rules as `body_start`.
         examples:
           ".body_end": 6
       content:
         type: string
         kinds: [document, section, frontmatter, references]
-        lazy: true
         description: Whole document, section with heading and descendants, frontmatter interior or closing definitions. LF, no BOM.
         examples:
           '.content | contains("# FAQ")': true
       body:
         type: string
         kinds: [document, section, frontmatter, references]
-        lazy: true
         description: Document preamble after frontmatter, direct section text (including code and lists) before child headings, frontmatter interior or closing definitions. LF, no BOM.
         examples:
           ".body": |+
@@ -226,128 +241,124 @@ types:
       links:
         type: link[]
         kinds: [frontmatter, document, section, references]
-        lazy: [document, section, references]
-        description: Written links owned directly by this node. No target lookup. Empty on frontmatter.
+        description: Written links owned directly by this node, including images and reference definitions. No target lookup. Empty on frontmatter.
         examples:
           ".links[].target": "missing.md#faq"
+          "[traverse | .links[]? | .target]": ["missing.md#faq", "#faq", "#tips", "#faq-1", "guide.md"]
       resolved_links:
         type: link[]
         kinds: [frontmatter, document, section, references]
-        lazy: [document, section, references]
-        description: Direct links with target resolution and status. Empty on frontmatter.
+        description: Direct links with target resolution and status. Classify external URLs without fetching them. Empty on frontmatter.
         examples:
           ".resolved_links[].status": "broken_file"
+          "[traverse | .resolved_links[]? | .status]": ["broken_file", "ok", "ok", "ok", "ok"]
       frontmatter:
         type: object or null
+        skill_notes: "`.frontmatter` is a parsed YAML/TOML object or `null` for missing, invalid or non-mapping data. Filter on the field to retain the document. The `frontmatter` helper emits only the object."
         kinds: [document, frontmatter]
-        lazy: true
-        description: Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value. Other node kinds omit this key.
+        description: Parsed YAML or TOML mapping. Null if the block is missing, malformed or contains a non-mapping value.
+        detail: Other node kinds omit this key.
         examples:
           ".frontmatter.title": "Guide"
           ".frontmatter": { "title": "Guide" }
-          '[walk | select(has("frontmatter")) | .kind]': ["document", "frontmatter"]
+          '[traverse | select(has("frontmatter")) | .kind]': ["document", "frontmatter"]
 
       # Headings
       heading_style:
         type: string or null
         kinds: [document, section]
-        lazy: true
         description: "A section reports its own marker style (`atx` or `setext`). A document reports the style of its H1 and H2 headings, `mixed` if both occur or null if neither level occurs. H3-H6 always use ATX."
         examples:
           ".heading_style": "atx"
-          '[walk | sections | .heading_style] | join("\n")': |-
+          '[traverse | sections | .heading_style] | join("\n")': |-
             atx
             atx
             atx
       title:
         type: string
         kinds: [section]
-        lazy: false
         description: Heading text without markers.
         examples:
-          '[walk | sections | .title] | join("\n")': |-
+          '[traverse | sections | .title] | join("\n")': |-
             FAQ
             Tips
             FAQ
       level:
         type: integer
         kinds: [section]
-        lazy: false
-        description: Heading level, 1-6. An H3 directly under an H1 has level 3 and `depth_h` 2.
+        description: Heading level, 1-6.
+        detail: An H3 directly under an H1 has level 3 and `depth_h` 2.
         examples:
-          "[walk | sections | .level]": [1, 2, 1]
+          "[traverse | sections | .level]": [1, 2, 1]
       occurrence:
         type: integer
         kinds: [section]
-        lazy: false
         description: One-based position among sibling headings with the same title and level. Omitted for a unique heading.
         examples:
-          "[walk | sections | .occurrence]": [1, null, 2]
+          "[traverse | sections | .occurrence]": [1, null, 2]
       slug:
         type: string
         kinds: [section]
-        lazy: true
         description: Anchor without `#`. Duplicate anchors gain suffixes such as `-1`.
         examples:
-          '[walk | sections | .slug] | join("\n")': |-
+          '[traverse | sections | .slug] | join("\n")': |-
             faq
             tips
             faq-1
 
   link:
-    description: One occurrence in `.links[]`. Entries in `.resolved_links[]`, `.backlinks[]` and `.audit.broken[]` also include `resolved` and `status`. For workspace files, `source` and `document` use workspace-relative paths even for absolute queries.
+    skill_notes: |-
+      `.links[]` and `.resolved_links[]` are outgoing from this node only. Use `traverse | .resolved_links[]? | broken` across a subtree. `.backlinks[]` matches the exact target. Use `traverse | .backlinks[]` to include links to descendants.
+
+      Only `.md` counts as Markdown. Test `ascii_downcase | endswith(".md")` on each resolved path, preserving its original spelling in the output. Filter before collecting. Use `[EXPR] | unique[]` to emit distinct values separately.
+    description: >-
+      `.source` is the owning node, `.document` its file and `.target` the destination as written.
+      For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment.
+      `broken_file` and `external` have null paths. `skipped` means unverified.
+    detail: For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
     fields:
       source:
         type: string
-        lazy: false
         description: Address of the owning document, section or closing `@references` block.
         examples:
           ".resolved_links[].source": "guide.md"
       document:
         type: string
-        lazy: false
         description: Containing Markdown file.
         examples:
           ".resolved_links[].document": "guide.md"
       label:
         type: string
-        lazy: false
         description: Link text or reference label.
         examples:
           ".resolved_links[].label": "Help"
       target:
         type: string
-        lazy: false
         description: Destination as written in Markdown.
         examples:
           ".resolved_links[].target": "missing.md#faq"
       fragment:
         type: string or null
-        lazy: false
         description: Anchor without `#`, or `null` if absent.
         examples:
           ".resolved_links[].fragment": "faq"
       kind:
         type: string
-        lazy: false
         description: One of `link`, `image` or `definition`.
         examples:
           ".resolved_links[].kind": "link"
       line:
         type: integer
-        lazy: false
         description: One-based line number in the original document.
         examples:
           ".resolved_links[].line": 5
       resolved:
         type: string or null
-        lazy: false
         description: Workspace path. Null for external URLs and missing files. Skipped targets and missing fragments retain the file path.
         examples:
           ".resolved_links[].resolved": null
       status:
         type: string
-        lazy: false
         description: One of `ok`, `broken_file`, `broken_fragment`, `external` or `skipped`. A skipped target could not be checked.
         examples:
           ".resolved_links[].status": "broken_file"
@@ -355,41 +366,39 @@ types:
 
   audit:
     description: "`.audit` checks outgoing links in the entire selected subtree, even if you filter or page the results."
+    skill_notes: "Read `.audit | {total, scanned, excluded, skipped}` for coverage. `.total` counts broken occurrences before filtering or paging. `.excluded` lists ignored paths. Nonempty `.skipped` means incomplete, even at zero. For all unchecked paths, page through `.audit.skipped[]`."
     fields:
       broken:
         type: link[]
-        lazy: false
         description: Resolved link records with status `broken_file` or `broken_fragment`.
         examples:
           ".audit.broken[].line": 5
           ".audit.broken[] | {line, target}": { "line": 5, "target": "missing.md#faq" }
       scanned:
         type: integer
-        lazy: false
         description: Number of distinct readable Markdown documents scanned.
         examples:
           ".audit.scanned": 1
       excluded:
         type: string[]
-        lazy: false
         description: Topmost paths omitted by ignore rules or exclusions.
         examples:
           ".audit.excluded": []
       skipped:
         type: string[]
-        lazy: false
         description: Unchecked paths with reasons. A nonempty array means the scan was incomplete even if `total` is zero.
         examples:
           ".audit.skipped": []
       total:
         type: integer
-        lazy: false
         description: Broken occurrences before filtering or paging. Repeated links count separately.
         examples:
           ".audit.total": 1
 
   edit:
-    description: A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo. The examples use the pending move from `guide.md` to `manual.md`.
+    description: A bare edit ID selects one review. Pending and undone edits preview application. Committed edits preview undo.
+    skill_notes: "A bare ID previews apply for pending or undone edits and undo for committed edits. `.operations` always lists forward steps. Use `.trimmed` for excerpts and `.diff` for full text changes. Only CLI `-F patch` checks that the entire edit can be exported."
+    detail: The examples use the pending move from `guide.md` to `manual.md`.
     notes: |-
       The same limits apply to the whole edit and to individual `.changes[]` entries. mdrefit counts changed lines before clipping.
 
@@ -402,52 +411,49 @@ types:
       | Runs of additions or deletions | For 8 or more consecutive additions or deletions, keep the first and last 3 lines and show the omitted count. | Complete runs |
       | `diff --git` header | Omitted | Included |
 
-      A pure rename shows only `rename from` and `rename to` in `.trimmed`. For a complete text patch use `.diff` or `-F patch`. A response limit can reject an oversized item. It never shortens a patch.
+      A pure rename shows only `rename from` and `rename to` in `.trimmed`. Use `.diff` to review text changes. It can omit changes such as removing an empty directory. To [export a patch](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches), use `-F patch` without a selector or limit. It rejects edits it cannot represent in full.
     fields:
       edit_id:
         type: string
-        lazy: false
         description: Full eight-character lowercase hex identifier.
         examples:
           ".edit_id | length": 8
       status:
         type: string
-        lazy: false
         description: One of `pending`, `committed` or `undone`.
         examples:
           ".status": "pending"
       mode:
         type: string
-        lazy: false
         description: "`preview` for a pending or undone edit, `undo_preview` for a committed edit."
         examples:
           ".mode": "preview"
       warnings:
         type: string[]
-        lazy: false
-        description: Problems to review before applying. The move can repair the self-link but the Help target is missing.
+        description: Problems to review before applying.
+        detail: The move can repair the self-link but the Help target is missing.
         examples:
           ".warnings": ["Unresolved reference [Help](missing.md#faq) in manual.md"]
           ".warnings | length": 1
           '[.warnings[] | select(contains("missing.md"))]': ["Unresolved reference [Help](missing.md#faq) in manual.md"]
       operations:
         type: string[]
-        lazy: true
-        description: Effective forward steps in order, even during undo. See `.changes[].operations` for effects such as link repairs.
+        description: Effective forward steps in order, even during undo.
+        detail: See `.changes[].operations` for effects such as link repairs.
         examples:
           ".operations": ["move: guide.md -> manual.md"]
           ".operations | length": 1
       stats:
         type: stats
-        lazy: true
-        description: File counts for the whole review. Repairing a link inside the moved file does not count it a second time.
+        description: File counts for the whole review.
+        detail: Repairing a link inside the moved file does not count it a second time.
         examples:
           ".stats": { "modified": 0, "added": 0, "deleted": 0, "moved": 1 }
           ".stats | .added + .modified + .deleted + .moved": 1
       changes:
         type: change[]
-        lazy: true
-        description: Affected entries in review order. Filter these to inspect part of an edit. Apply and undo always act on the whole edit.
+        description: Affected entries in review order.
+        detail: Filter these to inspect part of an edit. Apply and undo always act on the whole edit.
         examples:
           ".changes[].action": "move"
           ".changes[] | {action, path, added, removed}": {
@@ -459,8 +465,8 @@ types:
           "[.changes[] | select(.derived) | .path]": []
       diff:
         type: string
-        lazy: true
-        description: Complete textual diff in the review direction, including the rename and full changed lines. Use CLI `-F patch` without a selector for patch export.
+        description: Complete textual diff in the review direction, including the rename and full changed lines.
+        detail: Use CLI `-F patch` without a selector for patch export.
         examples:
           ".diff": |
             diff --git a/guide.md b/manual.md
@@ -477,7 +483,6 @@ types:
           '.diff | contains("rename from guide.md")': true
       trimmed:
         type: string
-        lazy: true
         description: Excerpts for review. Never apply them as a patch.
         examples:
           ".trimmed": |-
@@ -494,72 +499,63 @@ types:
     fields:
       modified:
         type: integer
-        lazy: false
         description: Existing files changed in place.
         examples:
           ".stats.modified": 0
       added:
         type: integer
-        lazy: false
         description: Files created.
         examples:
           ".stats.added": 0
       deleted:
         type: integer
-        lazy: false
         description: Files removed.
         examples:
           ".stats.deleted": 0
       moved:
         type: integer
-        lazy: false
         description: Files moved.
         examples:
           ".stats.moved": 1
 
   change:
-    description: "Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once. Here the move rewrites `[home]: guide.md` to `[home]: manual.md`."
+    description: "Each `.changes[]` entry describes one affected file or empty directory. A path can appear more than once."
+    skill_notes: "Each `.changes[]` entry covers one file or empty directory (trailing `/`). Paths can repeat. `.old_path` appears on moves. `.derived` means entirely automatic. Check `.operations[]` for individual effects including repairs, in review order. Counts are lines before clipping. `.before` and `.after` are text or null for absent sides, binary files and directories."
+    detail: "Here the move rewrites `[home]: guide.md` to `[home]: manual.md`."
     fields:
       path:
         type: string
-        lazy: false
         description: Result path, or original path for a deletion. Empty directory paths end in `/`.
         examples:
           ".changes[].path": "manual.md"
       old_path:
         type: string
-        lazy: false
         description: Previous path of a moved entry, with a trailing `/` for an empty directory. Omitted otherwise.
         examples:
           ".changes[].old_path": "guide.md"
           ".changes[] | {old_path, path}": { "old_path": "guide.md", "path": "manual.md" }
       action:
         type: string
-        lazy: false
         description: One of `add`, `modify`, `delete` or `move`.
         examples:
           ".changes[].action": "move"
       derived:
         type: boolean
-        lazy: true
         description: True when every change to this file is automatic, such as a link repair.
         examples:
           ".changes[].derived": false
       added:
         type: integer
-        lazy: true
         description: Lines added before clipping. Zero for binary files and empty directories.
         examples:
           ".changes[].added": 1
       removed:
         type: integer
-        lazy: true
         description: Lines removed before clipping. Zero for binary files and empty directories.
         examples:
           ".changes[].removed": 1
       operations:
         type: string[]
-        lazy: true
         description: Ordered effects on this entry in the review direction, including placement shifts, merged keys and link repairs.
         examples:
           '.changes[].operations | join("\n")': |-
@@ -568,102 +564,153 @@ types:
           '.changes[].operations[] | select(startswith("repair"))': "repair links (1)"
       before:
         type: string or null
-        lazy: true
         description: Text before the change. Null for an absent side, binary file or empty directory.
         examples:
           '.changes[].before | contains("[home]: guide.md")': true
           '.changes[].before | split("\n")[] | select(startswith("[home]:"))': "[home]: guide.md"
       after:
         type: string or null
-        lazy: true
         description: Text after the change. Null for a deletion, binary file or empty directory.
         examples:
           '.changes[].after | contains("[home]: guide.md")': false
           '.changes[].after | split("\n")[] | select(startswith("[home]:"))': "[home]: manual.md"
       diff:
         type: string
-        lazy: true
         description: Complete textual diff for this entry.
         examples:
           '.changes[].diff | contains("+[home]: manual.md")': true
       trimmed:
         type: string
-        lazy: true
         description: Bounded excerpt of this entry's diff.
         examples:
           '.changes[].trimmed | contains("+++ manual.md")': true
 
 functions:
-  walk_fs:
-    input: node
-    output: nodes
-    description: Emit the input and descend through directories in child order. Stop at files and documents. The first line below is blank because the workspace root has an empty path.
+  describe:
+    input: any value
+    output: object or string
+    description: "Nodes, edits and changes return their summary plus `fields`, a map of available names to declared types. Other objects return a type map, arrays return `{type, length}` and scalars return a type name."
+    detail: "Links, audits and stats use declared types. A jq object you build uses the actual types of its immediate values. Finite whole numbers report `integer`. Use `keys` for names alone or `type` for jq's native type."
     example_root: "."
     examples:
-      '[walk_fs | .path] | join("\n")': |-
-
-        guide.md
-  walk:
+      "describe":
+        path: ""
+        kind: directory
+        fields:
+          audit: audit
+          backlinks: link[]
+          children: node[]
+          depth: integer
+          depth_fs: integer
+          depth_h: integer
+          kind: string
+          name: string
+          path: string
+      ".depth | describe": integer
+      ".children | describe": { type: array, length: 1 }
+      "{name, depth} | describe": { name: string, depth: integer }
+  traverse_fs:
     input: node
     output: nodes
-    description: Emit the input and every descendant in child order, including headings and metadata blocks. Use `walk_fs` to stop at files. With an argument, `walk(f)` is the standard jq transformation.
+    description: Emit the input and descend through directories in child order. Stop at files and documents without reading their contents.
+    detail: The first line below is blank because the workspace root has an empty path.
+    example_root: "."
     examples:
-      '[walk | .kind] | join("\n")': |-
+      '[traverse_fs | .path] | join("\n")': |-
+
+        guide.md
+  traverse_fs($depth):
+    input: node
+    output: nodes
+    description: Limit filesystem traversal to `$depth` steps from the input. Depth zero emits only the input.
+    example_root: "."
+    examples:
+      "[traverse_fs(1) | .kind]": ["directory", "document"]
+  traverse:
+    input: node
+    output: nodes
+    description: Emit the input and every descendant in child order, including headings and metadata blocks. Use `traverse_fs` to stop at files.
+    examples:
+      '[traverse | .kind] | join("\n")': |-
         document
         frontmatter
         section
         section
         section
         references
+  traverse($depth):
+    input: node
+    output: nodes
+    description: Start at depth zero and stop after `$depth` parent-child steps. Each directory, document or heading adds one step, even across skipped heading levels.
+    examples:
+      "[traverse(1) | sections | .slug]": ["faq", "faq-1"]
   tree:
     input: directory, document or section
     output: strings
-    description: Emit one string per line, starting with the root. Directories stop at files. Documents and sections show heading titles on a single line and skip metadata blocks. Select nodes before `tree`. Use `-s tree -F plain` to print the lines directly, `[tree]` for an array or `join` for a single string.
+    description: Print the input and its descendants as an outline, including headings inside documents. Skip metadata blocks.
+    detail: Use `-s tree` for a terminal outline, `[tree]` for an array or `[tree] | join("\n")` for a single string.
+    example_root: "."
     examples:
       '[tree] | join("\n")': |-
-        guide.md
-        ├── FAQ
-        │   └── Tips
-        └── FAQ
-      'walk | sections | select(.slug == "faq") | [tree] | join("\n")': |-
+        .
+        └── guide.md
+            ├── FAQ
+            │   └── Tips
+            └── FAQ
+      'traverse | sections | select(.slug == "faq") | [tree] | join("\n")': |-
         FAQ
         └── Tips
+  tree($depth):
+    input: directory, document or section
+    output: strings
+    description: Limit the outline to `$depth` steps from the selected root. `tree(0)` prints the root alone. `tree(1)` adds its immediate children.
+    examples:
+      '[tree(1)] | join("\n")': |-
+        guide.md
+        ├── FAQ
+        └── FAQ
   files:
     input: node
     output: node
     description: Keep `file` and `document` nodes.
+    detail: Use `traverse_fs | files` to list files without reading their contents.
     example_root: "."
     examples:
-      "walk_fs | files | .name": "guide.md"
+      ".children[] | files | .name": "guide.md"
+      "traverse_fs | files | .path": "guide.md"
   documents:
     input: node
     output: document
-    description: Keep Markdown documents.
+    description: Keep Markdown documents. Only the `.md` extension counts, case-insensitively. Other files have `.kind == "file"`.
+    detail: Use `traverse_fs | documents` to filter documents before reading headings.
     example_root: "."
     examples:
-      "walk_fs | documents | .stem": "guide"
+      "traverse_fs | documents | .stem": "guide"
   sections:
     input: node
     output: section
-    description: Keep heading sections.
+    description: Keep heading sections. `traverse | sections` includes the input if it is a section.
     examples:
-      '[walk | sections | .path] | join("\n")': |-
+      '[traverse | sections | .path] | join("\n")': |-
         guide.md/# FAQ[1]
         guide.md/# FAQ[1]/## Tips
         guide.md/# FAQ[2]
   frontmatter:
+    reference: frontmatter
     input: node
     output: object
     description: Emit the parsed mapping for each document with valid mapping frontmatter. Skip other inputs, including frontmatter block nodes.
     examples:
       "frontmatter | .title": "Guide"
   broken:
+    reference: links
     input: resolved link
     output: resolved link
     description: Keep links with status `broken_file` or `broken_fragment`.
     examples:
       ".resolved_links[] | broken | .target": "missing.md#faq"
   md_link:
+    reference: generation
     input: section, document or file
     output: string
     description: Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
@@ -671,6 +718,7 @@ functions:
     examples:
       "md_link": "[FAQ](#faq)"
   md_link_from($origin):
+    reference: generation
     input: section, document or file
     output: string
     description: 'Override the origin with a document, a directory ending in `/`, `"."` for workspace-relative paths or `"/"` for site-root paths.'
@@ -682,19 +730,29 @@ functions:
       'md_link_from(".")': "[FAQ](guide.md#faq)"
       'md_link_from("/")': "[FAQ](/guide.md#faq)"
   toc:
-    input: section
-    output: string
-    description: Format one section as a Markdown bullet. Use `walk` to visit its descendants. Shorthand for `toc(6)`.
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: List all headings below the input as linked Markdown bullets. On a section, start with its children.
     examples:
-      '[walk | toc] | join("\n")': |-
+      '[toc] | join("\n")': |-
         - [FAQ](#faq)
           - [Tips](#tips)
         - [FAQ](#faq-1)
-  toc($level):
-    input: section
-    output: string
-    description: Emit a bullet for the input section if its heading level is at most `$level`. Direct children of the query root start flush left. Each further step adds two spaces.
+  toc($depth):
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: List headings within `$depth` steps of the input. A document's top headings are one step from the document and two from its directory.
     examples:
-      '[walk | toc(1)] | join("\n")': |-
+      '[toc(1)] | join("\n")': |-
         - [FAQ](#faq)
         - [FAQ](#faq-1)
+  toc($from_depth; $to_depth):
+    reference: generation
+    input: directory, document or section
+    output: strings
+    description: Include headings at relative depths `$from_depth` through `$to_depth`, inclusive. Each listed ancestor adds two spaces of indentation.
+    examples:
+      '[toc(2; 3)] | join("\n")': |-
+        - [Tips](#tips)

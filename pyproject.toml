@@ -35,6 +35,7 @@ dependencies = [
   "fastmcp>=4.2.12",
   "filelock>=4.7.0",
   "igittigitt>=2.8.2",
+  "jsonyx>=2.8.0.post1",
   "markdown-it-py>=4.4.0",
   "mcp>=2.4.1",
   "mdit-py-plugins>=0.8.0",
@@ -44,6 +45,7 @@ dependencies = [
   "rich>=15.0.0",
   "ruamel-yaml>=0.19.1",
   "tomlkit>=0.15.3",
+  "typing-inspection>=0.4.5",
 ]
 
 [project.urls]
@@ -74,15 +76,16 @@ fuzz = [
   { include-group = "test" },
 ]
 test = [
+  "dirty-equals>=0.11",
   "hypothesis>=6.179.0",
   "inline-snapshot[dirty-equals]>=0.38.0",
+  "jsonschema>=4.26.0",
   "mutmut>=3.10.0",
   "pytest>=9.2.0",
   "pytest-asyncio>=1.5.0",
   "pytest-benchmark>=5.3.1",
   "pytest-cov>=7.1.0",
   "pytest-xdist>=3.9.0",
-  "pyyaml>=6.0.5",
 ]
 
 [build-system]

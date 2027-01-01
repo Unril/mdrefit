@@ -8,6 +8,8 @@ from typing import Literal, Protocol
 from ..errors import ConflictError, Reason, StorageError
 from .paths import (
     VfsPath,
+    VirtualTail,
+    filename_key,
     glob_matches_parts,
     glob_may_match_under_parts,
     validate_glob,
@@ -28,6 +30,7 @@ __all__ = [
     "missing_path_error",
     "projected_children",
     "projected_is_ignored",
+    "resolve_virtual_path",
     "walk_tree",
 ]
 
@@ -78,6 +81,21 @@ type ResolvedDestination = VfsEntry | VacantDestination
 type LinkPolicy = Literal["read", "skip", "reject"]
 
 
+class _IgnoreLookup(Protocol):
+    """Visibility needs the projected entry kind and the workspace's glob rules."""
+
+    @property
+    def case_insensitive(self) -> bool: ...
+
+    def is_ignored(
+        self,
+        path: VfsPath,
+        *,
+        is_dir: bool | None = None,
+        opt_in: VfsPath | None = None,
+    ) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ListingOptions:
     """Keep visibility rules and diagnostics local to a single traversal."""
@@ -116,7 +134,7 @@ class ListingOptions:
         return replace(self, shadowed=shadowed)
 
     def includes(
-        self, base: EditWorkspace, path: VfsPath, *, is_dir: Callable[[], bool]
+        self, base: _IgnoreLookup, path: VfsPath, *, is_dir: Callable[[], bool]
     ) -> bool:
         """Only inspect the entry kind when ignore rules need it, before probing links."""
         if self.shadowed is not None and self.shadowed(path):
@@ -178,6 +196,26 @@ class VirtualWorkspace(Protocol):
         ...
 
 
+def resolve_virtual_path(
+    path: VfsPath,
+    resolve: Callable[[VfsPath], VfsEntry | None],
+    *,
+    start: int = 1,
+) -> tuple[VfsPath, VfsEntry | None, VirtualTail]:
+    """Stop at a file or missing prefix. Queries can skip unambiguous ancestors."""
+    for length in range(start, len(path.parts) + 1):
+        if not path.parts[length - 1].is_physical:
+            raise ConflictError(Reason.CONSTRAINT, f"Invalid virtual path: {path}")
+        candidate = VfsPath(path.parts[:length])
+        entry = resolve(candidate)
+        if entry is None:
+            physical, tail = path.split_virtual(start=length)
+            return physical, None, tail
+        if entry.kind != VfsEntryKind.DIRECTORY or length == len(path.parts):
+            return candidate, entry, VirtualTail(path.parts[length:])
+    return path, resolve(path), VirtualTail()
+
+
 def missing_path_error(
     workspace: VirtualWorkspace, path: VfsPath, detail: str
 ) -> ConflictError:
@@ -199,7 +237,7 @@ def _correct_spelling(workspace: VirtualWorkspace, path: VfsPath) -> VfsPath | N
             options = ListingOptions(
                 include_ignored=True,
                 shadowed=lambda child, name=part.name: (
-                    child.name.casefold() != name.casefold()
+                    filename_key(child.name) != filename_key(name)
                 ),
             )
             matches = workspace.list_children(parent, options)
@@ -212,7 +250,7 @@ def _correct_spelling(workspace: VirtualWorkspace, path: VfsPath) -> VfsPath | N
     return parent
 
 
-class EditWorkspace(VirtualWorkspace, Protocol):
+class EditWorkspace(_IgnoreLookup, VirtualWorkspace, Protocol):
     """Staging predicate seam extending VirtualWorkspace for mutation checks."""
 
     def for_projection(self, view: VirtualWorkspace) -> EditWorkspace:
@@ -223,23 +261,8 @@ class EditWorkspace(VirtualWorkspace, Protocol):
         """Return whether a loaded document can supply content but cannot receive repairs."""
         ...
 
-    def is_ignored(
-        self,
-        path: VfsPath,
-        *,
-        is_dir: bool | None = None,
-        opt_in: VfsPath | None = None,
-    ) -> bool:
-        """Use the projected kind when a staged entry does not yet exist on disk."""
-        ...
-
     def encode_text(self, text: str, *, format_source: VfsPath | None) -> bytes:
         """Use the donor's byte format to measure or fingerprint staged text."""
-        ...
-
-    @property
-    def case_insensitive(self) -> bool:
-        """Report whether workspace globs fold case."""
         ...
 
     def path_key(self, path: VfsPath) -> tuple[str, ...]:
@@ -274,7 +297,7 @@ def explicit_root(workspace: VirtualWorkspace, path: VfsPath) -> VfsPath | None:
     return path if path.parts and workspace.is_ignored(path) else None
 
 
-def projected_is_ignored(base: EditWorkspace, entry: VfsEntry | None) -> bool:
+def projected_is_ignored(base: _IgnoreLookup, entry: VfsEntry | None) -> bool:
     """Apply ignore rules to the projected entry's current path and kind."""
     return entry is not None and base.is_ignored(
         entry.path, is_dir=entry.kind is VfsEntryKind.DIRECTORY
@@ -282,7 +305,7 @@ def projected_is_ignored(base: EditWorkspace, entry: VfsEntry | None) -> bool:
 
 
 def projected_children(
-    base: EditWorkspace,
+    base: _IgnoreLookup,
     resolve: Callable[[VfsPath], VfsEntry | None],
     children: list[VfsEntry],
     staged: Iterable[VfsPath],
@@ -297,7 +320,7 @@ def projected_children(
         )
 
     def order(path: VfsPath) -> str:
-        return path.name.lower() if fold else path.name
+        return filename_key(path.name) if fold else path.name
 
     # Filtering reports exclusions immediately, before the final listing is sorted.
     for child in sorted(staged, key=order):

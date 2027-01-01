@@ -9,6 +9,7 @@ from mdrefit.backend import ApplyStatus, Backend
 from mdrefit.domain.intents import Insert, Move, Remove, Step
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import Reason, StorageErrorCode, TransactionCode
+from mdrefit.query import VfsQuery
 from mdrefit.storage.filesystem import Snapshot
 from tests.assertions import raises_conflict, raises_storage, raises_transaction
 
@@ -41,7 +42,8 @@ def test_external_copy_rebases_only_uncopied_links(
     assert (ws / "docs/a.md").read_bytes() == expected
 
 
-def test_absolute_workspace_copy_rebases_peer_link(tmp_path: Path) -> None:
+@pytest.mark.parametrize("spelling", ["absolute", "parent"])
+def test_workspace_copy_rebases_peer_link(tmp_path: Path, spelling: str) -> None:
     donor = tmp_path / "sub"
     donor.mkdir()
     source = donor / "a.md"
@@ -49,7 +51,11 @@ def test_absolute_workspace_copy_rebases_peer_link(tmp_path: Path) -> None:
     (donor / "b.md").write_bytes(b"# B\n")
     backend = build_backend(tmp_path, build_store(tmp_path))
     copy = Insert(
-        content=VfsPath.parse_read(source.as_posix()),
+        content=VfsPath.parse_read(
+            source.as_posix()
+            if spelling == "absolute"
+            else f"../{tmp_path.name}/sub/a.md"
+        ),
         destination=VfsDestination.parse("copy.md"),
     )
     pending = prepare(backend, copy)
@@ -218,28 +224,73 @@ def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -
         committed.prepare_undo(drifted)
 
 
-def test_copy_document_to_vacant_inherits_crlf_and_undoes_cleanly() -> None:
-    """Copied Markdown documents inherit donor CRLF/BOM on disk and still verify cleanly on undo."""
-    src = PurePosixPath("notes/doc.md")
-    dst = PurePosixPath("sub/doc.md")
-    base = Snapshot(
-        {
-            src: b"\xef\xbb\xbf# Doc\r\n\r\nSee [A](../a.md).\r\n",
-            PurePosixPath("a.md"): b"# A\n",
-        }
-    )
-    tx, _ = plan(
-        base,
-        (
-            Insert(
-                content=VfsPath.parse("notes/doc.md"),
-                destination=VfsDestination.parse("sub/doc.md"),
-            ),
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"\xef\xbb\xbf# Doc\r\n\r\nSee [A](../a.md).\r\n",
+        b"\xef\xbb\xbf# Doc\r\n\nSee [A](../a.md).",
+    ],
+    ids=["crlf", "mixed"],
+)
+def test_unchanged_document_copy_keeps_bytes(tmp_path: Path, raw: bytes) -> None:
+    (tmp_path / "notes").mkdir()
+    (tmp_path / "notes/doc.md").write_bytes(raw)
+    (tmp_path / "a.md").write_bytes(b"# A\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("notes/doc.md"),
+            destination=VfsDestination.parse("sub/doc.md"),
         ),
     )
-    committed, live = commit(base, tx)
-    assert live.files[dst] == b"\xef\xbb\xbf# Doc\r\n\r\nSee [A](../a.md).\r\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert not review.warnings
+    path = VfsPath.parse("sub/doc.md")
+    assert backend.query(review.edit_id, path=path, query=VfsQuery()).items == (
+        raw.decode(),
+    )
+    target = tmp_path / "sub/doc.md"
+    backend.apply(review.edit_id)
+    assert target.read_bytes() == raw
+    backend.undo(review.edit_id)
+    assert not target.exists()
+    assert (tmp_path / "notes/doc.md").read_bytes() == raw
+    backend.apply(review.edit_id)
+    assert target.read_bytes() == raw
+
+
+def test_link_repair_in_a_mixed_copy_requires_approval(tmp_path: Path) -> None:
+    (tmp_path / "notes").mkdir()
+    source = tmp_path / "notes/doc.md"
+    source.write_bytes(b"# Doc\n\nSee [A](../a.md).\n")
+    (tmp_path / "a.md").write_bytes(b"# A\n")
+    target = tmp_path / "deep/sub/doc.md"
+    copy = Insert(
+        content=VfsPath.parse("notes/doc.md"),
+        destination=VfsDestination.parse("deep/sub/doc.md"),
+    )
+    backend = Backend.for_workspace(tmp_path)
+    pending = prepare(backend, copy)
+    raw = b"# Doc\r\n\nSee [A](../a.md).\n"
+    source.write_bytes(raw)
+    with raises_transaction(TransactionCode.FILE_CHANGED, match="deep/sub/doc.md"):
+        backend.apply(pending.edit_id)
+    assert not target.exists()
+
+    review = prepare(backend, copy)
+    assert review.warnings == (
+        "The source for deep/sub/doc.md has mixed line endings. Applying this edit writes the copy with LF.",
+    )
+    reopened = Backend.for_workspace(tmp_path)
+    assert reopened.query(review.edit_id, query=VfsQuery()).warnings == review.warnings
+    reopened.apply(review.edit_id)
+    expected = b"# Doc\n\nSee [A](../../a.md).\n"
+    assert target.read_bytes() == expected
+    reopened.undo(review.edit_id)
+    assert not target.exists()
+    assert source.read_bytes() == raw
+    reopened.apply(review.edit_id)
+    assert target.read_bytes() == expected
 
 
 def test_copy_document_into_existing_dir_and_existing_document() -> None:
@@ -290,6 +341,25 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
     assert "## Alpha" in handbook
     assert "[B](../notes/b.md)" in handbook
     assert publish(live_merge, committed_merge.prepare_undo(live_merge).inverse) == base
+
+
+@pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
+def test_projected_binary_read_names_the_destination(
+    tmp_path: Path, *, move: bool
+) -> None:
+    (tmp_path / "source.bin").write_bytes(b"abc\xff")
+    backend = Backend.for_workspace(tmp_path)
+    target = VfsPath.parse("target.bin")
+    source = VfsPath.parse("source.bin")
+    destination = VfsDestination(target)
+    step = (
+        Move(source=source, destination=destination)
+        if move
+        else Insert(content=source, destination=destination)
+    )
+    review = prepare(backend, step)
+    with raises_storage(StorageErrorCode.DECODE_ERROR, match=r"target\.bin.*byte 3"):
+        backend.query(review.edit_id, path=target, query=VfsQuery(select=".n_chars"))
 
 
 def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
@@ -511,15 +581,24 @@ def test_frontmatter_transfer_rejects_format_mismatch(move: bool) -> None:
         plan(base, (operation,))
 
 
+def test_copy_detects_absolute_workspace_root_after_resolution(tmp_path: Path) -> None:
+    backend = build_backend(tmp_path, build_store(tmp_path))
+    copy = Insert(
+        content=VfsPath.parse_read(tmp_path.as_posix()),
+        destination=VfsDestination.parse("backup"),
+    )
+    with raises_conflict(Reason.CONSTRAINT):
+        prepare(backend, copy)
+
+
 @pytest.mark.parametrize(
     ("source", "dest", "before", "expected_reason"),
     [
-        ("", "backup", None, Reason.CONSTRAINT),
         ("docs", "docs/sub", None, Reason.CONSTRAINT),
         ("docs/a.md", "copy.md", VfsPathPart("## X"), Reason.CONSTRAINT),
         ("missing.md", "copy.md", None, Reason.MISSING),
     ],
-    ids=["workspace-root", "dir-into-self", "physical-with-before", "missing-source"],
+    ids=["dir-into-self", "physical-with-before", "missing-source"],
 )
 def test_copy_invalid_endpoints_rejected(
     source: str, dest: str, before: VfsPathPart | None, expected_reason: Reason

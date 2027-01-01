@@ -11,14 +11,18 @@ from .domain.changes import (
     ConsumedDocument,
     FileChangeStats,
     FileDigest,
+    NormalizedInputs,
     PhysicalAction,
     PhysicalChange,
     ReferencePhase,
+    RemovedFile,
+    SubtreeChange,
     UndoScope,
     surviving_restored_files,
 )
 from .domain.draft import VfsDraft
 from .domain.intents import (
+    Insert,
     QuerySource,
     Step,
     operation_targets,
@@ -46,7 +50,13 @@ from .storage.batch import (
     PhysicalEvidence,
     WriteOrderSpec,
 )
-from .storage.compilation import compile_batch
+from .storage.compilation import compile_batch, guard_unchanged
+from .storage.evidence import (
+    capture_exact_files,
+    verify_created_files,
+    verify_evidence,
+    verify_evidence_postimages,
+)
 from .storage.filesystem import FileSystem, Snapshot, session
 
 __all__ = [
@@ -73,13 +83,16 @@ def _build_batch_spec(
 ) -> BatchSpec:
     """Translate pure virtual draft outputs and logical ChangeSet into storage-neutral BatchSpec."""
     outputs = draft.outputs()
-    donor_digests = base.capture_exact_files(
-        origin
-        for change in effects.write_set
-        if isinstance(change, ConsumedDocument)
-        and change.action is PhysicalAction.REMOVE
-        and (origin := draft.namespace.origin_of(change.path)) is not None
-        and base.workspace.resolve(origin) is not None
+    donor_digests = capture_exact_files(
+        base,
+        (
+            origin
+            for change in effects.write_set
+            if isinstance(change, ConsumedDocument)
+            and change.action is PhysicalAction.REMOVE
+            and (origin := draft.namespace.origin_of(change.path)) is not None
+            and base.workspace.resolve(origin) is not None
+        ),
     )
     removals = {
         path: donor_digests.get(draft.namespace.origin_of(path) or path)
@@ -93,6 +106,7 @@ def _build_batch_spec(
         format_sources=outputs.format_sources,
         removals=freeze(removals),
         restores=outputs.raw_files,
+        created_files=draft.namespace.created,
         relocations=outputs.relocations,
         created_directories=outputs.created_directories,
         removed_directories=tuple(
@@ -115,6 +129,12 @@ class CommitCandidate:
 
     effects: ChangeSet
     batch: FileBatch
+    mixed_originals: tuple[RemovedFile, ...] = ()
+    normalized_copies: tuple[VfsPath, ...] = ()
+
+    @property
+    def normalized_paths(self) -> tuple[VfsPath, ...]:
+        return (*self.batch.normalized, *self.normalized_copies)
 
     @property
     def has_writes(self) -> bool:
@@ -158,7 +178,7 @@ class ReviewFingerprint:
         donor_digests: dict[VfsPath, FileDigest] = {}
         for change in effects.write_set:
             if isinstance(change, ConsumedDocument):
-                draft.verify_consumed_text(change.path, change.text)
+                draft.verify_consumed_text(change.path, change.logical_text)
                 donor_digests[change.path] = FileDigest.of(
                     draft.step_input_bytes(change.path)
                 )
@@ -196,7 +216,7 @@ class ReviewFingerprint:
         ):
             for path, digest in digests.items():
                 if (
-                    draft.resolve_physical(path) is None
+                    draft.bindings.resolve_physical(path) is None
                     or FileDigest.of(draft.step_input_bytes(path)) != digest
                 ):
                     raise ConflictError(reason, f"Reviewed input changed: {path}")
@@ -222,7 +242,9 @@ class ReviewedStep:
     effects: ChangeSet
     fingerprint: ReviewFingerprint
 
-    def replay(self, draft: VfsDraft, generation: GeneratedContent) -> ReviewedStep:
+    def replay(
+        self, draft: VfsDraft, generation: GeneratedContent, *, capture_undo: bool
+    ) -> ReviewedStep:
         """Revalidate and stage one transition on top of earlier steps."""
         step = self.step
         guards = self.fingerprint
@@ -236,7 +258,15 @@ class ReviewedStep:
                 raise ConflictError(Reason.MODIFIED, "Query input changed") from err
             if generated != step:
                 raise ConflictError(Reason.MODIFIED, "Generated content changed")
-        effects = stage(draft, step)
+        # A literal insertion can satisfy broken backlinks without shifting any
+        # existing slug. Bind them against the live input retained for undo.
+        discover = (
+            capture_undo
+            and isinstance(step.operation, Insert)
+            and isinstance(step.operation.content, str)
+            and any(isinstance(item, SubtreeChange) for item in self.effects.write_set)
+        )
+        effects = stage(draft, step, discover_links=discover)
         if guards.created_receivers != draft.created_receivers:
             raise ConflictError(Reason.MODIFIED, "Reviewed receiver ownership changed")
         verify_reviewed_step(step, self.effects, effects)
@@ -263,12 +293,33 @@ class ReviewedStep:
         select_bytes = len(source.select.encode("utf-8")) if source is not None else 0
         return select_bytes + self.step.payload_bytes()
 
+    def after_normalization(
+        self, inputs: NormalizedInputs, draft: VfsDraft
+    ) -> ReviewedStep:
+        """Pin the current step's inputs before advancing to the next step."""
+        fingerprint = self.fingerprint
+        if fingerprint.ambiguous_base or fingerprint.merge_donor_digests:
+            fingerprint = replace(
+                fingerprint,
+                ambiguous_base=inputs.digests(fingerprint.ambiguous_base),
+                merge_donor_digests=inputs.digests(fingerprint.merge_donor_digests),
+            )
+        op = self.step.operation
+        source = (
+            draft.bindings.copy_source(op.content)
+            if isinstance(op, Insert) and isinstance(op.content, VfsPath)
+            else None
+        )
+        effects = inputs.advance(self.effects, source)
+        return replace(self, fingerprint=fingerprint, effects=effects)
+
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class PendingTransaction:
     """Immutable ordered forward review shared by pending and undone edits."""
 
     steps: tuple[ReviewedStep, ...]
+    normalized_paths: tuple[VfsPath, ...] = ()
 
     def compile(
         self,
@@ -282,51 +333,84 @@ class PendingTransaction:
         total = summary.undo_bytes() + sum(
             step.operation_bytes() for step in self.steps
         )
-        check_undo_budget(total, "Transaction undo payload")
+        originals = draft.mixed_originals
+        check_undo_budget(
+            total + sum(len(item.raw) for item in originals), "Transaction undo payload"
+        )
         spec = _build_batch_spec(draft, summary, fs)
         batch = compile_batch(fs, spec)
         unchanged = draft.unchanged_origins(indexed_origins) if indexed_origins else {}
-        restored = surviving_restored_files(item.effects for item in self.steps)
+        restored = surviving_restored_files(effects)
         if unchanged or restored:
-            batch = fs.guard_unchanged(batch, unchanged, restored=restored)
-        return CommitCandidate(effects=summary, batch=batch)
+            batch = guard_unchanged(fs, batch, unchanged, restored=restored)
+        return CommitCandidate(
+            effects=summary,
+            batch=batch,
+            mixed_originals=originals,
+            normalized_copies=draft.normalized_copies,
+        )
 
     def replay(self, live: Snapshot | FileSystem) -> CommitCandidate:
         """Verify each reviewed transition against its staged input before compiling once."""
-        _, candidate = self._replay(live)
+        _, candidate, _ = self._replay(live, capture_undo=False)
         return candidate
 
     def _replay(
-        self, live: Snapshot | FileSystem
-    ) -> tuple[PendingTransaction, CommitCandidate]:
+        self, live: Snapshot | FileSystem, *, capture_undo: bool
+    ) -> tuple[PendingTransaction, CommitCandidate, VfsDraft]:
         fs = session(live)
         draft = VfsDraft(fs.workspace)
         actual: list[ReviewedStep] = []
         indexed_origins: set[VfsPath] = set()
         generation = GeneratedContent()
         for reviewed in self.steps:
-            staged = reviewed.replay(draft, generation)
+            staged = reviewed.replay(draft, generation, capture_undo=capture_undo)
             indexed_origins.update(
                 indexed_paths(draft, staged.effects, ReferencePhase.UNDO)
             )
             actual.append(staged)
         pending = PendingTransaction(steps=tuple(actual))
         candidate = pending.compile(draft, fs, indexed_origins)
+        approved = set(self.normalized_paths)
+        for path in candidate.normalized_paths:
+            if path not in approved:
+                raise ConflictError(
+                    Reason.MODIFIED,
+                    f"{path} now has mixed line endings. Prepare a fresh preview before converting to LF.",
+                )
         if not candidate.has_writes:
             raise ConflictError(
                 Reason.MODIFIED, "Reviewed edit no longer writes anything"
             )
-        return pending, candidate
+        return pending, candidate, draft
 
     def revalidate(self, live: Snapshot | FileSystem) -> ValidatedCommit:
         """Capture the full forward totals before publication starts."""
-        pending, candidate = self._replay(live)
+        pending, candidate, draft = self._replay(live, capture_undo=True)
         totals = diff_stats(candidate.batch.to_preview())
         return ValidatedCommit(
-            pending=pending,
+            pending=pending._for_reapplication(draft, candidate.batch),
             candidate=candidate,
             stats=candidate.batch.file_change_counts(),
             diff_stats=totals,
+        )
+
+    def _for_reapplication(
+        self, draft: VfsDraft, batch: FileBatch
+    ) -> PendingTransaction:
+        """Start with the exact files undo leaves in LF, before any moves."""
+        if not batch.normalized:
+            return self
+        inputs = NormalizedInputs(
+            {
+                origin: raw
+                for path, raw in batch.normalized.items()
+                if (origin := draft.namespace.origin_of(path)) is not None
+            }
+        )
+        return replace(
+            self,
+            steps=tuple(step.after_normalization(inputs, draft) for step in self.steps),
         )
 
 
@@ -344,6 +428,8 @@ class ValidatedCommit:
         return CommittedTransaction(
             steps=self.pending.steps,
             evidence=evidence,
+            mixed_originals=self.candidate.mixed_originals,
+            normalized_copies=self.candidate.normalized_copies,
             stats=self.stats,
             diff_stats=self.diff_stats,
         )
@@ -365,6 +451,8 @@ class CommittedTransaction:
     evidence: PhysicalEvidence
     stats: FileChangeStats
     diff_stats: str
+    mixed_originals: tuple[RemovedFile, ...] = ()
+    normalized_copies: tuple[VfsPath, ...] = ()
 
     @property
     def summary(self) -> ChangeSet:
@@ -373,20 +461,34 @@ class CommittedTransaction:
 
     def as_pending(self) -> PendingTransaction:
         """Retain steps, effects and the review fingerprint while dropping committed file guards after undo."""
-        return PendingTransaction(steps=self.steps)
+        return PendingTransaction(
+            steps=self.steps, normalized_paths=self.normalized_copies
+        )
 
     def verify_applied(self, live: Snapshot | FileSystem) -> None:
         """Check postimages without requiring the original first restoration gap."""
         fs = session(live)
         scope = self._verified_scope(fs)
-        self._reverse(fs, scope, retry=True)
+        draft = VfsDraft(fs.workspace)
+        for position, reviewed in enumerate(reversed(self.steps), start=1):
+            self._prepare_step_check(draft, fs, reviewed, ReferencePhase.RETRY)
+            draft.begin_step(include_ignored_glob=reviewed.step.include_ignored_glob)
+            verify_committed_step(draft, reviewed.effects)
+            if position < len(self.steps):
+                reviewed.reverse(draft, scope)
 
     def prepare_undo(self, live: Snapshot | FileSystem) -> ValidatedUndo:
         """Validate all inverse transitions before compiling their net writes."""
         fs = session(live)
         scope = self._verified_scope(fs)
-        draft, inverse = self._reverse(fs, scope, retry=False)
-        summary = ChangeSet.summarize(inverse)
+        draft = VfsDraft(fs.workspace)
+        inverse: list[ChangeSet] = []
+        for reviewed in reversed(self.steps):
+            self._prepare_step_check(draft, fs, reviewed, ReferencePhase.UNDO)
+            inverse.append(reviewed.reverse(draft, scope))
+        draft.namespace.cancel_created_moves(scope.cleanup_dirs)
+        draft.restore_mixed_originals(self.mixed_originals)
+        summary = ChangeSet.summarize(tuple(inverse))
         spec = _build_batch_spec(
             draft,
             summary,
@@ -397,38 +499,36 @@ class CommittedTransaction:
             effects=summary,
             batch=compile_batch(fs, spec, prior=self.evidence),
         )
+        if candidate.batch.normalized:
+            path = next(iter(candidate.batch.normalized))
+            raise ConflictError(
+                Reason.MODIFIED,
+                f"{path} now has mixed line endings. Restore its uniform line endings before undo.",
+            )
         return ValidatedUndo(committed=self, inverse=candidate)
 
-    def _reverse(
-        self, fs: FileSystem, scope: UndoScope, *, retry: bool
-    ) -> tuple[VfsDraft, tuple[ChangeSet, ...]]:
-        draft = VfsDraft(fs.workspace)
-        inverse: list[ChangeSet] = []
-        for position, reviewed in enumerate(reversed(self.steps), start=1):
-            phase = ReferencePhase.RETRY if retry else ReferencePhase.UNDO
-            paths = indexed_paths(draft, reviewed.effects, phase)
-            fs.verify_evidence_postimages(
-                self.evidence,
-                paths,
-                reason=Reason.AMBIGUOUS,
-                message="Repeated heading cannot be identified after revision drift",
-            )
-            draft.restore_definition_owners(reviewed.effects)
-            if retry:
-                draft.begin_step(
-                    include_ignored_glob=reviewed.step.include_ignored_glob
-                )
-                verify_committed_step(draft, reviewed.effects)
-                if position == len(self.steps):
-                    break
-            inverse.append(reviewed.reverse(draft, scope))
-        draft.namespace.cancel_created_moves(scope.cleanup_dirs)
-        return draft, tuple(inverse)
+    def _prepare_step_check(
+        self,
+        draft: VfsDraft,
+        fs: FileSystem,
+        reviewed: ReviewedStep,
+        phase: ReferencePhase,
+    ) -> None:
+        """Check ambiguous postimages before restoring reference definition ownership."""
+        verify_evidence_postimages(
+            fs,
+            self.evidence,
+            indexed_paths(draft, reviewed.effects, phase),
+            reason=Reason.AMBIGUOUS,
+            message="Repeated heading cannot be identified after revision drift",
+        )
+        draft.restore_definition_owners(reviewed.effects)
 
     def _verified_scope(self, fs: FileSystem) -> UndoScope:
         """Check committed identities and capture directory ownership once for this pass."""
-        scope = fs.verify_evidence(self.evidence)
-        fs.verify_created_files(
+        scope = verify_evidence(fs, self.evidence)
+        verify_created_files(
+            fs,
             self.evidence,
             surviving_restored_files(item.effects for item in self.steps),
         )
@@ -491,4 +591,8 @@ def plan(
     candidate = pending.compile(draft, fs)
     if not candidate.has_writes:
         return NoopResult(warnings=tuple(skipped))
-    return pending, candidate, tuple(skipped)
+    return (
+        replace(pending, normalized_paths=candidate.normalized_paths),
+        candidate,
+        tuple(skipped),
+    )

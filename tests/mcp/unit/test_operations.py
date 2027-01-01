@@ -1,5 +1,6 @@
 """MCP unit tests for operations."""
 
+import pytest
 from hypothesis import event, example, given
 from pydantic import TypeAdapter, ValidationError
 
@@ -8,10 +9,12 @@ from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import (
     ConflictError,
     InputError,
+    InputErrorCode,
     Reason,
 )
 from mdrefit.mcp.operations import McpEditOperation
 from mdrefit.operations import expand_steps
+from tests.assertions import raises_input
 from tests.op_strategies import mcp_op_payloads
 
 _MCP_OP_ADAPTER: TypeAdapter[McpEditOperation] = TypeAdapter(McpEditOperation)
@@ -60,8 +63,31 @@ def test_validated_mcp_requests_expand_to_steps_or_typed_errors(
     assert reason in (Reason.AMBIGUOUS, Reason.CONSTRAINT)
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"op": "remove", "paths": ["."]},
+        {"op": "move", "paths": ["./"], "destination": "handbook.md"},
+        {"op": "copy", "paths": [""], "destination": "out"},
+    ],
+    ids=["remove", "move", "copy"],
+)
+def test_operations_reject_workspace_root_source(payload: dict[str, object]) -> None:
+    model = _MCP_OP_ADAPTER.validate_python(payload)
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        expand_steps([model])
+
+
 def test_operation_paths_normalize_dot_and_dot_slash() -> None:
-    from mdrefit.domain.intents import Insert, Move, Patch, Remove, Update, UpdateScope
+    from mdrefit.domain.intents import (
+        Insert,
+        Move,
+        Patch,
+        QuerySource,
+        Remove,
+        Update,
+        UpdateScope,
+    )
     from mdrefit.mcp.operations import PatchOp
     from mdrefit.operations import (
         ContentQuery,
@@ -77,25 +103,33 @@ def test_operation_paths_normalize_dot_and_dot_slash() -> None:
     assert ContentQuery(root="./docs/a.md", select=".title").to_source().root == (
         VfsPath.parse("docs/a.md")
     )
-    copy_root = expand_steps([CopyOp(op="copy", paths=["."], destination="./out")])
+    copy_root = expand_steps(
+        [CopyOp(op="copy", paths=(".",), destination="./out", select=".path")]
+    )
     assert isinstance(copy_root[0].operation, Insert)
     assert copy_root[0].operation.destination.path == VfsPath.parse("out")
-    assert copy_root[0].operation.content == VfsPath()
-    copy_rel = expand_steps([CopyOp(op="copy", paths=["./a.md"], destination="out.md")])
+    assert copy_root[0].operation.content == QuerySource(root=VfsPath(), select=".path")
+    copy_rel = expand_steps(
+        [CopyOp(op="copy", paths=("./a.md",), destination="out.md")]
+    )
     assert isinstance(copy_rel[0].operation, Insert)
     assert copy_rel[0].operation.content == VfsPath.parse("a.md")
-    move_rel = expand_steps([MoveOp(op="move", paths=["./a.md"], destination=".")])
+    move_rel = expand_steps([MoveOp(op="move", paths=("./a.md",), destination=".")])
     assert isinstance(move_rel[0].operation, Move)
     assert move_rel[0].operation.destination.path == VfsPath()
     assert move_rel[0].operation.source == VfsPath.parse("a.md")
-    rm_rel = expand_steps([RemoveOp(op="remove", paths=["./a.md"])])
+    rm_rel = expand_steps([RemoveOp(op="remove", paths=("./a.md",))])
     assert isinstance(rm_rel[0].operation, Remove)
     assert rm_rel[0].operation.target == VfsPath.parse("a.md")
     insert, update, patch = expand_steps(
         [
             InsertOp(op="insert", destination="./", content="a"),
             UpdateOp(
-                op="update", paths=["./a.md"], scope=UpdateScope.PROSE, old="a", new="b"
+                op="update",
+                paths=("./a.md",),
+                scope=UpdateScope.PROSE,
+                old="a",
+                new="b",
             ),
             PatchOp(op="patch", path="./a.md", patch="@@\n-old\n+new\n"),
         ]

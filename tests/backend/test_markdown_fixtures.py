@@ -1,7 +1,6 @@
 """Focused backend tests over the curated single-file Markdown edge-case fixtures."""
 
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -9,7 +8,7 @@ from mdrefit.backend import Backend, open_live_workspace, resolve_cli_workspace
 from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import Reason
-from mdrefit.query import LinkStatus, VfsQuery, query_vfs
+from mdrefit.query import VfsQuery, query_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import prepare
 
@@ -346,7 +345,7 @@ def test_query_fixture_structures(name: str) -> None:
         workspace,
         VfsQuery(
             select='[.children[] | select(.kind == "frontmatter") | .path], '
-            "[walk | sections | [.path, .level, .line, .occurrence]]"
+            "[traverse | sections | [.path, .level, .line, .occurrence]]"
         ),
         root=VfsPath.parse(name),
     )
@@ -641,29 +640,26 @@ def test_complex_links_fixture_check_and_rebase(tmp_path: Path) -> None:
     backend = Backend.for_workspace(tmp_path)
     workspace = open_live_workspace(resolve_cli_workspace(str(tmp_path)))
 
+    root = VfsPath.parse("complex-links.md")
     broken = query_vfs(
         workspace,
-        VfsQuery(select=".audit.broken[]"),
-        root=VfsPath.parse("complex-links.md"),
+        VfsQuery(select=".audit.broken[] | [.target, .status]"),
+        root=root,
     )
-    broken_records = cast(list[dict[str, object]], list(broken.items))
-    assert [(r["target"], r["status"]) for r in broken_records] == [
-        ("badge.png", LinkStatus.BROKEN_FILE.value)
-    ]
+    assert broken.items == (["badge.png", "broken_file"],)
 
     all_links = query_vfs(
         workspace,
-        VfsQuery(select="walk | .resolved_links[]?"),
-        root=VfsPath.parse("complex-links.md"),
+        VfsQuery(select="traverse | .resolved_links[]? | [.target, .status]"),
+        root=root,
     )
-    all_records = cast(list[dict[str, object]], list(all_links.items))
-    statuses = {(r["target"], r["status"]) for r in all_records}
-    assert ("badge.png", "broken_file") in statuses
-    assert ("README.md#installation", "ok") in statuses
-    assert ("docs-guide.md#getting-started", "ok") in statuses
-    assert ("docs-guide.md", "ok") in statuses
-    assert ("https://example.com", "external") in statuses
-    assert all(r["target"] != "missing.md" for r in all_records)
+    assert all_links.items == (
+        ["badge.png", "broken_file"],
+        ["README.md#installation", "ok"],
+        ["docs-guide.md#getting-started", "ok"],
+        ["https://example.com", "external"],
+        ["docs-guide.md", "ok"],
+    )
 
     preview = prepare(
         backend,

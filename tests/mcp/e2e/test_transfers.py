@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict, IsPositiveInt
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import snapshot
@@ -44,9 +45,7 @@ async def test_extract_section_previews_both_directions_and_repairs_links(
         encoding="utf-8"
     )
     broken = await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
-    assert broken["meta"]["scanned"] > 0
-    assert broken["meta"]["skipped"] == []
-    assert broken["meta"]["total"] == 0
+    assert broken["meta"] == IsPartialDict(scanned=IsPositiveInt, skipped=[], total=0)
 
     undo_preview = await call_ok(
         mcp_client,
@@ -113,9 +112,9 @@ async def test_renaming_a_directory_repairs_backlinks_until_undo(
     assert (atlas_workspace / "handbook" / "guide.md").exists()
     assert "handbook/" in (atlas_workspace / "README.md").read_text(encoding="utf-8")
     broken_after = await call_ok(mcp_client, "query", {"select": ".audit.broken[]"})
-    assert broken_after["meta"]["scanned"] > 0
-    assert broken_after["meta"]["skipped"] == []
-    assert broken_after["meta"]["total"] == 0
+    assert broken_after["meta"] == IsPartialDict(
+        scanned=IsPositiveInt, skipped=[], total=0
+    )
 
     await call_ok(mcp_client, "undo_edit", ref)
     assert snapshot_tree(atlas_workspace) == before

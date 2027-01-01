@@ -28,16 +28,14 @@ from mdrefit.storage.batch import (
     PhysicalEvidence,
 )
 from mdrefit.storage.compilation import compile_batch
-from mdrefit.storage.filesystem import (
-    FileSystem,
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.evidence import verify_fs_relocation, verify_physical_guards
+from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.ignores import IgnoreCache
 from mdrefit.storage.projection import ProjectedWorkspace
 from mdrefit.storage.workspace import (
     FileIdentity,
     FileRevision,
+    path_to_vfs,
     resolve_rename_path,
 )
 from tests.assertions import raises_conflict, raises_storage
@@ -93,16 +91,16 @@ def test_virtual_reads_list_only_requested_dirs_and_parse_on_demand(
         VfsEntryKind.DOCUMENT,
     ]
     assert reader.listed == [folder]
-    entry = draft.resolve(path_to_vfs(guide))
+    entry = draft.bindings.resolve(path_to_vfs(guide))
     assert entry is not None
     assert entry.kind is VfsEntryKind.DOCUMENT
     assert not reader.read
     assert not parsed
     assert isinstance(reader.guards()[guide], FsEntry)
-    assert draft.read_text(path_to_vfs(guide)) == "# Guide\n\nBody."
+    assert draft.bindings.read_text(path_to_vfs(guide)) == "# Guide\n\nBody."
     assert not parsed
     assert isinstance(reader.guards()[guide], FileRevision)
-    heading = draft.resolve(VfsPath.parse("docs/guide.md/# Guide"))
+    heading = draft.bindings.resolve(VfsPath.parse("docs/guide.md/# Guide"))
     assert heading is not None
     assert heading.kind is VfsEntryKind.SECTION
     assert parsed == ["# Guide\n\nBody."]
@@ -110,10 +108,10 @@ def test_virtual_reads_list_only_requested_dirs_and_parse_on_demand(
     assert reader.listed == [folder]
     missing = folder / "missing.md"
     assert missing not in reader.guards()
-    assert draft.resolve(path_to_vfs(missing)) is None
+    assert draft.bindings.resolve(path_to_vfs(missing)) is None
     assert reader.guards()[missing] is None
     fresh = VfsDraft(CountingReader(Snapshot({guide: b"# Revised\n"})).workspace)
-    assert fresh.read_text(path_to_vfs(guide)) == "# Revised\n"
+    assert fresh.bindings.read_text(path_to_vfs(guide)) == "# Revised\n"
 
 
 def test_body_transaction_does_not_discover_unrelated_markdown() -> None:
@@ -147,8 +145,12 @@ def test_mixed_eol_physical_move_reads_no_text_without_link_repair() -> None:
     raw = b"# Guide\r\n\n[Index](../index.md)\n"
     base = Snapshot({source: raw, index: b"[Guide](docs/guide.md)\n"})
     move = (move_file(source, receiver),)
-    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
-        plan(CountingReader(base), move, repair_links=True)
+    repaired, _ = plan(CountingReader(base), move, repair_links=True)
+    _, applied = commit(base, repaired)
+    assert applied.files == {
+        receiver: b"# Guide\n\n[Index](index.md)\n",
+        index: b"[Guide](guide.md)\n",
+    }
     fs = CountingReader(base)
     tx, _ = plan(fs, move, repair_links=False)
     apply = CountingReader(base)
@@ -265,8 +267,8 @@ def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
 
     validated = tx.revalidate(FileSystem(base))
     with raises_conflict(Reason.MODIFIED):
-        FileSystem(late).verify_physical_guards(
-            validated.candidate.batch.guards, all_strict=True
+        verify_physical_guards(
+            FileSystem(late), validated.candidate.batch.guards, all_strict=True
         )
     assert_original_preview()
     published = Snapshot(
@@ -365,18 +367,18 @@ def test_include_ignored_glob_skips_unrelated_ignored_dirs_and_propagates_to_rel
 @pytest.mark.parametrize(
     ("raw", "code"),
     [
-        (b"# Guide\r\n\nBody.", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
+        (b"# Guide\r\rBody.", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
         (b"# Guide\n\xff", StorageErrorCode.DECODE_ERROR),
     ],
 )
 def test_invalid_text_is_refused_only_when_read(
     raw: bytes, code: StorageErrorCode
 ) -> None:
-    path = PurePosixPath("guide.md")
+    path = PurePosixPath("docs/guide.md")
     draft = VfsDraft(FileSystem(Snapshot({path: raw})).workspace)
-    assert draft.resolve(path_to_vfs(path)) is not None
-    with raises_storage(code):
-        draft.read_text(path_to_vfs(path))
+    assert draft.bindings.resolve(path_to_vfs(path)) is not None
+    with raises_storage(code, match=r"docs/guide\.md"):
+        draft.bindings.read_text(path_to_vfs(path))
 
 
 @pytest.mark.parametrize("first", ["bytes", "text"])
@@ -474,8 +476,8 @@ def test_rename_checks_an_occupied_exact_destination_and_late_guard() -> None:
         tx.revalidate(FileSystem(occupied_snap))
     validated = tx.revalidate(vacancy)
     with raises_conflict(Reason.OCCUPIED):
-        FileSystem(occupied_snap).verify_physical_guards(
-            validated.candidate.batch.guards
+        verify_physical_guards(
+            FileSystem(occupied_snap), validated.candidate.batch.guards
         )
 
 
@@ -491,8 +493,8 @@ def test_rename_checks_an_occupied_destination_with_different_spelling() -> None
         plan(FileSystem(base), moves)
     vacancy = Snapshot({source: b"# Source\n"}, case_insensitive=True)
     validated = plan(FileSystem(vacancy), moves)[0].revalidate(vacancy)
-    with raises_conflict(Reason.OCCUPIED):
-        FileSystem(base).verify_physical_guards(validated.candidate.batch.guards)
+    with raises_conflict(Reason.OCCUPIED, match=r"GUIDE\.md.*guide\.md"):
+        verify_physical_guards(FileSystem(base), validated.candidate.batch.guards)
 
 
 def test_moved_unloaded_descendant_keeps_its_physical_origin() -> None:
@@ -553,6 +555,38 @@ def test_snapshot_listing_validates_gitignore_rules(raw: bytes) -> None:
     )
     with raises_storage(StorageErrorCode.IO_ERROR):
         fs.workspace.list_children(VfsPath())
+
+
+@pytest.mark.parametrize(
+    ("case_insensitive", "expected"),
+    [(False, ["Z.md", "a.md", "ignored.md"]), (True, ["a.md", "ignored.md", "Z.md"])],
+)
+def test_snapshot_case_controls_sorting_globs_and_ignore_rules(
+    case_insensitive: bool, expected: list[str]
+) -> None:
+    fs = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath("docs/.gitignore"): b"IGNORED.md\n",
+                PurePosixPath("docs/ignored.md"): b"",
+                PurePosixPath("docs/Z.md"): b"",
+                PurePosixPath("docs/a.md"): b"",
+            },
+            case_insensitive=case_insensitive,
+        )
+    )
+    root = VfsPath.parse("docs")
+    target = VfsPath.parse("docs/ignored.md")
+    projected = fs.workspace.for_projection(VfsDraft(fs.workspace).view)
+    for view in (fs.workspace, projected):
+        assert view.is_ignored(target) is case_insensitive
+        assert view.is_ignored(target, opt_in=root) is case_insensitive
+        visible = view.list_children(root, ListingOptions(exclude_globs=("**/z.md",)))
+        assert [entry.path.name for entry in visible] == (
+            [".gitignore", "a.md"] if case_insensitive else [".gitignore", *expected]
+        )
+    children = fs.raw_direct_children(PurePosixPath("docs"))
+    assert [path.name for path in children] == [".gitignore", *expected]
 
 
 def test_draft_refreshes_ignore_rules_after_removing_gitignore() -> None:
@@ -939,7 +973,7 @@ def test_ignored_query_root_scopes_live_and_staged_children_across_depths() -> N
     )
 
     for view in (draft.view, ProjectedWorkspace(fs.workspace, batch)):
-        paths = query_vfs(view, VfsQuery(select="walk_fs | .path"), root=root)
+        paths = query_vfs(view, VfsQuery(select="traverse_fs | .path"), root=root)
         assert set(paths.items) == {
             str(root),
             "ignored/.gitignore",
@@ -966,7 +1000,8 @@ def test_nested_negation_cannot_mutate_another_directorys_rules() -> None:
         {
             PurePosixPath(".gitignore"): b"*.md\n",
             PurePosixPath("allowed/.gitignore"): b"!note.md\n",
-        }
+        },
+        fold_case=False,
     )
     assert not rules.is_ignored(PurePosixPath("allowed/note.md"), is_dir=False)
     assert rules.is_ignored(PurePosixPath("other/note.md"), is_dir=False)
@@ -1029,7 +1064,7 @@ def test_replacement_inventory_rejects_untracked_link(
 
     monkeypatch.setattr(Path, "is_symlink", is_link)
     with raises_storage(StorageErrorCode.SYMLINK_UNSUPPORTED):
-        fs.verify_fs_relocation(move, replacements={src: replacement})
+        verify_fs_relocation(fs, move, replacements={src: replacement})
 
 
 def test_verify_evidence_rejects_symlink_added_in_relocated_dir(
@@ -1102,7 +1137,7 @@ def test_ignore_cache_rejects_malformed_escape(tmp_path: Path) -> None:
     bad_ign_ws.mkdir()
     (bad_ign_ws / ".gitignore").write_text("trailing\\\n", encoding="utf-8")
     with raises_storage(StorageErrorCode.IO_ERROR):
-        IgnoreCache(bad_ign_ws.resolve()).is_ignored(
+        IgnoreCache(bad_ign_ws.resolve(), fold_case=False).is_ignored(
             PurePosixPath("a.md"), is_dir=False
         )
 
@@ -1113,7 +1148,7 @@ def test_ignore_cache_inherits_parent_repo_rules(tmp_path: Path) -> None:
     nested.mkdir(parents=True)
     (parent / ".gitignore").write_text("ignored_sub/\n*.log\n", encoding="utf-8")
     (nested / "app.log").write_text("log", encoding="utf-8")
-    assert IgnoreCache(nested.resolve()).is_ignored(
+    assert IgnoreCache(nested.resolve(), fold_case=False).is_ignored(
         PurePosixPath("app.log"), is_dir=False
     )
 
@@ -1125,7 +1160,7 @@ def test_filesystem_enforces_file_size_limit_and_directory_read_error(
     (real_ws / "sub").mkdir(parents=True)
     (real_ws / "huge.bin").write_bytes(b"a" * (MAX_FILE_BYTES + 1))
     fs = FileSystem(real_ws)
-    with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE, match=r"huge\.bin"):
         fs.workspace.read_bytes(VfsPath.parse("huge.bin"))
     with raises_storage(StorageErrorCode.IO_ERROR, match="Cannot read directory"):
         fs.workspace.read_text(VfsPath.parse("sub"))
@@ -1145,7 +1180,7 @@ def test_ignore_cache_snapshot_independent_of_cwd(
         PurePosixPath("notes.md"): b"# Notes\n",
         PurePosixPath("debug.log"): b"log\n",
     }
-    cache = IgnoreCache(files)
+    cache = IgnoreCache(files, fold_case=False)
     monkeypatch.chdir(dir_a)
     assert cache.is_ignored(PurePosixPath("debug.log"), is_dir=False)
     assert not cache.is_ignored(PurePosixPath("notes.md"), is_dir=False)

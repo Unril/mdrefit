@@ -21,26 +21,26 @@ hero:
 
 ## Common queries
 
-After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run these read-only queries from the root of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Copy the command after `$`. The lines below it show the result.
+After [installation](/mdrefit/guides/getting-started/#install-mdrefit), run `mdrefit query` in your project to list its top-level entries. Pick a Markdown file and run `mdrefit query FILE -s 'traverse | sections | .path'` to see the address of each heading.
 
-Try the first two commands with your own file in place of `docs/setup.md`. Keep `-s tree` for an outline or `-s 'walk | sections | .path'` for section paths. `-F plain` prints each result as plain text. Learn [how to read a jq query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) to adapt the other examples.
+The examples below show [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Copy the command after `$` and substitute your own paths. `-F text` keeps strings unquoted in a pipe. Learn [how to read a jq query](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) to adapt the filters.
 
 <!-- examples:queries -->
 
 **Print a document’s heading tree.**
 
 ```sh
-$ mdrefit query docs/setup.md -s tree -F plain
+$ mdrefit query docs/setup.md -s tree
 setup.md
 └── Setup
     ├── Requirements
     └── Install
 ```
 
-**List the exact path to each heading.**
+**Use `traverse | sections` to visit each heading and `.path` to read its exact address.**
 
 ```sh
-$ mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
+$ mdrefit query docs/setup.md -s 'traverse | sections | .path'
 docs/setup.md/# Setup
 docs/setup.md/# Setup/## Requirements
 docs/setup.md/# Setup/## Install
@@ -62,7 +62,7 @@ uv sync
 **Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.**
 
 ```sh
-$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
+$ mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]'
 README.md
 docs/guide.md
 ```
@@ -70,7 +70,7 @@ docs/guide.md
 **Read just the `status` field from a document’s frontmatter.**
 
 ```sh
-$ mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+$ mdrefit query docs/operations.md -s '.frontmatter.status'
 reviewed
 ```
 
@@ -172,6 +172,6 @@ Undo uses [saved history](/mdrefit/concepts/safety-and-transactions/#manage-save
 | - | - |
 | [Markdown paths](/mdrefit/concepts/virtual-paths/) | Address files, headings (H1-H6), YAML or TOML frontmatter and closing reference definitions. |
 | [Queries](/mdrefit/guides/querying-with-jq/) | Use jq to filter [fields](/mdrefit/reference/query-fields/) such as heading levels, incoming links and preview diffs. |
-| [Formatting](/mdrefit/concepts/safety-and-transactions/#formatting-fidelity-and-link-repair-guarantees) | Preserve untouched text, fenced code, indentation, the UTF-8 BOM and line endings. |
+| [Formatting](/mdrefit/concepts/safety-and-transactions/#formatting-fidelity-and-link-repair-guarantees) | Preserve untouched text, fenced code, indentation, the UTF-8 BOM and uniform line endings. |
 | [Link repair](/mdrefit/guides/cli-workflows/#rename-a-file-or-directory) | Update local links, images and reference definitions, including heading anchors. Leave web URLs, `[[wikilinks]]` and site paths such as `/docs/...` alone. |
 | [Safety limits](/mdrefit/concepts/safety-and-transactions/#size-limits) | Respect `.gitignore` during scans. Reads can follow links outside the workspace. Writes stay inside it. Allow about 5 MiB per file and 20 MiB of undo data per edit. |

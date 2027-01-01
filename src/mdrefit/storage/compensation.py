@@ -11,6 +11,7 @@ from ..errors import (
     StorageErrorCode,
     TransactionCode,
     TransactionError,
+    storage_warning,
 )
 from .batch import FsEntry, FsMove, LiveInventory, RestoredPublicationError
 from .fs_staging import remap_move_keys
@@ -277,7 +278,9 @@ class BatchCompensator:
             and error.code is TransactionCode.FILE_CHANGED
         ):
             for warning in self._session.cleanup_tracked_dirs():
-                logger.warning("Cleanup warning after aborted publication: %s", warning)
+                storage_warning(
+                    logger, f"Cleanup warning after aborted publication: {warning}"
+                )
             raise error
         restored = self._session.begin_rollback()
         problems.extend(self._rollback_completed(restored, uncertain))

@@ -16,13 +16,62 @@ from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import (
     Reason,
 )
-from mdrefit.storage.filesystem import (
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, commit_validated, move_file, plan, publish
+
+
+def test_undo_insert_preserves_existing_backlinks_and_refuses_new_occurrences() -> None:
+    guide, notes = PurePosixPath("guide.md"), PurePosixPath("notes.md")
+    backlink = b"[Ref](guide.md#ref)\n"
+    base = Snapshot({guide: b"# Guide\n\n[Ref](#ref)\n", notes: backlink})
+    insert = Insert(
+        content="## Ref\n\nHello.\n",
+        destination=VfsDestination.parse("guide.md/# Guide"),
+    )
+    tx, _ = plan(base, (insert,))
+    committed, live = commit(base, tx)
+
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+    for extra in (backlink, b"[New](guide.md#ref)\n"):
+        changed = Snapshot(dict(live.files) | {notes: backlink + extra})
+        with raises_conflict(Reason.MODIFIED):
+            committed.prepare_undo(changed)
+
+
+def test_undo_insert_matches_backlink_after_duplicate_heading_renumbering() -> None:
+    guide = PurePosixPath("guide.md")
+    backlink = b"[old](#ref-1)\n"
+    base = Snapshot({guide: b"# Guide\n\n## Ref\n\n" + backlink})
+    insert = Insert(
+        content="## Ref\n\nNew.\n\n",
+        destination=VfsDestination.parse("guide.md/# Guide", before="## Ref"),
+    )
+    tx, _ = plan(base, (insert,))
+    committed, live = commit(base, tx)
+
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+
+
+def test_undo_move_restores_a_dangling_backlink_but_rejects_a_duplicate() -> None:
+    guide, notes = PurePosixPath("guide.md"), PurePosixPath("notes.md")
+    backlink = b"[Setup](guide.md#setup)\n"
+    base = Snapshot(
+        {guide: b"# Guide\n", notes: b"# Notes\n\n" + backlink + b"\n## Setup\n"}
+    )
+    move = Move(
+        source=VfsPath.parse("notes.md/# Notes/## Setup"),
+        destination=VfsDestination.parse("guide.md/# Guide"),
+    )
+    tx, _ = plan(base, (move,))
+    committed, live = commit(base, tx)
+
+    assert publish(live, committed.prepare_undo(live).inverse) == base
+    changed = Snapshot(dict(live.files) | {notes: live.files[notes] + backlink})
+    with raises_conflict(Reason.MODIFIED):
+        committed.prepare_undo(changed)
 
 
 def test_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly() -> None:

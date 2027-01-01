@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 
 from ..errors import ConflictError, Reason
+from .binding import BoundOwner
 from .changes import ChangeSet, DerivedKind, ReplayMode
 from .documents import (
     Document,
@@ -15,33 +16,18 @@ from .documents import (
     TextSplice,
     heading_separator,
 )
-from .draft import BoundOwner, VfsDraft
+from .draft import VfsDraft
 from .edits import CharOffset, Edit, apply_edits
 from .intents import Update, UpdateScope
 from .markdown import OpenFence
 from .matching import is_heading_level_edit, replacement_starts, substitution_edits
-from .paths import VfsPath
 from .text import missing_blank_separator
 
 __all__ = [
     "apply_update",
-    "file_link_endpoints",
     "join_empty_body",
     "review_update",
 ]
-
-
-def file_link_endpoints(update: Update) -> tuple[VfsPath, VfsPath]:
-    """Parse and validate non-root workspace-relative endpoints for a FILE_LINK update."""
-    assert update.old
-    old, new = VfsPath.parse(update.old), VfsPath.parse(update.replacement)
-    if not old.parts or not new.parts:
-        raise ConflictError(
-            Reason.CONSTRAINT, "FILE_LINK needs workspace-relative file paths"
-        )
-    old.physical_parts()
-    new.physical_parts()
-    return old, new
 
 
 type _Match = tuple[Owner, Fragment, list[int]]
@@ -110,7 +96,7 @@ def _match_scope(bound: BoundOwner, operation: Update) -> ProseExclusions | None
 def review_update(draft: VfsDraft, operation: Update, effects: ChangeSet) -> ChangeSet:
     """Capture remaining matches and direct replacements after all link repairs."""
     if operation.is_trackable and operation.old and not effects.edits_heading:
-        bound = draft.bind_owner(operation.target)
+        bound = draft.bindings.bind_owner(operation.target)
         exclusions = _match_scope(bound, operation)
         count = _match_count(_match_update(bound.owner, operation, exclusions))
         effects = replace(effects, target_counts={operation.target: count})
@@ -135,9 +121,7 @@ def _metadata_replacement(interior: str, operation: Update) -> tuple[str, int]:
 
 def _update_metadata(draft: VfsDraft, operation: Update) -> None:
     """Replace matching text (or whole interior when old is None) inside frontmatter."""
-    bound = draft.bind_block(operation.target)
-    if operation.scope not in (UpdateScope.ALL, UpdateScope.BODY):
-        raise ConflictError(Reason.CONSTRAINT, "Metadata requires BODY or ALL scope")
+    bound = draft.bindings.bind_block(operation.target)
     metadata = bound.document.frontmatter
     assert metadata is not None
     interior = metadata.interior
@@ -170,10 +154,14 @@ def join_empty_body(draft: VfsDraft, bound: BoundOwner) -> bool:
 def _body_separator(document: Document, owner: Owner, replacement: str) -> str:
     """Protect the next heading or closing definitions from the replacement body."""
     if (following := document.following_heading(owner)) is not None:
-        fence = OpenFence.at_end(replacement)
-        if following.style == "setext" and fence is None:
+        if fence := OpenFence.at_end(replacement):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Body ends with an unclosed code fence (replacement line {fence.line})",
+            )
+        if following.style == "setext":
             return missing_blank_separator(replacement)
-        return heading_separator(replacement, fence)
+        return heading_separator(replacement, None)
     return missing_blank_separator(replacement) if document.references else ""
 
 
@@ -327,16 +315,12 @@ def _apply_matched_update(
 def apply_update(draft: VfsDraft, operation: Update) -> None:
     """Apply a contextual, whole-fragment, or scoped update and record undo warnings."""
     if operation.target.is_references:
-        if operation.scope not in (UpdateScope.ALL, UpdateScope.BODY):
-            raise ConflictError(
-                Reason.CONSTRAINT, "References require BODY or ALL scope"
-            )
-        bound = draft.bind_block(operation.target)
+        bound = draft.bindings.bind_block(operation.target)
     elif operation.target.is_metadata:
         _update_metadata(draft, operation)
         return
     else:
-        bound = draft.bind_owner(operation.target)
+        bound = draft.bindings.bind_owner(operation.target)
     if operation.old is None:
         _whole_fragment_update(draft, bound, operation)
         return

@@ -1,23 +1,18 @@
-"""Cooperative cross-process workspace lock, SIGINT deferral, and cancellation helpers."""
+"""Cooperative cross-process workspace locking."""
 
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = [
-    "anyio",
-    "asyncio",
     "filelock",
 ]
 
-import signal
 import stat
-from asyncio import CancelledError
 from collections.abc import Generator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from pathlib import Path
-from threading import current_thread, get_ident, main_thread
+from threading import get_ident
 from types import TracebackType
 from typing import Self
 
-from anyio import NoEventLoopError, from_thread, get_cancelled_exc_class
 from filelock import FileLock, Timeout
 
 from ..errors import (
@@ -27,6 +22,7 @@ from ..errors import (
     TransactionError,
 )
 from .roots import LOCKS_DIR_NAME, lock_path_for_key, workspace_key_for_resolved_root
+from .signals import check_cancellation
 from .workspace import (
     ensure_real_directory,
     is_symlink_or_junction,
@@ -35,10 +31,6 @@ from .workspace import (
 
 __all__ = [
     "WorkspaceLock",
-    "check_cancellation",
-    "defer_sigint",
-    "is_cancellation",
-    "is_compensable",
     "try_workspace_lock",
 ]
 
@@ -50,50 +42,6 @@ def _abort_if_cancelled() -> bool:
     """Check AnyIO cancellation during lock polling; filelock expects a bool."""
     check_cancellation()
     return False
-
-
-def check_cancellation() -> None:
-    """Check for cancellation in AnyIO workers and return silently outside them."""
-    with suppress(NoEventLoopError):
-        from_thread.check_cancelled()
-
-
-def is_cancellation(error: BaseException) -> bool:
-    """Report whether error is an asyncio or active AnyIO cancellation exception."""
-    if isinstance(error, CancelledError):
-        return True
-    with suppress(NoEventLoopError):
-        return isinstance(error, get_cancelled_exc_class())
-    return False
-
-
-def is_compensable(error: BaseException) -> bool:
-    """Report whether publication should compensate this failure before re-raising."""
-    return isinstance(error, (Exception, KeyboardInterrupt)) or is_cancellation(error)
-
-
-@contextmanager
-def defer_sigint() -> Generator[None]:
-    """Defer SIGINT during publication on the main thread with the default handler."""
-    if (
-        current_thread() is not main_thread()
-        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
-    ):
-        yield
-        return
-    interrupted = False
-
-    def _capture(_signum: int, _frame: object) -> None:
-        nonlocal interrupted
-        interrupted = True
-
-    signal.signal(signal.SIGINT, _capture)
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-    if interrupted:
-        raise KeyboardInterrupt
 
 
 def _validate_lock_entry(path: Path) -> None:

@@ -5,42 +5,11 @@ description: Read a section, find incoming links, generate a table of contents a
 
 ## Your first query
 
-Start in a copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). mdrefit includes a jq interpreter, so you can run these examples without installing jq.
+Start with a [copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace) or substitute a section from your own file. Find its exact address with `mdrefit query FILE -s 'traverse | sections | .path'`. For a two-file walkthrough, see [Getting Started](/mdrefit/guides/getting-started/#inspect-a-workspace).
 
-In the first command, `docs/setup.md` is the file to read, `-s tree` asks for its heading tree and `-F plain` prints each line without JSON quotes. Try replacing just the filename.
+Without `-s`, a section query returns its text. Add `-s '.'` for its path and kind, `-s 'keys'` to list available fields or `-s 'describe'` for its summary and field types.
 
 <!-- examples:start -->
-
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
-
-Print a document’s heading tree.
-
-```sh
-mdrefit query docs/setup.md -s tree -F plain
-```
-
-```text title="stdout"
-setup.md
-└── Setup
-    ├── Requirements
-    └── Install
-```
-
-Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
-
-List the exact path to each heading.
-
-```sh
-mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
-```
-
-```text title="stdout"
-docs/setup.md/# Setup
-docs/setup.md/# Setup/## Requirements
-docs/setup.md/# Setup/## Install
-```
-
-Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
 
 Read only the Install section.
 
@@ -66,22 +35,68 @@ The expression after `-s` starts with one input, the file or section you named. 
 
 <!-- examples:basics -->
 
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
-
-Start at one section. The dot means the current input. `.title` reads its heading text.
+A whole node returns its path and kind. Use `keys` on the same input to see which fields you can request.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.' -F ndjson
+```
+
+```text title="stdout"
+{"path":"docs/setup.md/# Setup/## Install","kind":"section"}
+```
+
+Discover a directory’s available fields and declared types alongside its path and kind.
+
+```sh
+mdrefit query docs -s 'describe' -F json
+```
+
+<!-- dprint-ignore -->
+```json title="stdout"
+[
+  {
+    "path": "docs",
+    "kind": "directory",
+    "fields": {
+      "audit": "audit",
+      "backlinks": "link[]",
+      "children": "node[]",
+      "depth": "integer",
+      "depth_fs": "integer",
+      "depth_h": "integer",
+      "kind": "string",
+      "name": "string",
+      "parent": "string",
+      "path": "string"
+    }
+  }
+]
+```
+
+Describe a scalar to see its type.
+
+```sh
+mdrefit query docs -s '.depth | describe' -F ndjson
+```
+
+```text title="stdout"
+"integer"
+```
+
+Read one section’s heading text with `.title`.
+
+```sh
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title'
 ```
 
 ```text title="stdout"
 Install
 ```
 
-Start at the file instead. Visit its nodes, keep sections and read each title.
+Start at the file and read each heading’s title.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
+mdrefit query docs/setup.md -s 'traverse | sections | .title'
 ```
 
 ```text title="stdout"
@@ -93,7 +108,7 @@ Install
 Keep only level-two headings. `select` passes on each section where the test is true. `==` tests equality.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | .title' -F plain
+mdrefit query docs/setup.md -s 'traverse | sections | select(.level == 2) | .title'
 ```
 
 ```text title="stdout"
@@ -104,58 +119,64 @@ Install
 Ask for two fields per section. `{title, path}` creates an object. Use `-F ndjson` to print one JSON value per line.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | {title, path}' -F ndjson
+mdrefit query docs/setup.md -s 'traverse | sections | select(.level == 2) | {title, path}' -F ndjson
 ```
 
 ```text title="stdout"
-{"title": "Requirements", "path": "docs/setup.md/# Setup/## Requirements"}
-{"title": "Install", "path": "docs/setup.md/# Setup/## Install"}
+{"title":"Requirements","path":"docs/setup.md/# Setup/## Requirements"}
+{"title":"Install","path":"docs/setup.md/# Setup/## Install"}
 ```
 
-Collect all three titles in one array by wrapping the expression in brackets.
+Choose `-F json` to collect the three titles in a single array.
 
 ```sh
-mdrefit query docs/setup.md -s '[walk | sections | .title]' -F ndjson
+mdrefit query docs/setup.md -s 'traverse | sections | .title' -F json
 ```
 
-```text title="stdout"
+<!-- dprint-ignore -->
+```json title="stdout"
 ["Setup", "Requirements", "Install"]
 ```
 
 <!-- /examples -->
 
-Brackets work in both directions. `[expression]` collects results into an array. Adding `[]` after an array, as in `.children[]`, gives you one result per item.
+You can also collect the titles inside jq with `[traverse | sections | .title]`. That produces one array value. Use `-F ndjson` to print it on one line. Adding `[]` after an array, as in `.children[]`, gives you one result per item.
 
 Use the [jq manual](https://jqlang.org/manual/) for the language and [mdrefit’s fields and helpers](/mdrefit/reference/query-fields/) for what you can ask about a file, section or edit.
 
 ### Combine an outline with a query
 
-`tree` emits one line at a time. Use `[tree]` for an array of lines or `[tree] | join("\n")` for one multiline string. For clickable Markdown links, [generate a table of contents](#generate-a-table-of-contents) with `walk | toc`.
+`tree` prints the selected root, directories, files and headings, skipping metadata blocks. With `traverse | tree`, every node starts a new outline, so branches repeat. Use `[tree]` for an array of lines or `[tree] | join("\n")` for one multiline string.
 
-- **Choose a branch first.** `walk | sections | select(.title == "Move a guide") | tree` prints the matching section and its children.
+`tree(0)` prints only the root. `tree(1)` adds its children, and `tree(2)` adds its grandchildren. From a directory, the headings of an immediate child document start at depth 2.
+
+- **Choose a branch first.** `traverse | sections | select(.title == "Move a guide") | tree` prints the matching section and its descendants.
 - **Search the printed lines.** `tree | select(contains("Install"))` keeps only matching lines, with their original indentation and branch marks.
 
 <!-- examples:tree -->
 
-**Before** — `docs/tutorials` contains three documents. In `docs/operations.md`, the Move a guide section has two child headings.
-
-List a directory tree without opening each document.
+List the immediate children of `docs` without descending into subdirectories or opening files.
 
 ```sh
-mdrefit query docs/tutorials -s tree -F plain
+mdrefit query docs -s 'tree(1)'
 ```
 
 ```text title="stdout"
-tutorials
-├── first-note.md
+docs
+├── archive
+├── concepts
+├── guide.md
 ├── index.md
-└── organize.md
+├── operations.md
+├── reference
+├── setup.md
+└── tutorials
 ```
 
 Start at one section to see only its heading and descendants.
 
 ```sh
-mdrefit query 'docs/operations.md/# Operations/## Move a guide' -s tree -F plain
+mdrefit query 'docs/operations.md/# Operations/## Move a guide' -s tree
 ```
 
 ```text title="stdout"
@@ -167,11 +188,14 @@ Move a guide
 Filter documents before opening them. Collect the lines with `[tree]` to keep each outline with its file path.
 
 ```sh
-mdrefit query docs -s 'walk_fs | documents | select(.name == "setup.md") | {path, outline: [tree]}' -F ndjson
+mdrefit query docs -s 'traverse_fs | documents | select(.name == "setup.md") | {path, outline: [tree]}' -F text
 ```
 
 ```text title="stdout"
-{"path": "docs/setup.md", "outline": ["setup.md", "└── Setup", "    ├── Requirements", "    └── Install"]}
+{
+  "path": "docs/setup.md",
+  "outline": ["setup.md", "└── Setup", "    ├── Requirements", "    └── Install"]
+}
 ```
 
 <!-- /examples -->
@@ -180,12 +204,10 @@ mdrefit query docs -s 'walk_fs | documents | select(.name == "setup.md") | {path
 
 <!-- examples:style -->
 
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
-
 Check the document’s heading style.
 
 ```sh
-mdrefit query docs/setup.md -s '.heading_style' -F plain
+mdrefit query docs/setup.md -s '.heading_style'
 ```
 
 ```text title="stdout"
@@ -201,8 +223,6 @@ When copying or moving sections into another document, mdrefit matches the desti
 ### Read just the body or immediate children
 
 <!-- examples:body -->
-
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
 Read just the direct body. The heading and any child sections are excluded.
 
@@ -220,8 +240,6 @@ uv sync
 ```
 ````
 
-**Before** — The `docs` directory contains 15 Markdown documents in several subdirectories.
-
 List immediate children and file sizes without opening the documents.
 
 ```sh
@@ -229,53 +247,53 @@ mdrefit query docs -s '.children[] | {path, kind, n_bytes}' -F ndjson
 ```
 
 ```text title="stdout"
-{"path": "docs/archive", "kind": "directory", "n_bytes": null}
-{"path": "docs/concepts", "kind": "directory", "n_bytes": null}
-{"path": "docs/guide.md", "kind": "document", "n_bytes": 1430}
-{"path": "docs/index.md", "kind": "document", "n_bytes": 1429}
-{"path": "docs/operations.md", "kind": "document", "n_bytes": 3006}
-{"path": "docs/reference", "kind": "directory", "n_bytes": null}
-{"path": "docs/setup.md", "kind": "document", "n_bytes": 818}
-{"path": "docs/tutorials", "kind": "directory", "n_bytes": null}
+{"path":"docs/archive","kind":"directory","n_bytes":null}
+{"path":"docs/concepts","kind":"directory","n_bytes":null}
+{"path":"docs/guide.md","kind":"document","n_bytes":1430}
+{"path":"docs/index.md","kind":"document","n_bytes":1429}
+{"path":"docs/operations.md","kind":"document","n_bytes":3006}
+{"path":"docs/reference","kind":"directory","n_bytes":null}
+{"path":"docs/setup.md","kind":"document","n_bytes":818}
+{"path":"docs/tutorials","kind":"directory","n_bytes":null}
 ```
 
 <!-- /examples -->
 
 ## Choose how far to search
 
-Use `.children[]` for one level. Both walks include the starting node. In this part of Atlas, `walk_fs` finds the files in `docs` and its subfolders. Only `walk` continues inside Markdown files.
+Use `.children[]` for one level. Both `traverse_fs` and `traverse` include the starting node. `traverse_fs` stops at files without reading their contents. `traverse` also visits headings and metadata blocks.
 
 ```mermaid
 treeView
-    accTitle: Where each walk stops
-    accDescr: Both walks visit docs, its subfolders and their files. Only walk visits the headings inside setup.md.
+    accTitle: Where each traversal stops
+    accDescr: Both helpers visit docs, its subfolders and their files. Only traverse visits the headings inside setup.md.
     docs/
-        setup.md ## walk_fs stops here
-            Setup ## walk continues
+        setup.md ## traverse_fs stops here
+            Setup ## traverse continues
                 Requirements
                 Install
         tutorials/
             first-note.md
 ```
 
-Try these expressions with `mdrefit query docs -s 'EXPRESSION' -F plain` or pass them as MCP `select` with `root` set to `docs`.
+Filter the nodes with `files`, `documents` or `sections`. For example, `traverse | sections` on a section emits that section first, while `toc` starts with its children.
+
+Try these expressions with `mdrefit query docs -s 'EXPRESSION'` or pass them as MCP `select` with `root` set to `docs`.
 
 - Files directly in the folder — `.children[] | files | .path`
-- Files in the folder and all subfolders — `walk_fs | files | .path`
-- Headings in direct child documents — `.children[] | documents | walk | sections | .path`
-- Headings across the whole tree — `walk | sections | .path`
-- Subfolder names at every depth, excluding the starting folder — `.children[] | walk_fs | select(.kind == "directory") | .name`
+- Files in the folder and all subfolders — `traverse_fs | files | .path`
+- Headings in direct child documents — `.children[] | documents | traverse | sections | .path`
+- Headings across the whole tree — `traverse | sections | .path`
+- Subfolder names at every depth, excluding the starting folder — `.children[] | traverse_fs | select(.kind == "directory") | .name`
 
 Use `.title` instead of `.path` for just the heading text. To avoid opening every document, filter files before walking their headings.
 
 <!-- examples:small -->
 
-**Before** — The `docs` directory contains 15 Markdown documents in several subdirectories.
-
 Filter documents by byte size before walking headings. Show the first three titles.
 
 ```sh
-mdrefit query docs -s 'walk_fs | documents | select(.n_bytes < 10000) | walk | sections | .title' --limit 3 -F plain
+mdrefit query docs -s 'traverse_fs | documents | select(.n_bytes < 10000) | traverse | sections | .title' --limit 3
 ```
 
 ```text title="stdout"
@@ -295,7 +313,7 @@ Migration notes
 List image destinations as written in the Markdown without opening the images.
 
 ```sh
-mdrefit query docs -s 'walk | .links[]? | select(.kind == "image") | .target' -F plain
+mdrefit query docs -s 'traverse | .links[]? | select(.kind == "image") | .target'
 ```
 
 ```text title="stdout"
@@ -304,25 +322,25 @@ mdrefit query docs -s 'walk | .links[]? | select(.kind == "image") | .target' -F
 https://example.com/example.png
 ```
 
-`.links[]` emits each written link. The `?` skips nodes without a link list. `select(.kind == "image")` keeps only images.
+`traverse | .links[]?` emits each written link in the subtree. `select(.kind == "image")` keeps only images.
 
-Switch to `.resolved_links` to check destinations. Only resolved records have `status`. An external URL is classified without fetching it.
+Use `traverse | .resolved_links[]?` to check destination status. External URLs are classified without fetching them.
 
 ```sh
-mdrefit query docs -s 'walk | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
+mdrefit query docs -s 'traverse | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
 ```
 
 ```text title="stdout"
-{"target": "../assets/teal.png", "status": "ok"}
-{"target": "../assets/amber.jpg", "status": "ok"}
-{"target": "https://example.com/example.png", "status": "external"}
+{"target":"../assets/teal.png","status":"ok"}
+{"target":"../assets/amber.jpg","status":"ok"}
+{"target":"https://example.com/example.png","status":"external"}
 ```
 
 <!-- /examples -->
 
 ### Find incoming links
 
-`.links` looks out from the current section. `.backlinks` looks for links pointing **to that exact section**. Start with `.backlinks[].document` for the source filenames. To see where each link appears, keep the full records until you select the source section and line number.
+`.backlinks[]` lists incoming links to the exact node. `traverse | .backlinks[]` also includes links to its descendants. Use `.backlinks[].document` for the source filenames or select `.source` and `.line` to locate each occurrence.
 
 <!-- examples:links -->
 
@@ -335,21 +353,21 @@ mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.docum
 ```
 
 ```text title="stdout"
-{"source": "README.md/# Project Atlas", "line": 5}
-{"source": "docs/guide.md/# Guide/## First steps", "line": 7}
+{"source":"README.md/# Project Atlas","line":5}
+{"source":"docs/guide.md/# Guide/## First steps","line":7}
 ```
 
 `sort_by(.document)` orders links by source filename. The trailing `[]` gives the next step one link at a time.
 
-Include links to the document and all its descendants.
+Collect links to the document and its headings with `[traverse | .backlinks[]]`, then sort by source filename.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document)[] | {source, line, target}' -F ndjson
+mdrefit query docs/setup.md -s '[traverse | .backlinks[]] | sort_by(.document)[] | {source, line, target}' -F ndjson
 ```
 
 ```text title="stdout"
-{"source": "README.md/# Project Atlas", "line": 5, "target": "docs/setup.md#install"}
-{"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
+{"source":"README.md/# Project Atlas","line":5,"target":"docs/setup.md#install"}
+{"source":"docs/guide.md/# Guide/## First steps","line":7,"target":"setup.md#install"}
 ```
 
 Both targets end in `#install` because no other node in this document has incoming links.
@@ -370,8 +388,6 @@ A missing heading has no target to query. Use a [complete audit](/mdrefit/guides
 
 <!-- examples:resolved -->
 
-**Before** — The Requirements section in `docs/setup.md` links to an environment sample one directory above `docs`.
-
 Compare the written target with its resolved workspace path.
 
 ```sh
@@ -381,7 +397,14 @@ mdrefit query 'docs/setup.md/# Setup/## Requirements' \
 
 <!-- dprint-ignore -->
 ```json title="stdout"
-[{"target": "../notes/environment.txt", "resolved": "notes/environment.txt", "line": 18, "status": "ok"}]
+[
+  {
+    "target": "../notes/environment.txt",
+    "resolved": "notes/environment.txt",
+    "line": 18,
+    "status": "ok"
+  }
+]
 ```
 
 The link on line 18 of `docs/setup.md` goes up one directory. The target exists.
@@ -399,7 +422,7 @@ See [link fields](/mdrefit/reference/query-fields/#link-fields) for the full rec
 Read just the `status` field from a document’s frontmatter.
 
 ```sh
-mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+mdrefit query docs/operations.md -s '.frontmatter.status'
 ```
 
 ```text title="stdout"
@@ -409,7 +432,7 @@ reviewed
 Use `--arg` to bind a string and list matching documents.
 
 ```sh
-mdrefit query docs --arg status reviewed -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain
+mdrefit query docs --arg status reviewed -s 'traverse_fs | documents | select(.frontmatter.status == $status) | .path'
 ```
 
 ```text title="stdout"
@@ -419,19 +442,17 @@ docs/operations.md
 Add `-e` to detect a selection with no results.
 
 ```sh
-mdrefit query docs --arg status draft -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain -e
+mdrefit query docs --arg status draft -s 'traverse_fs | documents | select(.frontmatter.status == $status) | .path' -e
 ```
 
 Expected exit code **3**.
 
 There is no stdout. A script can use exit code 3 to stop before preparing an edit.
 
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
-
 Use `--argjson` for a number. Here the filter keeps H2 headings.
 
 ```sh
-mdrefit query docs/setup.md --argjson level 2 -s 'walk | sections | select(.level == $level) | .title' -F plain
+mdrefit query docs/setup.md --argjson level 2 -s 'traverse | sections | select(.level == $level) | .title'
 ```
 
 ```text title="stdout"
@@ -445,25 +466,25 @@ Install
 
 <!-- examples:rank -->
 
-**Before** — The `docs` directory contains 15 Markdown documents in several subdirectories.
-
 Collect the stream in brackets before sorting. Emit the three largest documents as separate records.
 
 ```sh
-mdrefit query docs -s '[walk_fs | documents | {path, n_bytes}] | sort_by(.n_bytes) | reverse | .[:3][]' -F ndjson
+mdrefit query docs -s '[traverse_fs | documents | {path, n_bytes}] | sort_by(.n_bytes) | reverse | .[:3][]' -F ndjson
 ```
 
 ```text title="stdout"
-{"path": "docs/operations.md", "n_bytes": 3006}
-{"path": "docs/guide.md", "n_bytes": 1430}
-{"path": "docs/index.md", "n_bytes": 1429}
+{"path":"docs/operations.md","n_bytes":3006}
+{"path":"docs/guide.md","n_bytes":1430}
+{"path":"docs/index.md","n_bytes":1429}
 ```
 
 <!-- /examples -->
 
 ### Limit traversal depth
 
-Use `.children[] | sections` for direct headings and `.level` to match the number of `#` marks in an ATX heading. To stop at two levels of nesting, test `.depth_h` before descending. Filtering after a walk still visits deeper nodes.
+`traverse`, `traverse_fs`, `tree` and `toc` accept an optional depth limit. The selected root is at depth 0. Each step into a directory, file, heading or block adds one. An H3 directly under an H1 is one step away. Use `.level` to match the number of `#` marks in an ATX heading.
+
+The helpers stop before reading children at the limit. For example, `traverse_fs(1)` visits the starting folder and its immediate entries. Filtering by `.depth` after traversal still visits deeper nodes.
 
 <!-- examples:depth -->
 
@@ -472,7 +493,7 @@ Use `.children[] | sections` for direct headings and `.level` to match the numbe
 Stop after two levels of headings. This omits the nested Before and After sections.
 
 ```sh
-mdrefit query docs/operations.md -s 'recurse(if .depth_h < 2 then .children[] else empty end) | sections | .title' -F plain
+mdrefit query docs/operations.md -s 'traverse(2) | sections | .title'
 ```
 
 ```text title="stdout"
@@ -485,18 +506,16 @@ Move a guide
 Split a checklist
 ```
 
-**Before** — The `docs` directory contains 15 Markdown documents in several subdirectories.
-
 Count steps from the selected directory, including the directory itself at zero.
 
 ```sh
-mdrefit query docs -s '.depth as $start | walk_fs | {path, steps: (.depth - $start)}' -F ndjson
+mdrefit query docs -s '.depth as $start | traverse_fs | {path, steps: (.depth - $start)}' -F ndjson
 ```
 
 ```text title="stdout (selected lines)"
-{"path": "docs", "steps": 0}
-{"path": "docs/tutorials", "steps": 1}
-{"path": "docs/tutorials/index.md", "steps": 2}
+{"path":"docs","steps":0}
+{"path":"docs/tutorials","steps":1}
+{"path":"docs/tutorials/index.md","steps":2}
 ```
 
 <!-- /examples -->
@@ -510,7 +529,7 @@ mdrefit query docs -s '.depth as $start | walk_fs | {path, steps: (.depth - $sta
 Look for documents with Windows line endings.
 
 ```sh
-mdrefit query docs -s 'walk_fs | documents | select(.newline == "crlf") | .path' -F json
+mdrefit query docs -s 'traverse_fs | documents | select(.newline == "crlf") | .path' -F json
 ```
 
 <!-- dprint-ignore -->
@@ -521,7 +540,7 @@ mdrefit query docs -s 'walk_fs | documents | select(.newline == "crlf") | .path'
 Look for a UTF-8 byte order mark or a missing final line break.
 
 ```sh
-mdrefit query docs -s 'walk_fs | documents | select(.bom or (.final_newline | not)) | {path, bom, final_newline}' -F json
+mdrefit query docs -s 'traverse_fs | documents | select(.bom or (.final_newline | not)) | {path, bom, final_newline}' -F json
 ```
 
 <!-- dprint-ignore -->
@@ -544,7 +563,7 @@ mdrefit query docs/setup.md -s '{n_bytes, n_lines, n_chars}' -F json
 
 <!-- /examples -->
 
-Returning a whole directory with `.` can read the entire tree and try to decode images as UTF-8.
+On a directory, `.` returns the directory’s path and kind. Use `traverse_fs | files` to visit its files. Requesting `.raw` or character counts on a binary file can fail because those fields require UTF-8.
 
 <!-- examples:assets -->
 
@@ -553,17 +572,19 @@ Returning a whole directory with `.` can read the entire tree and try to decode 
 Select only file metadata to list binary assets without reading their contents.
 
 ```sh
-mdrefit query assets -s 'walk_fs | files | {path, n_bytes}' -F ndjson
+mdrefit query assets -s 'traverse_fs | files | {path, n_bytes}' -F ndjson
 ```
 
 ```text title="stdout"
-{"path": "assets/amber.jpg", "n_bytes": 634}
-{"path": "assets/teal.png", "n_bytes": 120}
+{"path":"assets/amber.jpg","n_bytes":634}
+{"path":"assets/teal.png","n_bytes":120}
 ```
 
 <!-- /examples -->
 
 ## Generate a table of contents
+
+Use `-s toc` to list a document's headings as linked Markdown bullets. Like `tree`, `toc` visits descendants itself. On a section, it starts with the section's children. Only headings in the list add indentation, so a jump from H2 to H4 adds one step.
 
 In a query on `docs/setup.md`, `toc` produces local links such as `#install`. In a prepared edit, it builds links relative to the file receiving the contents list.
 
@@ -573,22 +594,21 @@ Keep these previews unapplied. Replace each placeholder ending in `_ID` with the
 
 **Before** — `docs/setup.md` has three headings. There is no `index.md` at the workspace root.
 
-Print a contents list through H3. The number in `toc(3)` sets the deepest heading level to include.
+Skip the document title with `toc(2; 3)`. This lists headings two or three steps below the document. Use `toc(3)` to include the title as well.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | toc(3)' -F plain
+mdrefit query docs/setup.md -s 'toc(2; 3)'
 ```
 
 ```text title="stdout"
-- [Setup](#setup)
-  - [Requirements](#requirements)
-  - [Install](#install)
+- [Requirements](#requirements)
+- [Install](#install)
 ```
 
-Generate a new index through H3. Review its proposed content with `--result`.
+Generate a new index up to three steps below the document. Review its proposed content with `--result`.
 
 ```sh
-mdrefit prepare insert index.md --from docs/setup.md -s 'walk | toc(3)' --result '.changes[].after' -F raw
+mdrefit prepare insert index.md --from docs/setup.md -s 'toc(3)' --result '.changes[].after' -F raw
 ```
 
 ```text title="stdout"
@@ -606,7 +626,7 @@ Prepared NEW_CONTENTS_ID · 1 file · +3 -0
 
 <!-- /examples -->
 
-To keep the list in the source document, [create and refresh a Contents section](/mdrefit/guides/advanced-workflows/#create-and-refresh-a-contents-section).
+When you [refresh a Contents section in the source document](/mdrefit/guides/advanced-workflows/#create-and-refresh-a-contents-section), use `select` to exclude that heading before formatting links with `md_link`.
 
 One generated string is preserved exactly. Several are joined with LF. If the expression produces no strings, the update fails. Emit `""` to clear the body deliberately.
 
@@ -620,7 +640,7 @@ Replace the introduction with links to headings in `docs/setup.md`.
 
 ```sh
 mdrefit prepare update 'docs/index.md/# Index' --scope body --from docs/setup.md \
-  -s 'walk | sections | "- " + md_link'
+  -s 'traverse | sections | "- " + md_link'
 ```
 
 ```text title="stdout"
@@ -655,7 +675,7 @@ Apply preview · Edit ID: INTRODUCTION_ID
 Generate links in a new file at the workspace root using `copy` with a selection.
 
 ```sh
-mdrefit prepare copy docs/setup.md -s 'walk | sections | md_link' \
+mdrefit prepare copy docs/setup.md -s 'traverse | sections | md_link' \
   --to index.md --result '.changes[].after' -F raw
 ```
 
@@ -682,7 +702,7 @@ To create the same new file through MCP, pass this to `prepare_edit` instead. Th
     {
       "op": "insert",
       "destination": "index.md",
-      "content": { "root": "docs/setup.md", "select": "walk | sections | md_link" }
+      "content": { "root": "docs/setup.md", "select": "traverse | sections | md_link" }
     }
   ],
   "select": ".stats"
@@ -695,12 +715,10 @@ Use `md_link_from` to preview a link from another page or override the origin in
 
 <!-- examples:origins -->
 
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
-
 Link to Install from the same document, a sibling document, the workspace root and the site root, in that order.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -F plain \
+mdrefit query 'docs/setup.md/# Setup/## Install' \
   -s 'md_link, md_link_from("docs/index.md"), md_link_from("."), md_link_from("/")'
 ```
 
@@ -721,7 +739,7 @@ Use [shell pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) to
 
 ## Query from MCP
 
-Send `{"root":"docs","select":"walk | sections | .path","limit":10}` to `query`. While `truncated` is true, repeat the exact same call with `skip` set to `next_skip`. Pages hold up to 32 KiB of items. A single array counts as one item, so return its members with `.[]` to page through them. Lowering `limit` cannot split an oversized record.
+Send `{"root":"docs","select":"traverse | sections | .path","limit":10}` to `query`. While `truncated` is true, repeat the exact same call with `skip` set to `next_skip`. Pages hold up to 32 KiB of items. A single array counts as one item, so return its members with `.[]` to page through them. Lowering `limit` cannot split an oversized record.
 
 For a link audit, check `meta.skipped`. A nonempty list means the scan was incomplete. MCP shows up to five examples in `meta.skipped` and `meta.excluded` and adds `skipped_count` or `excluded_count` when it shortens a list. Narrow the root or use the CLI for all diagnostics.
 
@@ -729,4 +747,4 @@ For a saved edit use `{"root":"-1","select":".changes[] | {path, trimmed}"}`. Us
 
 ## Output formats
 
-See [Output formats](/mdrefit/reference/query-fields/#output-formats) for `-F` choices, TTY/pipe defaults, `-F json` shapes and `raw` vs `plain` byte semantics.
+A terminal shows `text` by default. Redirect or pipe stdout and each result becomes a JSON line. Choose `-F text` for unquoted titles in a pipe or `-F raw` for one string without an added newline. See [Output formats](/mdrefit/reference/output-formats/) for the full command matrix and JSON result shapes.

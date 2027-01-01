@@ -41,7 +41,8 @@ from mdrefit.domain.paths import VfsPath, VfsPathPart, heading_key
 from mdrefit.domain.virtual_overlay import VirtualOverlay
 from mdrefit.domain.workspace import VacantDestination, VfsEntry, VfsEntryKind
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 
@@ -331,8 +332,10 @@ def test_document_open_fence_tracks_closure_prefix_end_and_frontmatter() -> None
 
     with_frontmatter = Document.parse("---\ntitle: T\n---\n\n```md\nhello\n")
     assert with_frontmatter.open_fence() == OpenFence(
-        markup="```", nested=False, line=LineNumber(2)
+        markup="```", nested=False, line=LineNumber(5)
     )
+    assert with_frontmatter.starts_file(with_frontmatter, Fragment.FRONTMATTER)
+    assert not with_frontmatter.starts_file(with_frontmatter, Fragment.DOCUMENT)
 
 
 def test_draft_recreates_removed_raw_file_as_a_step_owned_document() -> None:
@@ -345,14 +348,14 @@ def test_draft_recreates_removed_raw_file_as_a_step_owned_document() -> None:
 
     draft.begin_step(include_ignored_glob=None)
     draft.create_document(path, "# Replacement\n")
-    assert draft.resolve_physical(path) is not None
+    assert draft.bindings.resolve_physical(path) is not None
     assert draft.created_receivers == (path,)
     assert draft.read_physical_bytes(path) == b"# Replacement\n"
     assert path not in draft.outputs().removed_files
 
     draft.begin_step(include_ignored_glob=None)
     assert draft.created_receivers == ()
-    assert draft.resolve_physical(path) is not None
+    assert draft.bindings.resolve_physical(path) is not None
 
 
 def test_draft_exports_only_net_text_writes_after_each_step() -> None:
@@ -364,7 +367,7 @@ def test_draft_exports_only_net_text_writes_after_each_step() -> None:
         }
     )
     draft = VfsDraft(FileSystem(base).workspace)
-    draft.load_documents((guide, other), discover_links=False)
+    draft.bindings.load_documents((guide, other), discover_links=False)
     draft.documents[guide].body = "Changed\n"
     draft.changes()
     assert draft.outputs().documents == {guide: "Changed\n"}
@@ -373,7 +376,7 @@ def test_draft_exports_only_net_text_writes_after_each_step() -> None:
     draft.documents[guide].body = "Original\n"
     draft.create_document(empty)
     draft.changes()
-    assert draft.read_text(other) == "[link](guide.md)\n"
+    assert draft.bindings.read_text(other) == "[link](guide.md)\n"
     assert draft.outputs().documents == {empty: ""}
 
 
@@ -393,7 +396,7 @@ def test_missing_intermediate_heading_suggests_intermediate_segment() -> None:
     base = Snapshot({PurePosixPath("doc.md"): b"# Alpha\n\n## Leaf\n\nBody.\n"})
     draft = VfsDraft(FileSystem(base).workspace)
     with raises_conflict(Reason.MISSING) as exc:
-        draft.resolve(VfsPath.parse("doc.md/# Alpa/## Leaf"))
+        draft.bindings.resolve(VfsPath.parse("doc.md/# Alpa/## Leaf"))
     assert "doc.md/# Alpha" in str(exc.value)
 
 

@@ -3,7 +3,14 @@ import pytest
 from mdrefit.domain.changes import TextSlice
 from mdrefit.domain.documents import Fragment
 from mdrefit.domain.edits import CharOffset, Edit, compose, inverse, shift_offset
-from mdrefit.domain.intents import Insert, Update, UpdateContext, UpdateScope
+from mdrefit.domain.intents import (
+    Insert,
+    Remove,
+    Step,
+    Update,
+    UpdateContext,
+    UpdateScope,
+)
 from mdrefit.domain.markdown import LineIndex, ParsedSource
 from mdrefit.domain.matching import exact_position
 from mdrefit.domain.paths import VfsDestination, VfsPath
@@ -19,18 +26,25 @@ def test_slug_uses_formatted_image_alt_text() -> None:
 @pytest.mark.parametrize(
     ("raw", "expected_code"),
     [
-        (b"a\r\nb\nc", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
         (b"a\rb", StorageErrorCode.UNSUPPORTED_LINE_ENDINGS),
         (b"\xff\xfe\r\n\n", StorageErrorCode.DECODE_ERROR),
     ],
-    ids=["mixed-crlf-lf", "bare-cr", "invalid-utf8"],
+    ids=["bare-cr", "invalid-utf8"],
 )
 def test_file_text_format_rejects_bad_eol_and_utf8(
     raw: bytes, expected_code: StorageErrorCode
 ) -> None:
-    """FileTextFormat.decode rejects mixed/bare-CR line endings and invalid UTF-8."""
     with raises_storage(expected_code):
         FileTextFormat.decode(raw)
+
+
+def test_mixed_breaks_count_crlf_once_and_keep_the_bom() -> None:
+    raw = b"\xef\xbb\xbfA\r\nB\rC\nD"
+    text, fmt = FileTextFormat.decode(raw)
+    assert text == "A\nB\nC\nD"
+    assert fmt.encode(text) == b"\xef\xbb\xbfA\nB\nC\nD"
+    insert = Insert(destination=VfsDestination.parse("a.md"), content=raw.decode())
+    assert insert.content == text
 
 
 def test_normalized_markdown_payloads() -> None:
@@ -58,6 +72,11 @@ def test_normalized_markdown_payloads() -> None:
         ("guide.md/@frontmatter.yaml", UpdateScope.BODY, "", None),
         ("guide.md", UpdateScope.FILE_LINK, "", None),
         ("guide.md/# Guide", UpdateScope.PROSE, None, None),
+        ("guide.md/# Guide", UpdateScope.ALL, None, None),
+        ("guide.md", UpdateScope.HEADING, "Guide", None),
+        ("# Guide.md", UpdateScope.HEADING, "Guide", None),
+        ("guide.md/@frontmatter.yaml", UpdateScope.PROSE, "Hi", None),
+        ("guide.md/@references", UpdateScope.HEADING, None, None),
     ],
 )
 def test_invalid_update_match(
@@ -71,6 +90,28 @@ def test_invalid_update_match(
             new="replacement",
             context=context,
         )
+
+
+@pytest.mark.parametrize(
+    ("new", "code"),
+    [
+        ("", InputErrorCode.INVALID_OPERATION),
+        ("folder/# Entry[2]", InputErrorCode.INVALID_PATH),
+    ],
+)
+def test_file_link_requires_a_physical_file(new: str, code: InputErrorCode) -> None:
+    with raises_input(code):
+        Update(
+            target=VfsPath.parse("guide.md"),
+            scope=UpdateScope.FILE_LINK,
+            old="a.md",
+            new=new,
+        )
+
+
+def test_step_rejects_external_write_target() -> None:
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        Step(operation=Remove(target=VfsPath.parse_read("../outside.md")))
 
 
 def test_structural_outline_preserves_list_ownership_and_refuses_invented_slugs() -> (

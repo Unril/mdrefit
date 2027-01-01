@@ -8,9 +8,9 @@ Run each example from the root of a fresh copy of the [sample workspace](../test
 
 ## Views and scope
 
-Within the selected workspace, `root` chooses a single object and `select` projects it with purejq. See the [jq manual](https://jqlang.org/manual/) for filter syntax and the [built-in helpers](#built-in-jq-helpers) for mdrefit's extensions. Omit the expression for the natural default. Output formatting runs last.
+Within the selected workspace, `root` chooses a single object and `select` projects it with purejq. See the [jq manual](https://jqlang.org/manual/) for filter syntax and the [built-in helpers](#built-in-jq-helpers) for mdrefit's extensions. Omit the expression for the results below. The CLI then [formats them for stdout](#query-output-formats). Redirecting a file query writes a JSON string by default. Use `-F raw` to save the exact text.
 
-| Root | Default output | Input to jq |
+| Root | Result without a selector | Input to jq |
 | - | - | - |
 | Omitted, `docs` or another directory | Immediate children | Directory |
 | File, section (`docs/setup.md/# Setup/## Install`), `@frontmatter.*` or `@references` | Exact text once | Addressed node |
@@ -19,9 +19,10 @@ Within the selected workspace, `root` chooses a single object and `select` proje
 | `./abc` | Live path named `abc`, even when a matching ID exists | Live node |
 
 - **First component and `./`.** Interpret only the first component as a possible [edit reference](./cli-mcp-design.md#edit-references). A missing or ambiguous reference fails without falling back to a live path. Strip exactly one leading `./` to force live lookup: bare `./` selects the workspace root, `./cafe/menu.md` reads a live file and `././abc` fails virtual path validation.
-- **Edit direction.** Pending and undone IDs preview the forward edit. After application, the edit describes undo and its path suffixes read the verified applied workspace. Unchanged paths remain addressable. Inspect a deleted file through `.changes[].before`.
+- **Edit direction.** Pending and undone IDs preview the forward edit. After application, the edit describes undo and its path suffixes read the verified applied workspace. Unchanged paths remain addressable. For a text file removed by the edit, read `.changes[].before` in the forward preview and `.changes[].after` in the undo preview, where restoring the file is an addition.
 - **Exact spelling and ignored roots.** Use the exact spelling shown by `query` for every file and directory. A differently capitalized source counts as missing on all platforms. An explicitly named ignored root is eligible for traversal; deeper ignore rules still apply and `.git/` stays excluded.
-- **Separators and missing headings.** Use `/` between path segments even in PowerShell. If a heading is missing, query and edit diagnostics suggest up to five full paths by heading title. An exact title can reveal a missing parent. Missing metadata and reference blocks never suggest unrelated headings.
+- **Separators.** CLI path arguments accept `/` and `\`, including mixed paths like `.\docs\guide.md/# Guide`. Normalize separators before interpreting edit references. Keep `\/`, `\\`, `\[` and `\]` as escapes. Output, JSON inputs, MCP and globs use `/`.
+- **Missing headings.** If a heading is missing, query and edit diagnostics suggest up to five full paths by heading title. An exact title can reveal a missing parent. Missing metadata and reference blocks never suggest unrelated headings.
 - **External read sources.** Queries, copy sources and generated inputs can read outside the workspace, such as `../shared/guide.md/# Setup`, `/home/me/notes.md` on POSIX and `C:/notes/guide.md` on Windows. Scans follow readable links, even outside the workspace.
 - **Absolute paths inside the workspace.** An absolute path and its workspace-relative spelling see the same staged content, link targets and backlinks. The node keeps the supplied address in `.path` and `.document`. Filesystem depth starts at 0 for an absolute root.
 
@@ -31,22 +32,9 @@ Live queries are read-only and create no state files or locks. Saved-edit querie
 
 ### CLI query options
 
-Run `mdrefit query [ROOT]` with the options below. Choose at most one of `-e` and `--fail-if-any`. Patch export requires a bare edit reference without selection, traversal filters, paging or clipping.
+See the [generated query options](../docs/src/content/docs/reference/cli.md#mdrefit-query) for syntax and defaults. Choose at most one of `-e` and `--fail-if-any`. A match with `--fail-if-any` takes precedence over skipped paths, which take precedence over an empty result with `-e`. See [exit codes](../docs/src/content/docs/reference/cli.md#exit-codes).
 
-| Flag | Purpose |
-| - | - |
-| `-s EXPR`, `--select EXPR` | Project values from the root object with jq (replaces the natural default). |
-| `--arg NAME TEXT` | Repeatable string variable bound as `$NAME`. With `--arg field content`, `.[$field]` selects `.content`. |
-| `--argjson NAME JSON` | Repeatable JSON variable bound as `$NAME` in jq. |
-| `-I`, `--no-ignore` | Include `.gitignore`d entries before following links. |
-| `-E GLOB`, `--exclude GLOB` | Repeatable glob exclusion applied before following links. |
-| `--limit N` | Return at most N values. Omit the limit to see all results. Only MCP accepts a continuation offset. |
-| `-e`, `--exit-status` | Exit `3` when the query emits zero values unless the audit was incomplete (exit `5`). |
-| `--fail-if-any` | Exit `4` when the query emits one or more values (takes precedence over incomplete scan exit `5`). |
-| `--max-lines N` | Set the per-file [excerpt limit](#trimmed-and-full-diffs) for a bare edit reference. |
-| `-F FORMAT`, `--format FORMAT` | Choose serialization (see [output formats](#query-output-formats)). |
-
-`mdrefit prepare` also accepts `--result EXPR`, `--max-lines N` and `-F FORMAT` to project and format the newly registered edit.
+Patch export requires a bare edit reference without selection, traversal filters, paging or clipping. For a new edit, `prepare --result EXPR` selects from the saved review. Within a step, `-s` generates input.
 
 ### MCP query and pagination
 
@@ -59,7 +47,7 @@ MCP `query(root, select, skip, limit, workspace)` uses the same `root` and `sele
 Request:
 
 ```json
-{ "root": "docs/setup.md", "select": "walk | sections | {title, level, slug}" }
+{ "root": "docs/setup.md", "select": "traverse | sections | {title, level, slug}" }
 ```
 
 Response (`QueryResponse`):
@@ -87,74 +75,42 @@ MCP shows up to five examples in each `meta` diagnostic list. This limit does no
 
 ## Query output formats
 
-Choose serialization with `-F` or `--format`.
-
-| `-F` / `--format` | Result |
-| - | - |
-| `text` | Unselected reads, directory listings (trailing `/` on directories) and human reviews. For a jq selection use `table`, `json`, `ndjson`, `plain` or `raw`. |
-| `plain` | Strings only, with LF appended after every value. |
-| `raw` | Exactly one string, with no added newline or other transformation. |
-| `table` | Flat records formatted in columns. |
-| `json` | One JSON document: an array of items for live queries, or the review/no-op envelope object for saved edits and no-ops. |
-| `ndjson` | One JSON value per line. |
-| `patch` | [Complete validated patch](#exporting-patches-and-raw-content) for an unfiltered edit or preparation. |
-
-When `-F` is omitted, mdrefit picks a default based on the request and whether stdout is a terminal:
-
-| Context | Terminal (TTY) | Pipe / redirected | Notes |
-| - | - | - | - |
-| Bare file, section, frontmatter or references | `raw` | `raw` | Original line endings and any missing final newline. Whole files retain the BOM. |
-| Bare directory | `text` | `ndjson` | Immediate children |
-| Bare edit (`query EDIT_ID` or `prepare`) | `text` | `text` | `plain` and `raw` require `-s` / `--result` |
-| Explicit selection (`-s` / `--result`) | `json` | `ndjson` | `text` and `patch` require an unfiltered request |
-
-**Streams.** Audit diagnostics go to stderr. For a saved edit or preparation, `-F json` includes the ID and warnings in the result. Other formats send warnings to stderr. A text preparation includes the ID in its stdout summary. Other review labels go to stderr, so a redirected patch or raw value stays clean.
-
-**Color.** `plain`, `raw`, `patch` and JSON errors stay uncolored. See [global options](./cli-mcp-design.md#cli-global-options-and-workspace-selection).
-
-Compare the formats on `docs/setup.md`.
-
-```sh
-mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F table
-# title         level  slug
-# Setup         1      setup
-# Requirements  2      requirements
-# Install       2      install
-
-mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
-# Setup
-# Requirements
-# Install
-
-mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F ndjson
-# {"title": "Setup", "level": 1, "slug": "setup"}
-# {"title": "Requirements", "level": 2, "slug": "requirements"}
-# {"title": "Install", "level": 2, "slug": "install"}
-
-mdrefit query docs/setup.md -s 'walk | sections | {title, level, slug}' -F json
-# [{"title": "Setup", "level": 1, "slug": "setup"}, {"title": "Requirements", "level": 2, "slug": "requirements"}, {"title": "Install", "level": 2, "slug": "install"}]
-
-mdrefit query 'docs/setup.md/# Setup/## Install' --arg field title -s '.[$field]' -F raw
-# Install
-```
+The [output formats reference](../docs/src/content/docs/reference/output-formats.md) covers defaults, examples and stream routing. Terminal stdout uses `text`. Pipes use `ndjson`, including for bare live and projected paths. Use `-F raw` for exact text and [patch export](#exporting-patches-and-raw-content) for complete edits. Selected text and NDJSON keep edit labels and warnings on stderr. Unfiltered NDJSON includes them in the review or no-op object.
 
 ## Query record reference
 
-[`jq.yaml`](./jq.yaml) defines record types, fields, loading rules and helpers. Run `just docs` to update the [public reference](../docs/src/content/docs/reference/query-fields.md) and [portable skill](../src/mdrefit/skills/mdrefit/references/jq.md). [examples.yaml](./examples.yaml) pairs Project Atlas commands with their results and workspace state.
+[`jq.yaml`](./jq.yaml) defines record types, fields and helpers. Run `just docs` to update the packaged field types, [public reference](../docs/src/content/docs/reference/query-fields.md) and [portable skill references](../src/mdrefit/skills/mdrefit/SKILL.md). [examples.yaml](./examples.yaml) pairs Project Atlas commands with their results and workspace state.
+
+Inside jq, `keys` lists all keys present on the current object. The following summaries apply only when returning whole mdrefit records, including records nested in arrays or objects.
+
+| Record | Output |
+| - | - |
+| Node | `path`, `kind` |
+| Edit | `edit_id`, `status`, `mode`, `warnings` |
+| File change | `path`, `action` and `old_path` on moves |
+| Link, audit or statistics | Complete record |
+
+`describe` adds a `fields` map to the node, edit or change summary. Links, audits and statistics return the map directly. Each map lists only available keys and their declared types. For example, `describe | .fields.frontmatter` on a document returns `"object or null"` even when the file has no frontmatter.
+
+On a jq object you construct, `describe` reports the actual type of each immediate value. On an array, it returns `{type: "array", length}` without inspecting the elements. Scalars return a type name. For example, `.depth | describe` returns `"integer"` and `.depth | type` returns jq's `"number"`.
+
+Project fields explicitly to include their values. For example, `traverse | sections | select(.level == 2)` emits each matching node's path and kind. Append `| {path, level}` to return the level instead of the kind.
 
 ### Node fields
 
 An untitled heading has no address. Reading its parent still includes the source. The workspace root can be queried but cannot be moved, copied or removed.
 
-Selecting `.` can load a whole subtree and its backlinks. The same field can have different costs. Reading `.end_line` on a document needs its source. For a section, finding the heading has already established the range. A staged edit may need to encode changed text to determine `.n_bytes`. See [field loading](./architecture-contracts.md#query-field-loading) for the read and parsing boundaries.
+Field names and types are available before their values are read. Reading `.end_line` on a document needs its source. For a section, finding the heading has already established the range. A staged edit may need to encode changed text to determine `.n_bytes`. See [field loading](./architecture-contracts.md#query-field-loading) for the read and parsing boundaries.
 
-Selecting a section directly preserves its full ancestry. To count steps from the selected node, use `.depth as $start | walk | {path, steps: (.depth - $start)}`.
+Selecting a section directly preserves its full ancestry. To display steps from the selected node, use `.depth as $start | traverse | {path, steps: (.depth - $start)}`.
 
 ### Built-in jq helpers
 
-Use `tree` for a readable outline and `walk | sections | .path` for exact addresses. A directory tree uses only file listings. Starting at a document or section follows heading ancestry, even when heading levels skip a number. The CLI and MCP receive the same stream of lines.
+Use `traverse_fs` for filesystem nodes and `traverse` to include headings and metadata blocks. Both emit the input first. Use `tree` for an outline including headings, `traverse | sections | .path` for exact heading addresses and `toc` for linked headings below the input.
 
-Queries and generated content use the same [functions](./jq.yaml). [Filter files before walking headings](../docs/src/content/docs/guides/querying-with-jq.md#choose-how-far-to-search) to avoid opening unrelated documents. A filter after a walk still visits deeper nodes. To prune a subtree, [test depth before recursing](../docs/src/content/docs/guides/querying-with-jq.md#limit-traversal-depth).
+All four helpers accept an optional depth limit. The input starts at zero. Each step into a directory, file, heading or block counts once, even when an H3 sits directly under an H1. Stop before requesting children at the limit. `toc(2; 3)` includes headings at relative depths 2 and 3. Only included heading ancestors contribute indentation.
+
+Queries and generated content use the same [functions](./jq.yaml). [Filter files before visiting headings](../docs/src/content/docs/guides/querying-with-jq.md#choose-how-far-to-search) to avoid opening unrelated documents. [Limit traversal depth](../docs/src/content/docs/guides/querying-with-jq.md#limit-traversal-depth) to skip deeper nodes. A filter after traversal still visits them.
 
 The link helpers and `toc` share one origin. They collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. Empty slugs omit the `#`. The [origin examples](../docs/src/content/docs/guides/querying-with-jq.md#choose-where-a-link-starts) show the same target from several locations. An origin need not exist. For example, `md_link_from("guides/index.md")` on the Install section of `docs/setup.md` gives `[Install](../docs/setup.md#install)`.
 
@@ -162,7 +118,7 @@ Choose an origin inside the workspace. URLs, drive paths, absolute paths other t
 
 The target may come from an absolute read. A relative link across drives or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
 
-The jq adapter reserves the variable name `__mdrefit` for the link origin and TOC context. It rejects a conflicting user binding before opening the workspace.
+The jq adapter reserves the variable name `__mdrefit` for link paths. It rejects a conflicting user binding before opening the workspace.
 
 ### Reference definitions
 
@@ -172,9 +128,9 @@ The jq adapter reserves the variable name `__mdrefit` for the link origin and TO
 
 A preamble link belongs to its document. A heading's direct links belong to that section. An untitled heading and its descendants have no address, so their links belong to the nearest addressable section or the document. Self-links and repeats count individually.
 
-Use `walk | .links[]?` for every occurrence in a subtree. To inspect the target of each occurrence, run `mdrefit query docs/setup.md -s 'walk | .resolved_links[]?' -F ndjson`. It emits the single link shown inside [the Requirements example](../docs/src/content/docs/guides/querying-with-jq.md#compare-a-written-link-with-its-destination). See `types.link` in [jq.yaml](./jq.yaml) for its fields.
+Use `traverse | .links[]?` for every occurrence in a subtree. To inspect the target of each occurrence, run `mdrefit query docs/setup.md -s 'traverse | .resolved_links[]?' -F ndjson`. It emits the single link shown inside [the Requirements example](../docs/src/content/docs/guides/querying-with-jq.md#compare-a-written-link-with-its-destination). See `types.link` in [jq.yaml](./jq.yaml) for its fields.
 
-For the other direction, compare [backlinks to one heading and to a whole document](../docs/src/content/docs/guides/querying-with-jq.md#find-images-and-incoming-links).
+For incoming links, compare `.backlinks[]` and `traverse | .backlinks[]` on [one heading and a whole document](../docs/src/content/docs/guides/querying-with-jq.md#find-images-and-incoming-links).
 
 ### File change fields
 
@@ -198,20 +154,20 @@ To find either endpoint of a move, use `.changes[] | select(.path == "b.md" or .
 
 [Your first query](../docs/src/content/docs/guides/querying-with-jq.md#your-first-query) covers exact reads, section bodies and directory listings. [Filtering records](../docs/src/content/docs/guides/querying-with-jq.md#filter-and-aggregate-records) shows how to select documents by frontmatter.
 
-A bare read of `docs/guide.md` preserves the BOM, line endings and any missing final newline. Invalid UTF-8 fails the read. To check for mixed endings without decoding text, use `mdrefit query docs -s 'walk_fs | documents | select(.newline == "mixed" or .bom) | .path'`.
+A bare read of `docs/guide.md` preserves the BOM, line endings and any missing final newline. Invalid UTF-8 fails the read. To check for mixed endings without decoding text, use `mdrefit query docs -s 'traverse_fs | documents | select(.newline == "mixed" or .bom) | .path'`.
 
 ### Traverse files, backlinks, and edit changes
 
 ```sh
 # List candidate files before copying a tree (a copy with -s generates text instead).
-mdrefit query docs -s 'walk_fs | files | .path' -F plain
+mdrefit query docs -s 'traverse_fs | files | .path'
 mdrefit prepare copy docs --to backup
 
 # Find distinct documents linking to the glossary (a directory backlink targets only that directory).
-mdrefit query notes/glossary.md -s '.backlinks | map(.document) | unique[]' -F plain
+mdrefit query notes/glossary.md -s '.backlinks | map(.document) | unique[]'
 
 # Distinguish equal heading titles by their canonical addresses.
-mdrefit query docs -s 'walk | sections | select(.title == "Before") | {path, slug, body}'
+mdrefit query docs -s 'traverse | sections | select(.title == "Before") | {path, slug, body}'
 
 # Inspect automatic link repairs or derived changes in the latest edit.
 mdrefit query -1 -s '.changes[] | select(.derived) | {path, trimmed}'
@@ -223,9 +179,9 @@ The [contents workflow](../docs/src/content/docs/guides/advanced-workflows.md#cr
 
 ```sh
 mdrefit prepare update 'docs/index.md/# Index/## Paths through the collection' --scope body --from docs \
-  -s 'walk_fs | documents | select(.path != "docs/index.md") | "- " + md_link'
+  -s 'traverse_fs | documents | select(.path != "docs/index.md") | "- " + md_link'
 mdrefit prepare update 'docs/guide.md/# Guide/## Next steps' --scope body --from docs/guide.md \
-  -s 'walk | sections | select(.level == 2 and .title != "Next steps") | "- " + md_link'
+  -s 'traverse | sections | select(.level == 2 and .title != "Next steps") | "- " + md_link'
 ```
 
 Both target headings must exist. Insertion under an existing heading requires one complete subtree. A generated input reads the draft at that step. Preserve one string verbatim, join several with LF and reject non-strings or an incomplete scan. A replacement needs at least one result. An explicit empty string clears the body.
@@ -234,23 +190,25 @@ Both target headings must exist. Insertion under an existing heading requires on
 
 Preparation and bare edit reviews show changed paths, actions, line counts and warnings. CLI text reviews total the displayed files and lines. A truncated query labels those totals as partial. Preparation totals always cover the whole edit. Use `.stats` for all file actions independently of paging. Applying or undoing covers the entire edit.
 
+A rewrite of a mixed-ending file, including a link repair, warns once per affected path before converting to LF. A rewritten copy gets its own warning. Undo removes the copy and keeps LF on surviving files. A new conversion requires a fresh preview.
+
 ### Skipped steps
 
 Moving or copying an existing file, frontmatter block or reference block onto itself leaves it unchanged. The source must still exist and the placement must be valid.
 
-Suppose `a.md` is absent and `b.md` exists (hypothetical example). Run `mdrefit prepare remove a.md b.md`. The CLI writes `warning: a.md (noop)` to stderr and shows only the removal of `b.md` in the preview. MCP and CLI JSON include `"warnings": ["a.md (noop)"]` alongside the usual preview fields.
+Suppose `a.md` is absent and `b.md` exists (hypothetical example). Run `mdrefit prepare remove a.md b.md`. The terminal review writes `warning: a.md (noop)` to stderr and shows only the removal of `b.md` in the preview. MCP, JSON and unfiltered NDJSON include `"warnings": ["a.md (noop)"]` alongside the usual preview fields.
 
 Preparation lists skipped paths in request order. The CLI lists them all. MCP shows the first five and adds the total if it omits any. Other warnings remain intact.
 
 Skipped steps add no change records, counts or patch hunks. Later queries show the saved edit without the skipped steps. If `a.md` appears before apply, it survives.
 
-If both files are absent, MCP and CLI JSON return this entire result.
+If both files are absent, MCP, JSON and unfiltered NDJSON return this entire result.
 
 ```json
 { "status": "noop", "warnings": ["a.md (noop)", "b.md (noop)"] }
 ```
 
-The CLI exits successfully. Outside JSON, it sends the warnings to stderr and leaves stdout empty, including for patch and raw output. No review was created. Only proceed to apply when preparation returned an `edit_id`.
+The CLI exits successfully. Other formats and selected NDJSON send warnings to stderr and leave stdout empty. No review was created. Only proceed to apply when preparation returned an `edit_id`.
 
 A sequence can also return `noop` when valid steps cancel. For example, rename a document to a vacant path and move it back. The two steps ran, so neither generates a skipped-step notice. When no writes remain, preparation keeps notices for genuinely skipped steps and omits warnings about cancelled effects, such as moving an oversized file. Any invalid intermediate step fails the request.
 
@@ -264,12 +222,12 @@ Export **before applying** for the forward patch. After apply, the patch describ
 
 ```sh
 mdrefit query d0bc463f -F patch > ../edit.patch
-mdrefit query d0bc463f/docs/guide.md > ../expected.md
+mdrefit query d0bc463f/docs/guide.md -F raw > ../expected.md
 ```
 
 - **Patch.** `-F patch` exports a unified diff. On an identical base the patch reproduces names, BOM, CRLF and missing final newlines. `-F patch` applies Git quoting consistently in file and rename headers when a path contains ASCII control characters, spaces (`[\x00-\x20\x7f]`), `"` or `\`. MCP accepts [V4A hunks](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch) as input.
 - **Raw.** Bare file and section queries preserve original line endings in live and projected reads. Whole-file reads include any BOM. `-F raw` serializes a single selected string from `-s` without decoration or an added newline. Use JSON for multiple results and a byte-preserving transfer for opaque files.
-- **Streams.** Plain and patch output keep warnings and the resolved ID on stderr. Stdout has no color, wrapping or summaries. For arbitrary jq strings, `-F plain` adds a line ending per value.
+- **Streams.** Raw and patch output keep warnings and the resolved ID on stderr. Selected `-F text` adds a line ending per value.
 
 Patch export fails before emitting any bytes for partial selection, paging, clipping, binary content changes (including additions and deletions) or changes to empty leaf directories, even within a larger tree move. Check the directory entries in the preview and use the saved ID to publish the complete edit.
 

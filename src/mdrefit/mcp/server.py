@@ -38,9 +38,13 @@ _PAGE_BYTES = 32 * 1024
 _DEFAULT_LIMIT = 100
 _SERVER_INSTRUCTIONS = (
     'List with query(select=".children[].path") or read a section with query(root="a.md/# A"). '
-    'Use "walk_fs | files | .path" or "walk | sections | .path". '
-    "Review .changes[].trimmed before apply_edit. Retry by full ID. A noop has no ID. "
-    "See skill://mdrefit/SKILL.md for guidance or skill://mdrefit/references/jq.md for jq."
+    'Use "traverse_fs | files | .path" or "traverse | sections | .path". '
+    "Review .changes[].trimmed before apply_edit. Retry by full ID. A noop has no ID."
+)
+_SKILL_INSTRUCTIONS = (
+    " Read MCP resource skill://mdrefit/SKILL.md for guidance."
+    " For links or assets, read skill://mdrefit/references/links.md before writing jq."
+    " For other selectors, see skill://mdrefit/references/mdrefit-jq.md."
 )
 
 _WORKSPACE_ANNOTATIONS = ToolAnnotations(
@@ -71,6 +75,7 @@ _EDIT_REF_HELP = (
     "8-hex ID, unique 3-7 hex prefix or position (-1 newest by creation time)"
 )
 _EditRefArg = Annotated[str, Field(description=_EDIT_REF_HELP)]
+_WorkspaceArg = Annotated[str | None, Field(description="Workspace override")]
 
 
 async def _run_tool[ResultT](
@@ -100,7 +105,7 @@ def _register_workspace_tool(
         ] = None,
         reset: Annotated[bool, Field(description="Clear override")] = False,
     ) -> WorkspaceResponse:
-        """Inspect, set, or reset the active workspace root."""
+        """For sessions without an associated workspace, set an absolute path, inspect the root or reset the override."""
         scope = workspace_scope(ctx)
         with tool_errors():
             if path is not None and reset:
@@ -128,15 +133,22 @@ def _register_query_tool(
             str, Field(description="Path or ID[/path], ./ forces live")
         ] = "",
         select: Annotated[
-            str | None, Field(description="jq filter on one node or edit")
+            str | None,
+            Field(
+                description="jq on one node or edit. Use keys for field names or describe for a summary and field types."
+            ),
         ] = None,
         skip: Annotated[int, Field(ge=0)] = 0,
         limit: Annotated[int, Field(ge=1, le=1000)] = _DEFAULT_LIMIT,
-        workspace: str | None = None,
+        workspace: _WorkspaceArg = None,
     ) -> QueryResponse:
-        """Read immediate children, exact text or edit summaries. Use ID/. for the projected workspace.
+        """Read children, text or reviews. Set root to ID/. for the draft workspace.
 
-        Use .backlinks[] for exact incoming links or .audit.broken[] for a scan. Check meta.skipped.
+        Read frontmatter across Markdown files in one query with `traverse_fs | documents | select(.frontmatter != null) | {path, frontmatter}`.
+
+        Use `traverse | sections | {path, slug}` for repeated headings. Reuse .path verbatim for edits. .backlinks[] targets one node. `traverse | .backlinks[]` includes descendants. Audit with .audit.broken[] and check meta.skipped.
+
+        For links and images under a directory or document, use `traverse | .resolved_links[]?`. A `.status` of `ok` or `broken_fragment` means the local target exists at `.resolved`.
 
         Pages hold up to 32 KiB of records. Continue with `skip=next_skip` and the same selection.
         """
@@ -177,7 +189,7 @@ def _register_edit_tools(
         select: Annotated[
             str | None, Field(description="jq filter on the edit")
         ] = None,
-        workspace: str | None = None,
+        workspace: _WorkspaceArg = None,
     ) -> PreviewResponse:
         """Plan ordered operations. Select .changes[].diff for diffs or .changes[].trimmed for excerpts."""
         with tool_errors():
@@ -192,9 +204,7 @@ def _register_edit_tools(
                 max_page_bytes=_PAGE_BYTES,
                 max_noop_examples=MAX_EXAMPLES,
             )
-            payload = cast(PreviewResponse, result.to_dict())
-            sample_audit(payload.get("meta"))
-            return payload
+            return cast(PreviewResponse, result.to_dict())
 
         return await _run_tool(ctx, deps, workspace, fallback_state, _exec)
 
@@ -218,9 +228,7 @@ def _register_edit_tools(
     async def apply_edit(
         ctx: Context,
         edit_id: _EditRefArg,
-        workspace: Annotated[
-            str | None, Field(description="Workspace override")
-        ] = None,
+        workspace: _WorkspaceArg = None,
     ) -> ApplyResponse:
         """Apply a pending or undone edit, or verify a committed one. Retry by full ID."""
         return await _mutate(ctx, workspace, edit_id, "apply")
@@ -229,9 +237,7 @@ def _register_edit_tools(
     async def undo_edit(
         ctx: Context,
         edit_id: _EditRefArg,
-        workspace: Annotated[
-            str | None, Field(description="Workspace override")
-        ] = None,
+        workspace: _WorkspaceArg = None,
     ) -> ApplyResponse:
         """Reverse a committed edit or mark a pending edit undone. Keep the ID for retries and reapplication."""
         return await _mutate(ctx, workspace, edit_id, "undo")
@@ -243,15 +249,18 @@ async def _server_lifespan(_server: FastMCP) -> AsyncIterator[dict[str, object]]
     yield {"workspace_state": WorkspaceState()}
 
 
-def create_server(deps: McpDependencies | None = None) -> FastMCP:
+def create_server(
+    deps: McpDependencies | None = None,
+    *,
+    workspace_tool: bool = False,
+    skill: bool = False,
+) -> FastMCP:
     """Build a FastMCP server bound to default or injected workspace/backend factories."""
     resolved_deps = McpDependencies() if deps is None else deps
     fallback_state = WorkspaceState()
-    skill = Skill.from_package("mdrefit", "skills/mdrefit")
     server = FastMCP(
         "mdrefit",
-        providers=[SkillCatalogProvider([skill])],
-        instructions=_SERVER_INSTRUCTIONS,
+        instructions=_SERVER_INSTRUCTIONS + (_SKILL_INSTRUCTIONS if skill else ""),
         version=version("mdrefit"),
         website_url="https://unril.github.io/mdrefit/",
         mask_error_details=True,
@@ -259,12 +268,22 @@ def create_server(deps: McpDependencies | None = None) -> FastMCP:
         dereference_schemas=False,
         lifespan=_server_lifespan,
     )
-    _register_workspace_tool(server, resolved_deps, fallback_state)
+    if skill:
+        server.add_provider(
+            SkillCatalogProvider([Skill.from_package("mdrefit", "skills/mdrefit")])
+        )
+    if workspace_tool:
+        _register_workspace_tool(server, resolved_deps, fallback_state)
     _register_query_tool(server, resolved_deps, fallback_state)
     _register_edit_tools(server, resolved_deps, fallback_state)
     return server
 
 
-def run_server(*, workspace: str | None = None) -> None:
+def run_server(
+    *, workspace: str | None = None, workspace_tool: bool = False, skill: bool = False
+) -> None:
     """Start an isolated stdio server with an optional default workspace."""
-    create_server(McpDependencies(default_workspace=workspace)).run(show_banner=False)
+    deps = McpDependencies(default_workspace=workspace)
+    create_server(deps, workspace_tool=workspace_tool, skill=skill).run(
+        show_banner=False
+    )

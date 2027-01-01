@@ -18,7 +18,8 @@ from mdrefit.domain.intents import (
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, guide_snapshot, move_file, plan, publish
@@ -410,7 +411,7 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
     tx, tx_cand = plan(base, (update("Go", "BETA", scope=UpdateScope.PROSE),))
     (change,) = tx_cand.effects.write_set
     assert isinstance(change, TextChange)
-    _, (edit, after) = change.after_slices()
+    _, (edit, after) = change.after_slices(change.result)
     assert edit.start == len("\nCafé uses Go, then ")
     assert after.start == len("\nCafé uses BETA, then ")
     preapply = guide_snapshot(heading + "Café uses Go, then BETA and `BETA`.\n")

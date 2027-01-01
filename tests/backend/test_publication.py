@@ -30,6 +30,7 @@ from mdrefit.storage.batch import (
     FsMove,
     PhysicalEvidence,
 )
+from mdrefit.storage.evidence import verify_fs_relocation
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import (
     FileIdentity,
@@ -434,7 +435,9 @@ def test_rollback_restores_create_replace_and_delete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path.resolve()
-    for name in ("replaced.md", "deleted.md", "failed.md"):
+    original = b"old-replaced.md\r\nsecond\n"
+    (root / "replaced.md").write_bytes(original)
+    for name in ("deleted.md", "failed.md"):
         (root / name).write_bytes(f"old-{name}\n".encode())
     guards: dict[PurePosixPath, FileRevision | FsEntry | None] = {
         PurePosixPath("created.md"): None,
@@ -450,7 +453,7 @@ def test_rollback_restores_create_replace_and_delete(
             ),
             FileChange(
                 path=PurePosixPath("replaced.md"),
-                before=b"old-replaced.md\n",
+                before=original,
                 after=b"new-replaced.md\n",
             ),
             FileChange(
@@ -484,7 +487,7 @@ def test_rollback_restores_create_replace_and_delete(
     assert exc_info.value.code is TransactionCode.WRITE_FAILED
     assert exc_info.value.path == "failed.md"
     assert not (root / "created.md").exists()
-    assert (root / "replaced.md").read_bytes() == b"old-replaced.md\n"
+    assert (root / "replaced.md").read_bytes() == original
     assert (root / "deleted.md").read_bytes() == b"old-deleted.md\n"
     assert (root / "failed.md").read_bytes() == b"old-failed.md\n"
     assert not list(root.glob(".mdrefit.tmp-*"))
@@ -797,8 +800,8 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
         {PurePosixPath("guides/a.md"): b"# A\n", PurePosixPath("DOCS/b.md"): b"# B\n"},
         case_insensitive=True,
     )
-    with raises_conflict(Reason.OCCUPIED):
-        FileSystem(reoccupied).verify_fs_relocation(move)
+    with raises_conflict(Reason.OCCUPIED, match="DOCS"):
+        verify_fs_relocation(FileSystem(reoccupied), move)
 
     nested = FsMove(
         source=PurePosixPath("Docs/a.md"),
@@ -810,7 +813,7 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
         case_insensitive=True,
     )
     with raises_conflict(Reason.OCCUPIED):
-        FileSystem(ancestor_alias).verify_fs_relocation(nested)
+        verify_fs_relocation(FileSystem(ancestor_alias), nested)
 
 
 def test_undo_recreates_case_aliased_parent_before_nested_relocation(

@@ -1,5 +1,6 @@
 # Run just docs. Use just update-examples to refresh CLI output after a change.
 # Each example starts on a fresh Project Atlas copy or a named workspace.
+# Replay uses terminal output with color disabled. Keep shell pipelines in Markdown.
 # Tags select page/slot destinations. Steps run in order with the same edit.
 # EDIT_ID stands for the returned ID. Each page uses the example name as the
 # field prefix, e.g. RENAME_ID. Use only to limit a step to selected guides.
@@ -25,7 +26,6 @@ states:
   operations: "`docs/operations.md` contains nested headings, frontmatter and a closing link definition."
   inventory: "The text `[inventory link][inventory]` in `docs/operations.md` uses the closing definition `[inventory]: ../notes/inventory.txt`."
   decisions: "`docs/operations.md` defines `[inventory]`. The destination `notes/decisions.md` has no closing definitions."
-  trees: "`docs/tutorials` contains three documents. In `docs/operations.md`, the Move a guide section has two child headings."
   review: "Two documents link to Setup. Setup and the reference index link to `notes/environment.txt`."
   setup: "`docs/setup.md` has a Setup heading with two subsections, Requirements and Install."
   links: "Both `docs/guide.md` and `README.md` link to the Install heading in `docs/setup.md`."
@@ -43,39 +43,40 @@ states:
   tutorials: "Three files in `docs/tutorials` have links from seven other files. The path `guides/tutorials` is vacant."
   merge: "`docs/guide.md` exists. The three Markdown files directly inside `docs/tutorials` will be merged into it."
   metadata: "`docs/operations.md` has YAML frontmatter. `docs/guide.md` has none."
-  requirements: "The Requirements section in `docs/setup.md` links to an environment sample one directory above `docs`."
   images: "Two images live in `assets`. A third image in the Markdown has an external URL."
   filters: "Only `docs/operations.md` has `status: reviewed`. There are no drafts."
   endings: "Atlas Markdown files use LF, end in a newline and have no byte order mark."
   introduction: "The `# Index` heading in `docs/index.md` has introductory text followed by `## Paths through the collection`."
-  documents: "The `docs` directory contains 15 Markdown documents in several subdirectories."
 
 examples:
   inspect:
     workspace: demo
     tags: [start/inspect]
-    before: demo
     steps:
-      - command: mdrefit query -F text
+      - command: mdrefit query
         stdout: |
           guide.md
           index.md
         note: List the files in the workspace.
-      - command: mdrefit query guide.md
+      - command: mdrefit query guide.md -F raw
         stdout: &demo_guide |
           # Setup
 
           Install `uv` first.
         note: Read the guide exactly as stored.
-      - command: mdrefit query guide.md -s 'walk | .path' -F plain
+      - command: mdrefit query guide.md -s '{kind, path}' -F json
+        stdout: |
+          [{"kind": "document", "path": "guide.md"}]
+        note: Ask jq for two fields of the document node. A live query with `-F json` collects the results in one array. The terminal fits short arrays on one line.
+      - command: mdrefit query guide.md -s 'traverse | .path'
         stdout: |
           guide.md
           guide.md/# Setup
-        note: Find the heading’s virtual path. `walk` visits the document and its contents. `.path` prints each address.
+        note: Find the heading’s virtual path. `traverse` visits the document and its contents. `.path` prints each address.
       - command: mdrefit query 'guide.md/# Setup'
         stdout: *demo_guide
         note: Copy the section path and quote it so the shell keeps the space and `#`. This section happens to fill the whole file.
-      - command: mdrefit query 'guide.md/# Setup' -s '.backlinks[].document' -F plain
+      - command: mdrefit query 'guide.md/# Setup' -s '.backlinks[].document'
         stdout: |
           index.md
         note: Find the file that links to Setup. `.backlinks[]` gives you each incoming link and `.document` reads its source filename.
@@ -166,57 +167,60 @@ examples:
         note: Verify the restored link target.
 
   heading-tree:
-    tags: [home/queries, readme/queries, skill/queries, cli/find, query/start]
-    before: setup
+    tags: [home/queries, readme/queries, cli/find]
     steps:
-      - command: mdrefit query docs/setup.md -s tree -F plain
+      - command: mdrefit query docs/setup.md -s tree
         stdout: |
           setup.md
           └── Setup
               ├── Requirements
               └── Install
         note: Print a document’s heading tree.
-        effect: Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
 
   subtree:
     tags: [query/tree]
-    before: trees
     steps:
-      - command: mdrefit query docs/tutorials -s tree -F plain
+      - command: mdrefit query docs -s 'tree(1)'
         stdout: |
-          tutorials
-          ├── first-note.md
+          docs
+          ├── archive
+          ├── concepts
+          ├── guide.md
           ├── index.md
-          └── organize.md
-        note: List a directory tree without opening each document.
-      - command: mdrefit query 'docs/operations.md/# Operations/## Move a guide' -s tree -F plain
+          ├── operations.md
+          ├── reference
+          ├── setup.md
+          └── tutorials
+        note: List the immediate children of `docs` without descending into subdirectories or opening files.
+      - command: mdrefit query 'docs/operations.md/# Operations/## Move a guide' -s tree
         stdout: |
           Move a guide
           ├── Before
           └── After
         note: Start at one section to see only its heading and descendants.
       - command: |-
-          mdrefit query docs -s 'walk_fs | documents | select(.name == "setup.md") | {path, outline: [tree]}' -F ndjson
+          mdrefit query docs -s 'traverse_fs | documents | select(.name == "setup.md") | {path, outline: [tree]}' -F text
         stdout: |
-          {"path": "docs/setup.md", "outline": ["setup.md", "└── Setup", "    ├── Requirements", "    └── Install"]}
+          {
+            "path": "docs/setup.md",
+            "outline": ["setup.md", "└── Setup", "    ├── Requirements", "    └── Install"]
+          }
         note: Filter documents before opening them. Collect the lines with `[tree]` to keep each outline with its file path.
 
   list-sections:
-    tags: [home/queries, readme/queries, skill/queries, cli/find, query/start]
-    before: setup
+    tags: [home/queries, readme/queries, cli/find]
     steps:
       - command: |-
-          mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
+          mdrefit query docs/setup.md -s 'traverse | sections | .path'
         stdout: |
           docs/setup.md/# Setup
           docs/setup.md/# Setup/## Requirements
           docs/setup.md/# Setup/## Install
-        note: List the exact path to each heading.
+        note: Use `traverse | sections` to visit each heading and `.path` to read its exact address.
         effect: Copy the filename and all parent headings, including the `#` marks. Quote the full path so the shell treats it as one argument.
 
   read-section:
-    tags: [home/queries, readme/queries, skill/queries, query/start]
-    before: setup
+    tags: [home/queries, readme/queries, query/start]
     steps:
       - command: |-
           mdrefit query 'docs/setup.md/# Setup/## Install'
@@ -231,11 +235,10 @@ examples:
         note: Read only the Install section.
 
   incoming-pages:
-    tags: [home/queries, readme/queries, skill/queries, cli/find]
-    before: setup
+    tags: [home/queries, readme/queries, cli/find]
     steps:
       - command: |-
-          mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
+          mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]'
         stdout: |
           README.md
           docs/guide.md
@@ -243,17 +246,17 @@ examples:
         effect: The brackets collect the filenames into a list. `sort[]` sorts it and emits one filename at a time. For source lines, use `-s '.backlinks[] | {document, line}' -F table`.
 
   frontmatter-field:
-    tags: [home/queries, readme/queries, skill/queries, query/filter]
+    tags: [home/queries, readme/queries, query/filter]
     before: filters
     steps:
       - command: |-
-          mdrefit query docs/operations.md -s '.frontmatter.status' -F plain
+          mdrefit query docs/operations.md -s '.frontmatter.status'
         stdout: |
           reviewed
         note: Read just the `status` field from a document’s frontmatter.
 
   audit-workspace:
-    tags: [home/queries, readme/queries, skill/queries, cli/audit]
+    tags: [home/queries, readme/queries, cli/audit]
     before: workspace
     steps:
       - command: |-
@@ -266,65 +269,92 @@ examples:
 
   query-basics:
     tags: [query/basics]
-    before: setup
     steps:
-      - command: mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title' -F plain
+      - command: mdrefit query 'docs/setup.md/# Setup/## Install' -s '.' -F ndjson
+        stdout: |
+          {"path":"docs/setup.md/# Setup/## Install","kind":"section"}
+        note: A whole node returns its path and kind. Use `keys` on the same input to see which fields you can request.
+      - command: mdrefit query docs -s 'describe' -F json
+        stdout: |
+          [
+            {
+              "path": "docs",
+              "kind": "directory",
+              "fields": {
+                "audit": "audit",
+                "backlinks": "link[]",
+                "children": "node[]",
+                "depth": "integer",
+                "depth_fs": "integer",
+                "depth_h": "integer",
+                "kind": "string",
+                "name": "string",
+                "parent": "string",
+                "path": "string"
+              }
+            }
+          ]
+        note: Discover a directory’s available fields and declared types alongside its path and kind.
+      - command: mdrefit query docs -s '.depth | describe' -F ndjson
+        stdout: |
+          "integer"
+        note: Describe a scalar to see its type.
+      - command: mdrefit query 'docs/setup.md/# Setup/## Install' -s '.title'
         stdout: |
           Install
-        note: Start at one section. The dot means the current input. `.title` reads its heading text.
-      - command: mdrefit query docs/setup.md -s 'walk | sections | .title' -F plain
+        note: Read one section’s heading text with `.title`.
+      - command: mdrefit query docs/setup.md -s 'traverse | sections | .title'
         stdout: |
           Setup
           Requirements
           Install
-        note: Start at the file instead. Visit its nodes, keep sections and read each title.
-      - command: mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | .title' -F plain
+        note: Start at the file and read each heading’s title.
+      - command: mdrefit query docs/setup.md -s 'traverse | sections | select(.level == 2) | .title'
         stdout: |
           Requirements
           Install
         note: Keep only level-two headings. `select` passes on each section where the test is true. `==` tests equality.
-      - command: mdrefit query docs/setup.md -s 'walk | sections | select(.level == 2) | {title, path}' -F ndjson
+      - command: mdrefit query docs/setup.md -s 'traverse | sections | select(.level == 2) | {title, path}' -F ndjson
         stdout: |
-          {"title": "Requirements", "path": "docs/setup.md/# Setup/## Requirements"}
-          {"title": "Install", "path": "docs/setup.md/# Setup/## Install"}
+          {"title":"Requirements","path":"docs/setup.md/# Setup/## Requirements"}
+          {"title":"Install","path":"docs/setup.md/# Setup/## Install"}
         note: Ask for two fields per section. `{title, path}` creates an object. Use `-F ndjson` to print one JSON value per line.
-      - command: mdrefit query docs/setup.md -s '[walk | sections | .title]' -F ndjson
+      - command: mdrefit query docs/setup.md -s 'traverse | sections | .title' -F json
         stdout: |
           ["Setup", "Requirements", "Install"]
-        note: Collect all three titles in one array by wrapping the expression in brackets.
+        note: Choose `-F json` to collect the three titles in a single array.
 
   heading-style:
     tags: [query/style]
-    before: setup
     steps:
       - command: |-
-          mdrefit query docs/setup.md -s '.heading_style' -F plain
+          mdrefit query docs/setup.md -s '.heading_style'
         stdout: |
           atx
         note: Check the document’s heading style.
         effect: The H1 and H2 headings use `#` markers (`atx`).
 
   backlinks:
-    tags: [skill/links, query/links]
+    tags: [query/links]
     before: links
     steps:
       - command: |-
           mdrefit query 'docs/setup.md/# Setup/## Install' -s '.backlinks | sort_by(.document)[] | {source, line}' -F ndjson
         stdout: |
-          {"source": "README.md/# Project Atlas", "line": 5}
-          {"source": "docs/guide.md/# Guide/## First steps", "line": 7}
+          {"source":"README.md/# Project Atlas","line":5}
+          {"source":"docs/guide.md/# Guide/## First steps","line":7}
         note: Find incoming links to this exact heading and their source lines.
         effect: "`sort_by(.document)` orders links by source filename. The trailing `[]` gives the next step one link at a time."
       - command: |-
-          mdrefit query docs/setup.md -s 'walk | .backlinks | sort_by(.document)[] | {source, line, target}' -F ndjson
+          mdrefit query docs/setup.md -s '[traverse | .backlinks[]] | sort_by(.document)[] | {source, line, target}' -F ndjson
         stdout: |
-          {"source": "README.md/# Project Atlas", "line": 5, "target": "docs/setup.md#install"}
-          {"source": "docs/guide.md/# Guide/## First steps", "line": 7, "target": "setup.md#install"}
-        note: Include links to the document and all its descendants.
+          {"source":"README.md/# Project Atlas","line":5,"target":"docs/setup.md#install"}
+          {"source":"docs/guide.md/# Guide/## First steps","line":7,"target":"setup.md#install"}
+        note: Collect links to the document and its headings with `[traverse | .backlinks[]]`, then sort by source filename.
         effect: Both targets end in `#install` because no other node in this document has incoming links.
 
   audit-docs:
-    tags: [skill/links, cli/audit]
+    tags: [cli/audit]
     before: audit
     steps:
       - command: |-
@@ -333,10 +363,10 @@ examples:
         stderr: |
           meta: scanned=15 excluded=0 skipped=0 total=0
         note: Check outgoing links in `docs` and fail on broken targets.
-        effect: Empty stdout and zero skipped files confirm a clean scan.
+        effect: All 15 expected documents were scanned. Check `scanned` and `excluded` against the intended scope. Empty stdout and `skipped=0` alone can also mean every file was excluded.
 
   reorder-section:
-    tags: [skill/sections, cli/reorder]
+    tags: [cli/reorder]
     before: guide
     steps:
       - command: |-
@@ -349,7 +379,7 @@ examples:
         effect: The draft places `Before sharing` first, ahead of `First steps`.
 
   copy-section:
-    tags: [skill/sections, cli/copy]
+    tags: [cli/copy]
     before: copy
     steps:
       - command: |-
@@ -362,7 +392,7 @@ examples:
         effect: The original section stays in place. The copy links back to `../setup.md#install`.
 
   remove-section:
-    tags: [skill/sections, cli/remove]
+    tags: [cli/remove]
     before: guide
     steps:
       - command: |-
@@ -375,7 +405,7 @@ examples:
         effect: Only `docs/guide.md` changes. The preview removes seven lines.
 
   replace-prose:
-    tags: [skill/update, cli/unique]
+    tags: [cli/unique]
     before: prose
     steps:
       - command: |-
@@ -388,7 +418,7 @@ examples:
         effect: The sentence ends in `project root.` The `uv sync` code block stays intact.
 
   retarget-link:
-    tags: [skill/update, cli/retarget]
+    tags: [cli/retarget]
     before: target
     steps:
       - command: |-
@@ -401,7 +431,7 @@ examples:
         effect: The proposed link is `[Operations](index.md)`. Its label stays the same.
 
   update-frontmatter:
-    tags: [skill/update, cli/metadata]
+    tags: [cli/metadata]
     before: status
     steps:
       - command: |-
@@ -414,19 +444,17 @@ examples:
         effect: The draft changes `status` to `published` and preserves the other keys.
 
   new-contents:
-    tags: [skill/index, query/index]
+    tags: [query/index]
     before: index
     steps:
       - command: |-
-          mdrefit query docs/setup.md -s 'walk | toc(3)' -F plain
+          mdrefit query docs/setup.md -s 'toc(2; 3)'
         stdout: |
-          - [Setup](#setup)
-            - [Requirements](#requirements)
-            - [Install](#install)
-        note: Print a contents list through H3. The number in `toc(3)` sets the deepest heading level to include.
-        only: [query]
+          - [Requirements](#requirements)
+          - [Install](#install)
+        note: Skip the document title with `toc(2; 3)`. This lists headings two or three steps below the document. Use `toc(3)` to include the title as well.
       - command: |-
-          mdrefit prepare insert index.md --from docs/setup.md -s 'walk | toc(3)' --result '.changes[].after' -F raw
+          mdrefit prepare insert index.md --from docs/setup.md -s 'toc(3)' --result '.changes[].after' -F raw
         stdout: |-
           - [Setup](docs/setup.md#setup)
             - [Requirements](docs/setup.md#requirements)
@@ -435,11 +463,11 @@ examples:
           warning: Applying this edit changes 1 file.
           Prepared EDIT_ID · 1 file · +3 -0
         after: pending
-        note: Generate a new index through H3. Review its proposed content with `--result`.
+        note: Generate a new index up to three steps below the document. Review its proposed content with `--result`.
         effect: Links start at the receiving file, so each target now includes `docs/setup.md`.
 
   rename:
-    tags: [skill/rename, advanced/rename]
+    tags: [advanced/rename]
     before: rename
     steps:
       - command: |-
@@ -453,7 +481,7 @@ examples:
         note: Rename the file, then the heading at its new path.
         effect: The preview covers one move and two automatic link repairs. All three files on disk are unchanged.
       - command: |-
-          mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path' -F plain
+          mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path'
         stdout: |
           docs/guide.md
           README.md
@@ -461,9 +489,8 @@ examples:
           warning: Applying this edit changes 3 files.
           Apply preview · Edit ID: EDIT_ID
         note: List files changed only by automatic repairs. Filtering the preview leaves the entire edit in scope.
-        only: [advanced]
       - command: |-
-          mdrefit query 'EDIT_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]' -F plain
+          mdrefit query 'EDIT_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]'
         stdout: |
           docs/install.md#installation
           install.md#installation
@@ -568,12 +595,11 @@ examples:
         note: If the labels stayed the same and you have approval, apply the edit.
         effect: The file is now `docs/install.md` on disk. Both referring files link to the new heading.
       - command: |-
-          mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]' -F plain
+          mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]'
         stdout: |
           README.md
           docs/guide.md
         note: Verify the two incoming links on disk using the new address.
-        only: [advanced]
       - command: *review_diff
         stdout: |+
           diff --git a/docs/guide.md b/docs/guide.md
@@ -639,7 +665,6 @@ examples:
           Noop EDIT_ID · 0 files
         note: Repeat undo with the same ID.
         effect: The edit stays undone. No other edit is affected.
-        only: [advanced]
 
   audit:
     tags: [advanced/audit]
@@ -655,8 +680,8 @@ examples:
       - command: |-
           mdrefit query EDIT_ID/. -s '.audit.broken | sort_by(.document | ascii_downcase)[] | {document, target, status}' --fail-if-any -F ndjson
         stdout: |
-          {"document": "docs/guide.md", "target": "setup.md#install", "status": "broken_file"}
-          {"document": "README.md", "target": "docs/setup.md#install", "status": "broken_file"}
+          {"document":"docs/guide.md","target":"setup.md#install","status":"broken_file"}
+          {"document":"README.md","target":"docs/setup.md#install","status":"broken_file"}
         stderr: |
           meta: scanned=20 excluded=0 skipped=0 total=2
           Apply preview · Edit ID: EDIT_ID
@@ -672,14 +697,14 @@ examples:
         effect: No files need restoring because the move never ran. The same ID remains in history.
 
   contents:
-    tags: [skill/index, advanced/contents]
+    tags: [advanced/contents]
     before: contents
     steps:
       - command: |-
           mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
             update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md \
-            -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
-            --result '.changes[].path' -F plain
+            -s 'traverse | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
+            --result '.changes[].path'
         stdout: |
           docs/setup.md
         stderr: |
@@ -688,7 +713,6 @@ examples:
         after: pending
         note: Insert Contents first, then fill its body from the same draft. Exclude Contents from its own list. Use `--result` to print only changed paths.
         effect: Only `docs/setup.md` would change. The new section still exists only in the preview.
-        only: [advanced]
       - command: |-
           mdrefit query 'EDIT_ID/docs/setup.md/# Setup/## Contents'
         stdout: &contents_body |
@@ -698,7 +722,6 @@ examples:
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check that the list contains exactly two local links.
-        only: [advanced]
       - command: *review_diff
         stdout: |
           diff --git a/docs/setup.md b/docs/setup.md
@@ -718,7 +741,6 @@ examples:
           warning: Applying this edit changes 1 file.
           Apply preview · Edit ID: EDIT_ID
         note: Review the full diff before applying. Only the new heading and two links should be added.
-        only: [advanced]
       - command: |-
           mdrefit apply EDIT_ID
         stdout: |
@@ -726,14 +748,12 @@ examples:
         after: committed
         note: Check that the insertion comes before Requirements, then apply the edit.
         effect: The Contents section is now on disk.
-        only: [advanced]
       - command: |-
           mdrefit query 'docs/setup.md/# Setup/## Contents'
         stdout: *contents_body
         note: Drop the edit ID to verify the saved heading and both links against the preview.
-        only: [advanced]
       - command: |-
-          mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
+          mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'traverse | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
         stdout: |
           {"status": "noop", "warnings": ["docs/setup.md/# Setup/## Contents (noop)"]}
         note: Refresh just the body, excluding the Contents heading from the generated list.
@@ -1039,7 +1059,7 @@ examples:
             --scope heading --old Troubleshooting --new 'Common problems' \
             --result '.stats' -F ndjson
         stdout: |
-          {"modified": 7, "added": 0, "deleted": 0, "moved": 3}
+          {"modified":7,"added":0,"deleted":0,"moved":3}
         stderr: |
           warning: Applying this edit changes 10 files.
           Prepared EDIT_ID · 10 files · +17 -17 · 1 replacement
@@ -1048,14 +1068,14 @@ examples:
         effect: The heading change is inside a moved file. Three moves and seven other modifications share one ID.
       - command: |-
           mdrefit query EDIT_ID/guides/tutorials/first-note.md \
-            -s 'walk | sections | select(.title == "Common problems") | .path' -F plain
+            -s 'traverse | sections | select(.title == "Common problems") | .path'
         stdout: |
           guides/tutorials/first-note.md/# First note/## Common problems
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check the renamed heading in the proposed file at its new path.
       - command: |-
-          mdrefit query EDIT_ID/README.md -s 'walk | .links[]? | select(.label == "Tutorials") | .target' -F plain
+          mdrefit query EDIT_ID/README.md -s 'traverse | .links[]? | select(.label == "Tutorials") | .target'
         stdout: |
           guides/tutorials/index.md
         stderr: |
@@ -1247,7 +1267,7 @@ examples:
     steps:
       - command: |-
           mdrefit prepare move docs/tutorials docs/guide.md \
-            --result '.changes[] | select(.action == "delete") | .path' -F plain
+            --result '.changes[] | select(.action == "delete") | .path'
         stdout: |
           docs/tutorials/first-note.md
           docs/tutorials/index.md
@@ -1268,7 +1288,7 @@ examples:
           mdrefit prepare remove docs/operations.md/@frontmatter.yaml + \
             move docs/operations.md --to docs/guide.md --result '.stats' -F ndjson
         stdout: |
-          {"modified": 3, "added": 0, "deleted": 1, "moved": 0}
+          {"modified":3,"added":0,"deleted":1,"moved":0}
         stderr: |
           warning: Append docs/operations.md to docs/guide.md and remove docs/operations.md on apply.
           warning: Applying this edit changes 4 files.
@@ -1299,7 +1319,7 @@ examples:
         note: Move a section into an existing directory to derive a filename from its heading.
         effect: The draft removes four lines from the guide and creates `first-steps.md`. To choose another name, supply a vacant file path.
       - command: |-
-          mdrefit query EDIT_ID/docs/tutorials/first-steps.md -s 'walk | .links[]? | .target' -F plain
+          mdrefit query EDIT_ID/docs/tutorials/first-steps.md -s 'traverse | .links[]? | .target'
         stdout: |
           ../setup.md#install
         stderr: |
@@ -1351,39 +1371,44 @@ examples:
     before: images
     steps:
       - command: |-
-          mdrefit query docs -s 'walk | .links[]? | select(.kind == "image") | .target' -F plain
+          mdrefit query docs -s 'traverse | .links[]? | select(.kind == "image") | .target'
         stdout: |
           ../assets/teal.png
           ../assets/amber.jpg
           https://example.com/example.png
         note: List image destinations as written in the Markdown without opening the images.
-        effect: '`.links[]` emits each written link. The `?` skips nodes without a link list. `select(.kind == "image")` keeps only images.'
+        effect: '`traverse | .links[]?` emits each written link in the subtree. `select(.kind == "image")` keeps only images.'
       - command: |-
-          mdrefit query docs -s 'walk | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
+          mdrefit query docs -s 'traverse | .resolved_links[]? | select(.kind == "image") | {target, status}' -F ndjson
         stdout: |
-          {"target": "../assets/teal.png", "status": "ok"}
-          {"target": "../assets/amber.jpg", "status": "ok"}
-          {"target": "https://example.com/example.png", "status": "external"}
-        note: Switch to `.resolved_links` to check destinations. Only resolved records have `status`. An external URL is classified without fetching it.
+          {"target":"../assets/teal.png","status":"ok"}
+          {"target":"../assets/amber.jpg","status":"ok"}
+          {"target":"https://example.com/example.png","status":"external"}
+        note: Use `traverse | .resolved_links[]?` to check destination status. External URLs are classified without fetching them.
 
   resolved:
     tags: [query/resolved]
-    before: requirements
     steps:
       - command: |-
           mdrefit query 'docs/setup.md/# Setup/## Requirements' \
             -s '.resolved_links[] | {target, resolved, line, status}' -F json
         stdout: |
-          [{"target": "../notes/environment.txt", "resolved": "notes/environment.txt", "line": 18, "status": "ok"}]
+          [
+            {
+              "target": "../notes/environment.txt",
+              "resolved": "notes/environment.txt",
+              "line": 18,
+              "status": "ok"
+            }
+          ]
         note: Compare the written target with its resolved workspace path.
         effect: The link on line 18 of `docs/setup.md` goes up one directory. The target exists.
 
   origins:
     tags: [query/origins]
-    before: setup
     steps:
       - command: |-
-          mdrefit query 'docs/setup.md/# Setup/## Install' -F plain \
+          mdrefit query 'docs/setup.md/# Setup/## Install' \
             -s 'md_link, md_link_from("docs/index.md"), md_link_from("."), md_link_from("/")'
         stdout: |
           [Install](#install)
@@ -1398,7 +1423,7 @@ examples:
     steps:
       - command: |-
           mdrefit prepare update 'docs/index.md/# Index' --scope body --from docs/setup.md \
-            -s 'walk | sections | "- " + md_link'
+            -s 'traverse | sections | "- " + md_link'
         stdout: |
           docs/index.md (+3 -3)
           Prepared EDIT_ID · 1 file · +3 -3 · 1 replacement
@@ -1420,7 +1445,7 @@ examples:
     before: index
     steps:
       - command: |-
-          mdrefit prepare copy docs/setup.md -s 'walk | sections | md_link' \
+          mdrefit prepare copy docs/setup.md -s 'traverse | sections | md_link' \
             --to index.md --result '.changes[].after' -F raw
         stdout: |-
           [Setup](docs/setup.md#setup)
@@ -1435,10 +1460,9 @@ examples:
 
   size-filter:
     tags: [query/small]
-    before: documents
     steps:
       - command: |-
-          mdrefit query docs -s 'walk_fs | documents | select(.n_bytes < 10000) | walk | sections | .title' --limit 3 -F plain
+          mdrefit query docs -s 'traverse_fs | documents | select(.n_bytes < 10000) | traverse | sections | .title' --limit 3
         stdout: |
           Old guide
           Historical approach
@@ -1450,12 +1474,12 @@ examples:
     before: filters
     steps:
       - command: |-
-          mdrefit query docs --arg status reviewed -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain
+          mdrefit query docs --arg status reviewed -s 'traverse_fs | documents | select(.frontmatter.status == $status) | .path'
         stdout: |
           docs/operations.md
         note: Use `--arg` to bind a string and list matching documents.
       - command: |-
-          mdrefit query docs --arg status draft -s 'walk_fs | documents | select(.frontmatter.status == $status) | .path' -F plain -e
+          mdrefit query docs --arg status draft -s 'traverse_fs | documents | select(.frontmatter.status == $status) | .path' -e
         stdout: ""
         exit_code: 3
         note: Add `-e` to detect a selection with no results.
@@ -1463,10 +1487,9 @@ examples:
 
   numeric-filter:
     tags: [query/filter]
-    before: setup
     steps:
       - command: |-
-          mdrefit query docs/setup.md --argjson level 2 -s 'walk | sections | select(.level == $level) | .title' -F plain
+          mdrefit query docs/setup.md --argjson level 2 -s 'traverse | sections | select(.level == $level) | .title'
         stdout: |
           Requirements
           Install
@@ -1474,14 +1497,13 @@ examples:
 
   largest:
     tags: [query/rank]
-    before: documents
     steps:
       - command: |-
-          mdrefit query docs -s '[walk_fs | documents | {path, n_bytes}] | sort_by(.n_bytes) | reverse | .[:3][]' -F ndjson
+          mdrefit query docs -s '[traverse_fs | documents | {path, n_bytes}] | sort_by(.n_bytes) | reverse | .[:3][]' -F ndjson
         stdout: |
-          {"path": "docs/operations.md", "n_bytes": 3006}
-          {"path": "docs/guide.md", "n_bytes": 1430}
-          {"path": "docs/index.md", "n_bytes": 1429}
+          {"path":"docs/operations.md","n_bytes":3006}
+          {"path":"docs/guide.md","n_bytes":1430}
+          {"path":"docs/index.md","n_bytes":1429}
         note: Collect the stream in brackets before sorting. Emit the three largest documents as separate records.
 
   file-format:
@@ -1489,12 +1511,12 @@ examples:
     before: endings
     steps:
       - command: |-
-          mdrefit query docs -s 'walk_fs | documents | select(.newline == "crlf") | .path' -F json
+          mdrefit query docs -s 'traverse_fs | documents | select(.newline == "crlf") | .path' -F json
         stdout: |
           []
         note: Look for documents with Windows line endings.
       - command: |-
-          mdrefit query docs -s 'walk_fs | documents | select(.bom or (.final_newline | not)) | {path, bom, final_newline}' -F json
+          mdrefit query docs -s 'traverse_fs | documents | select(.bom or (.final_newline | not)) | {path, bom, final_newline}' -F json
         stdout: |
           []
         note: Look for a UTF-8 byte order mark or a missing final line break.
@@ -1554,14 +1576,13 @@ examples:
       - command: |-
           mdrefit query 'EDIT_ID/guides/guide-copy.md/# Guide/## First steps' -s '.resolved_links[] | {target, resolved, status}' -F ndjson
         stdout: |
-          {"target": "../docs/setup.md#install", "resolved": "docs/setup.md", "status": "ok"}
+          {"target":"../docs/setup.md#install","resolved":"docs/setup.md","status":"ok"}
         stderr: |
           Apply preview · Edit ID: EDIT_ID
         note: Check the Setup link in the proposed copy. The path now starts with `../docs/` and still reaches Install.
 
   direct-body:
     tags: [query/body]
-    before: setup
     steps:
       - command: |-
           mdrefit query 'docs/setup.md/# Setup/## Install' -s '.body' -F raw
@@ -1576,19 +1597,18 @@ examples:
 
   children:
     tags: [query/body]
-    before: documents
     steps:
       - command: |-
           mdrefit query docs -s '.children[] | {path, kind, n_bytes}' -F ndjson
         stdout: |
-          {"path": "docs/archive", "kind": "directory", "n_bytes": null}
-          {"path": "docs/concepts", "kind": "directory", "n_bytes": null}
-          {"path": "docs/guide.md", "kind": "document", "n_bytes": 1430}
-          {"path": "docs/index.md", "kind": "document", "n_bytes": 1429}
-          {"path": "docs/operations.md", "kind": "document", "n_bytes": 3006}
-          {"path": "docs/reference", "kind": "directory", "n_bytes": null}
-          {"path": "docs/setup.md", "kind": "document", "n_bytes": 818}
-          {"path": "docs/tutorials", "kind": "directory", "n_bytes": null}
+          {"path":"docs/archive","kind":"directory","n_bytes":null}
+          {"path":"docs/concepts","kind":"directory","n_bytes":null}
+          {"path":"docs/guide.md","kind":"document","n_bytes":1430}
+          {"path":"docs/index.md","kind":"document","n_bytes":1429}
+          {"path":"docs/operations.md","kind":"document","n_bytes":3006}
+          {"path":"docs/reference","kind":"directory","n_bytes":null}
+          {"path":"docs/setup.md","kind":"document","n_bytes":818}
+          {"path":"docs/tutorials","kind":"directory","n_bytes":null}
         note: List immediate children and file sizes without opening the documents.
 
   paths:
@@ -1596,7 +1616,7 @@ examples:
     before: operations
     steps:
       - command: |-
-          mdrefit query docs/operations.md -s 'walk | .path' -F plain
+          mdrefit query docs/operations.md -s 'traverse | .path'
         stdout: |
           docs/operations.md
           docs/operations.md/@frontmatter.yaml
@@ -1615,7 +1635,7 @@ examples:
         note: List every address. Copy a full path into a CLI command or MCP argument.
 
   definitions:
-    tags: [paths/definitions, skill/references]
+    tags: [paths/definitions]
     before: inventory
     steps:
       - command: |-
@@ -1624,13 +1644,20 @@ examples:
           [inventory]: ../notes/inventory.txt
         note: Read the closing definitions separately from the last section.
       - command: |-
-          mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F ndjson
+          mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F json
         stdout: |
-          {"label": "inventory", "target": "../notes/inventory.txt", "resolved": "notes/inventory.txt", "status": "ok"}
+          [
+            {
+              "label": "inventory",
+              "target": "../notes/inventory.txt",
+              "resolved": "notes/inventory.txt",
+              "status": "ok"
+            }
+          ]
         note: Compare the target written in the definition with the file it resolves to.
 
   retarget-definition:
-    tags: [cli/definition-target, skill/references]
+    tags: [cli/definition-target]
     before: inventory
     steps:
       - command: |-
@@ -1648,7 +1675,7 @@ examples:
         note: Check the draft. The label stays the same and the new target is relative to `docs/operations.md`.
 
   copy-definitions:
-    tags: [cli/definition-copy, skill/references]
+    tags: [cli/definition-copy]
     before: decisions
     steps:
       - command: mdrefit prepare copy docs/operations.md/@references notes/decisions.md/@references
@@ -1665,7 +1692,7 @@ examples:
         note: Check that the copied link still reaches the same file. Both files now live in `notes`.
 
   merge-definitions:
-    tags: [cli/definition-merge, skill/references]
+    tags: [cli/definition-merge]
     before: inventory
     steps:
       - command: |-
@@ -1684,7 +1711,7 @@ examples:
         note: Verify that the draft contains both definitions.
 
   equivalent-definition:
-    tags: [cli/definition-merge, skill/references]
+    tags: [cli/definition-merge]
     before: inventory
     steps:
       - command: |-
@@ -1695,7 +1722,7 @@ examples:
         note: Inserting the same label and target again skips the step. No edit ID is created.
 
   conflicting-definition:
-    tags: [cli/definition-merge, skill/references]
+    tags: [cli/definition-merge]
     before: inventory
     steps:
       - command: |-
@@ -1707,7 +1734,7 @@ examples:
         note: Reusing a label for a different target fails. Choose a new label or use `update` to retarget existing uses.
 
   remove-definitions:
-    tags: [cli/definition-remove, skill/references]
+    tags: [cli/definition-remove]
     before: inventory
     steps:
       - command: mdrefit prepare remove docs/operations.md/@references
@@ -1720,7 +1747,7 @@ examples:
         note: Preview removing the entire block. Leave this preview unapplied because the text still uses `[inventory]`.
 
   inline-reference:
-    tags: [cli/definition-remove, skill/references]
+    tags: [cli/definition-remove]
     before: inventory
     steps:
       - command: |-
@@ -1730,13 +1757,12 @@ examples:
           Prepared EDIT_ID · 1 file · +1 -2 · 1 replacement
         after: pending
         note: Convert the only use to an inline link and remove the block in one edit.
-      - command: mdrefit query EDIT_ID/docs/operations.md -s '.children[].kind' -F plain
+      - command: mdrefit query EDIT_ID/docs/operations.md -s '.children[].kind'
         stdout: |
           frontmatter
           section
         stderr: |
           Apply preview · Edit ID: EDIT_ID
-        only: [cli]
         note: Check the new preview. The frontmatter and top-level section remain.
 
   no-backlinks:
@@ -1754,7 +1780,7 @@ examples:
     before: operations
     steps:
       - command: |-
-          mdrefit query docs/operations.md -s 'recurse(if .depth_h < 2 then .children[] else empty end) | sections | .title' -F plain
+          mdrefit query docs/operations.md -s 'traverse(2) | sections | .title'
         stdout: |
           Operations
           Prepare a review
@@ -1767,31 +1793,30 @@ examples:
 
   relative-depth:
     tags: [query/depth]
-    before: documents
     steps:
       - command: |-
-          mdrefit query docs -s '.depth as $start | walk_fs | {path, steps: (.depth - $start)}' -F ndjson
+          mdrefit query docs -s '.depth as $start | traverse_fs | {path, steps: (.depth - $start)}' -F ndjson
         stdout: |
-          {"path": "docs", "steps": 0}
-          {"path": "docs/archive", "steps": 1}
-          {"path": "docs/archive/old-guide.md", "steps": 2}
-          {"path": "docs/concepts", "steps": 1}
-          {"path": "docs/concepts/index.md", "steps": 2}
-          {"path": "docs/concepts/notes.md", "steps": 2}
-          {"path": "docs/concepts/projects.md", "steps": 2}
-          {"path": "docs/guide.md", "steps": 1}
-          {"path": "docs/index.md", "steps": 1}
-          {"path": "docs/operations.md", "steps": 1}
-          {"path": "docs/reference", "steps": 1}
-          {"path": "docs/reference/checklist.md", "steps": 2}
-          {"path": "docs/reference/configuration.md", "steps": 2}
-          {"path": "docs/reference/index.md", "steps": 2}
-          {"path": "docs/reference/metadata.md", "steps": 2}
-          {"path": "docs/setup.md", "steps": 1}
-          {"path": "docs/tutorials", "steps": 1}
-          {"path": "docs/tutorials/first-note.md", "steps": 2}
-          {"path": "docs/tutorials/index.md", "steps": 2}
-          {"path": "docs/tutorials/organize.md", "steps": 2}
+          {"path":"docs","steps":0}
+          {"path":"docs/archive","steps":1}
+          {"path":"docs/archive/old-guide.md","steps":2}
+          {"path":"docs/concepts","steps":1}
+          {"path":"docs/concepts/index.md","steps":2}
+          {"path":"docs/concepts/notes.md","steps":2}
+          {"path":"docs/concepts/projects.md","steps":2}
+          {"path":"docs/guide.md","steps":1}
+          {"path":"docs/index.md","steps":1}
+          {"path":"docs/operations.md","steps":1}
+          {"path":"docs/reference","steps":1}
+          {"path":"docs/reference/checklist.md","steps":2}
+          {"path":"docs/reference/configuration.md","steps":2}
+          {"path":"docs/reference/index.md","steps":2}
+          {"path":"docs/reference/metadata.md","steps":2}
+          {"path":"docs/setup.md","steps":1}
+          {"path":"docs/tutorials","steps":1}
+          {"path":"docs/tutorials/first-note.md","steps":2}
+          {"path":"docs/tutorials/index.md","steps":2}
+          {"path":"docs/tutorials/organize.md","steps":2}
         excerpt: ['"docs"', '"docs/tutorials"', '"docs/tutorials/index.md"']
         note: Count steps from the selected directory, including the directory itself at zero.
 
@@ -1809,7 +1834,7 @@ examples:
           docs/setup.md (+4 -0)
           Prepared EDIT_ID · 1 file · +4 -0
         after: pending
-        note: Insert a section before Install using Markdown from stdin.
+        note: Insert a section before Install using Markdown from stdin. Start with the heading. Any blank line before it belongs to the preceding body.
 
   add-metadata:
     tags: [cli/blocks]
@@ -1870,7 +1895,7 @@ examples:
           warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
           warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
       - command: |-
-          mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path' -F plain
+          mdrefit query EDIT_ID -s '.changes[] | select(.derived) | .path'
         stdout: |
           docs/guide.md
           README.md
@@ -1881,10 +1906,14 @@ examples:
           warning: Applying this edit changes 4 files.
           Apply preview · Edit ID: EDIT_ID
       - command: |-
-          mdrefit query EDIT_ID -s '.changes[] | select(.action == "delete") | {path, before}' -F ndjson
+          mdrefit query EDIT_ID -s '.changes[] | select(.action == "delete") | .before' -F raw
         stdout: |
-          {"path": "notes/environment.txt", "before": "Example environment\n\nWorking directory: checkout root\nInterpreter: Python 3.15 or later\nDependency manager: uv\n"}
-        note: Read the content that would be deleted.
+          Example environment
+
+          Working directory: checkout root
+          Interpreter: Python 3.15 or later
+          Dependency manager: uv
+        note: This edit deletes one file, `notes/environment.txt`. Its `.before` value is a string, so `-F raw` preserves the original line endings.
         stderr: |
           warning: Unresolved reference [sample environment](../../notes/environment.txt) in docs/reference/index.md
           warning: Unresolved reference [environment sample](../notes/environment.txt) in docs/install.md
@@ -1893,10 +1922,10 @@ examples:
       - command: |-
           mdrefit query EDIT_ID -s '.changes | sort_by(.added + .removed) | reverse | .[] | {path, added, removed}' -F ndjson
         stdout: |
-          {"path": "notes/environment.txt", "added": 0, "removed": 5}
-          {"path": "README.md", "added": 1, "removed": 1}
-          {"path": "docs/guide.md", "added": 1, "removed": 1}
-          {"path": "docs/install.md", "added": 0, "removed": 0}
+          {"path":"notes/environment.txt","added":0,"removed":5}
+          {"path":"README.md","added":1,"removed":1}
+          {"path":"docs/guide.md","added":1,"removed":1}
+          {"path":"docs/install.md","added":0,"removed":0}
         note: Rank files by the number of changed lines. Filtering does not narrow the edit.
 
         stderr: |
@@ -1922,8 +1951,8 @@ examples:
     before: images
     steps:
       - command: |-
-          mdrefit query assets -s 'walk_fs | files | {path, n_bytes}' -F ndjson
+          mdrefit query assets -s 'traverse_fs | files | {path, n_bytes}' -F ndjson
         stdout: |
-          {"path": "assets/amber.jpg", "n_bytes": 634}
-          {"path": "assets/teal.png", "n_bytes": 120}
+          {"path":"assets/amber.jpg","n_bytes":634}
+          {"path":"assets/teal.png","n_bytes":120}
         note: Select only file metadata to list binary assets without reading their contents.

@@ -36,9 +36,9 @@ __all__ = [
 
 
 class _StrictModel(BaseModel):
-    """Base Pydantic model rejecting unknown keys with deferred schema build."""
+    """Keep validated operations and nested queries fixed until expansion."""
 
-    model_config = ConfigDict(extra="forbid", defer_build=True)
+    model_config = ConfigDict(extra="forbid", defer_build=True, frozen=True)
 
 
 class EditOperation(_StrictModel):
@@ -51,14 +51,9 @@ class EditOperation(_StrictModel):
     def _step(self, operation: Operation, *, repair_links: bool | None = True) -> Step:
         return Step(
             operation=operation,
-            include_ignored_glob=self.ignored_glob,
+            include_ignored_glob=getattr(self, "include_ignored_glob", None),
             repair_links=repair_links is not False,
         )
-
-    @property
-    def ignored_glob(self) -> str | None:
-        """Return the override for ignored entries, if supplied by the adapter."""
-        return None
 
 
 class ContentQuery(_StrictModel):
@@ -76,14 +71,10 @@ class ContentQuery(_StrictModel):
 
 
 class _PathsOp(EditOperation):
-    paths: list[str] = Field(min_length=1)
+    paths: tuple[str, ...] = Field(min_length=1)
 
     def targets(self, *, read_only: bool = False) -> tuple[VfsPath, ...]:
         """Preserve request order and duplicates for sequential draft resolution."""
-        if not self.paths:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION, "paths must not be empty."
-            )
         return tuple(
             VfsPath.parse_operation(path, read_only=read_only) for path in self.paths
         )
@@ -174,18 +165,18 @@ class UpdateOp(_PathsOp):
     scope: UpdateScope
     old: str | None = Field(
         default=None,
-        description="Required for prose and `file_link`. Omit for a whole fragment.",
+        description="Required for prose and file_link. For file_link use workspace-relative old and new paths. From docs/a.md, pass img/a.png for ../img/a.png. Omit old for a whole fragment.",
     )
     new: str | ContentQuery
-    repair_links: bool | None = None
-
-    def _context(self) -> UpdateContext | None:
-        """Adapters supporting contextual matches supply their selectors here."""
-        return None
+    repair_links: bool | None = Field(
+        default=None, description="Only for heading. Defaults to true."
+    )
 
     @override
     def to_steps(self) -> Iterator[Step]:
-        ctx = self._context()
+        return self._update_steps(context=None)
+
+    def _update_steps(self, *, context: UpdateContext | None) -> Iterator[Step]:
         if self.repair_links is not None and self.scope is not UpdateScope.HEADING:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
@@ -194,7 +185,7 @@ class UpdateOp(_PathsOp):
         new = self.new.to_source() if isinstance(self.new, ContentQuery) else self.new
         for path in self.targets():
             update = Update(
-                target=path, scope=self.scope, old=self.old, new=new, context=ctx
+                target=path, scope=self.scope, old=self.old, new=new, context=context
             )
             yield self._step(update, repair_links=self.repair_links)
 

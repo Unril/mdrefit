@@ -1,9 +1,7 @@
 """Read-only input records for purejq. Only ordinary JSON values leave the adapter."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING, final
-
-from ._compat import register_record
 
 if TYPE_CHECKING:
     from _collections_abc import dict_items, dict_values
@@ -15,7 +13,33 @@ __all__ = ["LazyRecord"]
 class LazyRecord(dict[str, object]):
     """Advertise all keys immediately and load each deferred field once."""
 
-    __slots__ = ()
+    __slots__ = ("_field_types", "_summary")
+
+    def __init__(
+        self,
+        field_types: Mapping[str, str],
+        fields: Mapping[str, object] | None = None,
+        /,
+        *,
+        summary: tuple[str, ...] = (),
+        **values: object,
+    ) -> None:
+        super().__init__(fields or {}, **values)
+        self._field_types = field_types
+        self._summary = summary
+
+    def summary_items(self) -> Iterator[tuple[str, object]]:
+        """Return the record's public summary regardless of prior lookups."""
+        for key in self._summary or self:
+            if key in self:
+                yield key, self[key]
+
+    def describe(self) -> Mapping[str, object]:
+        """Report declared types for available fields without invoking loaders."""
+        fields = {key: self._field_types[key] for key in sorted(self)}
+        if self._summary:
+            return {**dict(self.summary_items()), "fields": fields}
+        return fields
 
     def _materialize(self) -> None:
         for key in self:
@@ -45,6 +69,3 @@ class LazyRecord(dict[str, object]):
     # Force dict(record) in jq updates to use key lookup instead of copying slots.
     def __iter__(self) -> Iterator[str]:
         return super().__iter__()
-
-
-register_record(LazyRecord)

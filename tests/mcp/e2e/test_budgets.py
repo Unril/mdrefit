@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+from dirty_equals import HasLen, IsPartialDict
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from mcp.types import TextContent
@@ -14,17 +15,21 @@ def _size(value: object) -> int:
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-async def test_atlas_review_stays_compact_through_undo(
-    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+async def test_optional_workspace_response_stays_compact(
+    scoped_client: Client[FastMCPTransport], atlas_workspace: Path
 ) -> None:
-    workspace = await mcp_client.call_tool("workspace", {})
+    workspace = await scoped_client.call_tool("workspace", {})
     (text,) = workspace.content
     assert isinstance(text, TextContent)
     assert json.loads(text.text) == workspace.structured_content
-    assert json.loads(text.text)["workspace"]
+    assert json.loads(text.text)["workspace"] == str(atlas_workspace.resolve())
     assert len(text.text.encode()) <= 1024
 
-    outline = await call_ok(mcp_client, "query", {"select": "walk | {path,kind}"})
+
+async def test_atlas_review_stays_compact_through_undo(
+    mcp_client: Client[FastMCPTransport], atlas_workspace: Path
+) -> None:
+    outline = await call_ok(mcp_client, "query", {"select": "traverse | {path,kind}"})
     assert len(outline["items"]) == 100
     assert outline["truncated"]
     assert _size(outline) <= 16 * 1024
@@ -156,9 +161,20 @@ async def test_audit_examples_have_separate_counts_even_on_empty_pages(
     )
     assert not result["items"]
     assert not result["truncated"]
-    meta = result["meta"]
-    assert meta["excluded_count"] == 7
-    assert len(meta["excluded"]) == 5
-    assert meta["skipped_count"] == 6
-    assert len(meta["skipped"]) == 5
-    assert meta["total"] == 0
+    assert result["meta"] == IsPartialDict(
+        excluded_count=7,
+        excluded=HasLen(5),
+        skipped_count=6,
+        skipped=HasLen(5),
+        total=0,
+    )
+
+    selection: dict[str, object] = {"select": ".audit.skipped[]", "limit": 4}
+    first = await call_ok(mcp_client, "query", selection)
+    assert first["next_skip"] == 4
+    last = await call_ok(mcp_client, "query", {**selection, "skip": first["next_skip"]})
+    assert last["next_skip"] is None
+    diagnostics = first["items"] + last["items"]
+    assert len(diagnostics) == 6
+    for i in range(6):
+        assert any(f"bad-{i}.md" in message for message in diagnostics)

@@ -9,6 +9,7 @@ from typing import cast
 from unittest.mock import PropertyMock, patch
 
 import pytest
+from dirty_equals import IsPartialDict
 
 from mdrefit._compat import freeze
 from mdrefit.backend import Backend, EditResult
@@ -73,13 +74,17 @@ def test_ops_distinguish_physical_directories_from_selectors(
         new="Check",
     )
     review = prepare(backend, update)
-    page = inspect_edit(backend, review.edit_id, select=".changes[]")
+    page = inspect_edit(
+        backend, review.edit_id, select=".changes[] | {path, operations}"
+    )
     (row,) = cast(tuple[dict[str, object], ...], page.items)
     assert row["path"] == source.as_posix()
     assert row["operations"] == ["update (1)"]
 
     moved = prepare(backend, update, move_file(source, target))
-    page = inspect_edit(backend, moved.edit_id, select=".changes[]")
+    page = inspect_edit(
+        backend, moved.edit_id, select=".changes[] | {path, operations, derived}"
+    )
     rows = {
         item["path"]: item for item in cast(tuple[dict[str, object], ...], page.items)
     }
@@ -121,7 +126,9 @@ def test_ops_follow_updates_through_intermediate_names(
         ),
         move_file(intermediate, target),
     )
-    page = inspect_edit(backend, review.edit_id, select=".changes[]")
+    page = inspect_edit(
+        backend, review.edit_id, select=".changes[] | {path, operations}"
+    )
     rows = cast(tuple[dict[str, object], ...], page.items)
     row = next(item for item in rows if item["path"] == member(target))
     assert row["operations"] == [
@@ -268,11 +275,12 @@ def test_merge_ops_describe_the_direction_under_review(tmp_path: Path) -> None:
     edit = prepare(
         backend,
         move_file(PurePosixPath("a.md"), PurePosixPath("b.md")),
-        select=".changes[]",
     )
     assert "Overwrite frontmatter keys in b.md: status." in edit.warnings
     backend.apply(edit.edit_id)
-    inverse = inspect_edit(backend, edit.edit_id, select=".changes[]")
+    inverse = inspect_edit(
+        backend, edit.edit_id, select=".changes[] | {path, operations}"
+    )
     records = {
         row["path"]: row["operations"]
         for row in cast(tuple[dict[str, object], ...], inverse.items)
@@ -313,6 +321,12 @@ def test_trimmed_skips_empty_directory_entries() -> None:
     ("select", "expected"),
     [
         (".changes[].path", "a.md"),
+        (".changes[]", {"path": "a.md", "action": "add"}),
+        ("describe | .fields.changes", "change[]"),
+        (
+            '.changes[] | describe | [.fields.diff, .fields.before, (.fields | has("old_path"))]',
+            ["string", "string or null", False],
+        ),
         (".operations[]", "insert: a.md"),
         ("1", 1),
         (".changes[].derived", False),
@@ -357,7 +371,7 @@ def test_jq_filters_before_rendering_and_reuses_the_selected_diff(
     query = VfsQuery(
         select='.changes[] | select(.path == "b.md") | [.diff, .diff]',
     )
-    with patch("mdrefit.domain.preview.unified_diff", wraps=unified_diff) as render:
+    with patch("mdrefit.domain.diff.unified_diff", wraps=unified_diff) as render:
         page = backend.query(edit.edit_id, query=query)
 
     (pair,) = cast(tuple[list[str]], page.items)
@@ -381,9 +395,7 @@ def test_jq_compares_whole_changes_and_returns_plain_nested_values(
     (output,) = cast(tuple[dict[str, list[list[dict[str, object]]]]], page.items)
     ((row,),) = output["rows"]
     assert type(row) is dict
-    assert row["path"] == "a.md"
-    assert "+# A" in str(row["diff"])
-    assert row["after"] == "# A\n"
+    assert row == {"path": "a.md", "action": "add"}
 
 
 def test_prepare_selection_retains_identity_and_describes_the_forward_request(
@@ -448,6 +460,27 @@ def test_unreadable_review_side_keeps_the_move_available(tmp_path: Path) -> None
     assert source.exists()
 
 
+@pytest.mark.parametrize(
+    "selector", [".bom", ".raw", ".newline", ".final_newline", ".n_chars"]
+)
+def test_oversized_move_reports_the_projected_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    monkeypatch.setattr("mdrefit.common.MAX_FILE_BYTES", 32)
+    (tmp_path / "old.dat").write_bytes(b"x" * 33)
+    backend = Backend.for_workspace(tmp_path)
+    edit = prepare(
+        backend,
+        move_file(PurePosixPath("old.dat"), PurePosixPath("new.dat")),
+        repair_links=False,
+    )
+    with raises_storage(StorageErrorCode.FILE_TOO_LARGE) as error:
+        backend.query(
+            edit.edit_id, path=VfsPath.parse("new.dat"), query=VfsQuery(select=selector)
+        )
+    assert error.value.path == "new.dat"
+
+
 def test_cancelled_large_move_keeps_only_skipped_step_notices(tmp_path: Path) -> None:
     (tmp_path / "large.bin").write_bytes(b"x" * (MAX_FILE_BYTES + 1))
     backend = Backend.for_workspace(tmp_path)
@@ -463,7 +496,9 @@ def test_cancelled_large_move_keeps_only_skipped_step_notices(tmp_path: Path) ->
     assert not backend.list_records()
 
 
-def test_whole_record_includes_automatic_repairs_and_counts(tmp_path: Path) -> None:
+def test_explicit_projection_includes_automatic_repairs_and_counts(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "guide.md").write_bytes(b"# Guide\n")
     (tmp_path / "ref.md").write_bytes(b"[guide](guide.md)\n")
     backend = Backend.for_workspace(tmp_path)
@@ -472,7 +507,9 @@ def test_whole_record_includes_automatic_repairs_and_counts(tmp_path: Path) -> N
     )
     page = backend.query(
         edit.edit_id,
-        query=VfsQuery(select='.changes[] | select(.path == "ref.md")'),
+        query=VfsQuery(
+            select='.changes[] | select(.path == "ref.md") | {derived, added, removed, operations, diff, trimmed}'
+        ),
     )
 
     (row,) = cast(tuple[dict[str, object], ...], page.items)
@@ -759,11 +796,9 @@ def test_directory_rows_include_empty_text_and_counts() -> None:
         ("new/", "add", []),
     ]
     for row in ops:
-        assert row["diff"] == ""
+        assert row == IsPartialDict(diff="", trimmed="", added=0, removed=0)
         assert all(type(key) is str for key in row)
         assert row["before"] is row["after"] is None
-        assert row["trimmed"] == ""
-        assert row["added"] == row["removed"] == 0
 
 
 def _apply_patch(directory: Path, page: EditResult) -> None:
@@ -889,7 +924,9 @@ def test_archive_replacement_patch_tracks_both_sides(tmp_path: Path, path: str) 
     ]
     assert "-new" in str(rows[0]["diff"])
     assert "rename to " + path in str(rows[1]["diff"])
-    ops = inspect_edit(backend, edit.edit_id, select=".changes[]")
+    ops = inspect_edit(
+        backend, edit.edit_id, select=".changes[] | {old_path, operations}"
+    )
     removed, moved = cast(tuple[dict[str, object], ...], ops.items)
     assert removed["operations"] == [f"remove: {path}"]
     assert moved["operations"] == [f"move: {moved['old_path']} -> {path}"]
@@ -898,10 +935,16 @@ def test_archive_replacement_patch_tracks_both_sides(tmp_path: Path, path: str) 
     assert snapshot_tree(mirror) == snapshot_tree(workspace) == {path: b"old\n"}
 
 
-def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> None:
+@pytest.mark.parametrize("mixed", [False, True])
+def test_patch_and_raw_match_publication_in_both_directions(
+    tmp_path: Path, mixed: bool
+) -> None:
     ws = tmp_path / "workspace"
     mirror = tmp_path / "mirror"
-    original = b"\xef\xbb\xbf# Doc\r\n\r\nold"
+    original = (
+        b"\xef\xbb\xbf# Doc\r\n\nold" if mixed else b"\xef\xbb\xbf# Doc\r\n\r\nold"
+    )
+    restored = original.replace(b"\r\n", b"\n") if mixed else original
     source = "a file.md"
     target = "renamed file.md"
     for folder in (ws, mirror):
@@ -922,10 +965,16 @@ def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> N
         Remove(target=VfsPath.parse("remove.md")),
         patch=True,
     )
+    if mixed:
+        assert edit.warnings == (
+            f"{target} has mixed line endings. Applying this edit converts them to LF. Undo keeps LF.",
+        )
+    else:
+        assert not edit.warnings
     path = VfsPath.parse(target)
     raw = VfsQuery(select=".raw")
     assert backend.query(edit.edit_id, path=path, query=raw).items == (
-        original.decode().replace("old", "new"),
+        restored.decode().replace("old", "new"),
     )
     _apply_patch(mirror, edit)
     backend.apply(edit.edit_id)
@@ -935,14 +984,14 @@ def test_patch_and_raw_match_publication_in_both_directions(tmp_path: Path) -> N
     inverse = inspect_edit(backend, edit.edit_id, patch=True)
     for folder in (ws, mirror):
         assert {file.name: file.read_bytes() for file in folder.iterdir()} == {
-            target: original.replace(b"old", b"new"),
+            target: restored.replace(b"old", b"new"),
             "added.md": b"# New\n",
         }
     _apply_patch(mirror, inverse)
     backend.undo(edit.edit_id)
     for folder in (ws, mirror):
         assert {file.name: file.read_bytes() for file in folder.iterdir()} == {
-            source: original,
+            source: restored,
             "remove.md": b"bye",
         }
 
@@ -1136,8 +1185,8 @@ def test_review_line_totals_populates_counts_cache(
         workspace=FileSystem(Snapshot({})).workspace,
         batch=BatchPreview(files=(item,)),
     )
-    spy = MagicMock(wraps=preview_mod.unified_diff)
-    monkeypatch.setattr(preview_mod, "unified_diff", spy)
+    spy = MagicMock(wraps=unified_diff)
+    monkeypatch.setattr("mdrefit.domain.diff.unified_diff", spy)
 
     assert review.line_totals() == "+2 -1"
     rows = list(summaries(review, patch=False))

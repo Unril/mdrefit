@@ -401,7 +401,9 @@ def test_generated_listing_omits_transient_rename_parent(tmp_path: Path) -> None
         move_file(PurePosixPath("docs/a.md"), intermediate),
         move_file(intermediate, PurePosixPath("docs/b.md")),
         Insert(
-            content=QuerySource(root=VfsPath.parse("docs"), select="walk_fs | .path"),
+            content=QuerySource(
+                root=VfsPath.parse("docs"), select="traverse_fs | .path"
+            ),
             destination=VfsDestination.parse("listing.md"),
         ),
     )
@@ -584,10 +586,17 @@ def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
 
 
-def test_identical_replacement_still_requires_a_match_and_cancellation_is_noop() -> (
-    None
-):
-    base = Snapshot({PurePosixPath("guide.md"): b"## Installation\n\nUse Python.\n"})
+@pytest.mark.parametrize("heading_break", [b"\n", b"\r\n"])
+def test_identical_replacement_still_requires_a_match_and_cancellation_is_noop(
+    heading_break: bytes,
+) -> None:
+    base = Snapshot(
+        {
+            PurePosixPath("guide.md"): b"## Installation"
+            + heading_break
+            + b"\nUse Python.\n"
+        }
+    )
     identical = Step(operation=section_update("Python", "Python"))
     assert engine.plan(base, (identical,)) == NoopResult(
         warnings=("guide.md/## Installation (noop)",)
@@ -602,6 +611,81 @@ def test_identical_replacement_still_requires_a_match_and_cancellation_is_noop()
             Step(operation=section_update("Rust", "Python")),
         ),
     ) == NoopResult(warnings=())
+
+
+@pytest.mark.parametrize("replace_file", [False, True])
+def test_removing_an_edited_mixed_file_restores_original_bytes(
+    tmp_path: Path, *, replace_file: bool
+) -> None:
+    guide = tmp_path / "guide.md"
+    original = b"## Installation\r\n\nUse Python.\n"
+    guide.write_bytes(original)
+    backend = Backend.for_workspace(tmp_path)
+    replacement = Insert(
+        content="# New\n", destination=VfsDestination.parse("guide.md")
+    )
+    review = prepare(
+        backend,
+        section_update("Python", "Rust"),
+        Remove(target=VfsPath.parse("guide.md")),
+        *((replacement,) if replace_file else ()),
+    )
+    assert not review.warnings
+    backend.apply(review.edit_id)
+    assert guide.exists() == replace_file
+    reopened = Backend.for_workspace(tmp_path)
+    reopened.undo(review.edit_id)
+    assert guide.read_bytes() == original
+    reopened.apply(review.edit_id)
+    if replace_file:
+        assert guide.read_bytes() == b"# New\n"
+    else:
+        assert not guide.exists()
+
+
+def test_replay_requires_approval_for_each_mixed_link_repair(tmp_path: Path) -> None:
+    source = tmp_path / "guide.md"
+    ref = tmp_path / "ref.md"
+    source.write_bytes(b"# Guide\n")
+    ref.write_bytes(b"See\n[Guide](guide.md)\n")
+    move = move_file(PurePosixPath("guide.md"), PurePosixPath("new.md"))
+    pending = prepare(Backend.for_workspace(tmp_path), move)
+
+    mixed = b"See\r\n[Guide](guide.md)\n"
+    ref.write_bytes(mixed)
+    backend = Backend.for_workspace(tmp_path)
+    with raises_transaction(TransactionCode.FILE_CHANGED, match="ref.md"):
+        backend.apply(pending.edit_id)
+    assert ref.read_bytes() == mixed
+    assert source.exists()
+    assert not (tmp_path / "new.md").exists()
+
+    review = prepare(backend, move)
+    assert len(review.warnings) == 1
+    assert "ref.md has mixed line endings" in review.warnings[0]
+    reopened = Backend.for_workspace(tmp_path)
+    assert reopened.query(review.edit_id, query=VfsQuery()).warnings == review.warnings
+    reopened.apply(review.edit_id)
+    assert ref.read_bytes() == b"See\n[Guide](new.md)\n"
+    reopened.apply(review.edit_id)
+    reopened.undo(review.edit_id)
+    assert ref.read_bytes() == b"See\n[Guide](guide.md)\n"
+    assert not reopened.query(review.edit_id, query=VfsQuery()).warnings
+    reopened.apply(review.edit_id)
+    assert ref.read_bytes() == b"See\n[Guide](new.md)\n"
+
+
+def test_undo_refuses_a_new_unreviewed_conversion(tmp_path: Path) -> None:
+    guide = tmp_path / "guide.md"
+    guide.write_bytes(b"## Installation\n\nUse Python.\n")
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(backend, section_update("Python", "Rust"))
+    backend.apply(review.edit_id)
+    mixed = b"## Installation\r\n\nUse Rust.\n"
+    guide.write_bytes(mixed)
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, match="guide.md"):
+        backend.undo(review.edit_id)
+    assert guide.read_bytes() == mixed
 
 
 def test_round_trip_move_skips_history_but_each_source_must_exist(
@@ -665,7 +749,11 @@ def test_undo_refuses_occupied_intermediate_without_touching_either_file(
     )
     backend.apply(review.edit_id)
     (tmp_path / "temp.md").write_bytes(b"# Independent\n")
-    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, match=r"temp\.md"):
+        backend.query(review.edit_id, query=VfsQuery())
+    with raises_transaction(TransactionCode.FILE_CHANGED, match=r"temp\.md"):
+        backend.apply(review.edit_id)
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, match=r"temp\.md"):
         backend.undo(review.edit_id)
     assert (tmp_path / "temp.md").read_bytes() == b"# Independent\n"
     assert (tmp_path / "final.md").read_bytes() == b"# Original\n"
@@ -980,10 +1068,157 @@ def test_copy_then_move_rejects_independent_edits_on_retry_and_undo(
     assert (tmp_path / "c.md").read_bytes() == edited
 
 
+@pytest.mark.parametrize("source", ["relative", "absolute", "parent"])
+def test_copy_before_editing_mixed_donor_reapplies_from_lf(
+    tmp_path: Path, source: str
+) -> None:
+    guide = tmp_path / "guide.md"
+    copy = tmp_path / "copy.md"
+    raw = b"## Installation\r\n\nUse Python.\n"
+    lf = b"## Installation\n\nUse Python.\n"
+    guide.write_bytes(raw)
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse_read(
+                {
+                    "relative": "guide.md",
+                    "absolute": guide.as_posix(),
+                    "parent": f"../{tmp_path.name}/guide.md",
+                }[source]
+            ),
+            destination=VfsDestination.parse("copy.md"),
+        ),
+        section_update("Python", "Rust"),
+    )
+    guide.write_bytes(lf)
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(review.edit_id)
+    assert not copy.exists()
+    guide.write_bytes(raw)
+    backend.apply(review.edit_id)
+    assert copy.read_bytes() == raw
+    backend.undo(review.edit_id)
+    assert guide.read_bytes() == lf
+    assert not copy.exists()
+    Backend.for_workspace(tmp_path).apply(review.edit_id)
+    assert copy.read_bytes() == lf
+    assert guide.read_bytes() == b"## Installation\n\nUse Rust.\n"
+
+
+@pytest.mark.parametrize("copy", [False, True], ids=["literal", "mixed-donor"])
+def test_recreated_file_uses_new_format(tmp_path: Path, copy: bool) -> None:
+    target = tmp_path / "target.md"
+    original = b"\xef\xbb\xbfOld\r\n"
+    target.write_bytes(original)
+    text = "## Installation\n\nUse Python.\n"
+    if copy:
+        (tmp_path / "source.md").write_bytes(b"## Installation\r\n\nUse Python.\n")
+    backend = Backend.for_workspace(tmp_path)
+    path = VfsPath.parse("target.md")
+    review = prepare(
+        backend,
+        Remove(target=path),
+        Insert(
+            content=VfsPath.parse("source.md") if copy else text,
+            destination=VfsDestination.parse("target.md"),
+        ),
+        section_update("Python", "Rust", path="target.md"),
+    )
+    expected = "## Installation\n\nUse Rust.\n"
+    projected = backend.query(review.edit_id, path=path, query=VfsQuery(select=".raw"))
+    assert projected.items == (expected,)
+    backend.apply(review.edit_id)
+    assert target.read_bytes() == expected.encode()
+    backend.undo(review.edit_id)
+    assert target.read_bytes() == original
+    backend.apply(review.edit_id)
+    assert target.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize(
+    "next_step",
+    [
+        Insert(content=VfsPath.parse("b.md"), destination=VfsDestination.parse("c.md")),
+        Remove(target=VfsPath.parse("b.md")),
+        Update(
+            target=VfsPath.parse("b.md/## Dup[1]"),
+            scope=UpdateScope.BODY,
+            old="hello",
+            new="edited",
+        ),
+        move_file(PurePosixPath("b.md"), PurePosixPath("other.md")),
+    ],
+    ids=["copy", "remove", "indexed-update", "merge"],
+)
+def test_reapply_tracks_mixed_donor_through_copy_steps(
+    next_step: Insert | Remove | Update | Move,
+) -> None:
+    source = PurePosixPath("a.md")
+    raw = b"## Dup\r\n\nhello\n\n## Dup\n\nOther\n"
+    donor = PurePosixPath("donor.md")
+    donor_bytes = b"# Unrelated\r\n\r\nDonor\r\n"
+    copy = PurePosixPath("donor-copy.md")
+    literal = PurePosixPath("literal.md")
+    base = Snapshot(
+        {source: raw, PurePosixPath("other.md"): b"# Other\n", donor: donor_bytes}
+    )
+    pending, _ = plan(
+        base,
+        (
+            Insert(
+                content=VfsPath.parse("a.md"), destination=VfsDestination.parse("b.md")
+            ),
+            next_step,
+            Insert(
+                content=VfsPath.parse("donor.md"),
+                destination=VfsDestination.parse("donor-copy.md"),
+            ),
+            Insert(content="Literal\n", destination=VfsDestination.parse("literal.md")),
+            Update(
+                target=VfsPath.parse("a.md"),
+                scope=UpdateScope.PROSE,
+                old="hello",
+                new="world",
+            ),
+        ),
+    )
+    committed, applied = commit(base, pending)
+    assert applied.files[copy] == donor_bytes
+    assert applied.files[literal] == b"Literal\n"
+    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    assert restored.files == dict(base.files) | {source: raw.replace(b"\r\n", b"\n")}
+    _, reapplied = commit(restored, committed.as_pending())
+    assert reapplied.files == {
+        path: content.replace(b"\r\n", b"\n") if path not in {donor, copy} else content
+        for path, content in applied.files.items()
+    }
+
+
+def test_cancelled_edits_to_a_copy_keep_its_mixed_bytes(tmp_path: Path) -> None:
+    raw = b"## Installation\r\n\nUse Python.\n"
+    (tmp_path / "guide.md").write_bytes(raw)
+    backend = Backend.for_workspace(tmp_path)
+    review = prepare(
+        backend,
+        Insert(
+            content=VfsPath.parse("guide.md"),
+            destination=VfsDestination.parse("copy.md"),
+        ),
+        section_update("Python", "Rust", path="copy.md"),
+        section_update("Rust", "Python", path="copy.md"),
+    )
+    assert not review.warnings
+    backend.apply(review.edit_id)
+    assert (tmp_path / "copy.md").read_bytes() == raw
+
+
 def test_copy_update_then_move_round_trips_untouched_and_rejects_drift(
     tmp_path: Path,
 ) -> None:
-    (tmp_path / "a.md").write_bytes(b"# A\n\nhello\n")
+    source = b"# A\r\n\nhello\n"
+    (tmp_path / "a.md").write_bytes(source)
     backend = Backend.for_workspace(tmp_path)
     review = prepare(
         backend,
@@ -999,6 +1234,8 @@ def test_copy_update_then_move_round_trips_untouched_and_rejects_drift(
         ),
         move_file(PurePosixPath("b.md"), PurePosixPath("c.md")),
     )
+    assert len(review.warnings) == 1
+    assert "c.md" in review.warnings[0]
     backend.apply(review.edit_id)
     assert (tmp_path / "c.md").read_bytes() == b"# A\n\nworld\n"
     assert backend.apply(review.edit_id).status.value == "verified"
@@ -1011,6 +1248,7 @@ def test_copy_update_then_move_round_trips_untouched_and_rejects_drift(
     backend.undo(review.edit_id)
     assert not (tmp_path / "c.md").exists()
     assert not (tmp_path / "b.md").exists()
+    assert (tmp_path / "a.md").read_bytes() == source
 
 
 def test_section_extraction_with_independent_preamble_keeps_file_on_undo(
@@ -1042,12 +1280,14 @@ def test_staged_case_aliased_creations_rejected_during_prepare(
     folding_workspace: Path, first: str, second: str
 ) -> None:
     backend = Backend.for_workspace(folding_workspace)
-    with raises_conflict(Reason.OCCUPIED):
+    with raises_conflict(Reason.OCCUPIED) as error:
         prepare(
             backend,
             Insert(content="a\n", destination=VfsDestination(VfsPath.parse(first))),
             Insert(content="b\n", destination=VfsDestination(VfsPath.parse(second))),
         )
+    assert first.split("/", maxsplit=1)[0] in str(error.value)
+    assert second.split("/", maxsplit=1)[0] in str(error.value)
 
 
 @pytest.mark.parametrize("move", [False, True], ids=["remove", "move"])
@@ -1109,7 +1349,7 @@ def test_query_discovers_documents_using_the_replaced_gitignore(tmp_path: Path) 
         Insert(
             content=QuerySource(
                 root=VfsPath(),
-                select='[walk_fs | documents | .path] | join(",")',
+                select='[traverse_fs | documents | .path] | join(",")',
             ),
             destination=VfsDestination.parse("out.md"),
         ),

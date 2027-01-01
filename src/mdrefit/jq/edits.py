@@ -1,5 +1,7 @@
 """Expose one review and its ordered net changes to jq."""
 
+__lazy_modules__ = ["mdrefit.jq._field_types"]
+
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from functools import cache
@@ -9,6 +11,7 @@ from ..domain.changes import FileChangeStats
 from ..domain.intents import Insert, Move, Patch, QuerySource, Remove, Step, Update
 from ..domain.paths import VfsPath
 from ..domain.preview import Entry, PreviewMode, Review
+from ._field_types import CHANGE, EDIT, STATS
 from .records import LazyRecord
 
 __all__ = ["EditView", "changes", "summaries"]
@@ -59,7 +62,9 @@ def summaries(review: Review, *, patch: bool) -> Iterator[object]:
 
 def _change(review: Review, entry: Entry, max_lines: int | None) -> LazyRecord:
     return LazyRecord(
+        CHANGE,
         _identity(entry),
+        summary=("path", "action", "old_path"),
         derived=lambda: review.is_derived(entry),
         operations=lambda: review.notes[entry],
         before=lambda: review.sides(entry)[0],
@@ -96,11 +101,13 @@ class EditView:
             return changes(self.review, max_lines=max_lines)
 
         return LazyRecord(
+            EDIT,
+            summary=("edit_id", "status", "mode", "warnings"),
             edit_id=str(self.edit_id),
             status=self.status,
             mode=self.mode.value,
             warnings=list(self.warnings),
-            stats=lambda: self.stats().to_dict(),
+            stats=lambda: LazyRecord(STATS, self.stats().to_dict()),
             operations=lambda: [
                 _describe(step, source) for step, source in self.steps()
             ],

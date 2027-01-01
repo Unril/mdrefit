@@ -20,7 +20,8 @@ from mdrefit.domain.workspace import VacantDestination
 from mdrefit.engine import CommittedTransaction
 from mdrefit.errors import Reason
 from mdrefit.query import VfsQuery, query_vfs
-from mdrefit.storage.filesystem import FileSystem, Snapshot, path_to_vfs
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import plan
 
@@ -180,9 +181,9 @@ def test_metadata_leaf_insert_owns_only_its_block(
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{format_name}")
     base = Snapshot({physical: b"# Guide\n\nOriginal body.\n"})
     draft = VfsDraft(FileSystem(base).workspace)
-    vacancy = draft.resolve_destination(metadata)
+    vacancy = draft.bindings.resolve_destination(metadata)
     assert isinstance(vacancy, VacantDestination)
-    assert vacancy.ancestor == draft.resolve(document)
+    assert vacancy.ancestor == draft.bindings.resolve(document)
     insert = Insert(content="key = 'Before'", destination=VfsDestination(metadata))
     expected_block = delimiter + b"\nkey = 'Before'\n" + delimiter + b"\n"
 
@@ -196,7 +197,7 @@ def test_metadata_leaf_insert_owns_only_its_block(
         after_draft.view, VfsQuery(select=".children[].path"), root=document
     )
     assert children.items == (str(metadata), "guide.md/# Guide")
-    assert after_draft.read_text(metadata) == "key = 'Before'\n"
+    assert after_draft.bindings.read_text(metadata) == "key = 'Before'\n"
     with raises_conflict(Reason.OCCUPIED):
         plan(live, (insert,))
 
@@ -218,7 +219,10 @@ def test_metadata_leaf_update_owns_only_its_block(
     committed, live = commit(base, tx)
     assert live.files[physical] == after_block + b"# Guide\n\nOriginal body.\n"
     committed.verify_applied(live)
-    assert VfsDraft(FileSystem(live).workspace).read_text(metadata) == "key = 'After'\n"
+    assert (
+        VfsDraft(FileSystem(live).workspace).bindings.read_text(metadata)
+        == "key = 'After'\n"
+    )
 
     _assert_undo_preserves_body_edit(base, committed, live)
 
@@ -256,11 +260,11 @@ def test_metadata_destination_needs_an_existing_document(container: str) -> None
     draft = VfsDraft(FileSystem(base).workspace)
     if container == "opaque":
         with raises_conflict(Reason.MISSING):
-            draft.resolve(metadata)
+            draft.bindings.resolve(metadata)
     else:
-        assert draft.resolve(metadata) is None
+        assert draft.bindings.resolve(metadata) is None
     with raises_conflict(Reason.MISSING):
-        draft.resolve_destination(metadata)
+        draft.bindings.resolve_destination(metadata)
     with raises_conflict(Reason.MISSING):
         plan(
             base, (Insert(content="key: value", destination=VfsDestination(metadata)),)
@@ -285,9 +289,9 @@ def test_metadata_destination_does_not_offer_a_second_format(
     )
     metadata = VfsPath.parse(f"guide.md/@frontmatter.{attempted}")
     draft = VfsDraft(FileSystem(base).workspace)
-    assert draft.resolve(metadata) is None
+    assert draft.bindings.resolve(metadata) is None
     with raises_conflict(Reason.OCCUPIED):
-        draft.resolve_destination(metadata)
+        draft.bindings.resolve_destination(metadata)
     with raises_conflict(Reason.OCCUPIED):
         plan(base, (Insert(content="key = 2", destination=VfsDestination(metadata)),))
 

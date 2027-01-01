@@ -94,7 +94,6 @@ def _read_hunk(lines: tuple[str, ...], index: int) -> tuple[str, str, int]:
     """Collect one non-empty hunk's old and new LF-terminated line blocks up to the next header or EOF."""
     old: list[str] = []
     new: list[str] = []
-    start = index
     while index < len(lines):
         raw = lines[index]
         if raw.startswith("@@") or raw == _END_FILE:
@@ -111,8 +110,6 @@ def _read_hunk(lines: tuple[str, ...], index: int) -> tuple[str, str, int]:
         if line[0] != "-":
             new.append(line[1:] + "\n")
         index += 1
-    if index == start:
-        raise InputError(InputErrorCode.INVALID_OPERATION, "Empty V4A hunk")
     return "".join(old), "".join(new), index
 
 
@@ -132,10 +129,6 @@ def parse_v4a(target: VfsPath, patch: str) -> Patch:
         eof = lines[index : index + 1] == (_END_FILE,)
         if eof:
             index += 1
-            if index != len(lines):
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION, "V4A hunk follows EOF"
-                )
         hunks.append(PatchHunk(old, new, anchors, eof))
     return Patch(target=target, hunks=tuple(hunks))
 

@@ -9,18 +9,15 @@ from mdrefit.domain.changes import (
     ConsumedDocument,
     PhysicalAction,
 )
-from mdrefit.domain.intents import Insert, Move
+from mdrefit.domain.intents import Insert, Move, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import (
     Reason,
     StorageErrorCode,
 )
 from mdrefit.storage.batch import WriteDependency
-from mdrefit.storage.filesystem import (
-    FileSystem,
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_storage
 
 from .support import commit, commit_validated, move_file, plan, publish
@@ -68,6 +65,20 @@ def test_merge_reuses_titles_under_different_parents_and_renumbers_siblings() ->
     assert applied.files == {target: receiver + donor}
     committed.verify_applied(applied)
     assert publish(applied, committed.prepare_undo(applied).inverse) == base
+
+
+def test_merge_retry_and_undo_reject_changed_donor_body() -> None:
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("guide.md")
+    base = Snapshot({donor: b"# Donor\n\nOriginal.\n", receiver: b"# Guide\n"})
+    tx, _ = plan(base, (move_file(donor, receiver),))
+    committed, applied = commit(base, tx)
+    edited = Snapshot(
+        {receiver: applied.files[receiver].replace(b"Original.", b"Changed.")}
+    )
+
+    for check in (committed.verify_applied, committed.prepare_undo):
+        with raises_conflict(Reason.MODIFIED):
+            check(edited)
 
 
 def test_eof_terminated_frontmatter_merge_onto_nonempty_body_and_undo() -> None:
@@ -129,7 +140,7 @@ def test_plan_rejects_mismatched_merge_donor_text() -> None:
 def test_equal_donors_count_separately_but_share_identical_splices(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    donor = "café".encode()
+    donor = "café\r\n\nend".encode()
     base = Snapshot(
         {
             PurePosixPath("a.md"): donor,
@@ -143,9 +154,10 @@ def test_equal_donors_count_separately_but_share_identical_splices(
         move_file(PurePosixPath("b.md"), PurePosixPath("y.md")),
     )
     # Two verbatim donors plus one distinct nonempty receiver fragment.
-    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor))
+    budget = 2 * len(donor) + len("café\n\nend".encode())
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", budget)
     plan(base, moves, repair_links=False)
-    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", 3 * len(donor) - 1)
+    monkeypatch.setattr(common, "MAX_UNDO_PAYLOAD_BYTES", budget - 1)
     with raises_storage(StorageErrorCode.FILE_TOO_LARGE):
         plan(base, moves, repair_links=False)
 
@@ -187,8 +199,18 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     mixed = Snapshot(dict(base.files) | {donor: original.replace(b"\r\n", b"\n", 1)})
     with raises_conflict(Reason.MODIFIED):
         tx.revalidate(mixed)
-    with raises_storage(StorageErrorCode.UNSUPPORTED_LINE_ENDINGS):
-        plan(mixed, (move,))
+    mixed_tx, _ = plan(mixed, (move,))
+    mixed_committed, mixed_applied = commit(mixed, mixed_tx)
+    assert mixed_applied.files == {receiver: metadata + receiver_text + owned}
+    restored = publish(
+        mixed_applied, mixed_committed.prepare_undo(mixed_applied).inverse
+    )
+    assert restored.files == mixed.files
+    assert (
+        commit(restored, mixed_committed.as_pending())[1].files == mixed_applied.files
+    )
+    with raises_conflict(Reason.MODIFIED):
+        mixed_tx.revalidate(base)
     format_changed = Snapshot(
         dict(base.files) | {donor: original.replace(b"\r\n", b"\n")}
     )
@@ -229,6 +251,19 @@ def test_document_merge_preserves_format_and_reverses_ownership(
         for check in (committed.verify_applied, committed.prepare_undo):
             with raises_conflict(Reason.OCCUPIED):
                 check(occupied)
+
+
+def test_merge_restores_mixed_donor_edited_in_prior_step() -> None:
+    donor, receiver = PurePosixPath("notes.md"), PurePosixPath("handbook.md")
+    base = Snapshot({donor: b"First.\r\n\nLast.", receiver: b"Old.\n"})
+    update = Update(
+        target=path_to_vfs(donor), scope=UpdateScope.BODY, old="Last", new="Changed"
+    )
+    tx, _ = plan(base, (update, move_file(donor, receiver)))
+    committed, applied = commit(base, tx)
+    assert applied.files == {receiver: b"Old.\n\nFirst.\n\nChanged."}
+    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    assert restored.files == base.files
 
 
 def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed_root() -> (

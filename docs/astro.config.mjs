@@ -73,7 +73,7 @@ export default defineConfig({
           // Keep headings, lists and tables intact in the compact and per-topic exports.
           minify: { whitespace: false },
           customSelectors: { all: [".sl-anchor-link", ".scb-deco", ".scb-shell-copy", ".diagram"] },
-          promote: ["index*", "guides/**", "concepts/**", "reference/query-fields"],
+          promote: ["index*", "guides/**", "concepts/**", "reference/query-fields", "reference/output-formats"],
           customSets: [
             {
               label: "Guides",
@@ -88,8 +88,8 @@ export default defineConfig({
             },
             {
               label: "CLI Reference",
-              description: "Auto-generated CLI command and flag reference for mdrefit",
-              paths: ["reference/cli"],
+              description: "Commands, flags and output formats for the mdrefit CLI",
+              paths: ["reference/cli", "reference/output-formats"],
             },
             {
               label: "MCP Tool Reference",

@@ -31,7 +31,7 @@ Prepared RENAME_ID · 3 files · +3 -3 · 1 replacement
 List files changed only by automatic repairs. Filtering the preview leaves the entire edit in scope.
 
 ```sh placeholder="RENAME_ID"
-mdrefit query RENAME_ID -s '.changes[] | select(.derived) | .path' -F plain
+mdrefit query RENAME_ID -s '.changes[] | select(.derived) | .path'
 ```
 
 ```text title="stdout"
@@ -47,7 +47,7 @@ Apply preview · Edit ID: RENAME_ID
 Check the repaired targets in the proposed document’s backlinks.
 
 ```sh placeholder="RENAME_ID"
-mdrefit query 'RENAME_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]' -F plain
+mdrefit query 'RENAME_ID/docs/install.md/# Setup/## Installation' -s '[.backlinks[].target] | sort[]'
 ```
 
 ```text title="stdout"
@@ -153,7 +153,7 @@ Applied RENAME_ID · 3 files · 1 replacement
 Verify the two incoming links on disk using the new address.
 
 ```sh
-mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]' -F plain
+mdrefit query 'docs/install.md/# Setup/## Installation' -s '[.backlinks[].document] | sort[]'
 ```
 
 ```text title="stdout"
@@ -234,8 +234,8 @@ mdrefit query AUDIT_ID/. -s '.audit.broken | sort_by(.document | ascii_downcase)
 ```
 
 ```text title="stdout"
-{"document": "docs/guide.md", "target": "setup.md#install", "status": "broken_file"}
-{"document": "README.md", "target": "docs/setup.md#install", "status": "broken_file"}
+{"document":"docs/guide.md","target":"setup.md#install","status":"broken_file"}
+{"document":"README.md","target":"docs/setup.md#install","status":"broken_file"}
 ```
 
 ```text title="stderr"
@@ -272,8 +272,8 @@ Insert Contents first, then fill its body from the same draft. Exclude Contents 
 ```sh
 mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Requirements' --content '## Contents' + \
   update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md \
-  -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
-  --result '.changes[].path' -F plain
+  -s 'traverse | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' \
+  --result '.changes[].path'
 ```
 
 ```text title="stdout"
@@ -358,7 +358,7 @@ mdrefit query 'docs/setup.md/# Setup/## Contents'
 Refresh just the body, excluding the Contents heading from the generated list.
 
 ```sh
-mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'walk | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
+mdrefit prepare update 'docs/setup.md/# Setup/## Contents' --scope body --from docs/setup.md -s 'traverse | sections | select(.level == 2 and .title != "Contents") | "- " + md_link' -F json
 ```
 
 <!-- dprint-ignore -->

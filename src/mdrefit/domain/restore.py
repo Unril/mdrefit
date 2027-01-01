@@ -14,7 +14,7 @@ __all__ = [
 
 def resolve_owned(draft: VfsDraft, placed: PlacedSection) -> Section:
     """Resolve a section whose rendered source and subtree checks match snapshot."""
-    node = draft.resolve_owner(placed.path)
+    node = draft.bindings.resolve_owner(placed.path)
     if not isinstance(node, Section) or node.render() != placed.source:
         raise ConflictError(Reason.MODIFIED, "Owned subtree changed")
     node.check_subtree()
@@ -25,14 +25,16 @@ def _restore(
     draft: VfsDraft, gap: GapEvidence, before: PlacedSection, node: Section | None
 ) -> Section:
     """Restore the section between its original neighbors, preserving node identity."""
-    parent = draft.resolve_owner(gap.parent)
+    parent = draft.bindings.resolve_owner(gap.parent)
     children = parent.children
     left = children.select(gap.left) if gap.left is not None else None
     right = children.select(gap.right) if gap.right is not None else None
     index = 0 if left is None else children.index(left) + 1
     end = len(children) if right is None else children.index(right)
     if index != end:
-        raise ConflictError(Reason.OCCUPIED, "Original insertion gap occupied")
+        raise ConflictError(
+            Reason.OCCUPIED, f"Original insertion gap occupied in {gap.parent}"
+        )
 
     restored = Section.parse(before.source)
     if node is None:
@@ -56,7 +58,7 @@ def reverse_subtree(
 ) -> Section | None:
     """Reverse placement and return the new node when undoing a section removal."""
     if node is not None and isinstance(change.after, PlacedSection):
-        moved_to = draft.physical_file(change.after.path)
+        moved_to = draft.bindings.physical_file(change.after.path)
         draft.documents[moved_to].parent(node).children.remove(node)
         if moved_to in created_receivers and not draft.documents[moved_to].render():
             draft.remove_physical_file(moved_to)

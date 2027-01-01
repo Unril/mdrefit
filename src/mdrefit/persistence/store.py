@@ -1,12 +1,10 @@
 """Retained SQLite + JSONB global transaction store with WAL, TTL, and busy guards."""
 
-import json
 import logging
 import secrets
 import sqlite3
 from collections.abc import Callable, Generator
 from contextlib import (
-    AbstractContextManager,
     ExitStack,
     closing,
     contextmanager,
@@ -14,39 +12,43 @@ from contextlib import (
 )
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from enum import StrEnum
 from itertools import batched
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
+from .._json import DECODE_ERRORS, dumps, loads
 from ..common import EditId
 from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
 from ..errors import (
     CommitError,
+    InputError,
     StorageError,
     StorageErrorCode,
     TransactionCode,
     TransactionError,
+    storage_warning,
 )
-from ..storage.locks import WorkspaceLock, is_cancellation, try_workspace_lock
+from ..storage.locks import WorkspaceLock, try_workspace_lock
 from ..storage.roots import canonical_workspace_key, state_db_path
+from ..storage.signals import is_cancellation
 from ..storage.workspace import ensure_real_directory
-from . import DEFAULT_TRANSACTION_TTL, normalize_utc
+from . import (
+    DEFAULT_TRANSACTION_TTL,
+    PublicationGuard,
+    TransactionStatus,
+    TransactionSummary,
+    normalize_utc,
+)
 from .codec import decode_record, encode_record
 
 __all__ = [
-    "DEFAULT_TRANSACTION_TTL",
     "SCHEMA_VERSION",
-    "PublicationGuard",
     "SqliteTransactionStore",
-    "TransactionStatus",
-    "TransactionStore",
-    "TransactionSummary",
 ]
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 17
+SCHEMA_VERSION: int = 19
 _HISTORY_TARGET_BYTES = 1 << 30
 _PRUNE_BATCH_SIZE = 128
 _MAX_ID_ATTEMPTS: int = 16
@@ -96,58 +98,6 @@ ORDER BY transactions.created_at DESC, rowid DESC
 """
 
 
-class TransactionStatus(StrEnum):
-    """Persisted transaction lifecycle status."""
-
-    PENDING = "pending"
-    COMMITTED = "committed"
-    UNDONE = "undone"
-
-    @classmethod
-    def parse(cls, raw: str) -> TransactionStatus:
-        """Report unknown persisted states as store corruption."""
-        if raw not in cls:
-            raise StorageError(
-                StorageErrorCode.STORE_ERROR,
-                f"Corrupt edit status in state.db: {raw!r}",
-            )
-        return cls(raw)
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class TransactionSummary:
-    """Public metadata projection for CLI status without exposing internal batches or guards.
-
-    `incomplete` defaults to `False` from the store; `Backend.list_records` sets it to
-    `True` after confirming via `try_workspace_lock` that a `busy=True` edit is abandoned.
-    """
-
-    edit_id: EditId
-    workspace_root: str
-    status: TransactionStatus
-    busy: bool
-    incomplete: bool = False
-    created_at: datetime
-    updated_at: datetime
-    uncertain_paths: tuple[str, ...] = ()
-    diff_stats: str = ""
-
-    def to_dict(self, *, ref: str | None = None) -> dict[str, object]:
-        """Return the structured JSON wire dictionary for status listings."""
-        return {
-            "ref": ref,
-            "edit_id": self.edit_id,
-            "workspace_root": self.workspace_root,
-            "status": self.status.value,
-            "busy": self.busy,
-            "incomplete": self.incomplete,
-            "diff_stats": self.diff_stats,
-            "created_at": self.created_at.isoformat(),
-            "updated_at": self.updated_at.isoformat(),
-            "uncertain_paths": list(self.uncertain_paths),
-        }
-
-
 @dataclass(frozen=True, slots=True)
 class _HistoryRow:
     """Projection of one transaction row for history-size eviction."""
@@ -157,69 +107,6 @@ class _HistoryRow:
     busy: int
     is_recent: int
     size: int
-
-
-class PublicationGuard(Protocol):
-    """Scoped store guard managing busy state and post-publication completion."""
-
-    def mark_published(self) -> None:
-        """Record that workspace writes succeeded so subsequent cancellation never clears busy=0."""
-        ...
-
-    def complete_commit(self, committed: CommittedTransaction) -> None:
-        """Atomically persist CommittedTransaction and clear busy=0."""
-        ...
-
-    def complete_undo(self, pending: PendingTransaction) -> None:
-        """Atomically retain the forward review as undone and clear busy."""
-        ...
-
-
-class TransactionStore(Protocol):
-    """Persistence port for retained reviews, publication and garbage collection."""
-
-    @property
-    def workspace_root(self) -> str:
-        """Canonical workspace root key scoped by this store instance."""
-        ...
-
-    def register(
-        self, tx: PendingTransaction, *, diff_stats: str
-    ) -> tuple[EditId, tuple[str, ...]]:
-        """Return the full ID and any warnings about recently collected history."""
-        ...
-
-    def require(self, edit_id: EditId) -> tuple[TransactionStatus, TransactionRecord]:
-        """Read status and record from one snapshot without refreshing retention."""
-        ...
-
-    def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
-        """Pure read: return None if globally absent, raise EDIT_EXPIRED on wrong workspace."""
-        ...
-
-    def begin_undo(self, edit_id: EditId) -> TransactionStatus | None:
-        """Return the prior state and mark a pending review undone without loading it."""
-        ...
-
-    def publication(self, edit_id: EditId) -> AbstractContextManager[PublicationGuard]:
-        """Scope busy=1 state and atomic commit or undo for one publication."""
-        ...
-
-    def list_records(
-        self, *, workspace_root: str | None = None
-    ) -> tuple[TransactionSummary, ...]:
-        """Return retained transaction summaries ordered by created_at DESC, rowid DESC."""
-        ...
-
-    def sweep_expired(
-        self,
-        *,
-        workspace_root: str | None = None,
-        older_than: timedelta | None = None,
-        compact: bool = False,
-    ) -> int:
-        """Delete eligible rows under the publication lock rules and optionally VACUUM."""
-        ...
 
 
 def _utc_now() -> datetime:
@@ -257,8 +144,8 @@ def _parse_ts(raw: str) -> datetime:
 
 def _parse_uncertain(raw: str) -> tuple[str, ...]:
     try:
-        parsed: object = json.loads(raw)
-    except ValueError as exc:
+        parsed: object = loads(raw)
+    except DECODE_ERRORS as exc:
         raise StorageError(
             StorageErrorCode.STORE_ERROR, "Corrupt uncertain_paths JSON in state.db"
         ) from exc
@@ -456,11 +343,10 @@ class SqliteTransactionStore:
 
     def _reset_schema(self, conn: sqlite3.Connection, found_version: int) -> None:
         if conn.execute("PRAGMA table_info(transactions)").fetchone() is not None:
-            logger.warning(
-                "Resetting %s due to schema version mismatch (%s != %s). Clearing history across all workspaces.",
-                self._db_path,
-                found_version,
-                SCHEMA_VERSION,
+            storage_warning(
+                logger,
+                f"Resetting {self._db_path} due to schema version mismatch ({found_version} != {SCHEMA_VERSION}). "
+                "Clearing history across all workspaces.",
             )
         conn.execute("DROP VIEW IF EXISTS transactions_readable")
         conn.execute("DROP TABLE IF EXISTS payload_blobs")
@@ -484,7 +370,7 @@ class SqliteTransactionStore:
             self._registration(conn, cutoff) as warnings,
         ):
             for _ in range(_MAX_ID_ATTEMPTS):
-                edit_id = EditId.parse(self._id_generator())
+                edit_id = EditId(self._id_generator())
                 result = conn.execute(
                     "INSERT INTO transactions (edit_id, workspace_root, status, busy, created_at, updated_at, uncertain_paths, diff_stats, payload) "
                     "VALUES (?, ?, 'pending', 0, ?, ?, '[]', ?, jsonb(?)) "
@@ -528,8 +414,8 @@ class SqliteTransactionStore:
         self, edit_id: EditId
     ) -> tuple[TransactionStatus, TransactionRecord] | None:
         """Read metadata, payload and blobs in the same snapshot even during GC."""
-        edit_id = EditId.parse(edit_id)
-        with self._connection(f"reading '{edit_id}'") as conn:
+        edit_id = EditId(edit_id)
+        with self._connection(f"reading '{edit_id}'") as conn, conn:
             conn.execute("BEGIN")
             row = self._fetch_row(conn, edit_id)
             if row is None:
@@ -565,7 +451,7 @@ class SqliteTransactionStore:
 
     def begin_undo(self, edit_id: EditId) -> TransactionStatus | None:
         """Check metadata and retain the original review, including binary attachments."""
-        edit_id = EditId.parse(edit_id)
+        edit_id = EditId(edit_id)
         with self._transaction(f"starting undo of '{edit_id}'") as conn:
             row = conn.execute(
                 "SELECT workspace_root, busy, uncertain_paths, status, updated_at "
@@ -638,13 +524,13 @@ class SqliteTransactionStore:
         with self._connection(f"recording uncertainty for '{edit_id}'") as conn:
             conn.execute(
                 "UPDATE transactions SET uncertain_paths = ? WHERE edit_id = ? AND workspace_root = ?",
-                (json.dumps(list(uncertain)), edit_id, self._workspace_root),
+                (dumps(uncertain), edit_id, self._workspace_root),
             )
 
     @contextmanager
     def publication(self, edit_id: EditId) -> Generator[PublicationGuard]:
         """Scope busy=1 state and atomic commit or undo for one publication."""
-        edit_id = EditId.parse(edit_id)
+        edit_id = EditId(edit_id)
         self._enter_publication(edit_id)
         guard = _PublicationGuard(
             lambda record: self._finish_publication(edit_id, record)
@@ -699,16 +585,21 @@ class SqliteTransactionStore:
             rows = conn.execute(sql, params).fetchall()
         summaries: list[TransactionSummary] = []
         for edit_id, ws, status, busy, diff_stats, created, updated, uncertain in rows:
-            is_busy = bool(busy)
-            updated_at = _parse_ts(str(updated))
+            try:
+                stored_id = EditId(str(edit_id))
+            except InputError as exc:
+                raise StorageError(
+                    StorageErrorCode.STORE_ERROR,
+                    f"Corrupt edit ID in state.db: {edit_id!r}",
+                ) from exc
             summaries.append(
                 TransactionSummary(
-                    edit_id=EditId(str(edit_id)),
+                    edit_id=stored_id,
                     workspace_root=str(ws),
                     status=TransactionStatus.parse(str(status)),
-                    busy=is_busy,
+                    busy=bool(busy),
                     created_at=_parse_ts(str(created)),
-                    updated_at=updated_at,
+                    updated_at=_parse_ts(str(updated)),
                     uncertain_paths=_parse_uncertain(str(uncertain)),
                     diff_stats=str(diff_stats),
                 )
@@ -744,7 +635,7 @@ class SqliteTransactionStore:
             deleted = conn.execute(
                 "DELETE FROM transactions WHERE (:workspace IS NULL OR workspace_root = :workspace) "
                 "AND updated_at < :cutoff AND (busy = 0 OR workspace_root IN (SELECT value FROM json_each(:held)))",
-                {**scope, "held": json.dumps(sorted(held))},
+                {**scope, "held": dumps(sorted(held))},
             )
             return deleted.rowcount
 
@@ -771,7 +662,7 @@ class SqliteTransactionStore:
             for batch in batched(victims, _PRUNE_BATCH_SIZE, strict=False):
                 conn.execute(
                     "DELETE FROM transactions WHERE edit_id IN (SELECT value FROM json_each(?))",
-                    (json.dumps(batch),),
+                    (dumps(batch),),
                 )
             yield (
                 (

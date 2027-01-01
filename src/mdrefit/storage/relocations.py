@@ -7,10 +7,10 @@ from typing import TYPE_CHECKING
 
 from .._compat import freeze
 from ..domain.changes import FileDigest, Relocation, net_relocations
-from ..domain.paths import VfsPath
+from ..domain.paths import VfsPath, filename_key
 from ..errors import ConflictError, Reason
 from .batch import BatchSpec, FsEntry, FsMove, same_physical_entry
-from .workspace import filename_key, path_to_vfs, vfs_to_path
+from .workspace import path_to_vfs, vfs_to_path
 
 if TYPE_CHECKING:
     from .filesystem import FileSystem

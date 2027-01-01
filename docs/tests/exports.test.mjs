@@ -47,10 +47,23 @@ test("home page query buttons copy just the command, even when the result contai
   assert.deepEqual(buttons, commands);
 });
 
+test("the output formats reference appears in the CLI and compact exports", () => {
+  for (const file of [
+    "reference/output-formats.md",
+    "llms-full.txt",
+    "llms-small.txt",
+    "_llms-txt/cli-reference.txt",
+  ]) {
+    const markdown = read(`dist/${file}`);
+    assert.ok(markdown.includes("mdrefit query guide.md -F raw > ../guide.txt"), file);
+    assert.match(markdown, /^\| Selection +\| One LF after each value +\| One JSON value per result +\|$/m);
+  }
+});
+
 test("the query reference links every field and helper in both navigation trees", () => {
   const html = read("dist/reference/query-fields/index.html");
   const headings = Array.from(html.matchAll(/<h3 id="([^"]+)"/g), (match) => match[1]);
-  for (const id of ["walk", "walk_fs", "tree", "n_bytes", "trimmed"]) {
+  for (const id of ["traverse", "traverse_fs", "tree", "n_bytes", "trimmed"]) {
     assert.ok(headings.includes(id), id);
   }
   for (const tag of ["starlight-toc", "mobile-starlight-toc"]) {
@@ -80,7 +93,8 @@ for (const file of ["llms-full.txt", "llms-small.txt", "_llms-txt/guides.txt"]) 
   test(`${file} preserves guide headings and copyable JSON examples`, () => {
     const markdown = read(`dist/${file}`);
     assert.ok(/^## Verify the workspace$/m.test(markdown), "Missing standalone workspace heading");
-    assert.ok(/^1\. .*\bbacklinks\b/m.test(markdown), "Missing first step of the MCP workflow");
+    const workflow = markdown.split(/^## Typical agent workflow$/m)[1]?.split(/^##+ /m)[0];
+    assert.match(workflow ?? "", /^1\. .+\n+2\. .+/m, "Missing ordered steps in the MCP workflow");
     assert.ok(/^\| Tool +\| Purpose +\|$/m.test(markdown), "Missing MCP tools table");
     assert.ok(!/\[Section titled |Copy commands/.test(markdown), "Page controls leaked into Markdown");
 

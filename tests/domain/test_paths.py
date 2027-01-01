@@ -71,7 +71,7 @@ def test_virtual_address_round_trips_escapes_and_resolves_skipped_levels() -> No
     assert docs.kind is VfsEntryKind.DIRECTORY
     (archive,) = draft.view.list_children(docs.path)
     assert archive.kind is VfsEntryKind.DIRECTORY
-    assert draft.read_text(path).endswith("\n\nDetails.\n")
+    assert draft.bindings.read_text(path).endswith("\n\nDetails.\n")
 
 
 @pytest.mark.parametrize(
@@ -106,6 +106,12 @@ def test_external_read_addresses_preserve_the_anchor(
         VfsPath.parse(address)
     with raises_input(InputErrorCode.INVALID_PATH):
         VfsPath.from_posix(address)
+
+
+@pytest.mark.parametrize("address", [".//etc/passwd", "./C:/docs/a.md", "././abc"])
+def test_live_prefix_cannot_create_an_absolute_address(address: str) -> None:
+    with raises_input(InputErrorCode.INVALID_PATH):
+        VfsPath.parse_operation(address, read_only=True)
 
 
 @pytest.mark.parametrize(
@@ -144,8 +150,8 @@ def test_external_reads_reject_malformed_components(address: str) -> None:
 def test_vfs_resolve_raises_for_missing_intermediate_heading() -> None:
     draft = VfsDraft(FileSystem(Snapshot({PurePosixPath("a.md"): b"# A\n"})).workspace)
     with raises_conflict(Reason.MISSING):
-        draft.resolve(VfsPath.parse("a.md/# Missing/## Sub"))
-    assert draft.resolve(VfsPath.parse("a.md/# Missing")) is None
+        draft.bindings.resolve(VfsPath.parse("a.md/# Missing/## Sub"))
+    assert draft.bindings.resolve(VfsPath.parse("a.md/# Missing")) is None
 
 
 def test_vfspath_handles_special_disk_names_and_case() -> None:
@@ -169,9 +175,9 @@ def test_vfspath_handles_special_disk_names_and_case() -> None:
     )
     draft = VfsDraft(FileSystem(base).workspace)
     hash_addr = VfsPath.parse("docs/# notes/a.md")
-    assert draft.resolve(hash_addr) is not None
-    assert draft.read_text(hash_addr) == "# Title\n\nBody.\n"
-    fm_entry = draft.resolve(VfsPath.parse("docs/@frontmatter.yaml"))
+    assert draft.bindings.resolve(hash_addr) is not None
+    assert draft.bindings.read_text(hash_addr) == "# Title\n\nBody.\n"
+    fm_entry = draft.bindings.resolve(VfsPath.parse("docs/@frontmatter.yaml"))
     assert fm_entry is not None
     assert fm_entry.kind is VfsEntryKind.FILE
 
@@ -304,11 +310,11 @@ def test_draft_relocate_moves_loaded_text_away_from_old_path() -> None:
     )
     old_path = VfsPath.parse("old.md")
     new_path = VfsPath.parse("new.md")
-    assert draft.read_text(old_path) == "# Old\n\nBody.\n"
+    assert draft.bindings.read_text(old_path) == "# Old\n\nBody.\n"
     draft.relocate(old_path, new_path)
     with raises_conflict(Reason.MISSING):
-        draft.read_text(old_path)
-    assert draft.read_text(new_path) == "# Old\n\nBody.\n"
+        draft.bindings.read_text(old_path)
+    assert draft.bindings.read_text(new_path) == "# Old\n\nBody.\n"
 
 
 def test_created_overlay_entries_have_distinct_identities() -> None:

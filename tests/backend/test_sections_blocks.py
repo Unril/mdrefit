@@ -14,10 +14,8 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import (
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import plan
 
@@ -54,6 +52,34 @@ def test_insert_setext_heading_after_empty_body_heading(
     assert live.files[doc] == expected
     undone = publish(live, committed.prepare_undo(live).inverse)
     assert undone.files[doc] == base.files[doc]
+
+
+def test_insert_subtree_with_leading_blank_line_explains_separator() -> None:
+    path = PurePosixPath("guide.md")
+    base = Snapshot({path: b"# Guide\n\nBody.\n"})
+    insert = Insert(
+        content="\n## Next\n\nDetails.\n",
+        destination=VfsDestination(path_to_vfs(path)),
+    )
+
+    with raises_conflict(
+        Reason.CONSTRAINT,
+        match="Start the section with its heading.*blank line.*preceding body",
+    ):
+        plan(base, (insert,))
+
+
+def test_insert_full_document_with_leading_blank_line_at_vacant_path() -> None:
+    path = PurePosixPath("new.md")
+    base = Snapshot({})
+    content = "\n# Guide\n\nBody.\n"
+    tx, _ = plan(
+        base, (Insert(content=content, destination=VfsDestination(path_to_vfs(path))),)
+    )
+
+    committed, live = commit(base, tx)
+    assert live.files[path] == content.encode()
+    assert publish(live, committed.prepare_undo(live).inverse) == base
 
 
 @pytest.mark.parametrize("copy", [False, True], ids=["move", "copy"])

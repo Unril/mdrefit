@@ -27,7 +27,7 @@ async def test_generated_copy_reads_prior_step_and_rechecks_output(
         "op": "copy",
         "paths": ["guide.md"],
         "destination": "index.md",
-        "select": 'walk | sections | select(.level == 2) | "- " + .title',
+        "select": 'traverse | sections | select(.level == 2) | "- " + .title',
     }
     preview = await call_ok(
         mcp_client,

@@ -52,7 +52,7 @@ The arrows show responsibilities at runtime. Shared primitives underpin all seve
 
 ### Boundary APIs
 
-These are the calls and data that cross layers. The [contracts](./architecture-contracts.md#core-signatures) define concrete types and signatures.
+The [engine contracts](./architecture-contracts.md#engine-contracts) describe the guarantees behind these calls and link to the types exchanged between layers.
 
 | Caller -> provider | Request | Result or guarantee |
 | - | - | - |
@@ -177,7 +177,7 @@ See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case
 ## Risks and limits
 
 - **Bounded reads and undo.** Reads, text rewrites and undoable deletions have a 5 MiB file limit. Unchanged larger files can still be listed and relocated with a warning on the move. Budget about 20 MiB of retained data per edit. See [what counts toward each limit](./architecture-contracts.md#file-size-and-undo-limits).
-- **Text formats.** Preserve UTF-8 BOMs and existing line endings. Normalize supplied CRLF to LF and reject bare CR. Decoded document reads reject invalid UTF-8, mixed endings and bare CR. Opaque assets can move without interpreting their contents.
+- **Text formats.** Preserve UTF-8 BOMs and uniform LF or CRLF. Normalize mixed endings in memory. [Warn before converting a rewritten file to LF](./query-and-preview.md#preview-and-diff-formats). Reject invalid UTF-8 and uniform bare CR on decode. Opaque assets can move without interpreting their contents.
 - **Link coverage.** Audit supported local Markdown links, images and reference definitions. Leave remote URLs, paths outside the workspace, raw HTML, wiki links and footnotes untouched. Excluded files can contain undiscovered references.
 
 ### Performance guardrails and hotspot catches
@@ -196,7 +196,7 @@ Backlink discovery may still read every eligible Markdown file. Skip it when exi
 | AD2 | Preserve source slices and ordered children | Copy affected structures inside the draft and share immutable text. This preserves untouched formatting. Consider persistent trees only if benchmarks show copying is costly. Moves still need ownership and placement checks. |
 | AD3 | Repair links at each transfer | Later steps see the same repaired result whether the caller used a list or separate operations. Establishing inbound references can require a workspace scan. |
 | AD4 | Use immutable review states and a publication guard | Storage orders the writes and reverses verified changes on failure. The backend keeps the edit busy if restoration is uncertain. |
-| AD5 | Keep discovery separate from mutation | [Five MCP tools](./cli-mcp-design.md#cli-vs-mcp-surface-overview) cover inspection and editing with compact schemas. Bulk callers assemble explicit selections or use [CLI pipelines](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows). |
+| AD5 | Keep discovery separate from mutation | [MCP tools](./cli-mcp-design.md#cli-vs-mcp-surface-overview) cover inspection and editing with compact schemas. Bulk callers assemble explicit selections or use [CLI pipelines](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows). |
 | AD6 | Keep frontmatter separate and merge by key | Preserve delimiters and untouched comments. Raw metadata may lack a parsed mapping. Incoming values replace entire lists or mappings. |
 | AD7 | Require exact evidence for undo | Protects unrelated work. An ambiguous reversal can require a new edit even if the intended result looks obvious. |
 | AD8 | Share one SQLite database in WAL mode | CLI and MCP share history outside projects. `status --all` and `gc --all` can order records across workspaces without finding and merging separate databases. Writes still contend. |

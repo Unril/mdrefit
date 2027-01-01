@@ -1,5 +1,7 @@
 """One query's shared Markdown sources, destination checks and scan diagnostics."""
 
+__lazy_modules__ = ["mdrefit.jq._field_types", "mdrefit.jq.records"]
+
 from bisect import bisect_right
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -30,9 +32,11 @@ from ..domain.paths import (
     addressed_headings,
     heading_key,
 )
-from ..domain.text import line_count, line_offsets
+from ..domain.text import decode_utf8, line_count, line_offsets
 from ..domain.workspace import VfsEntry, VfsEntryKind, VirtualWorkspace
-from ..errors import ConflictError, StorageError, StorageErrorCode
+from ..errors import ConflictError, StorageError
+from ._field_types import LINK
+from .records import LazyRecord
 
 __all__ = [
     "AuditScope",
@@ -90,8 +94,12 @@ class AuditScope:
     skipped: dict[VfsPath, str] = field(default_factory=dict)
     broken_links: set[tuple[VfsPath, int]] = field(default_factory=set)
 
-    def on_skipped(self, path: VfsPath, reason: str) -> None:
+    def on_skipped(
+        self, path: VfsPath, reason: str | ConflictError | StorageError
+    ) -> None:
         """Record a skipped path once without aborting traversal."""
+        if isinstance(reason, StorageError):
+            reason = f"{reason.code}: {reason.detail}"
         self.skipped.setdefault(path, f"{path}: {reason}")
 
     def on_excluded(self, path: VfsPath) -> None:
@@ -155,7 +163,7 @@ class ScanTracker:
         except (ConflictError, StorageError) as err:
             if not self.audit:
                 raise
-            self.audit.on_skipped(path, str(err))
+            self.audit.on_skipped(path, err)
             return None
 
     def _missing_status(self, target_path: VfsPath) -> LinkStatus:
@@ -243,12 +251,11 @@ class DocumentFields:
     @cached_property
     def raw(self) -> str:
         """Decode once without normalizing the BOM or line endings."""
+        raw = self.raw_bytes
         try:
-            return self.raw_bytes.decode("utf-8")
-        except UnicodeDecodeError as err:
-            raise StorageError(
-                StorageErrorCode.DECODE_ERROR, f"Invalid UTF-8: {self.path}"
-            ) from err
+            return decode_utf8(raw)
+        except StorageError as err:
+            raise StorageError(err.code, err.detail, path=str(self.path)) from err
 
     @cached_property
     def _raw_offsets(self) -> tuple[int, ...]:
@@ -277,12 +284,7 @@ class DocumentFields:
 
     @cached_property
     def text(self) -> str:
-        try:
-            return self.tracker.workspace.read_text(self.path)
-        except StorageError as err:
-            if self.tracker.audit or err.code is not StorageErrorCode.DECODE_ERROR:
-                raise
-            raise StorageError(err.code, f"{self.path}: {err.detail}") from err
+        return self.tracker.workspace.read_text(self.path)
 
     @cached_property
     def frontmatter(self) -> Frontmatter | None:
@@ -384,15 +386,16 @@ class DocumentFields:
     def _record(self, index: int) -> dict[str, object]:
         if index not in self._records:
             link = self.links[index]
-            self._records[index] = {
-                "source": str(self._owner(link)),
-                "document": str(self.path),
-                "label": link.label,
-                "target": link.target,
-                "fragment": anchor_slug(link.fragment) or None,
-                "kind": link.kind.value,
-                "line": link.line + self.fm_lines,
-            }
+            self._records[index] = LazyRecord(
+                LINK,
+                source=str(self._owner(link)),
+                document=str(self.path),
+                label=link.label,
+                target=link.target,
+                fragment=anchor_slug(link.fragment) or None,
+                kind=link.kind.value,
+                line=link.line + self.fm_lines,
+            )
         return self._records[index]
 
     def written(self, index: int) -> dict[str, object]:
@@ -400,11 +403,14 @@ class DocumentFields:
         record = self._record(index)
         if "status" not in record:
             return record
-        return {
-            key: value
-            for key, value in record.items()
-            if key not in ("resolved", "status")
-        }
+        return LazyRecord(
+            LINK,
+            {
+                key: value
+                for key, value in record.items()
+                if key not in ("resolved", "status")
+            },
+        )
 
     def resolve(self, index: int) -> dict[str, object]:
         """Resolve once and retain the written label in both representations."""
@@ -414,11 +420,12 @@ class DocumentFields:
         target = self.tracker.resolve_link_target(
             self.links[index], self.path, cast(str | None, record["fragment"])
         )
-        resolved = {
-            **record,
-            "resolved": str(target.resolved) if target.resolved is not None else None,
-            "status": target.status.value,
-        }
+        resolved = LazyRecord(
+            LINK,
+            record,
+            resolved=str(target.resolved) if target.resolved is not None else None,
+            status=target.status.value,
+        )
         if target.status is not LinkStatus.SKIPPED:
             self._records[index] = resolved
         return resolved

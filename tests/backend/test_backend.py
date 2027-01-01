@@ -49,11 +49,12 @@ from mdrefit.errors import (
     TransactionCode,
     TransactionError,
 )
-from mdrefit.persistence.store import PublicationGuard
+from mdrefit.persistence import PublicationGuard
 from mdrefit.storage.batch import FileBatch, PhysicalEvidence
 from mdrefit.storage.filesystem import FileSystem, Snapshot
-from mdrefit.storage.locks import WorkspaceLock, defer_sigint, try_workspace_lock
+from mdrefit.storage.locks import WorkspaceLock, try_workspace_lock
 from mdrefit.storage.roots import canonical_workspace_key, lock_file_path
+from mdrefit.storage.signals import defer_sigint
 from tests.assertions import (
     raises_conflict,
     raises_input,
@@ -76,17 +77,9 @@ from .support import move_file
     ["", "abc", "0001", "ABCD1234", "zzzzzzzz", "../00000001"],
     ids=["empty", "short", "four-hex", "uppercase", "non-hex", "path-traversal"],
 )
-def test_malformed_ids_raise_invalid_operation(tmp_path: Path, bad_id: str) -> None:
-    """Malformed edit IDs raise INVALID_OPERATION across apply, undo, and query."""
-    ws_a = tmp_path / "a"
-    _write_text(ws_a / "doc.md", "# Guide\n\nalpha\n")
-    backend_a = build_backend(ws_a, _make_store(ws_a, ids=["deadbeef"]))
+def test_malformed_full_ids_raise_invalid_operation(bad_id: str) -> None:
     with raises_input(InputErrorCode.INVALID_OPERATION):
-        backend_a.apply(EditId(bad_id))
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        backend_a.undo(EditId(bad_id))
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        inspect_edit(backend_a, EditId(bad_id))
+        EditId(bad_id)
 
 
 @pytest.mark.parametrize("method", ["apply", "undo", "query"])
@@ -120,11 +113,20 @@ def test_invalid_reference_cannot_undo_the_only_edit(tmp_path: Path, text: str) 
 
 def test_only_full_references_bypass_history_lookup() -> None:
     assert isinstance(EditRef.parse("abc11111"), EditId)
+    with raises_input(InputErrorCode.INVALID_OPERATION):
+        EditRef("-0")
     for short in ("abc", "-1"):
         assert not isinstance(EditRef.parse(short), EditId)
         assert not EditId.is_valid(short)
         with raises_input(InputErrorCode.INVALID_OPERATION):
             EditId.parse(short)
+
+
+def test_explicit_resolution_checks_full_id_membership() -> None:
+    edit_id = EditId("abc11111")
+    assert edit_id.resolve([edit_id]) == edit_id
+    with raises_transaction(TransactionCode.EDIT_EXPIRED):
+        edit_id.resolve([])
 
 
 def test_short_reference_is_resolved_inside_the_workspace_lock(
@@ -366,8 +368,10 @@ def test_saved_review_counts_files_only_when_selected(
 
     monkeypatch.setattr(FileBatch, "file_change_counts", count_files)
     assert inspect_edit(backend, edit.edit_id).items == edit.items
-    identity = inspect_edit(backend, edit.edit_id, select=".edit_id")
-    assert identity.items == (str(edit.edit_id),)
+    identity = inspect_edit(
+        backend, edit.edit_id, select=".edit_id, (describe | .fields.stats)"
+    )
+    assert identity.items == (str(edit.edit_id), "stats")
     assert calls == 0
 
     selected = inspect_edit(
@@ -782,7 +786,10 @@ def test_v4a_patch_and_binary_blobs_cascade_and_compact_jsonb(tmp_path: Path) ->
         "evidence",
         "stats",
         "diff_stats",
+        "mixed_originals",
+        "normalized_copies",
     }
+    assert payload["tx"]["mixed_originals"] == []
     (reviewed,) = payload["tx"]["steps"]
     assert set(reviewed) == {"step", "effects", "fingerprint"}
     backend.undo(v4a.edit_id)
@@ -1105,10 +1112,10 @@ fs = FileSystem(Snapshot({
 assert len(query_vfs(fs.workspace).items) == 2
 assert_unloaded()
 lazy.remove("purejq")
-assert query_vfs(fs.workspace, VfsQuery(select="walk_fs | documents | .path")).items == ("a.md", "b.md")
+assert query_vfs(fs.workspace, VfsQuery(select="traverse_fs | documents | .path")).items == ("a.md", "b.md")
 assert_unloaded()
 lazy.remove("markdown_it")
-assert query_vfs(fs.workspace, VfsQuery(select="walk | sections | .title")).items == ("A", "B")
+assert query_vfs(fs.workspace, VfsQuery(select="traverse | sections | .title")).items == ("A", "B")
 assert_unloaded()
 """
     result = subprocess.run(

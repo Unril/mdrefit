@@ -11,7 +11,7 @@ from mdrefit.cli import ExitCode, main
 from mdrefit.cli.context import CliDependencies
 from mdrefit.domain.workspace import VirtualWorkspace
 from mdrefit.errors import MdrefitError
-from mdrefit.persistence.store import TransactionSummary
+from mdrefit.persistence import TransactionSummary
 from tests.fakes import FakeBackend, PrepareCall, snapshot_workspace
 
 DEFAULT_CLI_DOCS: dict[str, str | bytes] = {
@@ -65,8 +65,8 @@ def make_cli(
     def open_be(root: str | None) -> EditBackend:
         return FakeBackend(label=root, calls=calls, error=error, summaries=summaries)
 
-    def serve_mcp(root: str | None) -> None:
-        calls.append(("mcp", root, None))
+    def serve_mcp(root: str | None, workspace_tool: bool, skill: bool) -> None:
+        calls.append(("mcp", root, (workspace_tool, skill)))
 
     deps = CliDependencies(
         open_workspace=open_ws,
@@ -86,11 +86,13 @@ class DiskCli:
 
     root: Path
 
-    def run(self, *args: str, stdin: str = "") -> tuple[ExitCode, str, str]:
+    def run(
+        self, *args: str, stdin: str = "", is_tty: bool = False
+    ) -> tuple[ExitCode, str, str]:
         out = StringIO()
         err = StringIO()
         deps = CliDependencies(
-            stdin=StringIO(stdin), stdout=out, stderr=err, is_tty=False
+            stdin=StringIO(stdin), stdout=out, stderr=err, is_tty=is_tty
         )
         code = main(["-W", str(self.root), *args], deps=deps)
         return code, out.getvalue(), err.getvalue()

@@ -1,22 +1,58 @@
 ---
 name: mdrefit
-description: "Use mdrefit's CLI or MCP tools to query Markdown headings, links and frontmatter with jq, audit broken links, move or rename files and sections with link repair, or preview, apply and undo edits."
+description: "Use when querying Markdown with jq, auditing links, moving or renaming sections with link repair, or generating indexes via mdrefit CLI or MCP."
+license: MIT
+metadata:
+  author: Nikolai Fedorov <3948696+Unril@users.noreply.github.com>
+  tags: markdown
 ---
 
 # Refactor Markdown with mdrefit
 
-Use mdrefit when the task depends on Markdown structure, links between documents or a reviewable change across files. It addresses a heading, frontmatter block or closing reference list like a file.
+mdrefit treats a workspace as a tree. Markdown files contain sections, frontmatter and closing link definitions. Query any node by its virtual path. Preparing an edit saves a review. Applying it writes the proposed changes.
 
-## Choose a reference
+## Prerequisites
 
-Read only the file needed for the task. Use the relative links locally or append the path to `skill://mdrefit/` in an MCP resource reader.
+Use the mdrefit CLI or a connected mdrefit MCP server. mdrefit runs jq selectors internally.
 
-- [Workflows](references/workflows.md) — find queries for headings, sections, backlinks, frontmatter and link audits. Follow recipes for edits, closing reference definitions, tables of contents, review and recovery.
-- [jq reference](references/jq.md) — look up mdrefit functions and fields for nodes, links, audits, edits and individual changes.
-- [CLI choices](references/cli.md) — choose input forms, shared options, output formats and query exit codes. For MCP arguments use the tool schemas.
+Use the requested interface. Otherwise prefer MCP when available, or the CLI for pipelines. To select a different project, pass `workspace` per MCP call or run `mdrefit -W PATH COMMAND`. Keep the same workspace and state directory for saved IDs.
 
-## Work in the right workspace
+Open the relevant reference locally. With `mdrefit mcp --skill`, you can also append its path to `skill://mdrefit/` in an MCP resource reader. For bulk path inputs, CLI flags, output formats or exit codes, read the [mdrefit CLI guide](references/mdrefit-cli.md).
 
-Use the requested interface. Run the CLI from the project root or set `-W PATH` before the command. In MCP, call `workspace` to confirm an uncertain root. Both interfaces share edit IDs when they use the same workspace and state directory.
+## Locate the target
 
-Query first and reuse the exact `.path`. Preview changes with `prepare` or `prepare_edit`. Check affected paths, warnings and link repairs. If preparation returns `noop`, stop. It created no edit. Otherwise keep the full ID for review and retries. For a preview request, return it and stop. Apply only authorized changes.
+For frontmatter or metadata across documents, read [frontmatter queries](references/frontmatter.md) before listing files.
+
+For resource selectors, images, link status or retargeting a closing definition (`@references`), use [link queries and updates](references/links.md) alone. It covers traversal and jq filtering for these tasks.
+
+Before generating an index, table of contents or other Markdown from a query, read [content generation](references/generation.md).
+
+For heading lookup, incoming links, broken-link audits (including drafts) and heading renames, start with the recipes below. Open a reference only for missing details.
+
+Use `mdrefit query [ROOT]` or MCP `query(root=...)`. The root defaults to the workspace. A directory lists immediate children. A file or section returns its text. Add `-s 'EXPR'` or MCP `select` to run jq. A whole node (`.`) returns `path` and `kind`. Use `keys` to list fields or `describe` for the node and its field types. Request text with `{path, content, body}`.
+
+- Find headings with `mdrefit query guide.md -s 'traverse | sections | .path'`. Quote the exact path including case, parent headings, `/` separators and duplicate suffixes like `[2]`. CLI paths also accept `\`. For general traversal, node fields or review selectors, read the [mdrefit jq reference](references/mdrefit-jq.md).
+- Read `mdrefit query 'guide.md/# Setup' -F raw`. Add `-s '.body'` for direct text normalized to LF.
+- For incoming links to the exact node use `.backlinks[]`. Include links to its headings or other descendants with `-s 'traverse | .backlinks[] | {document, line, target}'`.
+- Audit with `mdrefit query -s '.audit.broken[]'`. Check stderr or MCP `meta.skipped` even on empty results. Report incomplete coverage. MCP shows up to five examples per list. Use `skipped_count` and `excluded_count` when present.
+
+## Preview and apply
+
+For placement, merges, extraction, prose replacement or patches, read [editing workflows](references/editing.md). For a simple file rename use `{"op":"move","paths":["old.md"],"destination":"new.md"}`. Set `repair_links:false` only when requested.
+
+Moves and heading renames repair links automatically. Once you know the source and destination, preview directly. Check the diff for repairs before running separate link scans.
+
+For example, rename `# Setup` to `# Installation` and check repairs to links targeting `guide.md#setup`.
+
+- CLI `mdrefit prepare update 'guide.md/# Setup' --scope heading --old Setup --new Installation`
+- MCP `prepare_edit` takes `{"operations":[{"op":"update","paths":["guide.md/# Setup"],"scope":"heading","old":"Setup","new":"Installation"}]}`. Check its schema for other operations.
+
+Stop on `noop` (no ID). Keep the full `edit_id`.
+
+Review warnings, changed files and link repairs across all pages. Inspect proposed text with `mdrefit query {id}/guide.md -F raw` or MCP `query(root="{id}/guide.md")`. Audit the entire draft with `query(root="{id}/.", select=".audit.broken[]")`. A bare ID selects the review. For a preview request, report the ID and stop.
+
+Apply only if the review matches the requested change. Use `mdrefit apply {id}` or `apply_edit(edit_id=...)`. Before reversing, review `mdrefit query {id}` or `query(root=...)`, then run `mdrefit undo {id}` or `undo_edit(edit_id=...)`.
+
+## Troubleshooting
+
+If an error names a saved edit, query that ID with a smaller selection instead of preparing again. On `EDIT_INCOMPLETE`, stop retrying and check the affected files. See [review and recovery](references/editing.md#review-and-recover) for pagination, missing IDs, conflicts and incomplete writes.

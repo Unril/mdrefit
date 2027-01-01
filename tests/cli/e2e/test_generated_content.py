@@ -14,16 +14,16 @@ def test_generated_index_and_section_refresh_retain_forward_sources(
     (docs / "setup.md").write_bytes(b"# Setup\n")
     (tmp_path / "index.md").write_bytes(b"# Guides\nOld\n# Notes\nKeep\n")
     cli = DiskCli(tmp_path)
-    links = "walk_fs | documents | md_link"
+    links = "traverse_fs | documents | md_link"
     copy = ("copy", "docs/setup.md", "--to", "backup.md")
-    generate = ("copy", "docs", "-s", links, "--to", "lists/new.md")
+    generate = ("copy", "docs", "-s", links, "--to", r".\lists\new.md")
     refresh = (
         "update",
         "index.md/# Guides",
         "--scope",
         "body",
         "--from",
-        "docs",
+        ".\\docs\\",
         "-s",
         links,
     )

@@ -43,7 +43,7 @@ Put global options before the command, as in `mdrefit -W ./project query docs`. 
 
 ## mdrefit prepare
 
-[Guide to `prepare`](/mdrefit/guides/cli-workflows/#combine-operations-in-one-edit) · [Output formats](/mdrefit/reference/query-fields/#output-formats)
+[Guide to `prepare`](/mdrefit/guides/cli-workflows/#combine-operations-in-one-edit) · [Output formats](/mdrefit/reference/output-formats/)
 
 `prepare --from-json FILE` accepts operations as in [MCP `prepare_edit`](/mdrefit/reference/mcp-tools/#prepare_edit) (excluding `patch`), plus optional CLI fields `include_ignored_glob` (all operations) and `before_context`, `after_context`, `unique` (`update`).
 
@@ -67,7 +67,7 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 - `--from-json STR`: Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'.
 - `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
-- `--format, -F CHOICE`: Choose the review format. Use patch without --result to export the complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. Use patch without --result to export the complete edit. _[choices: text, ndjson, json, table, patch, raw]_
 
 ### Shared step options
 
@@ -186,7 +186,7 @@ Prepare scoped, contextual, or whole-fragment text replacements.
 
 ## mdrefit query
 
-[Guide to `query`](/mdrefit/guides/querying-with-jq/#your-first-query) · [Output formats](/mdrefit/reference/query-fields/#output-formats)
+[Guide to `query`](/mdrefit/guides/querying-with-jq/#your-first-query) · [Output formats](/mdrefit/reference/output-formats/)
 
 ```console
 mdrefit query [ROOT] [OPTIONS]
@@ -196,21 +196,21 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 
 **Parameters**:
 
-- `ROOT, --root`: Live path, ID[/path] or -1[/path]. Prefix ./ to force a live path. _[default: ""]_
+- `ROOT, --root`: Live path, ID[/path] or -1[/path]. Use / or \ between segments. Prefix ./ to force a live path. _[default: ""]_
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
 - `--max-lines INT`: Excerpt size for .trimmed on edits, 1-500 lines (default 40).
-- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk to include headings.
+- `--select, -s STR`: jq expression over the addressed object. Use keys for field names or describe for a summary and field types. Use traverse_fs for the file tree or 'traverse | sections' for headings.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
-- `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. Use raw for one complete scalar or patch for a complete edit. _[choices: text, ndjson, json, table, patch, raw]_
 - `--limit INT`: Return at most N results. Omit to see them all. Only MCP supports paging.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
 - `--fail-if-any`: Exit 4 on any result (incomplete audits still exit 5 without results). _[default: False]_
 
 ## mdrefit apply
 
-[Guide to `apply`](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit)
+[Guide to `apply`](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit) · [Output formats](/mdrefit/reference/output-formats/)
 
 ```console
 mdrefit apply [OPTIONS] EDIT-ID
@@ -221,11 +221,11 @@ Apply a pending or undone edit, or verify a committed one. Retry by full ID.
 **Parameters**:
 
 - `EDIT-ID, --edit-id`: Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time). **[required]**
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit undo
 
-[Guide to `undo`](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit)
+[Guide to `undo`](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit) · [Output formats](/mdrefit/reference/output-formats/)
 
 ```console
 mdrefit undo [OPTIONS] EDIT-ID
@@ -236,11 +236,11 @@ Reverse a committed edit or mark a pending edit undone. Keep the ID for retries 
 **Parameters**:
 
 - `EDIT-ID, --edit-id`: Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time). **[required]**
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit status
 
-[Guide to `status`](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches)
+[Guide to `status`](/mdrefit/guides/cli-workflows/#inspect-previews-recent-edits-and-export-patches) · [Output formats](/mdrefit/reference/output-formats/)
 
 ```console
 mdrefit status [OPTIONS]
@@ -250,13 +250,13 @@ List retained edits by creation time, newest first. Busy means a held lock, inco
 
 **Parameters**:
 
-- `--limit, -n INT`: Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for tables, 0 for JSON.
+- `--limit, -n INT`: Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for text and table, 0 for JSON and NDJSON.
 - `--all`: List records across all workspaces. _[default: False]_
-- `--format, -F CHOICE`: Output format (table or json). _[choices: table, json]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json, table]_
 
 ## mdrefit gc
 
-[Guide to `gc`](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits)
+[Guide to `gc`](/mdrefit/concepts/safety-and-transactions/#manage-saved-edits) · [Output formats](/mdrefit/reference/output-formats/)
 
 ```console
 mdrefit gc [OPTIONS]
@@ -268,26 +268,33 @@ Remove old history and compact the database. Skip busy edits and leave workspace
 
 - `--all`: Sweep records across all workspaces. _[default: False]_
 - `--older-than STR`: Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit mcp
 
 [Guide to `mcp`](/mdrefit/guides/mcp-setup/)
 
 ```console
-mdrefit mcp
+mdrefit mcp [OPTIONS]
 ```
 
 Start the FastMCP stdio server.
+
+**Parameters**:
+
+- `--workspace-tool`: Enable the workspace tool for sessions without an associated workspace. _[default: False]_
+- `--skill`: Expose the bundled mdrefit skill and its references over MCP. _[default: False]_
 
 ## Exit codes
 
 | Exit | Meaning |
 | -: | - |
-| `0` | Success (or committed `apply` retry verified) |
-| `1` | File, storage, store, symlink, or `EDIT_INCOMPLETE` failure |
-| `2` | Invalid input, CLI flag, glob, or `VfsPath` |
-| `3` | Conflict (including ambiguous edit ID prefixes, `FILE_CHANGED`, `UNDO_FILE_CHANGED`, `EDIT_EXPIRED` and `WORKSPACE_BUSY`) or zero matches with `-e` |
-| `4` | `--fail-if-any` found a match (takes precedence over exit `5`) |
-| `5` | The audit skipped paths. This takes precedence over `-e` unless `--fail-if-any` returned `4`. |
-| `130` | Interrupted (`SIGINT`) |
+| `0` | Success, including a no-op or a verified `apply` retry |
+| `1` | File, symlink or storage failure, including `WRITE_FAILED` and `EDIT_INCOMPLETE` |
+| `2` | Invalid input, such as a bad flag, JSON value, glob, path or workspace root |
+| `3` | Conflict (including an ambiguous edit ID, `FILE_CHANGED` or `UNDO_FILE_CHANGED`), `EDIT_EXPIRED`, `WORKSPACE_BUSY` or no results with `-e` |
+| `4` | `--fail-if-any` found at least one result |
+| `5` | The link audit skipped paths |
+| `130` | Interrupted by Ctrl+C (`SIGINT`) |
+
+For a completed query, a match with `--fail-if-any` takes precedence over skipped paths. Skipped paths take precedence over an empty result with `-e`.

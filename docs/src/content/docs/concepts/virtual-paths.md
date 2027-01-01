@@ -5,7 +5,9 @@ sidebar:
   order: 1
 ---
 
-A virtual path (`VfsPath`) lets you select a section inside a file just as you select a file inside a directory. Use forward slashes on every platform. Start at the workspace root and include each parent heading with its `#` markers.
+A virtual path (`VfsPath`) lets you select a section inside a file just as you select a file inside a directory. Start at the workspace root and include each parent heading with its `#` markers.
+
+CLI paths accept both `/` and `\`. In PowerShell, you can complete a filename and append a heading, as in `mdrefit query '.\docs\operations.md/# Operations'`. Output always uses `/`. Use `/` in JSON, MCP and glob patterns.
 
 Match the capitalization of each file and directory exactly, even on a case-insensitive disk. Use a move to change capitalization. A copy needs a separate destination.
 
@@ -36,7 +38,7 @@ treeView
 
 The highlighted section’s path is `docs/operations.md/# Operations/## Split a checklist/### Before`. The optional frontmatter and closing definitions sit directly under the file, outside all sections.
 
-The diagram shows part of the guide. Use `walk` to see every node or `tree` for a [heading outline](/mdrefit/guides/querying-with-jq/#combine-an-outline-with-a-query) without metadata or definitions.
+The diagram shows part of the guide. Use `traverse` to see every node or `tree` for a [heading outline](/mdrefit/guides/querying-with-jq/#combine-an-outline-with-a-query) without metadata or definitions.
 
 <!-- examples:addresses -->
 
@@ -45,7 +47,7 @@ The diagram shows part of the guide. Use `walk` to see every node or `tree` for 
 List every address. Copy a full path into a CLI command or MCP argument.
 
 ```sh
-mdrefit query docs/operations.md -s 'walk | .path' -F plain
+mdrefit query docs/operations.md -s 'traverse | .path'
 ```
 
 ```text title="stdout"
@@ -107,11 +109,19 @@ mdrefit query docs/operations.md/@references
 Compare the target written in the definition with the file it resolves to.
 
 ```sh
-mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F ndjson
+mdrefit query docs/operations.md/@references -s '.resolved_links[] | {label, target, resolved, status}' -F json
 ```
 
-```text title="stdout"
-{"label": "inventory", "target": "../notes/inventory.txt", "resolved": "notes/inventory.txt", "status": "ok"}
+<!-- dprint-ignore -->
+```json title="stdout"
+[
+  {
+    "label": "inventory",
+    "target": "../notes/inventory.txt",
+    "resolved": "notes/inventory.txt",
+    "status": "ok"
+  }
+]
 ```
 
 <!-- /examples -->
@@ -124,6 +134,6 @@ Two `### Notes` headings under different parents already have distinct paths. If
 
 ## Escape special characters
 
-Escape a literal `/`, `\`, `[` or `]` within a name with a backslash. For example, `## I/O [draft]` becomes `## I\/O \[draft\]`. Quote the entire path in the shell. JSON strings require a second backslash for each escape. Use [JSON pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) to pass paths between commands without retyping them.
+Escape a literal `/`, `\`, `[` or `]` within a name with a backslash. For example, `## I/O [draft]` becomes `## I\/O \[draft\]`. Escapes take priority over separators, so use `docs/\[draft\].md` for a filename starting with a bracket. Quote the entire path in the shell. JSON strings require a second backslash for each escape. Use [JSON pipelines](/mdrefit/guides/cli-workflows/#compose-shell-pipelines) to pass paths between commands without retyping them.
 
 If a live query path looks like an edit ID or prefix, put `./` before it. For example, `mdrefit query ./abc` selects a live path named `abc`. Without that prefix, `mdrefit query abc` looks up a saved edit.

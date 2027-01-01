@@ -4,16 +4,16 @@ __lazy_modules__ = ["mdrefit.storage.publication"]
 
 import os
 import stat
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from functools import cached_property
 from itertools import chain
 from pathlib import Path, PurePosixPath
 
 from .._compat import freeze
 from ..common import check_file_size
-from ..domain.changes import FileDigest, UndoScope
-from ..domain.paths import VfsPath, VfsPathPart, has_drive_prefix
+from ..domain.changes import FileDigest
+from ..domain.paths import VfsPath, VfsPathPart, filename_key, has_drive_prefix
 from ..domain.text import FileTextFormat
 from ..domain.workspace import (
     DEFAULT_LISTING,
@@ -23,21 +23,15 @@ from ..domain.workspace import (
     walk_tree,
 )
 from ..errors import (
-    ConflictError,
-    Reason,
     StorageError,
     StorageErrorCode,
 )
 from .batch import (
     UNTRACKED,
     FileBatch,
-    FileGuard,
     FsEntry,
-    FsMove,
     LiveInventory,
     PhysicalEvidence,
-    StoredInventory,
-    physical_origin,
     same_physical_entry,
 )
 from .ignores import IgnoreCache
@@ -48,7 +42,6 @@ from .workspace import (
     FileRevision,
     directory_names,
     disk_spelling,
-    filename_key,
     is_symlink_or_junction,
     matches_read_spelling,
     path_to_vfs,
@@ -62,9 +55,7 @@ __all__ = [
     "FileSystem",
     "Snapshot",
     "Workspace",
-    "path_to_vfs",
     "session",
-    "vfs_to_path",
 ]
 
 
@@ -92,11 +83,6 @@ def _same_lstat(first: Path, second: Path) -> bool:
         return False
 
 
-def _is_git_dir(path: PurePosixPath) -> bool:
-    """Return True when path is or sits inside any `.git` directory segment."""
-    return any(os.path.normcase(part) == ".git" for part in path.parts)
-
-
 def _swap_ascii_case(name: str) -> str | None:
     """Flip ASCII letters only so 1-to-many Unicode case mappings like ß -> SS do not skew probes."""
     swapped = "".join(
@@ -105,17 +91,15 @@ def _swap_ascii_case(name: str) -> str | None:
     return swapped if swapped != name else None
 
 
-def _child_sort_key(path: PurePosixPath) -> tuple[str, str]:
-    """Match Workspace listing order while breaking case-folded ties deterministically."""
-    return (path.name.lower(), path.name) if os.name == "nt" else (path.name, path.name)
-
-
 class FileSystem:
     """Own physical observations and guarded publication for one pass."""
 
     def __init__(self, source: Path | Snapshot) -> None:
         """Initialize per-pass caches over a resolved disk root or fixture snapshot."""
         self.source = source.resolve() if isinstance(source, Path) else source
+        self.case_insensitive = (
+            source.case_insensitive if isinstance(source, Snapshot) else os.name == "nt"
+        )
         self._entries: dict[PurePosixPath, FsEntry | None] = {}
         self.inputs: dict[PurePosixPath, FsEntry] = {}
         self._external_bytes: dict[PurePosixPath, bytes] = {}
@@ -208,13 +192,20 @@ class FileSystem:
             return False
         return stat.S_ISDIR(info.st_mode)
 
+    def _child_sort_key(self, path: PurePosixPath) -> tuple[str, str]:
+        """Break folded ties by spelling for deterministic listings."""
+        return (
+            filename_key(path.name) if self.case_insensitive else path.name,
+            path.name,
+        )
+
     def raw_direct_children(self, path: PurePosixPath) -> list[PurePosixPath]:
         """Collect sorted direct child relative paths matching Workspace listing order."""
         source = self.source
         if isinstance(source, Snapshot):
             return sorted(
                 (p for p in self._snapshot_paths if p.parts and p.parent == path),
-                key=_child_sort_key,
+                key=self._child_sort_key,
             )
         abs_dir = source / path
         try:
@@ -223,7 +214,7 @@ class FileSystem:
             raise StorageError(
                 StorageErrorCode.IO_ERROR, f"Cannot list '{path}': {error}"
             ) from error
-        return sorted((path / name for name in names), key=_child_sort_key)
+        return sorted((path / name for name in names), key=self._child_sort_key)
 
     def donor_text_format(self, donor: VfsPath | None) -> FileTextFormat:
         """Inherit a single donor's BOM/newline format for newly created files, else LF."""
@@ -233,223 +224,6 @@ class FileSystem:
             return self.text_format(PurePosixPath(*donor.physical_parts()))
         except StorageError:
             return FileTextFormat()
-
-    def verify_evidence(self, evidence: PhysicalEvidence) -> UndoScope:
-        """Verify the published tree and keep only directories still owned by this edit."""
-        owned: list[PurePosixPath] = []
-        for path, expected in evidence.created.items():
-            entry = self.resolve_physical(path)
-            if entry is None:
-                continue
-            if not FsEntry(path, expected, True).matches_observed(entry):
-                raise ConflictError(
-                    Reason.MODIFIED, f"Created directory changed: {path}"
-                )
-            owned.append(path)
-        committed_aliases: dict[PurePosixPath, FsEntry | FileGuard] = {
-            path: entry
-            for path, entry in evidence.revisions.items()
-            if entry is not None
-        }
-        committed_aliases.update(
-            {path: FsEntry(path, evidence.created[path], True) for path in owned}
-        )
-        self.verify_physical_guards(
-            evidence.revisions,
-            committed_aliases=committed_aliases,
-        )
-        replacements = evidence.replacements(path_key=self.path_key)
-        for move in evidence.relocations:
-            self.verify_fs_relocation(
-                move,
-                replacements=replacements.get(move.source, {}),
-                committed_aliases=committed_aliases,
-            )
-        return evidence.undo_scope(owned)
-
-    def _verify_guard(
-        self,
-        path: PurePosixPath,
-        expected: FsEntry | FileRevision | FileGuard | None,
-        *,
-        committed_aliases: LiveInventory | StoredInventory = frozendict(),
-    ) -> None:
-        """Assert a tracked path keeps its identity and kind, or an absent path stays unoccupied."""
-        if expected is None:
-            occupant = self.occupied_path(path)
-            if occupant is not None:
-                if (
-                    occupant.path != path
-                    and committed_aliases.get(occupant.path) is not None
-                ):
-                    return
-                raise ConflictError(
-                    Reason.OCCUPIED, f"Physical destination occupied: {path}"
-                )
-            return
-        if expected.identity == UNTRACKED:
-            return
-        actual = self.resolve_physical(path)
-        if actual is None or actual.identity != expected.identity:
-            raise ConflictError(Reason.MODIFIED, f"Physical identity changed: {path}")
-        if actual.is_directory != (
-            isinstance(expected, FsEntry) and expected.is_directory
-        ):
-            raise ConflictError(Reason.MODIFIED, f"Physical entry kind changed: {path}")
-
-    def verify_physical_guards(
-        self,
-        guards: LiveInventory | StoredInventory,
-        *,
-        all_strict: bool = False,
-        committed_aliases: LiveInventory | StoredInventory | None = None,
-    ) -> None:
-        """Check vacancy on replay. Publication also requires the current identities."""
-        aliases = guards if committed_aliases is None else committed_aliases
-        for path, expected in guards.items():
-            if all_strict or expected is None:
-                self._verify_guard(path, expected, committed_aliases=aliases)
-
-    def _verify_inventory(
-        self,
-        root: PurePosixPath,
-        expected: Mapping[tuple[str, bool], FileIdentity],
-    ) -> None:
-        """Verify exact membership and identities of one published tree."""
-        actual: dict[tuple[str, bool], FileIdentity] = {}
-        for entry in self.walk_entries(root):
-            if entry.is_directory and isinstance(self.source, Path):
-                for child in self.raw_direct_children(entry.path):
-                    reject_symlink(self.source / child, child.as_posix())
-            actual[entry.path.as_posix(), entry.is_directory] = entry.identity
-        if actual.keys() != expected.keys() or any(
-            identity != UNTRACKED and actual[key] != identity
-            for key, identity in expected.items()
-        ):
-            raise ConflictError(Reason.MODIFIED, "Relocation inventory changed")
-
-    def _verify_replacements_at(
-        self,
-        root: PurePosixPath,
-        replacements: Mapping[PurePosixPath, FsEntry | FileGuard],
-    ) -> None:
-        """Verify committed replacement inventory and file digests at root."""
-        self._verify_inventory(
-            root,
-            {
-                (
-                    path.as_posix(),
-                    isinstance(entry, FsEntry) and entry.is_directory,
-                ): entry.identity
-                for path, entry in replacements.items()
-            },
-        )
-        for path, entry in replacements.items():
-            if (
-                isinstance(entry, FileGuard)
-                and self.observed_digest(path) != entry.digest
-            ):
-                raise ConflictError(
-                    Reason.MODIFIED,
-                    f"Exact file content changed or is missing: {path_to_vfs(path)}",
-                )
-
-    def _verify_moved_file(self, path: PurePosixPath) -> None:
-        """Require the exact destination but allow an editor to replace its file."""
-        entry = self.resolve_physical(path)
-        if entry is None:
-            raise ConflictError(Reason.MISSING, f"Moved file missing: {path}")
-        if entry.is_directory:
-            raise ConflictError(
-                Reason.MODIFIED, f"Expected a file at {path}, found a directory"
-            )
-
-    def verify_fs_relocation(
-        self,
-        move: FsMove,
-        *,
-        replacements: Mapping[PurePosixPath, FsEntry | FileGuard] | None = None,
-        committed_aliases: Mapping[PurePosixPath, FsEntry | FileGuard] | None = None,
-    ) -> None:
-        """Follow a regular file by path. Keep directory and archive inventories strict."""
-        if move.is_single_file and not replacements:
-            self._verify_moved_file(move.destination)
-        else:
-            self._verify_inventory(move.destination, move.destination_inventory())
-        occupant = self.occupied_path(move.source)
-        if replacements:
-            root = (
-                occupant.path
-                if occupant is not None and occupant.path != move.destination
-                else move.source
-            )
-            self._verify_replacements_at(root, replacements)
-        elif occupant is not None and occupant.path != move.destination:
-            if (
-                committed_aliases is not None
-                and occupant.path != move.source
-                and occupant.path in committed_aliases
-            ):
-                alias_entries = {
-                    path: entry
-                    for path, entry in committed_aliases.items()
-                    if path.is_relative_to(occupant.path)
-                }
-                self._verify_replacements_at(occupant.path, alias_entries)
-                return
-            raise ConflictError(
-                Reason.OCCUPIED, "Original relocation source reoccupied"
-            )
-
-    def capture_exact_files(
-        self, paths: Iterable[VfsPath]
-    ) -> frozendict[VfsPath, FileDigest]:
-        """Capture exact byte digests for occurrence-indexed virtual files before apply."""
-        captured: dict[VfsPath, FileDigest] = {}
-        for vfs_path in paths:
-            digest = self.observed_digest(vfs_to_path(vfs_path))
-            if digest is not None:
-                captured[vfs_path] = digest
-        return freeze(captured)
-
-    def verify_created_files(
-        self,
-        evidence: PhysicalEvidence,
-        paths: Iterable[VfsPath],
-    ) -> None:
-        """Verify surviving physical-restore files still match their committed digests."""
-        for vfs_path in paths:
-            path = vfs_to_path(vfs_path)
-            expected = evidence.revisions.get(path)
-            if (
-                not isinstance(expected, FileGuard)
-                or self.observed_digest(path) != expected.digest
-            ):
-                raise ConflictError(
-                    Reason.MODIFIED, "Created file changed or is missing"
-                )
-
-    def verify_evidence_postimages(
-        self,
-        evidence: PhysicalEvidence,
-        paths: Iterable[VfsPath],
-        *,
-        reason: Reason,
-        message: str,
-    ) -> None:
-        """Reject drift on committed files via stored FileGuard digests."""
-        for vfs_path in paths:
-            path = vfs_to_path(vfs_path)
-            expected = evidence.revisions.get(path)
-            if (
-                isinstance(expected, FileGuard)
-                and self.observed_digest(path) != expected.digest
-            ):
-                raise ConflictError(reason, message)
-
-    # ------------------------------------------------------------------
-    # Physical storage internals (workspace-relative PurePosixPath)
-    # ------------------------------------------------------------------
 
     def path_key(self, path: PurePosixPath) -> PurePosixPath:
         """Compare planned names per parent, keeping exact spellings for actual I/O."""
@@ -602,7 +376,11 @@ class FileSystem:
     def _read(self, path: PurePosixPath) -> tuple[str, FileTextFormat]:
         """Decode the session's guarded bytes only when text or formatting is requested."""
         if path not in self._texts:
-            self._texts[path] = FileTextFormat.decode(self.read_physical_bytes(path))
+            raw = self.read_physical_bytes(path)
+            try:
+                self._texts[path] = FileTextFormat.decode(raw)
+            except StorageError as err:
+                raise StorageError(err.code, err.detail, path=str(path)) from err
         return self._texts[path]
 
     def _revision(self, path: PurePosixPath) -> FileRevision:
@@ -622,12 +400,23 @@ class FileSystem:
         """Return cached LF-normalized text for a regular file and guard its revision."""
         return self._read(path)[0]
 
-    def guard_file(self, path: PurePosixPath) -> None:
-        """Record a regular file's revision guard without exposing its bytes."""
+    def guard_file(self, path: PurePosixPath) -> FileRevision:
+        """Return the guarded revision for a regular workspace file."""
         self.read_physical_bytes(path)
+        revision = self._guards[path]
+        assert isinstance(revision, FileRevision)
+        return revision
 
     def read_physical_bytes(self, path: PurePosixPath) -> bytes:
         """Return raw bytes for a regular file up to MAX_FILE_BYTES and guard its revision."""
+        try:
+            return self._read_bytes(path)
+        except StorageError as err:
+            if err.code != StorageErrorCode.FILE_TOO_LARGE:
+                raise
+            raise StorageError(err.code, err.detail, path=str(path)) from err
+
+    def _read_bytes(self, path: PurePosixPath) -> bytes:
         if (source := self.inputs.get(path)) is not None:
             if path in self._external_bytes:
                 return self._external_bytes[path]
@@ -674,40 +463,6 @@ class FileSystem:
         except StorageError:
             return None
 
-    def guard_unchanged(
-        self,
-        batch: FileBatch,
-        originals: Mapping[VfsPath, VfsPath],
-        *,
-        restored: Iterable[VfsPath] = (),
-    ) -> FileBatch:
-        """Keep indexed or restored postimages when edits cancel without scheduling a rewrite."""
-        guards = dict(batch.guards)
-        unchanged: dict[PurePosixPath, FileGuard] = {}
-        written = {item.path for item in batch.files}
-        targets: dict[PurePosixPath, PurePosixPath] = {
-            vfs_to_path(path): vfs_to_path(origin) for path, origin in originals.items()
-        }
-        for path in restored:
-            dest = vfs_to_path(path)
-            if dest in written or dest in targets:
-                continue
-            origin = physical_origin(dest, batch.relocations)
-            if origin is not None:
-                targets[dest] = origin
-        if not targets:
-            return batch
-        for dest, source in targets.items():
-            if not isinstance(self._guards.get(source), FileRevision):
-                self.guard_file(source)
-            revision = self._guards[source]
-            assert isinstance(revision, FileRevision)
-            guards[source] = revision
-            unchanged[dest] = FileGuard.from_revision(revision)
-        return replace(
-            batch, guards=guards, unchanged=unchanged, path_key=self.path_key
-        )
-
     def publish(self, batch: FileBatch) -> PhysicalEvidence:
         """Verify live guards before publication on disk."""
         if isinstance(self.source, Snapshot):
@@ -726,6 +481,7 @@ class Workspace:
         self._external_ignores: dict[str, IgnoreCache] = {}
         self._ignore = IgnoreCache(
             self._source if isinstance(self._source, Path) else self._source.files,
+            fold_case=fs.case_insensitive,
             view=view,
         )
 
@@ -735,8 +491,8 @@ class Workspace:
 
     @property
     def case_insensitive(self) -> bool:
-        """Use the host glob convention independently of exact name lookup."""
-        return os.name == "nt"
+        """Use the source's glob convention independently of exact name lookup."""
+        return self._fs.case_insensitive
 
     def path_key(self, path: VfsPath) -> tuple[str, ...]:
         """Share storage's prospective name comparison with the draft."""
@@ -784,7 +540,8 @@ class Workspace:
         self, parent: VfsPath, child: PurePosixPath, options: ListingOptions
     ) -> VfsEntry | None:
         """Evaluate .git/excludes/.gitignore BEFORE symlink probing for one direct child."""
-        if _is_git_dir(child):
+        parts = map(filename_key, child.parts) if self.case_insensitive else child.parts
+        if ".git" in parts:
             return None
         vfs_child = parent.child(child.name)
         if not options.includes(
@@ -853,7 +610,9 @@ class Workspace:
         absolute = Path(os.path.abspath(self._source / child))
         anchor = absolute.anchor
         if anchor not in self._external_ignores:
-            self._external_ignores[anchor] = IgnoreCache(Path(anchor))
+            self._external_ignores[anchor] = IgnoreCache(
+                Path(anchor), fold_case=self.case_insensitive
+            )
         relative = PurePosixPath(*absolute.relative_to(anchor).parts)
         selected_root = None
         if root is not None:

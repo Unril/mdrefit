@@ -14,10 +14,8 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import (
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, commit_validated, plan, publish

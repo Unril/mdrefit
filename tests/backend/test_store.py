@@ -552,29 +552,24 @@ def test_store_guard_rejects_double_finish(ws: Path, tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "updated", "uncertain"),
+    "corruption",
     [
-        ("applying", None, "[]"),
-        ("pending", "not-a-timestamp", "[]"),
-        ("pending", None, "{bad"),
-        ("pending", None, '{"not": "list"}'),
-        ("pending", None, "[123]"),
+        "UPDATE transactions SET edit_id = 'not-an-id'",
+        "UPDATE transactions SET status = 'applying'",
+        "UPDATE transactions SET updated_at = 'not-a-timestamp'",
+        "UPDATE transactions SET uncertain_paths = '{bad'",
+        """UPDATE transactions SET uncertain_paths = '{"not": "list"}'""",
+        "UPDATE transactions SET uncertain_paths = '[123]'",
     ],
-    ids=["bad-status", "bad-timestamp", "bad-json", "uncertain-dict", "uncertain-int"],
 )
 def test_store_list_records_rejects_corrupt_metadata_columns(
-    ws: Path, tmp_path: Path, status: str, updated: str | None, uncertain: str
+    ws: Path, corruption: str
 ) -> None:
     """Malformed history metadata produces a typed store error."""
-    db = tmp_path / "state" / "corrupt_meta.db"
-    store = SqliteTransactionStore(ws, db_path=db)
-    corrupt_tx = prepare(build_backend(ws, store), _body_update())
-    with closing(sqlite3.connect(db)) as conn:
-        conn.execute(
-            "UPDATE transactions SET status = ?, updated_at = coalesce(?, updated_at), "
-            "uncertain_paths = ? WHERE edit_id = ?",
-            (status, updated, uncertain, corrupt_tx.edit_id),
-        )
+    store = _make_store(ws)
+    prepare(build_backend(ws, store), _body_update())
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        conn.execute(corruption)
         conn.commit()
     with raises_storage(StorageErrorCode.STORE_ERROR):
         store.list_records(workspace_root=store.workspace_root)

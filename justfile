@@ -7,10 +7,18 @@ set shell := ["pwsh", "-NoProfile", "-CommandWithArgs"]
 # PowerShell includes the recipe name in $args. POSIX sh puts it in $0.
 args := if os() == "windows" { "@($args | Select-Object -Skip 1); exit ($LASTEXITCODE ?? 1)" } else { '"$@"' }
 
+# Put recipe defaults before -- and forward user arguments after it.
+report := "uv run --no-project python -I scripts/check_all.py"
+
 # Install all locked Python dependency groups.
 [group('development')]
 setup:
     uv sync --locked --all-groups
+
+# List locked requirements for runtime or --group dev/test/fuzz. Add --why for parents and --pypi for links.
+[group('development')]
+list-deps *options:
+    @uv run --no-project python -I scripts/deps.py {{ args }}
 
 _update-python:
     uv sync --upgrade --all-groups
@@ -51,7 +59,49 @@ outline +options:
 # Run pytest with six workers, or run serially with just test -n 0 tests/backend/
 [group('development')]
 test *options:
-    @uv run --locked --group test pytest -q -rfEs -n 6 --maxschedchunk 8 --tb=short {{ args }}
+    @{{ report }} test uv run --locked --group test pytest -q -rfEs -n 6 --maxschedchunk 8 --tb=short -- {{ args }}
+
+# Test the eval runners and graders offline
+[group('testing')]
+test-evals *options:
+    @{{ report }} test-evals uv run --locked --group test pytest -q tests/evals/unit -- {{ args }}
+
+# Inspect a saved eval trace or directory offline
+[group('evals')]
+eval-report path:
+    @uv run --locked --group test python -m tests.evals.trace {{ args }}
+
+# Run live Codex cases (uses quota), e.g. just eval -k rename
+[group('evals')]
+eval *options:
+    @uv run --locked --group test pytest -q --tb=short tests/evals/codex/preflight.py tests/evals/cases.py {{ args }}
+
+# Compare three skill hints on Atlas queries (uses Codex quota)
+[group('evals')]
+eval-discovery *options:
+    @uv run --locked --group test pytest -q --tb=short tests/evals/codex/discovery.py {{ args }}
+
+# Compare Luna Max with no skill, SKILL.md and references (paid API calls)
+[group('evals')]
+eval-responses *options:
+    @uv run --locked --group test python -m tests.evals.responses {{ args }}
+
+# NVIDIA static checks without model calls
+[group('nvidia')]
+nvidia-tier1 *options:
+    @skillevaluator tier1 src/mdrefit/skills/mdrefit --no-llm --output-dir work/evals/nvidia {{ args }}
+
+# NVIDIA semantic deduplication (requires Tier 2 extras, may incur charges)
+[group('nvidia')]
+[env('OPENAI_API_KEY', env('OPENAI_API_KEY', env('OPENAI_PRO_API_KEY', '')))]
+nvidia-tier2 *options:
+    @skillevaluator tier2 src/mdrefit/skills/mdrefit --output-dir work/evals/nvidia {{ args }}
+
+# NVIDIA live agent comparison (requires sandbox and provider, may incur charges)
+[group('nvidia')]
+[env('OPENAI_API_KEY', env('OPENAI_API_KEY', env('OPENAI_PRO_API_KEY', '')))]
+nvidia-tier3 *options:
+    @skillevaluator tier3 src/mdrefit/skills/mdrefit --results-dir work/evals/nvidia {{ args }}
 
 # Build and install both distributions in temporary environments to test CLI and MCP.
 [group('packaging')]
@@ -111,36 +161,42 @@ format:
 
 # Check Python with Ruff and formatting with dprint.
 [group('quality')]
-lint:
-    uv run --locked ruff check src tests scripts
-    uv run --locked ruff format --check src tests scripts
-    dprint check
+lint *options:
+    @{{ report }} lint just _lint -- {{ args }}
+
+_lint:
+    @uv run --locked ruff check src tests scripts
+    @uv run --locked ruff format --check src tests scripts
+    @dprint check
 
 # Check Python types with basedpyright and uv check.
 [group('quality')]
-types:
-    uv run --locked --group test basedpyright
-    uv check --preview-features check-command --locked --group test
+types *options:
+    @{{ report }} types just _types -- {{ args }}
+
+_types:
+    @uv run --locked --group test basedpyright
+    @uv check --preview-features check-command --locked --group test
 
 # Check cognitive complexity, e.g. just complexity --max-complexity-allowed 10
 [group('quality')]
 complexity *options:
-    @uv run --locked complexipy src --failed {{ args }}
+    @{{ report }} complexity uv run --locked complexipy src --failed -- {{ args }}
 
 # Find unused symbols, e.g. just deadcode --min-confidence 60
 [group('quality')]
 deadcode *options:
-    @uv run --locked vulture {{ args }}
+    @{{ report }} deadcode uv run --locked vulture -- {{ args }}
 
 # Check production imports against declared dependencies.
 [group('quality')]
 deps *options:
-    @uv run --locked deptry src {{ args }}
+    @{{ report }} deps uv run --locked deptry src -- {{ args }}
 
 # Enforce architecture rules and detect code quality issues.
 [group('quality')]
 arch *options:
-    @uv run --locked pyscn check src {{ args }}
+    @{{ report }} arch uv run --locked pyscn check src -- {{ args }}
 
 # Audit production code and save a JSON report, e.g. just pyscn --select clones,deps
 [group('analysis')]
@@ -153,10 +209,10 @@ audit: pyscn deadcode deps
 
 # Check GitHub Actions workflows and embedded shell scripts.
 [group('quality')]
-workflows:
-    actionlint
+workflows *options:
+    @{{ report }} workflows actionlint -- {{ args }}
 
-# Generate references and shared workflow examples, or pass --check to verify.
+# Generate jq field types, references and shared workflow examples, or pass --check to verify.
 [group('documentation')]
 docs *options:
     @uv run --locked python -I scripts/generate_docs.py {{ args }}
@@ -193,27 +249,28 @@ icons: _docs-ensure
 
 # Sync Astro content and check TypeScript and annotated JavaScript.
 [group('documentation')]
-docs-check: _docs-ensure
-    npm --prefix docs run check
+docs-check *options: _docs-ensure
+    @{{ report }} docs-check {{ quote(require("npm")) }} --prefix docs run check -- {{ args }}
 
 # Build the site, validate links and test diagrams and Markdown exports.
 [group('documentation')]
-docs-build: _docs-ensure
-    npm --prefix docs run build
+docs-build *options: _docs-ensure
+    @{{ report }} docs-build {{ quote(require("npm")) }} --prefix docs run build -- {{ args }}
 
 # Run the local Starlight dev server.
 [group('documentation')]
 docs-dev: _docs-ensure
     npm --prefix docs run dev
 
-# Run code checks, tests, documentation checks and the site build.
+# Check code, tests and docs. Use -v or --verbose for live output.
 [group('development')]
-check: workflows lint complexity deadcode deps arch types test docs-check docs-build
+check *options:
+    @{{ report }} check {{ args }}
 
-# Run final validation before handoff or a PR, including Markdown and repository links.
+# Run check plus Markdown and link audits. Use -v or --verbose for live output.
 [group('development')]
-check-all:
-    @uv run --locked python -I scripts/check_all.py
+check-all *options:
+    @uv run --locked python -I scripts/check_all.py check-all {{ args }}
 
 # The npm PowerShell shim needs splatting to preserve multiple paths.
 markdownlint := if os() == "windows" { '$paths = @($args | Select-Object -Skip 1); markdownlint-cli2 @paths; exit ($LASTEXITCODE ?? 1)' } else { 'markdownlint-cli2 "$@"' }
@@ -221,6 +278,9 @@ markdownlint := if os() == "windows" { '$paths = @($args | Select-Object -Skip 1
 # Lint Markdown files or quoted globs, e.g. just md-check AGENTS.md
 [group('documentation')]
 md-check path="**/*.md" *paths:
+    @{{ report }} md-check just _md-check -- {{ args }}
+
+_md-check path="**/*.md" *paths:
     @{{ markdownlint }}
 
 # Build the source distribution and wheel.

@@ -27,7 +27,7 @@ from tests.mcp.integration.dependencies import make_deps
 
 async def test_workspace_override_lasts_until_server_lifespan_ends() -> None:
     deps, _ = make_deps({"/ws/a": {}, "/ws/b": {}}, fallback_workspace="/ws/a")
-    server = create_server(deps)
+    server = create_server(deps, workspace_tool=True)
     async with server.lifespan_context():
         async with Client(server) as client:
             selected = await call_ok(
@@ -53,7 +53,7 @@ async def test_workspace_tool_get_set_reset_and_error_isolation() -> None:
         "/ws/b": {"b.md": "# B\n\n[miss](nope.md)\n"},
     }
     deps, _ = make_deps(workspaces, fallback_workspace=None)
-    server = create_server(deps)
+    server = create_server(deps, workspace_tool=True)
 
     async with Client(server) as client:
         unresolved = await call_ok(client, "workspace")
@@ -113,7 +113,7 @@ async def test_workspace_conversation_override_applies_independently() -> None:
         "/ws/b": {"b.md": "# B\n"},
     }
     deps, _ = make_deps(workspaces, fallback_workspace="/ws/default")
-    server = create_server(deps)
+    server = create_server(deps, workspace_tool=True)
     meta_a = {"antigravity.google/conversation_id": "conv-a"}
     meta_b = {"antigravity.google/conversation_id": "conv-b"}
 
@@ -176,7 +176,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
         "/ws/b": {"b.md": "# B\n\n[bad](missing.md) [ext](https://example.com)\n"},
     }
     deps, calls = make_deps(workspaces, fallback_workspace="/ws/default")
-    server = create_server(deps)
+    server = create_server(deps, workspace_tool=True)
     meta_a = {"antigravity.google/conversation_id": "conv-a"}
 
     async with Client(server) as client:
@@ -327,7 +327,7 @@ async def test_mcp_tools_offload_blocking_work_to_worker_thread(
         resolve_workspace=resolve,
         default_workspace="/ws/a",
     )
-    server = create_server(deps)
+    server = create_server(deps, workspace_tool=True)
     async with Client(server) as client:
         await call_ok(client, "workspace")
         await call_ok(client, "workspace", {"path": "/ws/a"})

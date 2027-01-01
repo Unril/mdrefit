@@ -12,7 +12,7 @@ from mdrefit.cli import ExitCode, main
 from mdrefit.common import EditId, EditRef
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import ConflictError, Reason, TransactionCode, TransactionError
-from mdrefit.persistence.store import TransactionStatus, TransactionSummary
+from mdrefit.persistence import TransactionStatus, TransactionSummary
 from mdrefit.query import QueryRoot, VfsQuery
 from tests.cli.helpers import make_cli
 
@@ -53,7 +53,7 @@ def test_gc_all_json() -> None:
 
 
 def test_gc_text() -> None:
-    gc_text = make_cli()
+    gc_text = make_cli(is_tty=True)
     assert gc_text.run(["gc"]) == ExitCode.SUCCESS
     assert gc_text.out.getvalue() == snapshot("Removed 3 transaction(s).\n")
 
@@ -104,17 +104,22 @@ def test_status_labels_incomplete_edits_without_changing_lifecycle() -> None:
     assert "guide.md" in tty.out.getvalue()
 
 
-def test_default_status_table_keeps_busy_rows() -> None:
+@pytest.mark.parametrize("options", [[], ["-F", "text"], ["-F", "table"]])
+def test_default_status_table_keeps_busy_rows(options: list[str]) -> None:
     summaries = _make_summaries(7, busy_index=7)
 
     # TTY default table: 5 recent + busy #7 kept, #6 omitted with stderr notice.
-    tty = make_cli(is_tty=True, summaries=summaries)
-    assert tty.run(["--color", "never", "status"]) is ExitCode.SUCCESS
+    tty = make_cli(is_tty=not options, summaries=summaries)
+    assert tty.run(["--color", "never", "status", *options]) is ExitCode.SUCCESS
     table_lines = tty.out.getvalue().splitlines()
     first_row = next(line for line in table_lines if "00000001" in line)
     busy_row = next(line for line in table_lines if "00000007" in line)
-    assert first_row.split()[:2] == ["-1", "00000001"]
-    assert busy_row.split()[:3] == ["-7", "00000007", "busy"]
+    assert [cell.strip() for cell in first_row.split("│")][:2] == ["-1", "00000001"]
+    assert [cell.strip() for cell in busy_row.split("│")][:3] == [
+        "-7",
+        "00000007",
+        "busy",
+    ]
     assert "00000005" in tty.out.getvalue()
     assert "00000006" not in tty.out.getvalue()
     assert "+7 -7" in tty.out.getvalue()
@@ -156,11 +161,17 @@ def test_zero_limit_shows_all_without_notice() -> None:
     assert "Showing " not in unlimited.err.getvalue()
 
 
-def test_json_defaults_to_full_history() -> None:
+@pytest.mark.parametrize("options", [[], ["-F", "ndjson"], ["-F", "json"]])
+def test_structured_output_defaults_to_full_history(options: list[str]) -> None:
     summaries = _make_summaries(7, busy_index=7)
     json_cli = make_cli(summaries=summaries)
-    assert json_cli.run(["status", "-F", "json"]) is ExitCode.SUCCESS
-    rows = json.loads(json_cli.out.getvalue())
+    assert json_cli.run(["status", *options]) is ExitCode.SUCCESS
+    output = json_cli.out.getvalue()
+    rows = (
+        json.loads(output)
+        if options and options[-1] == "json"
+        else [json.loads(line) for line in output.splitlines()]
+    )
     assert [(row["ref"], row["diff_stats"]) for row in rows] == snapshot(
         [
             ("-1", "+1 -1"),
@@ -201,7 +212,7 @@ def test_all_workspaces_table_shows_roots_instead_of_refs() -> None:
     )
     all_lines = all_table.out.getvalue().splitlines()
     first_row = next(line for line in all_lines if "00000001" in line)
-    assert first_row.split()[:2] == ["00000001", "/ws"]
+    assert [cell.strip() for cell in first_row.split("│")][:2] == ["00000001", "/ws"]
     assert all("ref" not in line.split() for line in all_lines)
 
 
@@ -230,12 +241,14 @@ def test_query_forwards_reference_and_export_options(argv: list[str], ref: str) 
     ]
 
 
-def test_query_forwards_reference_with_section_suffix() -> None:
+@pytest.mark.parametrize(
+    "path", ["-1/docs/guide.md/# Guide", r"-1\docs\guide.md/# Guide"]
+)
+def test_query_forwards_reference_with_section_suffix(path: str) -> None:
     cli = make_cli()
-    assert (
-        cli.run(["query", "-1/docs/guide.md/# Guide", "-s", ".body"])
-        is ExitCode.SUCCESS
-    ), cli.err.getvalue()
+    assert cli.run(["query", path, "-s", ".body"]) is ExitCode.SUCCESS, (
+        cli.err.getvalue()
+    )
     root = QueryRoot(ref=EditRef("-1"), path=VfsPath.parse("docs/guide.md/# Guide"))
     assert cli.calls == [("query", None, (root, VfsQuery(select=".body")))]
 
@@ -263,8 +276,8 @@ def test_forward_short_reference_without_listing_history(
 
 @pytest.mark.parametrize("action", ["apply", "undo"])
 def test_direct_hex_id_prints_one_action_summary(action: str) -> None:
-    cli = make_cli()
-    assert cli.run([action, "0123abcd"]) is ExitCode.SUCCESS
+    cli = make_cli(is_tty=True)
+    assert cli.run(["--color", "never", action, "0123abcd"]) is ExitCode.SUCCESS
     assert [c[0] for c in cli.calls] == [action]
     expected = (
         "Applied 0123abcd · 1 file · 1 replacement"
@@ -273,6 +286,23 @@ def test_direct_hex_id_prints_one_action_summary(action: str) -> None:
     )
     assert cli.out.getvalue().splitlines() == [expected]
     assert cli.err.getvalue() == ("warning: undo-warn\n" if action == "undo" else "")
+
+
+@pytest.mark.parametrize("options", [[], ["-F", "ndjson"]])
+@pytest.mark.parametrize("args", [["apply", "0123abcd"], ["undo", "0123abcd"], ["gc"]])
+def test_action_record_includes_warnings_once(
+    args: list[str], options: list[str]
+) -> None:
+    cli = make_cli()
+    assert cli.run([*args, *options]) is ExitCode.SUCCESS
+    [line] = cli.out.getvalue().splitlines()
+    record = json.loads(line)
+    if args[0] == "gc":
+        assert record == {"removed": 3}
+    else:
+        assert record["edit_id"] == "0123abcd"
+        assert record["warnings"] == (["undo-warn"] if args[0] == "undo" else [])
+    assert cli.err.getvalue() == ""
 
 
 @pytest.mark.parametrize("action", ["query", "apply", "undo"])

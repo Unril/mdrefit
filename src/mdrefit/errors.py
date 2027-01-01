@@ -1,10 +1,16 @@
 """Unified mdrefit error hierarchy and typed error codes."""
 
-import json
+__lazy_modules__ = ["mdrefit._json"]
+
+import logging
+from contextvars import ContextVar
 from enum import StrEnum
 from typing import override
 
+from ._json import dumps
+
 __all__ = [
+    "STORAGE_WARNINGS",
     "CommitError",
     "ConflictError",
     "InputError",
@@ -15,7 +21,22 @@ __all__ = [
     "StorageErrorCode",
     "TransactionCode",
     "TransactionError",
+    "storage_warning",
 ]
+
+
+STORAGE_WARNINGS: ContextVar[list[str] | None] = ContextVar(
+    "storage_warnings", default=None
+)
+
+
+def storage_warning(logger: logging.Logger, message: str) -> None:
+    """Keep warnings with a pending JSON diagnostic instead of logging to stderr."""
+    warnings = STORAGE_WARNINGS.get()
+    if warnings is None:
+        logger.warning(message)
+    else:
+        warnings.append(message)
 
 
 class MdrefitError(Exception):
@@ -27,7 +48,7 @@ class MdrefitError(Exception):
 
     def to_json(self) -> str:
         """Encode the diagnostic without escaping non-ASCII text."""
-        return json.dumps(self.to_dict(), ensure_ascii=False)
+        return dumps(self.to_dict())
 
 
 class _CodedError[Code: StrEnum](MdrefitError):
@@ -62,6 +83,16 @@ class ConflictError(MdrefitError):
         """Store the failure reason alongside the human-readable conflict message."""
         super().__init__(message)
         self.reason = reason
+
+    @classmethod
+    def occupied(
+        cls, path: str, occupant: str, *, role: str = "Destination"
+    ) -> ConflictError:
+        """Name both spellings when a different entry blocks the requested path."""
+        detail = f"{role} occupied: {path}"
+        if occupant != path:
+            detail += f" (existing path: {occupant})"
+        return cls(Reason.OCCUPIED, detail)
 
     @override
     def to_dict(self) -> dict[str, object]:
@@ -109,6 +140,18 @@ class StorageErrorCode(StrEnum):
 
 class StorageError(_CodedError[StorageErrorCode]):
     """Physical workspace, path-safety, size, or encoding failure."""
+
+    def __init__(
+        self, code: StorageErrorCode, message: str, *, path: str | None = None
+    ) -> None:
+        super().__init__(code, message)
+        self.path = path
+
+    @override
+    def __str__(self) -> str:
+        if self.path is None:
+            return super().__str__()
+        return f"{self.code}: {self.path}: {self.detail}"
 
 
 class TransactionCode(StrEnum):

@@ -3,7 +3,7 @@ title: Getting Started
 description: Install mdrefit and run your first Markdown query, preview, apply, and undo workflow.
 ---
 
-Rename a heading in a scratch project, check that mdrefit repairs a link in another file, then undo the change.
+mdrefit treats a Markdown file as a tree of sections. You can address a heading inside a file, preview a rename and check the links it repairs before writing either file. This tutorial uses two small files and ends by undoing the edit.
 
 ## Install mdrefit
 
@@ -63,16 +63,14 @@ Stay in `mdrefit-demo` for the rest of the tutorial. If you installed mdrefit, r
 - **Run once from Git.** `uvx --python 3.15 --from git+https://github.com/Unril/mdrefit mdrefit`.
 - **Run once after the PyPI release.** `uvx --python 3.15 mdrefit`.
 
-`query` reads a file or [section path](/mdrefit/concepts/virtual-paths/). Use `-s` to [select what you need with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query) and `-F` to choose the output format. Results appear under `stdout` and diagnostics under `stderr`.
+`query` lists a directory’s immediate children or reads the text at a file or [section path](/mdrefit/concepts/virtual-paths/). Add `-s` to [query the node with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). These examples show [terminal output](/mdrefit/reference/output-formats/). Results appear under `stdout` and diagnostics under `stderr`.
 
 <!-- examples:inspect -->
-
-**Before** — `index.md` links to the Setup heading in `guide.md`.
 
 List the files in the workspace.
 
 ```sh
-mdrefit query -F text
+mdrefit query
 ```
 
 ```text title="stdout"
@@ -83,7 +81,7 @@ index.md
 Read the guide exactly as stored.
 
 ```sh
-mdrefit query guide.md
+mdrefit query guide.md -F raw
 ```
 
 ```text title="stdout"
@@ -92,10 +90,21 @@ mdrefit query guide.md
 Install `uv` first.
 ```
 
-Find the heading’s virtual path. `walk` visits the document and its contents. `.path` prints each address.
+Ask jq for two fields of the document node. A live query with `-F json` collects the results in one array. The terminal fits short arrays on one line.
 
 ```sh
-mdrefit query guide.md -s 'walk | .path' -F plain
+mdrefit query guide.md -s '{kind, path}' -F json
+```
+
+<!-- dprint-ignore -->
+```json title="stdout"
+[{"kind": "document", "path": "guide.md"}]
+```
+
+Find the heading’s virtual path. `traverse` visits the document and its contents. `.path` prints each address.
+
+```sh
+mdrefit query guide.md -s 'traverse | .path'
 ```
 
 ```text title="stdout"
@@ -118,7 +127,7 @@ Install `uv` first.
 Find the file that links to Setup. `.backlinks[]` gives you each incoming link and `.document` reads its source filename.
 
 ```sh
-mdrefit query 'guide.md/# Setup' -s '.backlinks[].document' -F plain
+mdrefit query 'guide.md/# Setup' -s '.backlinks[].document'
 ```
 
 ```text title="stdout"

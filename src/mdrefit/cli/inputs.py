@@ -1,8 +1,7 @@
 """Parse CLI flag values and decoded input without opening files or streams."""
 
-__lazy_modules__ = ["mdrefit.cli.operations", "pydantic"]
+__lazy_modules__ = ["mdrefit._json", "mdrefit.cli.operations", "pydantic"]
 
-import json
 import re
 from collections.abc import Sequence
 from datetime import timedelta
@@ -11,10 +10,12 @@ from typing import cast
 
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
+from .._json import DECODE_ERRORS, loads
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .operations import CliEditOperation
 
 __all__ = [
+    "normalize_cli_path",
     "parse_duration",
     "parse_from_lines",
     "parse_jq_vars",
@@ -24,6 +25,14 @@ __all__ = [
 
 _DURATION_RE = re.compile(r"^(-?\d+)([smhd])$")
 _DURATION_SECONDS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def normalize_cli_path(text: str) -> str:
+    """Keep virtual escapes intact and translate backslashes between path segments."""
+    if "\\" not in text:
+        return text
+    # Consume escape pairs first. A leading backslash is not a POSIX root.
+    return re.sub(r"(\\[/\\\[\]])|(?<=.)\\", lambda match: match[1] or "/", text)
 
 
 @cache
@@ -48,8 +57,8 @@ def parse_paths_json(raw: str) -> list[str]:
     if not raw.strip():
         raise ConflictError(Reason.MISSING, "Empty --from-json input.")
     try:
-        parsed: object = json.loads(raw)
-    except json.JSONDecodeError as whole_err:
+        parsed: object = loads(raw)
+    except DECODE_ERRORS as whole_err:
         records = _parse_ndjson_lines(raw, fallback_error=whole_err)
     else:
         records = cast(list[object], parsed) if isinstance(parsed, list) else [parsed]
@@ -106,8 +115,8 @@ def parse_jq_vars(
     result: dict[str, object] = dict(args)
     for key, raw_json in argjsons:
         try:
-            result[key] = json.loads(raw_json)
-        except json.JSONDecodeError as err:
+            result[key] = loads(raw_json)
+        except DECODE_ERRORS as err:
             raise InputError(
                 InputErrorCode.INVALID_QUERY,
                 f"Invalid JSON for --argjson {key!r}: {err}",
@@ -115,9 +124,7 @@ def parse_jq_vars(
     return result
 
 
-def _parse_ndjson_lines(
-    raw: str, *, fallback_error: json.JSONDecodeError
-) -> list[object]:
+def _parse_ndjson_lines(raw: str, *, fallback_error: Exception) -> list[object]:
     """Decode non-blank NDJSON lines into a list of JSON values."""
     records: list[object] = []
     multiline = "\n" in raw.strip()
@@ -126,8 +133,8 @@ def _parse_ndjson_lines(
         if not stripped:
             continue
         try:
-            records.append(cast(object, json.loads(stripped)))
-        except json.JSONDecodeError as err:
+            records.append(cast(object, loads(stripped)))
+        except DECODE_ERRORS as err:
             if not records and multiline and stripped[:1] in ("[", "{"):
                 raise InputError(
                     InputErrorCode.INVALID_OPERATION,

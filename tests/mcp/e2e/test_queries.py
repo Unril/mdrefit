@@ -3,11 +3,29 @@
 from pathlib import Path
 
 import pytest
+from dirty_equals import IsPartialDict
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from inline_snapshot import Is, snapshot
 
 from tests.mcp.helpers import call_error_payload, call_ok
+
+
+@pytest.mark.usefixtures("atlas_workspace")
+async def test_query_description_shows_how_to_collect_frontmatter(
+    mcp_client: Client[FastMCPTransport],
+) -> None:
+    query = next(tool for tool in await mcp_client.list_tools() if tool.name == "query")
+    selector = (
+        "traverse_fs | documents | select(.frontmatter != null) | {path, frontmatter}"
+    )
+    assert selector in (query.description or "")
+    page = await call_ok(mcp_client, "query", {"select": selector})
+    assert page["next_skip"] is None
+    assert {item["path"]: item["frontmatter"]["status"] for item in page["items"]} == {
+        "docs/operations.md": "reviewed",
+        "docs/reference/configuration.md": "stable",
+    }
 
 
 @pytest.mark.parametrize(
@@ -93,7 +111,7 @@ async def test_document_paths_resume_at_the_returned_cursor(
 ) -> None:
     query: dict[str, object] = {
         "root": "docs",
-        "select": "walk_fs | documents | .path",
+        "select": "traverse_fs | documents | .path",
         "limit": 3,
     }
     first_page = await call_ok(mcp_client, "query", query)
@@ -129,7 +147,7 @@ async def test_setup_headings_resume_at_the_next_projected_record(
 ) -> None:
     query: dict[str, object] = {
         "root": "docs/setup.md",
-        "select": "walk | sections | select(.level == 2) | {path, line}",
+        "select": "traverse | sections | select(.level == 2) | {path, line}",
         "limit": 1,
     }
     first = await call_ok(mcp_client, "query", query)
@@ -154,54 +172,36 @@ async def test_setup_headings_resume_at_the_next_projected_record(
 
 
 @pytest.mark.usefixtures("atlas_workspace")
-async def test_full_document_record_includes_computed_fields(
+async def test_whole_nodes_return_identity_and_explicit_projections_keep_values(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
     full = await call_ok(
         mcp_client,
         "query",
-        {"root": "docs/setup.md", "select": "."},
+        {
+            "root": "docs/setup.md",
+            "select": "., describe, {document, suffix, content, children, end_line, title: .children[0].title}",
+        },
     )
-    (record,) = full["items"]
-    assert set(record) == {
-        "path",
-        "kind",
-        "name",
-        "parent",
-        "depth_fs",
-        "depth_h",
-        "depth",
-        "stem",
-        "suffix",
-        "n_bytes",
-        "n_chars",
-        "n_lines",
-        "bom",
-        "newline",
-        "final_newline",
-        "document",
-        "line",
-        "end_line",
-        "body_start",
-        "heading_style",
-        "body_end",
-        "body",
-        "content",
-        "raw",
-        "frontmatter",
-        "links",
-        "resolved_links",
-        "children",
-        "backlinks",
-        "audit",
-    }
-    assert record["content"].startswith("# Setup\n")
-    assert record["children"][0]["title"] == "Setup"
-    assert record["end_line"] == 34
-    assert record["path"] == "docs/setup.md"
-    assert record["document"] == "docs/setup.md"
-    assert record["suffix"] == ".md"
-    assert record["kind"] == "document"
+    record, description, projection = full["items"]
+    assert record == {"path": "docs/setup.md", "kind": "document"}
+    assert description == IsPartialDict(record)
+    assert description["fields"] == IsPartialDict(
+        content="string",
+        line="integer",
+        depth="integer",
+        stem="string",
+        n_bytes="integer",
+        backlinks="link[]",
+    )
+    assert projection["content"].startswith("# Setup\n")
+    assert projection["children"] == [
+        {"path": "docs/setup.md/# Setup", "kind": "section"}
+    ]
+    assert projection["end_line"] == 34
+    assert projection == IsPartialDict(
+        document="docs/setup.md", suffix=".md", title="Setup"
+    )
 
 
 @pytest.mark.usefixtures("atlas_workspace")
@@ -209,7 +209,7 @@ async def test_select_can_search_section_bodies(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
     section_filter = (
-        'walk | sections | select((.body // "") | contains("uv sync")) | .path'
+        'traverse | sections | select((.body // "") | contains("uv sync")) | .path'
     )
     matches = await call_ok(
         mcp_client, "query", {"root": "docs", "select": section_filter}
@@ -291,7 +291,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
         pytest.param(
             {
                 "root": "a.md",
-                "select": 'walk | .resolved_links[]? | select(.status == "external") | .target',
+                "select": 'traverse | .resolved_links[]? | select(.status == "external") | .target',
             },
             snapshot(["https://example.com"]),
             id="external-link",
@@ -299,7 +299,7 @@ async def test_broken_link_pages_share_the_same_scan_diagnostics(
         pytest.param(
             {
                 "root": "a.md",
-                "select": 'walk | .links[]? | select(.kind == "image") | .target',
+                "select": 'traverse | .links[]? | select(.kind == "image") | .target',
             },
             snapshot(["assets/pic.png"]),
             id="image",
@@ -349,7 +349,7 @@ async def test_query_past_last_link_returns_empty_page(
     past_end = await call_ok(
         mcp_client,
         "query",
-        {"root": "a.md", "select": "walk | .links[]?", "skip": 50},
+        {"root": "a.md", "select": "traverse | .links[]?", "skip": 50},
     )
     assert past_end == snapshot(
         {

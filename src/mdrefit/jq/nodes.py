@@ -1,6 +1,6 @@
 """Bind workspace entries and parsed ranges to demand-loaded jq fields."""
 
-__lazy_modules__ = ["mdrefit.jq.records"]
+__lazy_modules__ = ["mdrefit.jq._field_types", "mdrefit.jq.records"]
 
 from codecs import BOM_UTF8
 from collections.abc import Iterator
@@ -24,12 +24,14 @@ from ..domain.workspace import (
     VirtualWorkspace,
     explicit_root,
     missing_path_error,
+    resolve_virtual_path,
 )
 from ..errors import (
     ConflictError,
     Reason,
     StorageError,
 )
+from ._field_types import AUDIT, NODE
 from .links import AuditScope, DocumentFields, LinkStatus, QueryMeta, ScanTracker
 from .records import LazyRecord
 from .selection import Selection
@@ -120,24 +122,13 @@ class _Row(NamedTuple):
         return source.parsed.preamble_text()
 
 
-def _split_node_path(
-    workspace: VirtualWorkspace,
-    path: VfsPath,
-) -> tuple[VfsPath, tuple[VfsPathPart, ...]]:
-    """Split off virtual children while preserving real heading-like filenames."""
-    for index, part in enumerate(path.parts):
-        if not part.is_virtual:
-            continue
-        prefix = VfsPath(path.parts[: index + 1])
-        if not part.is_physical:
-            return VfsPath(path.parts[:index]), path.parts[index:]
-        if workspace.resolve(prefix) is not None:
-            continue
-        parent = workspace.resolve(prefix.parent)
-        start = index if parent and parent.kind == VfsEntryKind.DOCUMENT else index + 1
-        physical, tail = path.split_virtual(start=start)
-        return physical, tail.parts
-    return path, ()
+def _query_path(
+    workspace: VirtualWorkspace, path: VfsPath
+) -> tuple[VfsPath, VfsEntry | None, VirtualTail]:
+    """Probe the whole physical prefix before considering selector-shaped filenames."""
+    return resolve_virtual_path(
+        path, workspace.resolve, start=max(1, len(path.physical_prefix.parts))
+    )
 
 
 def _section_row(
@@ -256,16 +247,6 @@ def _missing_virtual_root_error(
     return ConflictError(Reason.MISSING, detail)
 
 
-def _resolve_root(
-    root: VfsPath, workspace: VirtualWorkspace
-) -> tuple[VfsEntry, tuple[VfsPathPart, ...]]:
-    physical, tail = _split_node_path(workspace, root)
-    entry = workspace.resolve(physical)
-    if entry is None or (tail and entry.kind is not VfsEntryKind.DOCUMENT):
-        raise missing_path_error(workspace, physical, f"Path not found: {physical}")
-    return entry, tail
-
-
 class NodeTree:
     """Build just the records reached by jq, with one scan cache per workspace pass."""
 
@@ -298,11 +279,15 @@ class NodeTree:
             if relative is not None and not relative.is_external:
                 self.root = root.rebased(prefix, onto=relative)
                 self._prefix = VfsPath(prefix.parts[: stop - len(relative.parts)])
-            physical, _ = _split_node_path(workspace, self.root)
+            physical, _, _ = self._resolved_root
             self._source = str(self._display(physical))
             physical_relative = workspace.relative_input(physical)
             if physical_relative is not None:
                 self._relative = str(physical_relative)
+
+    @cached_property
+    def _resolved_root(self) -> tuple[VfsPath, VfsEntry | None, VirtualTail]:
+        return _query_path(self.tracker.workspace, self.root)
 
     def _display(self, path: VfsPath) -> VfsPath:
         """Restore the caller's workspace prefix only when presenting a node."""
@@ -348,14 +333,18 @@ class NodeTree:
             return self._physical(
                 VfsEntry(path=self.root, kind=VfsEntryKind.DIRECTORY), 0
             )
-        entry, tail = _resolve_root(self.root, self.tracker.workspace)
+        physical, entry, tail = self._resolved_root
+        if entry is None or (tail and entry.kind is not VfsEntryKind.DOCUMENT):
+            raise missing_path_error(
+                self.tracker.workspace, physical, f"Path not found: {physical}"
+            )
         depth_fs = 0 if self._source is not None else len(entry.path.parts)
         if not tail:
             return self._physical(entry, depth_fs)
         source = self.tracker.document(entry.path)
-        row = _virtual_root(source, VirtualTail(tail), depth_fs)
+        row = _virtual_root(source, tail, depth_fs)
         if row is None:
-            raise _missing_virtual_root_error(source, tail)
+            raise _missing_virtual_root_error(source, tail.parts)
         return row
 
     def children(self, row: _Row) -> Iterator[_Row]:
@@ -386,7 +375,7 @@ class NodeTree:
     ) -> Iterator[object]:
         """Bind link addresses once for the tree, preserving the original query paths."""
         document = (
-            _split_node_path(self.tracker.workspace, output)[0]
+            _query_path(self.tracker.workspace, output)[0]
             if output is not None
             else None
         )
@@ -401,7 +390,9 @@ class NodeTree:
         """Declare structural fields and bind each expensive field independently."""
         node, index = row.node, row.heading_index
         record = LazyRecord(
+            NODE,
             node.fields(),
+            summary=("path", "kind"),
             children=lambda: [self.record(child) for child in self.children(row)],
             backlinks=lambda: self._incoming(row),
             audit=lambda: self._audit(row),
@@ -460,7 +451,7 @@ class NodeTree:
             except StorageError as err:
                 if self.tracker.audit is None:
                     raise
-                self.tracker.audit.on_skipped(row.node.path, str(err))
+                self.tracker.audit.on_skipped(row.node.path, err)
                 return
             for entry in children:
                 yield from self._sources(
@@ -487,7 +478,7 @@ class NodeTree:
             except (ConflictError, StorageError) as err:
                 if self.tracker.audit is None:
                     raise
-                self.tracker.audit.on_skipped(source.path, str(err))
+                self.tracker.audit.on_skipped(source.path, err)
 
     @cached_property
     def _backlinks(self) -> dict[tuple[object, object], list[dict[str, object]]]:
@@ -534,4 +525,4 @@ class NodeTree:
         if self.totals is None:
             self.totals = AuditScope()
         self.totals.include(scope)
-        return {"broken": broken, **scope.to_meta().to_dict()}
+        return LazyRecord(AUDIT, {"broken": broken, **scope.to_meta().to_dict()})

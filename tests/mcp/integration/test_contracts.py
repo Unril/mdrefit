@@ -2,12 +2,14 @@
 
 import json
 from importlib.metadata import version
+from importlib.resources import files
 
 import pytest
 from fastmcp import Client
 from fastmcp.client.transports import FastMCPTransport
 from fastmcp.skills import SkillsClientExtension
 from inline_snapshot import snapshot
+from jsonschema import Draft202012Validator, ValidationError, validate
 
 from mdrefit.backend import WorkspaceInfo
 from mdrefit.errors import (
@@ -82,18 +84,22 @@ async def test_validation_reports_omitted_causes(
 async def test_mcp_server_metadata_and_schema_size_ceilings(
     mcp_client: Client[FastMCPTransport],
 ) -> None:
-    """Server exposes exact 5 lean tools with $defs/$ref and schema size ceilings."""
+    """Check default discovery, schema references and size ceilings."""
     raw_tools = await mcp_client.list_tools()
     tools = {tool.name: tool for tool in raw_tools}
-    assert set(tools) == snapshot(
-        {"workspace", "query", "prepare_edit", "apply_edit", "undo_edit"}
-    )
+    assert set(tools) == {"query", "prepare_edit", "apply_edit", "undo_edit"}
     assert mcp_client.server_info is not None
     assert mcp_client.server_info.name == "mdrefit"
     assert mcp_client.server_info.version == version("mdrefit")
     assert mcp_client.instructions
     assert ".children[].path" in mcp_client.instructions
     assert "trimmed" in mcp_client.instructions
+    assert "skill://" not in mcp_client.instructions
+    assert await mcp_client.list_resources() == []
+
+    query_help = tools["query"].description or ""
+    assert "traverse | .resolved_links[]?" in query_help
+    assert "broken_fragment" in query_help
 
     edit_schema = tools["prepare_edit"].input_schema
     assert "$defs" in edit_schema
@@ -105,32 +111,51 @@ async def test_mcp_server_metadata_and_schema_size_ceilings(
 
 
 async def test_skill_discovery_includes_the_portable_cli_and_mcp_guides() -> None:
-    async with Client(create_server(), extensions=[SkillsClientExtension()]) as client:
+    async with Client(
+        create_server(skill=True), extensions=[SkillsClientExtension()]
+    ) as client:
+        direct = await client.get_skill("skill://mdrefit/SKILL.md")
+        assert "skill://mdrefit/references/links.md" in (client.instructions or "")
         (entry,) = await client.list_skills()
+        assert direct == entry
         assert str(entry.uri) == "skill://mdrefit/SKILL.md"
+        assert entry.frontmatter.description.startswith("Use when ")
+        assert len(entry.frontmatter.description) <= 150
+        assert entry.frontmatter.root["license"] == "MIT"
+        assert entry.frontmatter.root["metadata"] == {
+            "author": "Nikolai Fedorov <3948696+Unril@users.noreply.github.com>",
+            "tags": "markdown",
+        }
         skill = await client.read_skill(str(entry.uri))
 
     assert skill.name == "mdrefit"
     references = {
-        "references/cli.md",
-        "references/jq.md",
-        "references/workflows.md",
+        "references/mdrefit-cli.md",
+        "references/mdrefit-jq.md",
+        "references/frontmatter.md",
+        "references/links.md",
+        "references/editing.md",
+        "references/generation.md",
     }
     assert set(skill.files) == {"SKILL.md", *references}
+    folder = files("mdrefit") / "skills" / "mdrefit"
+    for path, content in skill.files.items():
+        assert content == folder.joinpath(*path.split("/")).read_bytes()
     for path in references:
         assert path.encode() in skill.files["SKILL.md"]
 
 
-async def test_mcp_tool_annotations_and_common_schema_invariants(
-    mcp_client: Client[FastMCPTransport],
-) -> None:
+async def test_mcp_tool_annotations_and_common_schema_invariants() -> None:
     """All 5 tools hide ctx, set open_world_hint=False, and expose accurate annotations."""
-    tools = {tool.name: tool for tool in await mcp_client.list_tools()}
+    async with Client(create_server(workspace_tool=True)) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
     hints = {}
     for tool in tools.values():
         assert "ctx" not in tool.input_schema.get("properties", {})
         assert tool.input_schema.get("additionalProperties") is not True
         assert tool.output_schema is not None
+        Draft202012Validator.check_schema(tool.input_schema)
+        Draft202012Validator.check_schema(tool.output_schema)
         assert tool.annotations is not None
         hints[tool.name] = tool.annotations.model_dump(by_alias=True, exclude_none=True)
     assert hints == snapshot(
@@ -196,7 +221,6 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     assert edit_schema["required"] == ["operations"]
     defs = edit_schema["$defs"]
     operations = edit_schema["properties"]["operations"]
-    assert operations["minItems"] == 1
     op_ref = operations["items"]["$ref"].removeprefix("#/$defs/")
     op_variants = [
         defs[item["$ref"].removeprefix("#/$defs/")] for item in defs[op_ref]["oneOf"]
@@ -213,8 +237,30 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
         assert schema.get("additionalProperties") is False, op_name
         assert "include_ignored_glob" not in schema["properties"]
     assert "items" not in by_op["copy"]["properties"]
+    update = by_op["update"]["properties"]
+    assert "workspace-relative" in update["old"]["description"]
+    assert "heading" in update["repair_links"]["description"]
     for forbidden in ("context", "before_context", "after_context", "unique"):
-        assert forbidden not in by_op["update"]["properties"]
+        assert forbidden not in update
+
+
+async def test_prepare_rejects_prose_in_references_after_schema_validation() -> None:
+    operation = {
+        "op": "update",
+        "paths": ["guide.md/@references"],
+        "scope": "prose",
+        "old": "a",
+        "new": "b",
+    }
+    payload: dict[str, object] = {"operations": [operation]}
+    deps, calls = make_deps({"/ws/a": {}}, fallback_workspace="/ws/a")
+    async with Client(create_server(deps)) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        validate(payload, tools["prepare_edit"].input_schema)
+        error = await call_error_payload(client, "prepare_edit", payload)
+    assert error["code"] == "INVALID_OPERATION"
+    assert "@references" in error["message"]
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -225,6 +271,10 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
             "operations.0.patch.target",
         ),
         ({"operations": []}, "operations:"),
+        (
+            {"operations": [{"op": "remove", "paths": "a.md"}]},
+            "operations.0.remove.paths",
+        ),
         (
             {"operations": [{"op": "remove", "paths": list[str]()}]},
             "operations.0.remove.paths",
@@ -266,6 +316,7 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
     ids=[
         "patch-target",
         "empty-operations",
+        "scalar-paths",
         "empty-selection",
         "cli-only-glob",
         "copy-source",
@@ -279,6 +330,9 @@ async def test_prepare_rejects_malformed_requests(
 ) -> None:
     deps, calls = make_deps({"/ws/a": {}}, fallback_workspace="/ws/a")
     async with Client(create_server(deps)) as client:
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        with pytest.raises(ValidationError):
+            validate(payload, tools["prepare_edit"].input_schema)
         error = await call_error_payload(client, "prepare_edit", payload)
     assert error["code"] == "INVALID_OPERATION"
     assert field in error["message"]
@@ -362,15 +416,17 @@ async def test_mcp_prepare_edit_rejects_invalid_operations(
     assert err == expected
 
 
+@pytest.mark.parametrize("path", ["../x", r".\docs\guide.md"])
 async def test_bad_operation_fails_before_workspace_access(
     mcp_client: Client[FastMCPTransport],
+    path: str,
 ) -> None:
     error = await call_error_payload(
         mcp_client,
         "prepare_edit",
         {
             "workspace": "/ws/missing",
-            "operations": [{"op": "remove", "paths": ["../x"]}],
+            "operations": [{"op": "remove", "paths": [path]}],
         },
     )
     assert error["code"] == "INVALID_PATH"

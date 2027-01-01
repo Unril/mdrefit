@@ -59,7 +59,7 @@ Plan ordered steps with + or pass a JSON array with --from-json.
 - `--from-json STR`: Read a nonempty JSON array of move/copy/insert/remove/update operation objects from file or '-'.
 - `--result STR`: jq expression over the prepared edit. Use -s within a step to generate content.
 - `--max-lines INT`: Limit trimmed diffs to 1-500 lines (default 40).
-- `--format, -F CHOICE`: Choose the review format. Use patch without --result to export the complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. Use patch without --result to export the complete edit. _[choices: text, ndjson, json, table, patch, raw]_
 
 ### Shared step options
 
@@ -170,14 +170,14 @@ Inspect a live path, saved edit or path within it (e.g. -1/docs).
 
 **Parameters**:
 
-- `ROOT, --root`: Live path, ID[/path] or -1[/path]. Prefix ./ to force a live path. _[default: ""]_
+- `ROOT, --root`: Live path, ID[/path] or -1[/path]. Use / or \ between segments. Prefix ./ to force a live path. _[default: ""]_
 - `--no-ignore, -I`: Disable .gitignore rules (.git/ is still excluded). _[default: False]_
 - `--exclude, -E STR...`: Workspace-relative exclusion glob (repeatable). _[default: ()]_
 - `--max-lines INT`: Excerpt size for .trimmed on edits, 1-500 lines (default 40).
-- `--select, -s STR`: jq expression over the addressed object. Use walk_fs for the file tree or walk to include headings.
+- `--select, -s STR`: jq expression over the addressed object. Use keys for field names or describe for a summary and field types. Use traverse_fs for the file tree or 'traverse | sections' for headings.
 - `--arg STR STR...`: String jq var (NAME VALUE). _[default: ()]_
 - `--argjson STR STR...`: JSON jq var (NAME JSON). _[default: ()]_
-- `--format, -F CHOICE`: Use raw for one exact string, plain for lines or patch for a complete edit. _[choices: ndjson, json, table, plain, text, patch, raw]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. Use raw for one complete scalar or patch for a complete edit. _[choices: text, ndjson, json, table, patch, raw]_
 - `--limit INT`: Return at most N results. Omit to see them all. Only MCP supports paging.
 - `--exit-status, -e`: Exit 3 when zero records match. _[default: False]_
 - `--fail-if-any`: Exit 4 on any result (incomplete audits still exit 5 without results). _[default: False]_
@@ -193,7 +193,7 @@ Apply a pending or undone edit, or verify a committed one. Retry by full ID.
 **Parameters**:
 
 - `EDIT-ID, --edit-id`: Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time). **[required]**
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit undo
 
@@ -206,7 +206,7 @@ Reverse a committed edit or mark a pending edit undone. Keep the ID for retries 
 **Parameters**:
 
 - `EDIT-ID, --edit-id`: Full ID (8 lowercase hex digits), unique 3-7 hex prefix or position (-1 is newest by creation time). **[required]**
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit status
 
@@ -218,9 +218,9 @@ List retained edits by creation time, newest first. Busy means a held lock, inco
 
 **Parameters**:
 
-- `--limit, -n INT`: Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for tables, 0 for JSON.
+- `--limit, -n INT`: Show the newest N edits plus all busy and incomplete edits. Use 0 for all. Defaults: 5 for text and table, 0 for JSON and NDJSON.
 - `--all`: List records across all workspaces. _[default: False]_
-- `--format, -F CHOICE`: Output format (table or json). _[choices: table, json]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json, table]_
 
 ## mdrefit gc
 
@@ -234,14 +234,19 @@ Remove old history and compact the database. Skip busy edits and leave workspace
 
 - `--all`: Sweep records across all workspaces. _[default: False]_
 - `--older-than STR`: Time since last state change as Ns, Nm, Nh, or Nd (default 1d). Use 0s to clear all eligible history, including incomplete diagnostics.
-- `--format, -F CHOICE`: Output format (text or json). _[choices: text, json]_ _[default: text]_
+- `--format, -F CHOICE`: Defaults to text on a terminal and ndjson when redirected. _[choices: text, ndjson, json]_
 
 ## mdrefit mcp
 
 ```console
-mdrefit mcp
+mdrefit mcp [OPTIONS]
 ```
 
 Start the FastMCP stdio server.
 
-See [CLI results](../README.md#cli-results) for output streams and exit codes.
+**Parameters**:
+
+- `--workspace-tool`: Enable the workspace tool for sessions without an associated workspace. _[default: False]_
+- `--skill`: Expose the bundled mdrefit skill and its references over MCP. _[default: False]_
+
+See [output streams](../README.md#cli-results) and [exit codes](../docs/src/content/docs/reference/cli.md#exit-codes).

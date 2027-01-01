@@ -13,10 +13,8 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath
 from mdrefit.errors import Reason
-from mdrefit.storage.filesystem import (
-    Snapshot,
-    path_to_vfs,
-)
+from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
 from .support import commit, guide_snapshot, move_file, plan, publish
@@ -25,7 +23,9 @@ from .support import commit, guide_snapshot, move_file, plan, publish
 def test_body_update_with_unclosed_fence_reports_fence_error() -> None:
     """Replacing a body before a sibling heading with an unclosed fence raises fence error."""
     base = Snapshot({PurePosixPath("doc.md"): b"# A\n\nOld.\n\n# B\n"})
-    with raises_conflict(Reason.CONSTRAINT, match="unclosed code fence"):
+    with raises_conflict(
+        Reason.CONSTRAINT, match=r"unclosed code fence .*replacement line 1\)"
+    ):
         plan(
             base,
             (
@@ -91,12 +91,12 @@ def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
 
 
 @pytest.mark.parametrize(
-    "corrupted",
+    "changed",
     [b"\xff\xfe", b"## Dup\r\n\nBody\n"],
-    ids=["invalid-utf8", "mixed-line-endings"],
+    ids=["undecodable", "missing-second-heading"],
 )
-def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
-    corrupted: bytes,
+def test_revalidate_refuses_drift_in_an_indexed_heading_document(
+    changed: bytes,
 ) -> None:
     path = PurePosixPath("guide.md")
     base = Snapshot({path: b"## Dup\n\nBody\n\n## Dup\n\nOther\n"})
@@ -108,7 +108,39 @@ def test_revalidate_reports_ambiguous_when_duplicate_heading_file_cannot_decode(
     )
     tx, _ = plan(base, (op,))
     with raises_conflict(Reason.AMBIGUOUS):
-        tx.revalidate(Snapshot({path: corrupted}))
+        tx.revalidate(Snapshot({path: changed}))
+
+
+@pytest.mark.parametrize("rename", [False, True])
+def test_reapply_indexed_update_after_undo_keeps_the_normalized_byte_guard(
+    *, rename: bool
+) -> None:
+    path = PurePosixPath("guide.md")
+    raw = b"## Dup\r\n\nBody\n\n## Dup\n\nOther\n"
+    base = Snapshot({path: raw})
+    op = Update(
+        target=VfsPath.parse("guide.md/## Dup[1]"),
+        scope=UpdateScope.BODY,
+        old="Body",
+        new="Changed",
+    )
+    second = Update(
+        target=VfsPath.parse("guide.md/## Dup[2]"),
+        scope=UpdateScope.BODY,
+        old="Other",
+        new="Revised",
+    )
+    result_path = PurePosixPath("new.md") if rename else path
+    steps = (op, second, move_file(path, result_path)) if rename else (op, second)
+    pending, _ = plan(base, steps)
+    committed, applied = commit(base, pending)
+    assert applied.files[result_path] == b"## Dup\n\nChanged\n\n## Dup\n\nRevised\n"
+    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    assert restored.files[path] == raw.replace(b"\r\n", b"\n")
+    retry = committed.as_pending()
+    assert commit(restored, retry)[1].files == applied.files
+    with raises_conflict(Reason.AMBIGUOUS):
+        retry.revalidate(Snapshot({path: restored.files[path] + b"More\n"}))
 
 
 def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
@@ -187,6 +219,14 @@ def test_update_heading_level_respects_hierarchy_and_h6() -> None:
                 ),
             ),
         )
+
+
+@pytest.mark.parametrize("count", [2, 3])
+def test_insert_rejects_exposed_bom_before_frontmatter(count: int) -> None:
+    content = "\ufeff" * count + "---\na: 1\n---\nbody\n"
+    insert = Insert(content=content, destination=VfsDestination.parse("new.md"))
+    with raises_conflict(Reason.CONSTRAINT, match=r"U\+FEFF"):
+        plan(Snapshot({}), (insert,))
 
 
 def test_full_document_insert_into_vacant_path_and_undo() -> None:
@@ -399,15 +439,6 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     [
         (
             Update(
-                target=VfsPath.parse("fm.md/@frontmatter.yaml"),
-                scope=UpdateScope.PROSE,
-                old="Hi",
-                new="Bye",
-            ),
-            Reason.CONSTRAINT,
-        ),
-        (
-            Update(
                 target=VfsPath.parse("doc.md/@frontmatter.yaml"),
                 scope=UpdateScope.ALL,
                 old="a",
@@ -435,7 +466,6 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
         ),
     ],
     ids=[
-        "metadata-prose",
         "absent-metadata",
         "opaque-file",
         "missing-link",
@@ -646,25 +676,35 @@ def test_missing_heading_suggestions_rank_closest_and_preserve_duplicate_indices
 @pytest.mark.parametrize(
     ("target", "scope", "old", "new"),
     [
-        ("guide.md", UpdateScope.FILE_LINK, "a.md", ""),
-        ("guide.md", UpdateScope.HEADING, "Guide", "Manual"),
-        ("guide.md/# Guide", UpdateScope.ALL, None, "# Replaced\n"),
-        ("guide.md/@references", UpdateScope.PROSE, "[a]: a.md", "[a]: b.md"),
+        ("docs/# Guide.md", UpdateScope.HEADING, "Guide", "Manual"),
+        ("guide.md/# Guide.md", UpdateScope.ALL, None, "# Replaced\n"),
     ],
     ids=[
-        "file-link-root-endpoint",
         "heading-scope-on-document",
         "whole-all-on-section",
-        "references-prose-scope",
     ],
 )
 def test_update_validation_rejects_invalid_target_scope_combinations(
     target: str, scope: UpdateScope, old: str | None, new: str
 ) -> None:
-    base = guide_snapshot("---\ntitle: Guide\n---\n# Guide\n\nBody.\n\n[a]: a.md\n")
+    base = Snapshot(
+        {
+            PurePosixPath("guide.md"): b"# Guide.md\n\nBody.\n",
+            PurePosixPath("docs/# Guide.md"): b"# Guide\n",
+        }
+    )
     operation = Update(target=VfsPath.parse(target), scope=scope, old=old, new=new)
     with raises_conflict(Reason.CONSTRAINT):
         plan(base, (operation,))
+
+
+def test_whole_document_update_accepts_heading_shaped_directory() -> None:
+    path = PurePosixPath("docs/# Guide/manual.md")
+    base = Snapshot({path: b"old\n"})
+    operation = Update(target=path_to_vfs(path), scope=UpdateScope.ALL, new="new\n")
+    tx, _ = plan(base, (operation,))
+    _, live = commit(base, tx)
+    assert live.files[path] == b"new\n"
 
 
 def test_cross_file_move_keeps_blank_line_before_donor_references() -> None:

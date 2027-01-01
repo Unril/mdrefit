@@ -227,6 +227,7 @@ __marimo__/
 /work/
 /.pyscn/
 /.complexipy_cache/
+/.benchmarks/
 
 # Markdown workspace lock
 .markdown-edit-mcp.lock
@@ -235,3 +236,5 @@ __marimo__/
 docs/node_modules/
 docs/dist/
 docs/.astro/
+coverage.json
+workstate/

@@ -14,6 +14,8 @@ from .changes import (
     UNRESOLVED_REFERENCE_PREFIX,
     AnchorChange,
     AnchorTarget,
+    ChangeSet,
+    DanglingLink,
     Relocation,
 )
 from .documents import (
@@ -23,7 +25,6 @@ from .documents import (
     Section,
     TextSplice,
     collect_addresses,
-    walk,
 )
 from .edits import CharOffset, Edit, Edits, shift_offset
 from .link_checks import (
@@ -85,6 +86,7 @@ class RepairPlan:
         default_factory=frozendict
     )
     retired_sections: tuple[Section, ...] = ()
+    dangling_links: tuple[DanglingLink, ...] = ()
     inverse: bool = False
 
     @classmethod
@@ -127,7 +129,7 @@ class LinkRepairs:
         if not self.expected:
             return
         edits = {(owner, fragment): group for owner, fragment, group in self.edits}
-        owners = {owner for doc in documents.values() for owner in walk(doc)}
+        owners = {owner for doc in documents.values() for owner in doc.walk()}
         actual = {link.key: link for link in link_occurrences(documents)}
         anchors = collect_anchors(documents)
         for expected in self.expected:
@@ -233,7 +235,7 @@ def lost_reference_warnings(
         labels = doc.analysis().source.definition_labels
         missing = {
             owner: prior - labels
-            for owner in walk(doc)
+            for owner in doc.walk()
             if (prior := uses.get(clone_sources.get(owner, owner)))
             and not prior.issubset(labels)
         }
@@ -347,6 +349,20 @@ class _Expected:
             )
 
 
+def _consume_dangling(
+    prior: Counter[DanglingLink], addresses: Mapping[Owner, VfsPath], found: Occurrence
+) -> bool:
+    """Spend one recorded occurrence at this owner without excusing a duplicate."""
+    address = addresses.get(found.owner)
+    if address is None:
+        return False
+    key = DanglingLink(address, found.fragment, found.link.signature)
+    if not prior[key]:
+        return False
+    prior[key] -= 1
+    return True
+
+
 class _ReferenceTargets:
     """Resolve and check destinations against one projected document tree."""
 
@@ -357,17 +373,30 @@ class _ReferenceTargets:
         self.occurrences = {link.key: link for link in occurrences}
         self.by_anchor = {key: node for node, key in self.anchors.items()}
         self.retired = frozenset(plan.retired_sections)
+        self.prior = Counter(plan.dangling_links)
+        # Undo restores sibling numbers, so compare owners in the projected tree.
+        self.addresses = collect_addresses(plan.documents) if self.prior else {}
 
     def resolve(
-        self, reference: Reference, owner: Owner
+        self,
+        reference: Reference,
+        found: Occurrence,
     ) -> tuple[VfsPath | None, str, Section | None]:
         """Preserve section identity even when the caller disabled rewriting."""
         original = reference.occurrence
         fragment = original.link.fragment
         section = reference.section
+        if (
+            self.prior
+            and section is not None
+            and (found.target, anchor_slug(found.link.fragment)) not in self.by_anchor
+            and _consume_dangling(self.prior, self.addresses, found)
+        ):
+            # Undo may expose the same broken fragment that an insertion or move satisfied.
+            return found.target, found.link.fragment, None
         if section in self.retired:
             raise ConflictError(
-                Reason.MODIFIED, "Undo would remove a newly referenced merge heading"
+                Reason.MODIFIED, "Undo would remove a newly referenced heading"
             )
         merged = _merged_target(reference, self.anchors, self.plan.merged)
         if merged is not None:
@@ -393,7 +422,7 @@ class _ReferenceTargets:
             target,
             fragment,
             section,
-            self.plan.copy_mappings.get(owner),
+            self.plan.copy_mappings.get(found.owner),
             self.by_anchor,
         )
 
@@ -457,25 +486,12 @@ class ReferenceIndex:
             if link.binding is not None and ref.is_dangling:
                 self._broken_labels[occurrence.document].add(link.binding)
 
-    def prior_links(
-        self,
-        moves: tuple[Relocation, ...],
-        *,
-        removed: VfsPath | None,
-        uses: Mapping[Owner, set[str]],
-    ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
-        """Keep the original link evidence needed to validate undo."""
-        if removed is not None:
-            root = next(
-                (node for node, path in self.addresses.items() if path == removed), None
-            )
-            if not isinstance(root, Section):
-                raise ConflictError(
-                    Reason.MODIFIED, f"Section address changed: {removed}"
-                )
-            return self._section_links(root, removed, uses)
+    def relocation_links(
+        self, moves: tuple[Relocation, ...]
+    ) -> tuple[DanglingLink, ...]:
+        """Keep occurrences pointing into a vacant destination before relocation."""
         return tuple(
-            (self.addresses[link.owner], link.fragment, link.link.signature)
+            DanglingLink(self.addresses[link.owner], link.fragment, link.link.signature)
             for move in moves
             for ref in self.references
             if not ref.path_present
@@ -483,16 +499,43 @@ class ReferenceIndex:
             and link.target.has_prefix(move.destination)
         )
 
+    def dangling_backlinks(
+        self, documents: ReferenceDocuments
+    ) -> tuple[DanglingLink, ...]:
+        """Keep only broken references that the new headings made valid."""
+        added = set(collect_anchors(documents).values()).difference(
+            self.anchors.values()
+        )
+        return tuple(
+            DanglingLink(self.addresses[link.owner], link.fragment, link.link.signature)
+            for ref in self.references
+            if ref.path_present
+            and ref.section is None
+            and (link := ref.occurrence).target is not None
+            and (link.target, anchor_slug(link.link.fragment)) in added
+        )
+
+    def removed_section_links(
+        self, section: VfsPath, uses: Mapping[Owner, set[str]]
+    ) -> tuple[tuple[DanglingLink, ...], tuple[str, ...]]:
+        """Bind removal evidence at the section's original address."""
+        root = next(
+            (node for node, path in self.addresses.items() if path == section), None
+        )
+        if not isinstance(root, Section):
+            raise ConflictError(Reason.MODIFIED, f"Section address changed: {section}")
+        return self._section_links(root, section, uses)
+
     def _section_links(
         self, root: Section, section: VfsPath, uses: Mapping[Owner, set[str]]
-    ) -> tuple[tuple[VfsPath, Fragment, str], ...]:
+    ) -> tuple[tuple[DanglingLink, ...], tuple[str, ...]]:
         """Record dangling subtree links and working document-level label bindings."""
         # Compare descendants under the original spelling even if siblings renumbered.
         current = self.addresses[root]
         # Untitled descendants own links even though they have no VFS address.
-        owners = set(walk(root))
+        owners = set(root.walk())
         dangling = tuple(
-            (
+            DanglingLink(
                 self.addresses.get(link.owner, current).rebased(current, onto=section),
                 link.fragment,
                 link.link.signature,
@@ -502,26 +545,22 @@ class ReferenceIndex:
         )
         labels = {label for owner in owners for label in uses.get(owner, ())}
         if not labels:
-            return dangling
+            return dangling, ()
         path, _ = self.anchors[root]
         working = labels.difference(self._broken_labels.get(path, ()))
-        return dangling + tuple(
-            (path, Fragment.REFERENCES, label) for label in sorted(working)
-        )
+        return dangling, tuple(sorted(working))
 
     def verify_restored_section(
         self,
         root: Section,
         section: VfsPath,
         uses: Mapping[Owner, set[str]],
-        prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
+        effects: ChangeSet,
     ) -> None:
         """Reject new dangling links and loss of previously working reference labels."""
-        prior = Counter(prior_links)
-        current = Counter(self._section_links(root, section, uses))
-        if any(part != Fragment.REFERENCES for _, part, _ in current - prior) or any(
-            part == Fragment.REFERENCES for _, part, _ in prior - current
-        ):
+        dangling, working = self._section_links(root, section, uses)
+        broken = Counter(dangling) - Counter(effects.dangling_links)
+        if broken or not set(effects.working_labels).issubset(working):
             raise ConflictError(
                 Reason.MODIFIED, f"Restoring {section} would break a link"
             )
@@ -588,7 +627,7 @@ class ReferenceIndex:
         target_is_references: bool = False,
     ) -> tuple[TextSplice, ...]:
         """Resolve FILE_LINK selectors against workspace paths, preserving URL syntax."""
-        owners = set(walk(owner))
+        owners = set(owner.walk())
         grouped: defaultdict[tuple[Owner, Fragment], list[Edit]] = defaultdict(list)
         for reference in self.references:
             occurrence = reference.occurrence
@@ -680,7 +719,7 @@ class ReferenceIndex:
         warnings: list[str] = []
         expected: list[_Expected] = []
         for reference, found in self._project(targets):
-            target, fragment, section = targets.resolve(reference, found.owner)
+            target, fragment, section = targets.resolve(reference, found)
             if repair_links:
                 spelling = reference.occurrence.destination(
                     found.document, target, fragment
@@ -704,26 +743,20 @@ class ReferenceIndex:
         self,
         lookup: PhysicalLookup,
         plan: RepairPlan,
-        prior_links: tuple[tuple[VfsPath, Fragment, str], ...],
+        dangling_links: tuple[DanglingLink, ...],
     ) -> tuple[str, ...]:
         """Check untouched links after saved repairs have been reversed, without planning edits."""
         targets = _ReferenceTargets(lookup, plan)
-        prior = Counter(prior_links)
+        prior = Counter(dangling_links)
         addresses = collect_addresses(plan.documents)
         warnings: list[str] = []
         for ref, found in self._project(targets):
-            if found.resolved_posix != ref.expected_path(plan.path_mapping):
-                address = addresses.get(found.owner)
-                key = (
-                    (address, found.fragment, found.link.signature)
-                    if address is not None
-                    else None
+            if found.resolved_posix != ref.expected_path(
+                plan.path_mapping
+            ) and not _consume_dangling(prior, addresses, found):
+                raise ConflictError(
+                    Reason.MODIFIED, "Undo requires unreviewed link repairs"
                 )
-                if key is None or not prior[key]:
-                    raise ConflictError(
-                        Reason.MODIFIED, "Undo requires unreviewed link repairs"
-                    )
-                prior[key] -= 1
             if warning := targets.warning(
                 ref, found, found.target, found.link.fragment
             ):

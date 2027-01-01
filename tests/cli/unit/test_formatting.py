@@ -65,7 +65,7 @@ def test_colored_ndjson_streams_each_record_once(tty: bool) -> None:
         assert output.getvalue().endswith("\n")
         yield "日本語"
 
-    ctx.write_stdout_ndjson(records())
+    ctx.write_values(records(), fmt="ndjson")
     lines = output.getvalue().splitlines()
     assert [Text.from_ansi(line).plain for line in lines] == ['"Café"', '"日本語"']
     assert all("\x1b[" in line for line in lines)
@@ -125,4 +125,4 @@ def test_export_patch_uses_invalid_query_code() -> None:
     )
     page = QueryPage[object](items=(), truncated=False, next_skip=None)
     with raises_input(InputErrorCode.INVALID_QUERY, match="Patch export"):
-        emit_page(ctx, page, "patch", edit=True)
+        emit_page(ctx, page, "patch", view="review")

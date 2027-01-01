@@ -196,6 +196,38 @@ def test_file_text_format_roundtrip(
     assert fmt.newline == expected_nl
 
 
+@example(lines=[("", "\n"), ("é", "\n")], bom=True, tail="")
+@given(
+    lines=st.lists(
+        st.tuples(
+            st.text(alphabet="abcé文", max_size=6), st.sampled_from(("\n", "\r\n"))
+        ),
+        min_size=1,
+        max_size=8,
+    ),
+    bom=st.booleans(),
+    tail=st.sampled_from(("", "尾")),
+)
+def test_mixed_line_endings_decode_and_raw_offsets(
+    lines: list[tuple[str, str]], *, bom: bool, tail: str
+) -> None:
+    other_break = "\n" if lines[0][1] == "\r\n" else "\r\n"
+    lines = [*lines, ("文", other_break)]
+    chunks = [line + ending for line, ending in lines]
+    if bom:
+        chunks[0] = "\ufeff" + chunks[0]
+    if tail:
+        chunks.append(tail)
+    raw_text = "".join(chunks)
+
+    raw = raw_text.encode()
+    assert FileTextFormat.detect_newline(raw) == "mixed"
+    decoded, fmt = FileTextFormat.decode(raw)
+    assert decoded == "".join(line + "\n" for line, _ in lines) + tail
+    assert fmt == FileTextFormat(bom, "\n")
+    assert [raw_text[a:b] for a, b in pairwise(line_offsets(raw_text))] == chunks
+
+
 @pytest.mark.crosshair
 @example(text="")
 @example(text="\n")

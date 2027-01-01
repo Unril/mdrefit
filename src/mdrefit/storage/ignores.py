@@ -3,7 +3,6 @@
 # PEP 810 lazy imports (__lazy_modules__ stays compatible with pyscn).
 __lazy_modules__ = ["igittigitt"]
 
-import os
 import re
 from collections.abc import Mapping
 from functools import cached_property
@@ -87,12 +86,14 @@ class IgnoreCache:
         self,
         source: Path | Mapping[PurePosixPath, bytes],
         *,
+        fold_case: bool,
         view: VirtualWorkspace | None = None,
     ) -> None:
         """Bind the cache to a canonical disk root or snapshot file mapping."""
         self._root = source if isinstance(source, Path) else None
         self._snapshot_files = None if isinstance(source, Path) else source
         self._view = view
+        self._fold_case = fold_case
         self._dir_rules: dict[PurePosixPath, tuple[str, ...]] = {}
         self._parsers: dict[
             tuple[PurePosixPath, PurePosixPath | None], IgnoreParser | None
@@ -108,10 +109,13 @@ class IgnoreCache:
             if path.name == ".gitignore"
         }
 
+    def _new_parser(self) -> IgnoreParser:
+        return IgnoreParser(fold_case=self._fold_case)
+
     @cached_property
     def _ancestor_parser(self) -> IgnoreParser | None:
         """Evaluate and cache repository ancestor ignore rules above the workspace root."""
-        parser = IgnoreParser(fold_case=os.name == "nt")
+        parser = self._new_parser()
         if self._root is None:
             return parser
         ancestors: list[Path] = []
@@ -158,11 +162,7 @@ class IgnoreCache:
         while (current, opt_in) not in self._parsers:
             pending.append(current)
             if current == opt_in or current == current.parent:
-                parser = (
-                    self._ancestor_parser
-                    if opt_in is None
-                    else IgnoreParser(fold_case=os.name == "nt")
-                )
+                parser = self._ancestor_parser if opt_in is None else self._new_parser()
                 break
             current = current.parent
         else:
@@ -187,7 +187,7 @@ class IgnoreCache:
         lines = self._rules_for_dir(ancestor)
         if not lines:
             return parser
-        child = IgnoreParser(fold_case=os.name == "nt")
+        child = self._new_parser()
         child.rules.extend(parser.rules)
         source = directory if self._root is not None else ancestor
         _apply_ignore_rules(child, lines, directory, source / ".gitignore")

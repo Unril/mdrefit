@@ -4,11 +4,11 @@ Use the [scenario index](#scenario-index) to find a worked example. S01--S19 tra
 
 ## Conventions
 
-Each scenario starts in its own workspace and uses the [CLI and MCP design](./cli-mcp-design.md). The [current CLI reference](./cli-reference.md) describes the shipped commands.
+Start each scenario in a fresh workspace. When a scenario refers to earlier setup, repeat those steps in this workspace through the named step and use the new edit IDs. See the [CLI and MCP design](./cli-mcp-design.md) and [current CLI reference](./cli-reference.md).
 
 - **Read the examples.** Python snippets use MCP pseudocode. `.edit_id` stands for the full ID in the returned edit page. See the [tool signatures](./cli-mcp-design.md#tool-signatures-and-response-types) for wire types.
 - **Select targets.** Query first. Pass a nonempty `paths` array of strings for each `move`, `copy`, `remove` or `update`, even for one path. Expand each list in order into single-path steps with the same options, including the shared `destination` and optional `before` for transfers. Each step reads the previous result. If a step fails, the whole edit is rejected. Unique headings omit `[1]`. Duplicate siblings use `[1]`, `[2]` and so on. The CLI also accepts [JSON and line input](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows).
-- **Review before applying.** Stop on failure or a [`noop` response](./query-and-preview.md#skipped-steps) without an ID. If a result expression fails after registration, inspect the ID in the error with `query` instead of preparing again. On success, inspect the changes and warnings. For a [complete diff](./query-and-preview.md#preview-and-diff-formats), run `mdrefit query EDIT_ID -F patch` using the returned full ID.
+- **Review before applying.** Stop on failure or a [`noop` response](./query-and-preview.md#skipped-steps) without an ID. If a result expression fails after registration, inspect the ID in the error with `query` instead of preparing again. On success, inspect the warnings and list all affected entries with `mdrefit query EDIT_ID -s '.changes[]'`. Use [patch export](./query-and-preview.md#exporting-patches-and-raw-content) for edits without binary content or empty directory changes.
 - **Follow a saved edit.** [S22](#s22-retry-undo-and-reapply-after-a-restart) shows retries and reapplication. [S15](#s15-publication-fails-after-a-receiver-write) shows recovery. See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case-matrix) for state and error rules.
 
 ### Scenario index
@@ -108,7 +108,7 @@ Try `--max-lines 10` for a [shorter excerpt](./query-and-preview.md#trimmed-and-
 
 ```sh
 mdrefit query "$e1" -F patch > ../export/move.patch
-mdrefit query "$e1/tutorials/setup.md" > ../export/setup.expected
+mdrefit query "$e1/tutorials/setup.md" -F raw > ../export/setup.expected
 ```
 
 Apply the patch in a disposable copy of the same base. The receiver must match the raw result and the README must point to it. In the original workspace, publish the reviewed move and compare the two directions.
@@ -135,97 +135,104 @@ mdrefit prepare move "guide.md/# Guide/## Installation" --to tutorials/setup.md 
 
 Extracting into an existing directory (`"destination": "tutorials"`) derives `tutorials/installation.md` from the original slug, including any duplicate suffix. An explicit vacant filename (`"destination": "new/tutorials/setup.md"`) creates missing parent directories after checking vacancy. A missing path without a `.md` suffix is invalid.
 
-The diagram below follows the complete edit lifecycle. For shorter traces, see [directory relocation in S08](#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links) and [publication failure in S15](#s15-publication-fails-after-a-receiver-write). The [table in S11](#s11-independently-preview-and-undo-changes-in-one-paragraph) shows how a paragraph changes as you apply and undo independent edits.
+#### Prepare and inspect the move
+
+The backend holds the workspace lock for one call at a time and resolves each edit reference once under that lock. After preparation, `query(root=f"{e1}/tutorials/setup.md")` reads the proposed file using the full ID in `e1`.
 
 ```mermaid
----
-config:
-  sequence:
-    wrap: true
-    actorMargin: 90
----
 sequenceDiagram
-    accTitle: S01 section extraction lifecycle
-    accDescr: Prepare one move, inspect its staged result by ID, then apply and undo under the workspace lock.
+    accTitle: S01 preview and projected read
+    accDescr: The backend saves a pending edit. A second call replays it to read the future setup file without writing it.
     actor C as MCP client
     participant M as MCP
     participant B as Backend
-    participant Store as TransactionStore
-    participant T as Transaction
+    participant T as Engine
     participant V as VfsDraft
-    participant S as FileSystem
-    C->>M: Preview move
-    M->>M: Validate nonempty operations array
+    participant Store as TransactionStore
+    C->>M: prepare_edit(operations=installation_move)
+    M->>M: Validate the operation array
     M->>B: prepare(steps)
-    B->>B: Acquire WorkspaceLock
     B->>T: plan(session, steps)
-    T->>V: Stage Move in VfsDraft
-    V->>S: Lazy virtual reads (donor, destination, referrers)
-    S-->>V: Entries and normalized text
-    V->>V: Transfer subtree & propose LinkRepairs
-    T->>S: compile_batch(fs, spec)
-    S-->>T: FileBatch
-    T-->>B: PendingTransaction and CommitCandidate
-    B->>B: Render files from the staged result
+    T->>V: Stage the move and link repairs
+    V-->>T: Staged changes
+    T->>T: Compile the candidate batch
+    T-->>B: Pending edit, candidate and skips
+    B->>B: Compute review totals
     B->>Store: register(pending, diff_stats)
-    Store-->>B: e1 and any collection warnings
-    B->>B: Release WorkspaceLock
-    B-->>M: PreparedEdit(e1)
-    M-->>C: Files page with full ID
-    C->>M: query(root=projected path)
-    M->>B: query(projected path)
-    B->>B: Acquire WorkspaceLock
-    B->>B: Resolve reference once
+    Store-->>B: e1 and collection warnings
+    B-->>M: PreparedEdit
+    M-->>C: Review page with e1
+    C->>M: Query setup.md under e1
+    M->>B: query(e1, path=path, query=request)
     B->>Store: require(e1)
-    B->>T: Revalidate pending steps
-    B->>B: Read staged content over live files
-    B->>B: Release WorkspaceLock
-    B-->>M: EditResult(e1)
-    M-->>C: Forward content page
-    C->>M: Apply e1
+    B->>T: pending.replay(session)
+    T-->>B: Revalidated candidate
+    B->>B: Read from ProjectedWorkspace
+    B-->>M: EditResult
+    M-->>C: Future file contents
+```
+
+The draft reads the donor, destination and referring documents as needed. Preparation saves the pending edit without writing workspace files. Another writer can change the workspace before apply.
+
+#### Apply the reviewed move
+
+On `apply_edit(e1)`, the engine replays the reviewed move against current files. After successful validation, the backend enters the [publication guard](./architecture-contracts.md#publication-guard). The store marks the edit busy until the backend records the evidence needed for undo.
+
+```mermaid
+sequenceDiagram
+    accTitle: S01 apply the move
+    accDescr: The backend revalidates the pending move, publishes the file batch and records the committed edit under the same ID.
+    participant M as MCP
+    participant B as Backend
+    participant Store as TransactionStore
+    participant T as Engine
+    participant S as FileSystem
     M->>B: apply(e1)
-    B->>B: Acquire WorkspaceLock
-    B->>B: Resolve reference once
     B->>Store: require(e1)
+    Store-->>B: Pending transaction
     B->>T: pending.revalidate(session)
-    T->>V: Stage pinned Move on live workspace
-    V->>S: Lazy live virtual reads
-    S-->>V: Current entries and text
-    T->>S: compile_batch(fs, spec)
-    S-->>T: FileBatch
+    T->>T: Replay and compile against live files
     T-->>B: ValidatedCommit
-    B->>Store: Enter publication(e1) (busy=1)
-    B->>S: publish(batch)
+    B->>Store: publication(e1) sets busy
+    B->>S: publish(candidate.batch)
     S-->>B: PhysicalEvidence
     B->>Store: guard.mark_published()
-    B->>T: validated.commit(evidence) -> CommittedTransaction
-    B->>Store: guard.complete_commit(committed) (busy=0)
-    B->>B: Release WorkspaceLock
-    B-->>M: ApplyResult(e1, status="applied")
-    M-->>C: Success
-    C->>M: Undo e1
+    B->>T: validated.commit(evidence)
+    T-->>B: Committed transaction
+    B->>Store: guard.complete_commit(committed)
+    B-->>M: ApplyResult(e1, applied)
+```
+
+#### Undo the committed move
+
+On `undo_edit(e1)`, the engine verifies the committed effects before compiling the inverse with the original publication evidence. After undo, `e1` still identifies the forward review. See [S22](#s22-retry-undo-and-reapply-after-a-restart) for retries and reapplication.
+
+```mermaid
+sequenceDiagram
+    accTitle: S01 undo the move
+    accDescr: The backend verifies the committed edit, publishes the inverse and retains the original review as undone.
+    participant M as MCP
+    participant B as Backend
+    participant Store as TransactionStore
+    participant T as Engine
+    participant S as FileSystem
     M->>B: undo(e1)
-    B->>B: Acquire WorkspaceLock
-    B->>B: Resolve reference once
     B->>Store: begin_undo(e1)
     Store-->>B: COMMITTED
     B->>Store: get_if_present(e1)
+    Store-->>B: Committed transaction
     B->>T: committed.prepare_undo(session)
-    T->>V: Stage inverse on live workspace
-    V->>S: Lazy live virtual reads
-    S-->>V: Current entries and text
-    T->>S: compile_batch(fs, spec, prior=evidence)
-    S-->>T: Inverse FileBatch
+    T->>T: Stage and compile the inverse
     T-->>B: ValidatedUndo
-    B->>Store: Enter publication(e1) (busy=1)
+    B->>Store: publication(e1) sets busy
     B->>S: publish(inverse.batch)
     S-->>B: PhysicalEvidence
     B->>Store: guard.mark_published()
-    B->>Store: Complete undo with retained forward review (undone, busy=0)
-    B->>B: Release WorkspaceLock
-    B-->>M: ApplyResult(e1, status="undone")
-    M-->>C: Success
+    B->>Store: guard.complete_undo(committed.as_pending())
+    B-->>M: ApplyResult(e1, undone)
 ```
+
+For related cases, see [late links after a directory move](#s08-relocate-a-directory-with-assets-and-reject-unreviewed-late-links), [independent edits in one paragraph](#s11-independently-preview-and-undo-changes-in-one-paragraph) and [failure after a receiver write](#s15-publication-fails-after-a-receiver-write).
 
 ### S02. Split mutually linked sections
 
@@ -367,7 +374,7 @@ apply_edit(first.edit_id)
 repeat = prepare_edit(steps, select=".diff")
 ```
 
-`VfsDraft` resolves source and sibling anchor before detaching anything, reorders the same section object in its parent child list, preserves descendants, and checks final slug bindings. With no anchor changes, the batch contains one file change.
+`DraftBindings` resolves the source and sibling anchor before the move. The move reorders the same section object in its parent's child list, preserves descendants and checks final slug bindings. With no anchor changes, the batch contains one file change.
 
 **Repeat the move.** After apply the section already sits immediately before `### Steps`. The second response has `repeat.status == "noop"` and `repeat.warnings == ["guide.md/# Guide/## Setup/### Prerequisites (noop)"]`. It has no `edit_id`. Moving `## Setup` under its own descendant still fails the cycle check.
 
@@ -553,12 +560,12 @@ undo_edit(e8b)  # UNDO_FILE_CHANGED
 
 ```py
 query(root=e8)
-query(root=f"{e8}/.", select="walk_fs | documents | .path")
+query(root=f"{e8}/.", select="traverse_fs | documents | .path")
 query(root=f"{e8}/learning/start.md/# Start", select=".resolved_links[]")
 query(root=f"{e8}/learning/start.md", select=".frontmatter")
 query(root=f"{e8}/learning/start.md", select=".backlinks[]")
 query(root=f"{e8}/docs/intro.md")
-query(root=f"{e8}/learning", select="walk | .backlinks[]?")
+query(root=f"{e8}/learning", select="traverse | .backlinks[]")
 query(root=f"{e8}/.", select=".audit.broken[]")
 ```
 
@@ -596,7 +603,7 @@ sequenceDiagram
     B->>B: Build diff, register e8 and release lock
     B-->>M: EditResult(e8)
     M-->>C: Diff page with full ID
-    C->>M: query(root=e8/learning, select=walk and backlinks)
+    C->>M: query(root=e8/learning, select=traverse | .backlinks[])
     M->>B: query(e8/learning, subtree backlinks)
     B->>B: Acquire lock and resolve e8
     B->>T: Revalidate pending steps
@@ -676,7 +683,9 @@ undo_edit(e10)
 
 Supplying `old` and `new` in MCP `update` selects all eligible matches inside `Fragment.BODY` (excluding title and children). Preview warns if `PostgreSQL` already appears in scope (without rejecting apply solely because `new` exists). If a pending scoped edit's reviewed `old` match set changed externally before apply, apply rejects with `FILE_CHANGED`. Undo verifies each committed occurrence together with its exact local context before reversing, rejecting (`UNDO_FILE_CHANGED`) if the surrounding prose was rewritten rather than mutating unrelated new text.
 
-**Identical text.** Before applying `e10`, repeat preparation with both `old` and `new` set to `SQLite`. The matches qualify and preparation reports `guide.md/# Guide/## Installation (noop)`. Omitting `old` and supplying the exact current direct body as `new` also skips the step. A missing section or an absent search term still fails. In a separate request, replace `SQLite` with `PostgreSQL` and then reverse that change in the same draft. If the two changes cancel exactly, preparation rejects the empty net edit.
+**Identical text.** Before applying `e10`, repeat preparation with both `old` and `new` set to `SQLite`. The matches qualify and preparation reports `guide.md/# Guide/## Installation (noop)`. Omitting `old` and supplying the exact current direct body as `new` also skips the step. A missing section or an absent search term still fails.
+
+**Cancellation.** In a separate request, replace `SQLite` with `PostgreSQL` and then reverse that change in the same draft. If the changes cancel exactly, preparation succeeds with `noop` and no edit ID. Both steps ran, so neither produces a skipped-step warning.
 
 ### S11. Independently preview and undo changes in one paragraph
 
@@ -787,21 +796,24 @@ Storage writes receivers before donors, verifies each replacement and rolls back
 
 **Test the flagged cases.** Pause the simulated writer while it holds the lock. The table shows `busy` and competing calls that time out report `WORKSPACE_BUSY`. Once the writer exits with the flag still set, the table shows `incomplete`. JSON keeps `status="pending"` and `busy=true` for this interrupted first apply. Only `incomplete` changes from false to true. Inspection, apply and undo of `e1` now report `EDIT_INCOMPLETE`. See [Incomplete edits](../docs/src/content/docs/concepts/safety-and-transactions.md#incomplete-edits) before GC removes the diagnostics.
 
-For example, suppose the receiver was written but its removal could not be verified. Under the [status format](./cli-mcp-design.md#maintenance-and-server-commands-cli-only), `mdrefit -W /work/book status -F json` could show this single record after the writer exits.
+For example, suppose the receiver was written but its removal could not be verified. Under the [status format](./cli-mcp-design.md#maintenance-and-server-commands-cli-only), `mdrefit -W /work/book status -F json` could show this single record in a terminal after the writer exits.
 
+<!-- dprint-ignore -->
 ```json
-[{
-  "ref": "-1",
-  "edit_id": "abc12345",
-  "workspace_root": "/work/book",
-  "status": "pending",
-  "busy": true,
-  "incomplete": true,
-  "diff_stats": "+19 -19",
-  "created_at": "2026-12-25T19:00:00+00:00",
-  "updated_at": "2026-12-25T19:00:00+00:00",
-  "uncertain_paths": ["tutorials/setup.md"]
-}]
+[
+  {
+    "ref": "-1",
+    "edit_id": "abc12345",
+    "workspace_root": "/work/book",
+    "status": "pending",
+    "busy": true,
+    "incomplete": true,
+    "diff_stats": "+19 -19",
+    "created_at": "2026-12-25T19:00:00+00:00",
+    "updated_at": "2026-12-25T19:00:00+00:00",
+    "uncertain_paths": ["tutorials/setup.md"]
+  }
+]
 ```
 
 The counts describe the preview. Check whether Installation is still in `guide.md`, whether a second copy exists in `tutorials/setup.md` and where the README link points.
@@ -898,7 +910,7 @@ e17 = prepare_edit(
     ],
     select=".diff",
 ).edit_id
-query(root=f"{e17}/handbook.md", select="walk | .path")
+query(root=f"{e17}/handbook.md", select="traverse | .path")
 apply_edit(e17)
 undo_edit(e17)
 ```
@@ -958,7 +970,7 @@ A directory supplies one object. Suppose `docs/guide.md` has an H1 Guide and an 
 
 ```py
 query(root="docs", select=".children[].path")
-query(root="docs", select="walk | sections | {path, title, level}")
+query(root="docs", select="traverse | sections | {path, title, level}")
 query(root="docs/guide.md", select=".frontmatter")
 query(root="docs/guide.md/# Guide/## Setup")
 query(root="docs/guide.md/# Guide/## Setup", select=".resolved_links[]")
@@ -966,14 +978,14 @@ query(root="docs/guide.md", select=".backlinks[].target")
 query(root="docs/guide.md/# Guide/## Setup", select=".backlinks[].target")
 ```
 
-The section read includes the heading. The last two calls each return one occurrence from README. Use `walk | .backlinks[]?` on the document for both. Repeated links count separately. A directory only receives backlinks written to the directory itself.
+The section read includes the heading. The last two calls each return one occurrence from README. Use `traverse | .backlinks[]` on the document for both. Repeated links count separately. On a directory, `.backlinks[]` returns only links to the directory itself.
 
 A CLI caller can aggregate a stream with brackets or narrow traversal before reading any document bodies.
 
 ```sh
-mdrefit query docs -s '[walk | sections | .level] | group_by(.) | map({level: .[0], count: length})'
-mdrefit query docs -s 'walk_fs | files | select(.n_bytes <= 5242880) | .path' -F plain
-mdrefit query 'docs/guide.md/# Guide/## Setup' > ../setup.md
+mdrefit query docs -s '[traverse | sections | .level] | group_by(.) | map({level: .[0], count: length})'
+mdrefit query docs -s 'traverse_fs | files | select(.n_bytes <= 5242880) | .path'
+mdrefit query 'docs/guide.md/# Guide/## Setup' -F raw > ../setup.md
 ```
 
 If `install.md` is missing, the occurrence has status `broken_file`. It has no destination node. Audit the entire scope, including documents that would lie beyond the first page.
@@ -991,7 +1003,7 @@ Suppose `docs/a.md` and `docs/b.md` each have a `## FAQ`. A separate `## Keep` i
 
 ```sh
 faq=$(mdrefit query docs -e -F ndjson \
-  -s 'walk | select(.kind == "section" and .level == 2 and .title == "FAQ") | .path') &&
+  -s 'traverse | sections | select(.level == 2 and .title == "FAQ") | .path') &&
   printf '%s\n' "$faq" | mdrefit prepare move --from-json - --to docs/faq.md --result '.diff'
 ```
 
@@ -1010,7 +1022,7 @@ Both `## FAQ` sections now appear under `# Help`. Inspect the complete patch wit
 
 ```sh
 drafts=$(mdrefit query docs -e -F json \
-  -s 'walk_fs | documents | select(.frontmatter.status == "draft") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
+  -s 'traverse_fs | documents | select(.frontmatter.status == "draft") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
   printf '%s\n' "$drafts" | mdrefit prepare --from-json -
 ```
 
@@ -1046,7 +1058,7 @@ Run each variant below independently, starting at the end of step 4.
 
 In a separate run, let GC remove an unflagged row before lookup. Querying the full ID fails with `EDIT_EXPIRED`. No inspection registers an edit or refreshes retention.
 
-**Workspace selection.** Start the server in `/work/book` with no active override. While the edit is retained there, compare a one-call override with a change to the [workspace default](./cli-mcp-design.md#mcp-workspace-tool-and-per-call-override).
+**Workspace selection.** Start `mdrefit mcp --workspace-tool` in `/work/book` with no active override. While the edit is retained there, compare a one-call override with a change to the [workspace default](./cli-mcp-design.md#mcp-workspace-tool-and-per-call-override).
 
 ```py
 workspace()  # /work/book
@@ -1222,7 +1234,7 @@ Inserting frontmatter requires both YAML and TOML formats to be absent; `Frontma
 Select Markdown documents under `docs/` and replace a term in prose. This leaves code, headings and link URLs untouched. In MCP, call `query` first and pass explicit `paths`. The second example uses `file_link` to change a local destination. It takes workspace-root addresses for `old` and `new` and has no `repair_links` flag.
 
 ```sh
-pages=$(mdrefit query docs -e -F ndjson -s 'walk_fs | documents | .path') &&
+pages=$(mdrefit query docs -e -F ndjson -s 'traverse_fs | documents | .path') &&
   printf '%s\n' "$pages" | mdrefit prepare update --from-json - --scope prose --old OldTool --new mdrefit --result '.trimmed'
 ```
 
@@ -1245,7 +1257,7 @@ apply_edit(e26b)
 undo_edit(e26b)
 ```
 
-To edit two disjoint sections in one file, use `mdrefit prepare update "guide.md/# Guide/## Setup" "guide.md/# Guide/## Usage" --scope body --old OldTool --new mdrefit`. Each path uses the same scope and replacement. Each step [checks for a match](./architecture-contracts.md#update-examples-and-v4a-translation) in the current draft. A missing match or ambiguity under a uniqueness constraint rejects the whole request. The default review lists each affected file with line counts.
+To edit two disjoint sections in one file, use `mdrefit prepare update "guide.md/# Guide/## Setup" "guide.md/# Guide/## Usage" --scope body --old OldTool --new mdrefit`. Each path uses the same scope and replacement. Each step [checks for a match](./architecture-contracts.md#update-examples-and-v4a-translation) in the current draft. A missing match or ambiguity under a uniqueness constraint rejects the whole request. The terminal review lists each affected file with line counts.
 
 ### S27. Contextually disambiguate a match (CLI) and edit across a section boundary (MCP)
 
@@ -1380,7 +1392,7 @@ undo_edit(e30b)
 
 ```sh
 obsolete=$(mdrefit query docs -e -F ndjson \
-  -s 'walk | select(.kind == "section" and .level == 2 and .title == "Deprecated") | .path') &&
+  -s 'traverse | sections | select(.level == 2 and .title == "Deprecated") | .path') &&
   printf '%s\n' "$obsolete" | mdrefit prepare remove --from-json - --result '.diff'
 ```
 

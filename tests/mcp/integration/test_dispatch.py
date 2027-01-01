@@ -2,6 +2,7 @@
 
 from fastmcp import Client
 from inline_snapshot import snapshot
+from jsonschema import validate
 
 from mdrefit.common import EditRef
 from mdrefit.domain.intents import (
@@ -59,11 +60,14 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
         {"op": "remove", "paths": ["docs/b.md"]},
     ]
     async with Client(create_server(deps)) as client:
-        preview = await call_ok(
-            client,
-            "prepare_edit",
-            {"operations": operations, "select": ".changes[].diff"},
-        )
+        tools = {tool.name: tool for tool in await client.list_tools()}
+        schema = tools["prepare_edit"].input_schema
+        request: dict[str, object] = {
+            "operations": operations,
+            "select": ".changes[].diff",
+        }
+        validate(request, schema)
+        preview = await call_ok(client, "prepare_edit", request)
 
     path = VfsPath.parse
     docs = VfsDestination(path("docs"), path("last.md").parts[0])

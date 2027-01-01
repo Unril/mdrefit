@@ -1,5 +1,6 @@
 """Handle UTF-8 line-ending decoding, LF-delimited lines, and half-open character spans."""
 
+import re
 from bisect import bisect_right
 from codecs import BOM_UTF8
 from collections.abc import Sequence
@@ -16,6 +17,7 @@ __all__ = [
     "FileTextFormat",
     "Span",
     "contains_offset",
+    "decode_utf8",
     "is_escaped",
     "line_count",
     "line_offsets",
@@ -28,6 +30,17 @@ __all__ = [
 ]
 
 type Span = tuple[CharOffset, CharOffset]
+
+
+def decode_utf8(raw: bytes) -> str:
+    """Keep BOM and line endings so error offsets count original file bytes."""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise StorageError(
+            StorageErrorCode.DECODE_ERROR,
+            f"UTF-8 decode error at byte {error.start}: {error.reason}.",
+        ) from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,22 +65,18 @@ class FileTextFormat:
 
     @classmethod
     def decode(cls, raw: bytes) -> tuple[str, FileTextFormat]:
-        """Decode UTF-8 within MAX_FILE_BYTES with uniform LF/CRLF endings to LF text and its original format."""
+        """Decode UTF-8 to LF text and choose LF for a mixed file's next rewrite."""
         check_file_size(len(raw))
-        try:
-            text = raw.decode("utf-8-sig").replace("\r\n", "\n")
-        except UnicodeDecodeError as error:
-            raise StorageError(
-                StorageErrorCode.DECODE_ERROR,
-                f"UTF-8 decode error at byte {error.start}: {error.reason}.",
-            ) from error
+        text = decode_utf8(raw).removeprefix("\ufeff")
         style = cls.detect_newline(raw)
-        if style in ("cr", "mixed"):
+        if style == "cr":
             raise StorageError(
                 StorageErrorCode.UNSUPPORTED_LINE_ENDINGS,
-                "bare CR line ending" if style == "cr" else "mixed line endings",
+                "Bare CR line ending. Convert the file to LF or CRLF.",
             )
-        return text, cls(raw.startswith(BOM_UTF8), "\r\n" if style == "crlf" else "\n")
+        return _normalize_breaks(text), cls(
+            raw.startswith(BOM_UTF8), "\r\n" if style == "crlf" else "\n"
+        )
 
     def encode(self, text: str) -> bytes:
         """Restore the captured UTF-8 BOM and line-ending style onto LF text."""
@@ -77,12 +86,15 @@ class FileTextFormat:
         ).encode()
 
 
+def _normalize_breaks(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def normalize_input(text: str) -> str:
     """Normalize external Markdown and selectors to the draft's LF convention."""
-    text = text.replace("\r\n", "\n")
-    if "\r" in text:
+    if "\r" in text and "\n" not in text:
         raise InputError(InputErrorCode.INVALID_OPERATION, "Bare CR in Markdown input")
-    return text
+    return _normalize_breaks(text)
 
 
 def occurrences(text: str, value: str, *, overlapping: bool = False) -> list[int]:
@@ -122,7 +134,8 @@ def split_lines_keepends(source: str) -> list[str]:
 def line_offsets(text: str, lines: Sequence[str] | None = None) -> tuple[int, ...]:
     """Compute line starts plus an EOF sentinel. Supply LF-stripped lines from source_lines()."""
     if lines is None:
-        starts = [0, *(index + 1 for index in occurrences(text, "\n"))]
+        separator = r"\r\n?|\n" if "\r" in text else "\n"
+        starts = [0, *(match.end() for match in re.finditer(separator, text))]
         if starts[-1] != len(text):
             starts.append(len(text))
         return tuple(starts)

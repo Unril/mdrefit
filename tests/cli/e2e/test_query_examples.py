@@ -27,9 +27,24 @@ def test_documented_workflow(name: str, tmp_path: Path) -> None:
         assert stderr == step.get("stderr", ""), step["command"]
 
 
+@pytest.mark.parametrize(
+    "selection", [".audit.broken[]", "traverse | .resolved_links[]? | broken"]
+)
+def test_broken_link_filters_find_section_links_from_a_directory(
+    tmp_path: Path, selection: str
+) -> None:
+    (tmp_path / "a.md").write_text(
+        "# A\n\n[OK](#a) [Missing](gone.md)\n", encoding="utf-8"
+    )
+    rows = DiskCli(tmp_path).json(
+        "query", ".", "-s", selection + " | [.source, .target, .line]"
+    )
+    assert rows == [["a.md/# A", "gone.md", 3]]
+
+
 def test_direct_links_count_each_occurrence_once(atlas_cli: DiskCli) -> None:
     assert atlas_cli.json(
-        "query", "docs/setup.md", "-s", "walk | .links[]? | .line"
+        "query", "docs/setup.md", "-s", "traverse | .links[]? | .line"
     ) == snapshot([18])
 
 
@@ -41,7 +56,7 @@ def test_copy_examples_to_parallel_directories(atlas_cli: DiskCli) -> None:
         "json",
         "-e",
         "-s",
-        'walk | select(.kind == "section" and .title == "Example") '
+        'traverse | sections | select(.title == "Example") '
         '| {op: "copy", paths: [.path], destination: ("examples/" + .document)}',
     )
 
@@ -63,7 +78,7 @@ def test_copy_examples_to_parallel_directories(atlas_cli: DiskCli) -> None:
     )
     for item in preview["items"]:
         target = f"{preview['edit_id']}/{item['path']}"
-        assert atlas_cli.text("query", target).startswith("## Example\n")
+        assert atlas_cli.text("query", target, "-F", "raw").startswith("## Example\n")
 
 
 def test_backlink_paths_feed_one_prose_update(atlas_cli: DiskCli) -> None:
@@ -72,8 +87,6 @@ def test_backlink_paths_feed_one_prose_update(atlas_cli: DiskCli) -> None:
         "notes/environment.txt",
         "-s",
         ".backlinks | map(.document) | unique[]",
-        "-F",
-        "ndjson",
         "-e",
     )
     assert [json.loads(line) for line in pages.splitlines()] == snapshot(

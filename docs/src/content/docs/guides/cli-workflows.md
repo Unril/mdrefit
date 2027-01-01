@@ -3,22 +3,22 @@ title: CLI Workflows
 description: Move files, split and merge documents, update frontmatter, export patches and check links in CI.
 ---
 
-Start each recipe in a fresh copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Multiline commands and pipelines use POSIX shell syntax. Output examples separate stdout from stderr. Commands exit with code 0 unless stated otherwise.
+## Run a recipe
+
+To reproduce the results below, start each recipe in a fresh copy of [Project Atlas](/mdrefit/guides/getting-started/#example-workspace). Multiline commands and pipelines use POSIX shell syntax. The examples separate stdout from stderr. Commands exit with code 0 unless stated otherwise.
 
 `prepare` saves a preview. Use its eight-character ID wherever that recipe shows a name ending in `_ID`. Files stay unchanged until you [review and apply the edit](/mdrefit/guides/getting-started/#preview-apply-and-undo-an-edit). To build on an earlier step without applying it first, [combine the steps](#combine-operations-in-one-edit).
 
 ## Find sections and incoming links
 
-Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/) and check incoming links. `-s` selects [what to return with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). `-F plain` prints the resulting strings without JSON quotes.
+Before moving a section, find its [virtual path](/mdrefit/concepts/virtual-paths/) and check incoming links. `-s` selects [what to return with jq](/mdrefit/guides/querying-with-jq/#how-to-read-a-query). [Terminal output](/mdrefit/reference/output-formats/) shows each path on its own line.
 
 <!-- examples:find -->
-
-**Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
 Print a document’s heading tree.
 
 ```sh
-mdrefit query docs/setup.md -s tree -F plain
+mdrefit query docs/setup.md -s tree
 ```
 
 ```text title="stdout"
@@ -28,12 +28,10 @@ setup.md
     └── Install
 ```
 
-Read the next query from left to right. `walk` visits the file and its contents, `sections` keeps only headings and `.path` reads each heading’s address.
-
-List the exact path to each heading.
+Use `traverse | sections` to visit each heading and `.path` to read its exact address.
 
 ```sh
-mdrefit query docs/setup.md -s 'walk | sections | .path' -F plain
+mdrefit query docs/setup.md -s 'traverse | sections | .path'
 ```
 
 ```text title="stdout"
@@ -47,7 +45,7 @@ Copy the filename and all parent headings, including the `#` marks. Quote the fu
 Find the pages linking to Install with `.backlinks[].document`. This version sorts the filenames.
 
 ```sh
-mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]' -F plain
+mdrefit query 'docs/setup.md/# Setup/## Install' -s '[.backlinks[].document] | sort[]'
 ```
 
 ```text title="stdout"
@@ -138,7 +136,7 @@ Prepared EXTRACT_ID · 2 files · +4 -4
 Check the link from the new location. It goes up one directory to reach Setup.
 
 ```sh placeholder="EXTRACT_ID"
-mdrefit query EXTRACT_ID/docs/tutorials/first-steps.md -s 'walk | .links[]? | .target' -F plain
+mdrefit query EXTRACT_ID/docs/tutorials/first-steps.md -s 'traverse | .links[]? | .target'
 ```
 
 ```text title="stdout"
@@ -188,7 +186,7 @@ Preview the merge and list only the source files that applying it would remove.
 
 ```sh
 mdrefit prepare move docs/tutorials docs/guide.md \
-  --result '.changes[] | select(.action == "delete") | .path' -F plain
+  --result '.changes[] | select(.action == "delete") | .path'
 ```
 
 ```text title="stdout"
@@ -225,7 +223,7 @@ mdrefit prepare remove docs/operations.md/@frontmatter.yaml + \
 ```
 
 ```text title="stdout"
-{"modified": 3, "added": 0, "deleted": 1, "moved": 0}
+{"modified":3,"added":0,"deleted":1,"moved":0}
 ```
 
 ```text title="stderr"
@@ -298,7 +296,7 @@ mdrefit query 'COPY_DOCUMENT_ID/guides/guide-copy.md/# Guide/## First steps' -s 
 ```
 
 ```text title="stdout"
-{"target": "../docs/setup.md#install", "resolved": "docs/setup.md", "status": "ok"}
+{"target":"../docs/setup.md#install","resolved":"docs/setup.md","status":"ok"}
 ```
 
 ```text title="stderr"
@@ -348,7 +346,7 @@ mdrefit prepare move docs/tutorials guides/tutorials + \
 ```
 
 ```text title="stdout"
-{"modified": 7, "added": 0, "deleted": 0, "moved": 3}
+{"modified":7,"added":0,"deleted":0,"moved":3}
 ```
 
 ```text title="stderr"
@@ -362,7 +360,7 @@ Check the renamed heading in the proposed file at its new path.
 
 ```sh placeholder="COMBINED_ID"
 mdrefit query COMBINED_ID/guides/tutorials/first-note.md \
-  -s 'walk | sections | select(.title == "Common problems") | .path' -F plain
+  -s 'traverse | sections | select(.title == "Common problems") | .path'
 ```
 
 ```text title="stdout"
@@ -376,7 +374,7 @@ Apply preview · Edit ID: COMBINED_ID
 Check where the Tutorials link in `README.md` now points.
 
 ```sh placeholder="COMBINED_ID"
-mdrefit query COMBINED_ID/README.md -s 'walk | .links[]? | select(.label == "Tutorials") | .target' -F plain
+mdrefit query COMBINED_ID/README.md -s 'traverse | .links[]? | select(.label == "Tutorials") | .target'
 ```
 
 ```text title="stdout"
@@ -420,7 +418,7 @@ A failed step leaves no partial review. Removing an absent item or replacing a m
 
 **Before** — `docs/setup.md` has a Setup heading with two subsections, Requirements and Install.
 
-Insert a section before Install using Markdown from stdin.
+Insert a section before Install using Markdown from stdin. Start with the heading. Any blank line before it belongs to the preceding body.
 
 ```sh
 printf '%s\n' '## Tips' '' 'Use uv.' | mdrefit prepare insert 'docs/setup.md/# Setup' --before '## Install'
@@ -786,7 +784,7 @@ Prepared INLINE_REFERENCE_ID · 1 file · +1 -2 · 1 replacement
 Check the new preview. The frontmatter and top-level section remain.
 
 ```sh placeholder="INLINE_REFERENCE_ID"
-mdrefit query INLINE_REFERENCE_ID/docs/operations.md -s '.children[].kind' -F plain
+mdrefit query INLINE_REFERENCE_ID/docs/operations.md -s '.children[].kind'
 ```
 
 ```text title="stdout"
@@ -810,7 +808,7 @@ Archive reviewed documents while preserving their directory structure. For draft
 
 ```sh
 ops=$(mdrefit query docs -e -F json \
-  -s 'walk_fs | documents | select(.frontmatter.status == "reviewed") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
+  -s 'traverse_fs | documents | select(.frontmatter.status == "reviewed") | {op: "move", paths: [.path], destination: ("archive/" + .path)}') &&
   printf '%s\n' "$ops" | mdrefit prepare --from-json -
 ```
 
@@ -821,7 +819,7 @@ The filter emits one operation per destination. `-F json` collects them into the
 Move both `### Before` sections to a vacant `docs/before.md`. To gather H2 sections titled `FAQ` instead, use `.level == 2 and .title == "FAQ"` and a vacant `docs/faq.md`. Check the order, heading levels and any warnings about definitions left in the source files.
 
 ```sh
-paths=$(mdrefit query docs -F ndjson -e -s 'walk | sections | select(.level == 3 and .title == "Before") | .path') &&
+paths=$(mdrefit query docs -F ndjson -e -s 'traverse | sections | select(.level == 3 and .title == "Before") | .path') &&
   printf '%s\n' "$paths" | mdrefit prepare move --from-json - --to docs/before.md
 ```
 
@@ -830,19 +828,19 @@ paths=$(mdrefit query docs -F ndjson -e -s 'walk | sections | select(.level == 3
 Use `rg` to find Markdown files and change `workspace` to `working directory`. You can use the same pattern for a project rename such as `OldTool` to `mdrefit`. Every file must have a match in prose. A file with matches only in code rejects the request. With `--unique` or either context flag, every target must have exactly one eligible match.
 
 ```sh
-files=$(rg -l --path-separator / -g '*.md' 'workspace' docs) &&
+files=$(rg -l -g '*.md' 'workspace' docs) &&
   printf '%s\n' "$files" | mdrefit prepare update --from-lines - --scope prose --old workspace --new 'working directory'
 ```
 
 > [!TIP]
-> `--from-lines -` removes LF or CRLF and skips empty lines. It preserves surrounding spaces. Trim them in the producer if needed. Use virtual paths such as `docs/\[draft\].md` for a file named `docs/[draft].md`. The JSON route above preserves escaping automatically. On Windows, pass `--path-separator /` to `rg` or `fd`.
+> `--from-lines -` accepts both `/` and `\` as separators. It removes LF or CRLF, skips empty lines and preserves surrounding spaces. Use virtual paths such as `docs/\[draft\].md` for a file named `docs/[draft].md`. The JSON route above preserves escaping automatically.
 
 ### Preview removal of small assets
 
 Select non-Markdown assets within the 5 MiB file limit. The group must also fit the [20 MiB undo limit](/mdrefit/concepts/safety-and-transactions/#size-limits). **Leave this preview unapplied.** Both sample images are still in use, so expect unresolved link warnings.
 
 ```sh
-assets=$(mdrefit query assets -e -F ndjson -s 'walk_fs | select(.kind == "file" and .n_bytes <= 5242880) | .path') &&
+assets=$(mdrefit query assets -e -F ndjson -s 'traverse_fs | select(.kind == "file" and .n_bytes <= 5242880) | .path') &&
   printf '%s\n' "$assets" | mdrefit prepare remove --from-json -
 ```
 
@@ -957,13 +955,15 @@ From `guides/tutorials/first-note.md`, the link to `docs/guide.md` now goes up t
 
 If `--limit` hides rows, select `.stats` for the whole edit. Filtering only changes what you see. Apply and undo still cover the whole edit. After apply, the preview describes undo (`undo_preview` in JSON).
 
-Compare [`.trimmed` and `.diff`](/mdrefit/reference/query-fields/#edit-fields) to choose how much to review. Use `-s '.diff' -F raw` for the complete changes. To save a patch, omit the suffix and choose a new output file. Redirection overwrites an existing file.
+Use `-s '.changes[]'` without `--limit` to list every affected entry, including empty directories. For text changes, compare [`.trimmed` and `.diff`](/mdrefit/reference/query-fields/#edit-fields). Use `-s '.diff' -F raw` for the full text diff.
+
+Patch export rejects partial selections, binary content changes and empty directory changes. For supported edits, use the bare edit ID and choose a new output file. Redirection overwrites an existing file even if export fails.
 
 ```sh placeholder="MOVE_ID"
 mdrefit query MOVE_ID -F patch > edit.patch
 ```
 
-Patch export preserves the BOM, line endings and missing final newline. The ID, direction and warnings go to stderr. Partial selections, binary content changes and empty directory changes prevent export. Use the saved ID to apply these edits.
+The patch preserves changes to line endings, the BOM and the final newline. The ID, direction and warnings go to stderr. You can apply the saved ID even when patch export is unavailable.
 
 If writing files fails, see [Incomplete edits](/mdrefit/concepts/safety-and-transactions/#incomplete-edits).
 
@@ -997,7 +997,7 @@ warning: Unresolved reference [environment sample](../notes/environment.txt) in 
 List files changed only by automatic repairs.
 
 ```sh placeholder="REVIEW_FILTERS_ID"
-mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.derived) | .path' -F plain
+mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.derived) | .path'
 ```
 
 ```text title="stdout"
@@ -1012,14 +1012,18 @@ warning: Applying this edit changes 4 files.
 Apply preview · Edit ID: REVIEW_FILTERS_ID
 ```
 
-Read the content that would be deleted.
+This edit deletes one file, `notes/environment.txt`. Its `.before` value is a string, so `-F raw` preserves the original line endings.
 
 ```sh placeholder="REVIEW_FILTERS_ID"
-mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.action == "delete") | {path, before}' -F ndjson
+mdrefit query REVIEW_FILTERS_ID -s '.changes[] | select(.action == "delete") | .before' -F raw
 ```
 
 ```text title="stdout"
-{"path": "notes/environment.txt", "before": "Example environment\n\nWorking directory: checkout root\nInterpreter: Python 3.15 or later\nDependency manager: uv\n"}
+Example environment
+
+Working directory: checkout root
+Interpreter: Python 3.15 or later
+Dependency manager: uv
 ```
 
 ```text title="stderr"
@@ -1036,10 +1040,10 @@ mdrefit query REVIEW_FILTERS_ID -s '.changes | sort_by(.added + .removed) | reve
 ```
 
 ```text title="stdout"
-{"path": "notes/environment.txt", "added": 0, "removed": 5}
-{"path": "README.md", "added": 1, "removed": 1}
-{"path": "docs/guide.md", "added": 1, "removed": 1}
-{"path": "docs/install.md", "added": 0, "removed": 0}
+{"path":"notes/environment.txt","added":0,"removed":5}
+{"path":"README.md","added":1,"removed":1}
+{"path":"docs/guide.md","added":1,"removed":1}
+{"path":"docs/install.md","added":0,"removed":0}
 ```
 
 ```text title="stderr"
@@ -1053,7 +1057,7 @@ Apply preview · Edit ID: REVIEW_FILTERS_ID
 
 ### Read a preview in a script
 
-Choose [`-F json`](/mdrefit/reference/query-fields/#output-formats) when a script needs the review ID and warnings together. This POSIX shell example uses the standalone `jq` command to print warnings and review the diff only when preparation returned an ID. It never applies the edit.
+Choose [`-F json`](/mdrefit/reference/output-formats/) when a script needs the review ID and warnings together. This POSIX shell example uses the standalone `jq` command to print warnings and review the diff only when preparation returned an ID. It never applies the edit.
 
 ```sh
 review=$(mdrefit prepare move docs/setup.md docs/install.md -F json) &&
@@ -1096,7 +1100,7 @@ mdrefit query docs -s '.audit.broken[]' --fail-if-any -F ndjson
 meta: scanned=15 excluded=0 skipped=0 total=0
 ```
 
-Empty stdout and zero skipped files confirm a clean scan.
+All 15 expected documents were scanned. Check `scanned` and `excluded` against the intended scope. Empty stdout and `skipped=0` alone can also mean every file was excluded.
 
 <!-- /examples -->
 

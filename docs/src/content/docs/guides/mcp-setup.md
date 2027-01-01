@@ -14,6 +14,8 @@ Choose a stdio client that supports JSON Schema references (`$defs` and `$ref`).
 
 ## Client configuration
 
+Before upgrading an existing CLI or MCP installation, [finish any edits you need to keep](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history). Opening incompatible history can clear saved reviews and undo data across all workspaces, even before you apply an edit.
+
 Use Git or a local checkout until the [first PyPI release](#after-the-pypi-release). The client must be able to find [`uv` and `uvx`](https://docs.astral.sh/uv/) on its `PATH`. For Git installs it also needs Git and access to the repository.
 
 ### Register a CLI client
@@ -82,9 +84,9 @@ Replace the placeholder paths before copying. Use absolute paths with forward sl
 
 ## Verify the workspace
 
-Reload your client's MCP configuration and call `workspace` with `{}`. Check that `workspace` in the result is the absolute directory you intend to edit. For the example below, use a [copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
+Reload your client's MCP configuration and call `query` with `{"select":".children[].path"}`. Check the top-level paths against your project. For the example below, use a [copy of Project Atlas](/mdrefit/guides/getting-started/#example-workspace).
 
-If the directory is wrong or `null`, stop. Call `workspace` with `{"path":"/abs/path/to/atlas-demo"}` using your actual path, then check `workspace` again. See [workspace resolution order](#workspace-resolution-order) if you expected a different default.
+If the files differ, pass `"workspace": "/abs/path/to/atlas-demo"` with your actual path on each call or check the [workspace resolution order](#workspace-resolution-order).
 
 ### Read a section and check its links
 
@@ -108,17 +110,22 @@ Call `query` again with the same `root`. The `select` field takes the same [jq e
 
 ## Give an agent the mdrefit skill
 
-The optional `mdrefit` skill covers both the CLI and the five MCP tools. Choose the option your client supports.
+The optional `mdrefit` skill covers both the CLI and MCP. To publish it, append `--skill` to the server command (`mdrefit mcp --skill`) or add `"--skill"` after `"mcp"` in the argument list. Restart the server after changing the flag or updating the skill. The default server exposes the same editing tools without the skill.
+
+The client decides when to activate a skill. Reading a resource alone retrieves its text. Choose the option your client supports.
 
 - **MCP skills.** Select `mdrefit` from the skills your client discovers on the server.
-- **MCP resources.** Start with `skill://mdrefit/SKILL.md` or read any reference directly.
+- **MCP resources.** Start with `skill://mdrefit/SKILL.md` or read any reference directly. If your agent skips the skill, ask it to read the relevant resource explicitly. For example, “Read `skill://mdrefit/references/links.md` via MCP, then find the images linked from this directory.”
 - **Local skills.** For CLI use or a client that exposes only tools, copy the [`mdrefit` folder](https://github.com/Unril/mdrefit/tree/main/src/mdrefit/skills/mdrefit) from the matching checkout into your agent's skills directory. Keep `SKILL.md` and `references/` together. Refresh the copy when you upgrade.
 
 | What the agent needs | Resource URI |
 | - | - |
-| Common CLI and MCP workflows | `skill://mdrefit/references/workflows.md` |
-| All mdrefit jq fields and functions | `skill://mdrefit/references/jq.md` |
-| CLI input forms, shared options and output formats | `skill://mdrefit/references/cli.md` |
+| Traversal, node fields and edit reviews | `skill://mdrefit/references/mdrefit-jq.md` |
+| Document metadata and frontmatter filters | `skill://mdrefit/references/frontmatter.md` |
+| Linked assets, broken links and retargeting | `skill://mdrefit/references/links.md` |
+| Edit scopes, placement, patches and recovery | `skill://mdrefit/references/editing.md` |
+| Generated Markdown, indexes and tables of contents | `skill://mdrefit/references/generation.md` |
+| CLI input forms, shared options and output formats | `skill://mdrefit/references/mdrefit-cli.md` |
 
 Use your client's resource reader for `skill://` URIs. The `query` tool takes a path or an edit ID.
 
@@ -130,7 +137,7 @@ If you want to review the edit yourself, set that expectation in your first mess
 
 Use the following tool calls in order. When a result is truncated, continue with `skip=next_skip` before deciding what to do.
 
-1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Then query `{"root":"docs/tutorials","select":"walk | .backlinks[]?"}`. Here `walk` visits the folder and its descendants, and `.backlinks[]?` lists incoming links wherever that field is available.
+1. List the destination's parent with `query` and `{"root":"docs","select":".children[].name"}`. Stop if `guides` is present. Then query `{"root":"docs/tutorials","select":"traverse | .backlinks[]"}` for incoming links to the folder and its descendants.
 2. Call `prepare_edit` once. Even a single step goes in an array. Preparation saves the review without changing the files.
 
    ```json
@@ -250,13 +257,14 @@ Treat a section like a small file. In Project Atlas, call `query` with `{"root":
 | A heading, repeated text or frontmatter | `update` with the appropriate [scope](/mdrefit/guides/cli-workflows/#scoped-updates-and-contextual-edits). |
 | A document or closing definitions | `patch` on the document after frontmatter, or target `@references` directly. |
 
-If a hunk fails to match, read the current target with `query` and its exact path. Check the path and surrounding lines, then prepare a new patch against that text.
+Send only the hunks. Omit file headers, unified diff coordinates and patch wrappers. If a hunk fails to match, read the current target with `query` and its exact path. Check the path and surrounding lines, then prepare a new patch against that text.
 
-## Five MCP tools
+When inserting a section, start its content with the heading. To add a blank line before it, patch the preceding body in the same edit. For example, `"@@\n Run tests.\n+\n"` adds a blank line after the exact line `Run tests.`.
+
+## MCP tools
 
 | Tool | Purpose |
 | - | - |
-| `workspace` | Inspect, set, or reset the active scoped workspace root |
 | `query` | Inspect a live path or an edit by ID, including its projected files and diff |
 | `prepare_edit` | Review an ordered array of `move`, `copy`, `insert`, `remove`, `update` or `patch` steps |
 | `apply_edit` | Apply a pending or undone edit, or verify a committed edit |
@@ -281,7 +289,7 @@ Both interfaces can query Markdown, prepare ordered edits, review changes, apply
 Every read and edit tool accepts an optional per-call `workspace` override (absolute directory or `~`-expanded). The server resolves the active root in this order:
 
 1. Per-call `workspace` argument (`"argument"`).
-2. Active scoped `workspace(path=...)` override (`"override"`).
+2. Active conversation override if enabled (`"override"`).
 3. Explicit server startup `--workspace` / `-W` flag (`"server"`).
 4. `MCP_WORKSPACE_ROOT` environment variable (`"env"`).
 5. Workspace roots in Codex `_meta["x-codex-turn-metadata"]["workspaces"]` (`"client"` for one root or `"client_cwd"` when the server runs in one of several roots).
@@ -289,7 +297,7 @@ Every read and edit tool accepts an optional per-call `workspace` override (abso
 
 For other clients, set `MCP_WORKSPACE_ROOT`, pass `workspace` per call or start the server in the target directory. mdrefit only reads roots from Codex turn metadata.
 
-Use `workspace(path="/abs/path")` to set an override or `workspace(reset=true)` to clear it. Call `workspace()` to check the active root and scope.
+For Antigravity sessions without an associated workspace, start `mdrefit mcp --workspace-tool`. This adds the `workspace` tool. Pass `{"path":"/abs/path"}` to set the project, `{}` to inspect it or `{"reset":true}` to clear the override.
 
 Only a nonblank `antigravity.google/conversation_id` string in the request metadata gives a conversation its own override. Otherwise, clients using the same server process share the `default` override, which takes precedence over client-provided roots. On a shared server, pass `workspace` explicitly to every query, preview, apply and undo.
 
@@ -303,7 +311,7 @@ Only a nonblank `antigravity.google/conversation_id` string in the request metad
 
 Once `0.1.0` is available on PyPI, use the command for your client below. If you already registered mdrefit, edit its launch command instead of adding a second server. Keep your workspace and environment settings.
 
-For JSON configuration, set `"command": "uvx"` and `"args": ["--python", "3.15", "mdrefit", "mcp"]`. Restart the server and call `workspace()` to confirm the root.
+For JSON configuration, set `"command": "uvx"` and `"args": ["--python", "3.15", "mdrefit", "mcp"]`. Restart the server and [verify the workspace](#verify-the-workspace).
 
 :::code-tabs{sync="client"}
 

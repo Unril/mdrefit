@@ -24,13 +24,31 @@ from mdrefit.query import QueryRoot, VfsQuery
 from tests.cli.helpers import make_cli
 
 
-def test_invalid_windows_separator_explains_virtual_path_syntax() -> None:
-    cli = make_cli()
-    assert cli.run(["query", r".\docs\guide.md"]) == ExitCode.INVALID_INPUT
+@pytest.mark.parametrize(
+    ("args", "data"),
+    [
+        (["remove"], [r".\docs\guide.md"]),
+        ([], [{"op": "remove", "paths": [r".\docs\guide.md"]}]),
+    ],
+)
+def test_json_paths_still_require_forward_slashes(
+    args: list[str], data: list[object]
+) -> None:
+    cli = make_cli(stdin=json.dumps(data))
+    assert cli.run(["prepare", *args, "--from-json", "-"]) == ExitCode.INVALID_INPUT
     assert "Use '/' between path segments" in cli.err.getvalue()
+    assert not cli.calls
 
 
-@pytest.mark.parametrize("fmt", ["raw", "plain", "table"])
+@pytest.mark.parametrize("target", [r"..\out.md", r"C:\out.md", r".\C:\out.md"])
+def test_backslashes_do_not_allow_external_writes(target: str) -> None:
+    cli = make_cli()
+    assert cli.run(["prepare", "remove", target]) == ExitCode.INVALID_INPUT
+    assert "INVALID_PATH" in cli.err.getvalue()
+    assert not cli.calls
+
+
+@pytest.mark.parametrize("fmt", ["raw", "table"])
 def test_output_error_after_registration_preserves_id_as_one_json_error(
     fmt: str,
 ) -> None:
@@ -44,7 +62,7 @@ def test_output_error_after_registration_preserves_id_as_one_json_error(
                 "remove",
                 "a.md",
                 "--result",
-                "42",
+                "[1]",
                 "-F",
                 fmt,
             ]
@@ -119,6 +137,30 @@ def test_command_typo_suggests_query() -> None:
     assert 'Did you mean "query"' in cli.err.getvalue()
 
 
+@pytest.mark.parametrize(
+    ("args", "option"),
+    [
+        (["--error-format", "json", "--color", "invalid", "query"], "--color"),
+        (["--color", "invalid", "--error-format=json", "query"], "--color"),
+        (["--error-format", "json", "--workspace"], "--workspace"),
+    ],
+)
+def test_global_option_errors_respect_json(args: list[str], option: str) -> None:
+    cli = make_cli()
+    assert cli.run(args) == ExitCode.INVALID_INPUT
+    assert not cli.out.getvalue()
+    error = json.loads(cli.err.getvalue())
+    assert error["code"] == "INVALID_OPERATION"
+    assert option in error["message"]
+
+
+def test_error_format_after_option_delimiter_is_literal() -> None:
+    cli = make_cli()
+    args = ["--color", "invalid", "query", "--", "--error-format", "json"]
+    assert cli.run(args) == ExitCode.INVALID_INPUT
+    assert cli.err.getvalue().startswith("mdrefit: ")
+
+
 def test_command_typo_json() -> None:
     cli = make_cli()
     assert cli.run(["--error-format", "json", "qury"]) == ExitCode.INVALID_INPUT
@@ -145,6 +187,16 @@ def test_missing_update_scope_names_choices() -> None:
     )
     assert "--scope" in cli.err.getvalue()
     assert "all, prose, body, heading, file_link" in cli.err.getvalue()
+    assert not cli.calls
+
+
+def test_whole_section_update_requires_old_before_dispatch() -> None:
+    cli = make_cli()
+    assert (
+        cli.run(["prepare", "update", "a.md/# A", "--scope", "all", "--new", "x"])
+        == ExitCode.INVALID_INPUT
+    )
+    assert "old" in cli.err.getvalue()
     assert not cli.calls
 
 
@@ -450,6 +502,13 @@ def test_interactive_update_requires_new() -> None:
             "--argjson",
             id="query-bad-argjson",
         ),
+        pytest.param(
+            ["query", "docs", "--argjson", "x", "NaN"],
+            "",
+            ExitCode.INVALID_INPUT,
+            "--argjson",
+            id="query-nonfinite-argjson",
+        ),
     ],
 )
 def test_cli_input_validation_errors(
@@ -473,6 +532,8 @@ def test_cli_input_validation_errors(
             "subcommand",
             id="prepare-unknown-flag",
         ),
+        pytest.param(["query", "--unknown[1]"], "unknown option", "invalid_path"),
+        pytest.param(["query", "-0"], "invalid_operation", "unknown option"),
         pytest.param(["apply", "-0"], "invalid_operation", None, id="apply-zero"),
         pytest.param(
             ["undo", "-01"], "invalid_operation", None, id="undo-leading-zero"

@@ -26,7 +26,7 @@ from .batch import (
     FsMove,
     index_path_changes,
 )
-from .locks import is_compensable
+from .signals import is_compensable
 from .workspace import (
     FileIdentity,
     FilePermissions,

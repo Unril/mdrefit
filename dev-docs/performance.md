@@ -44,7 +44,7 @@ Compare medians and dispersion on the same machine, with the same inputs and dep
 Fixture setup is outside the measurement. The timed work depends on the workflow.
 
 - Each edit case first verifies the published and restored bytes outside the timed rounds. Each round starts with fresh history and measures full diff preparation, publication and undo on real files.
-- The ignore scan and heading query reuse a `VfsQuery` and construct a fresh `FileSystem` on each iteration. The scan selects `walk_fs | documents | .path`. The heading query returns section paths and line numbers from one document.
+- The ignore scan and heading query reuse a `VfsQuery` and construct a fresh `FileSystem` on each iteration. The scan selects `traverse_fs | documents | .path`. The heading query returns section paths and line numbers from one document.
 - The paragraph benchmarks scan in-memory strings.
 
 The measurements exclude MCP transport and model latency. Earlier tree and ignore benchmarks traversed different nodes or produced different output. Compare timings only for equivalent workloads.
@@ -80,7 +80,7 @@ Use the workload that triggers the symptom. Compare call counts before changing 
 | - | - |
 | Folder rename slows down with many referring pages | Look for repeated parsing and link scans of unchanged documents within one pass. Check that link-free pages skip parsing and that revision reads use the observed file size. |
 | Replacement cost grows rapidly with match count | Check whether each match rebuilds the entire address map or walks every section. Collect offsets in one forward pass and refresh addresses only when headings or paths change. |
-| A file listing reads Markdown | Start with a directory root, `walk_fs` and only `path`, `kind` and `n_bytes`. Expect zero content reads. Format fields need bytes, line and character counts need text, and sections need Markdown parsing. Check [field loading](./architecture-contracts.md#query-field-loading) before adding a cache. |
+| A file listing reads Markdown | Start with a directory root, `traverse_fs` and only `path`, `kind` and `n_bytes`. Expect zero content reads. Format fields need bytes, line and character counts need text, and sections need Markdown parsing. Check [field loading](./architecture-contracts.md#query-field-loading) before adding a cache. |
 | Directory traversal repeats filesystem work | Look for repeated metadata calls and ignore-rule parsing. Reuse observations within a pass while retaining live checks before each visible write. |
 | A short CLI pipeline spends most of its time starting up | Profile imports separately. Keep MCP startup and optional renderers off the plain data path. |
 
