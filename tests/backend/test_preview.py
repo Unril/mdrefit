@@ -3,10 +3,10 @@
 import os
 import shutil
 import subprocess
-from difflib import unified_diff
+from difflib import SequenceMatcher, unified_diff
 from pathlib import Path, PurePosixPath
 from typing import cast
-from unittest.mock import PropertyMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
 from dirty_equals import IsPartialDict
@@ -417,7 +417,10 @@ def test_jq_filters_before_rendering_and_reuses_the_selected_diff(
     query = VfsQuery(
         select='.changes[] | select(.path == "b.md") | [.diff, .diff]',
     )
-    with patch("mdrefit.domain.diff.unified_diff", wraps=unified_diff) as render:
+    from mdrefit.domain import preview as preview_mod
+    from mdrefit.domain.diff import render_file
+
+    with patch.object(preview_mod, "render_file", wraps=render_file) as render:
         page = backend.query(edit.edit_id, query=query)
 
     (pair,) = cast(tuple[list[str]], page.items)
@@ -1068,18 +1071,29 @@ def test_changes_follow_review_direction_across_apply_and_undo(tmp_path: Path) -
         Insert(content="new\n", destination=VfsDestination.parse("docs/new.md")),
     )
     query = VfsQuery(select=".changes[].path")
-    expected = tuple(
-        row["path"] for row in cast(tuple[dict[str, str], ...], edit.items)
+    expected_forward = (
+        "a.md",
+        "archive/edit.md",
+        "archive/new.md",
+        "docs/remove.md",
+        "docs/new.md",
+        "archive/asset.bin",
+        "archive/untouched.md",
     )
-    assert "archive/untouched.md" in expected
-    assert "docs/remove.md" in expected
-    assert backend.query(edit.edit_id, query=query).items == expected
+    expected_inverse = (
+        "docs/new.md",
+        "a.md",
+        "docs/edit.md",
+        "archive/new.md",
+        "docs/remove.md",
+        "docs/asset.bin",
+        "docs/untouched.md",
+    )
+    assert backend.query(edit.edit_id, query=query).items == expected_forward
     backend.apply(edit.edit_id)
-    inverse = backend.query(edit.edit_id, query=query)
-    assert "docs/remove.md" in inverse.items
-    assert "docs/untouched.md" in inverse.items
+    assert backend.query(edit.edit_id, query=query).items == expected_inverse
     backend.undo(edit.edit_id)
-    assert backend.query(edit.edit_id, query=query).items == expected
+    assert backend.query(edit.edit_id, query=query).items == expected_forward
 
 
 def test_projected_workspace_includes_untouched_backlinks_and_skips_removed_files(
@@ -1215,9 +1229,8 @@ def test_edit_operations_query_describes_move_remove_and_patch(tmp_path: Path) -
 def test_review_line_totals_populates_counts_cache(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Calling line_totals() caches per-file line counts so summaries/counts do not re-diff."""
-    from unittest.mock import MagicMock
-
+    """Calling line_totals() caches per-file diff state so summaries, counts, and renders share one diff."""
+    from mdrefit.domain import diff as diff_mod
     from mdrefit.domain import preview as preview_mod
     from mdrefit.jq.edits import summaries
 
@@ -1231,8 +1244,8 @@ def test_review_line_totals_populates_counts_cache(
         workspace=FileSystem(Snapshot({})).workspace,
         batch=BatchPreview(files=(item,)),
     )
-    spy = MagicMock(wraps=unified_diff)
-    monkeypatch.setattr("mdrefit.domain.diff.unified_diff", spy)
+    spy = MagicMock(wraps=SequenceMatcher)
+    monkeypatch.setattr(diff_mod, "SequenceMatcher", spy)
 
     assert review.line_totals() == "+2 -1"
     rows = list(summaries(review, patch=False))
@@ -1246,7 +1259,109 @@ def test_review_line_totals_populates_counts_cache(
         }
     ]
     assert review.counts(review.entries[0]) == (2, 1)
+    assert "+new\n+line\n" in review.render(review.entries[0], full=True)
+    assert "+new\n+line" in review.render(review.entries[0], full=False)
     assert spy.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "expected_counts", "trimmed_marker"),
+    [
+        (b"alpha", b"beta", (1, 1), "\\ No newline at end of file"),
+        (b"alpha\n", b"alpha", (1, 1), "\\ No newline at end of file"),
+        (b"a\nb\nc\nd", b"a\nb\nX\nd", (1, 1), "\\ No newline at end of file"),
+        (
+            b"prefix " + b"x" * 300 + b" old\n",
+            b"prefix " + b"x" * 300 + b" new\n",
+            (1, 1),
+            "…[omitted]…",
+        ),
+        (
+            "\n".join(f"old {i}" for i in range(12)).encode() + b"\n",
+            "\n".join(f"new {i}" for i in range(12)).encode() + b"\n",
+            (12, 12),
+            "... (6 added lines omitted) ...",
+        ),
+    ],
+    ids=[
+        "no-trailing-lf-both",
+        "no-trailing-lf-after",
+        "no-trailing-lf-multiline",
+        "long-clipped-line",
+        "elided-run",
+    ],
+)
+def test_shared_diff_matches_unified_diff_for_text_changes(
+    before: bytes,
+    after: bytes,
+    expected_counts: tuple[int, int],
+    trimmed_marker: str,
+) -> None:
+    """line_totals, counts, full Git patch, and trimmed preview agree with difflib.unified_diff."""
+    from mdrefit.domain.text import split_lines_keepends
+
+    path = PurePosixPath("sample.md")
+    review = _review(FileBatch((FileChange(path=path, before=before, after=after),)))
+    (entry,) = review.entries
+    assert review.line_totals() == f"+{expected_counts[0]} -{expected_counts[1]}"
+    assert review.counts(entry) == expected_counts
+
+    full_patch = review.render(entry, full=True)
+    trimmed = review.render(entry, full=False, max_lines=40)
+    assert review.counts(entry) == expected_counts
+    assert trimmed_marker in trimmed
+
+    item = entry.edit
+    assert item is not None
+    expected_hunks = unified_diff(
+        split_lines_keepends(item.before or ""),
+        split_lines_keepends(item.after or ""),
+        fromfile="a/sample.md",
+        tofile="b/sample.md",
+        n=3,
+    )
+    expected_body = [
+        shown
+        for raw in expected_hunks
+        for shown in (
+            [raw.removesuffix("\n")]
+            if raw.endswith("\n")
+            else [raw, "\\ No newline at end of file"]
+        )
+    ]
+    patch_body = [
+        line for line in full_patch.splitlines() if not line.startswith("diff --git ")
+    ]
+    assert patch_body == expected_body
+
+
+@pytest.mark.parametrize(
+    ("name", "before", "after", "full_marker", "trimmed_marker"),
+    [
+        ("empty.md", None, b"", "new file mode 100644", "(empty file created)"),
+        ("empty.md", b"", None, "deleted file mode 100644", "(empty file removed)"),
+        ("asset.bin", b"\x00\x01", b"\x00\x02", "Binary files", "Binary files"),
+        ("asset.bin", None, b"\xff\xfe", "Binary files", "Binary files"),
+    ],
+    ids=["empty-create", "empty-delete", "binary-modify", "binary-create"],
+)
+def test_shared_diff_zero_counts_for_empty_and_binary_files(
+    name: str,
+    before: bytes | None,
+    after: bytes | None,
+    full_marker: str,
+    trimmed_marker: str,
+) -> None:
+    """Empty and binary transitions keep zero counts and expected markers across renders."""
+    review = _review(
+        FileBatch((FileChange(path=PurePosixPath(name), before=before, after=after),))
+    )
+    (entry,) = review.entries
+    assert review.line_totals() == "+0 -0"
+    assert review.counts(entry) == (0, 0)
+    assert full_marker in review.render(entry, full=True)
+    assert trimmed_marker in review.render(entry, full=False, max_lines=40)
+    assert review.counts(entry) == (0, 0)
 
 
 def test_review_sides_treats_utf8_with_nul_byte_as_binary() -> None:

@@ -4,6 +4,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
+from mdrefit.domain.links import format_markdown_link
 from mdrefit.domain.paths import VfsPath
 from mdrefit.errors import InputErrorCode
 from mdrefit.jq.selection import Selection
@@ -55,9 +56,12 @@ def test_link_from_a_document_directory_or_root(origin: str, href: str) -> None:
         "https://example.com",
         "mailto:me",
         r"docs\\out.md",
+        None,
+        123,
+        ["docs"],
     ],
 )
-def test_link_from_rejects_origins_outside_the_workspace(origin: str) -> None:
+def test_link_from_rejects_origins_outside_the_workspace(origin: object) -> None:
     target = {"kind": "file", "path": "docs/a.txt", "name": "a.txt"}
     selection = Selection.compile("md_link_from($origin)", variables={"origin": origin})
     with raises_input(InputErrorCode.INVALID_QUERY, match="md_link_from"):
@@ -87,8 +91,8 @@ def test_links_escape_labels_and_paths_and_skip_empty_fragments() -> None:
         root=VfsPath.parse("docs"),
     )
     assert page.items == (
-        r"See [\[new\] #1(2).md](docs/%5Bnew%5D%20%231%282%29.md)",
-        "See [!!!]()",
+        r"See [\[new\] #1(2).md](%5Bnew%5D%20%231%282%29.md)",
+        "See [!!!](%5Bnew%5D%20%231%282%29.md)",
     )
 
 
@@ -117,13 +121,14 @@ def test_absolute_tree_keeps_its_address_but_links_from_the_workspace(
     page = query_vfs(
         FileSystem(tmp_path).workspace,
         VfsQuery(
-            select='traverse | sections | [.document, md_link_from("lists/"), md_link_from("/")]'
+            select='traverse | sections | [.document, md_link, md_link_from("lists/"), md_link_from("/")]'
         ),
         root=VfsPath.parse_read(docs.as_posix()),
     )
     assert page.items == (
         [
             guide.as_posix(),
+            "[Guide](guide.md#guide)",
             "[Guide](../docs/guide.md#guide)",
             "[Guide](/docs/guide.md#guide)",
         ],
@@ -205,11 +210,11 @@ def test_toc_applies_each_maximum_emitted_by_a_single_filter() -> None:
     ).workspace
     page = query_vfs(workspace, VfsQuery(select="toc(range(2; 4))"))
     assert page.items == (
-        "- [Guide](#guide)",
-        "- [FAQ](#faq)",
-        "- [Guide](#guide)",
-        "  - [Intro](#intro)",
-        "- [FAQ](#faq)",
+        "- [Guide](guide.md#guide)",
+        "- [FAQ](guide.md#faq)",
+        "- [Guide](guide.md#guide)",
+        "  - [Intro](guide.md#intro)",
+        "- [FAQ](guide.md#faq)",
     )
 
 
@@ -251,3 +256,197 @@ def test_subsection_toc_indents_from_the_selected_section_across_level_gaps(
         root=VfsPath.parse("guide.md/# Guide/## Setup"),
     )
     assert page.items == ("- [Install](#install)", "  - [Windows](#windows)")
+
+
+def test_directory_queries_link_relative_to_selected_directory() -> None:
+    workspace = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath("docs/guide.md"): b"# Introduction\n## Setup\n",
+                PurePosixPath("docs/api.md"): b"# Introduction\n",
+                PurePosixPath("docs/assets/logo.png"): b"png",
+            }
+        )
+    ).workspace
+
+    docs_toc = query_vfs(workspace, VfsQuery(select="toc"), root=VfsPath.parse("docs"))
+    assert docs_toc.items == (
+        "- [Introduction](api.md#introduction)",
+        "- [Introduction](guide.md#introduction)",
+        "  - [Setup](guide.md#setup)",
+    )
+
+    root_toc = query_vfs(workspace, VfsQuery(select="toc"))
+    assert root_toc.items == (
+        "- [Introduction](docs/api.md#introduction)",
+        "- [Introduction](docs/guide.md#introduction)",
+        "  - [Setup](docs/guide.md#setup)",
+    )
+
+    docs_sections = query_vfs(
+        workspace,
+        VfsQuery(select="traverse | sections | md_link"),
+        root=VfsPath.parse("docs"),
+    )
+    assert docs_sections.items == (
+        "[Introduction](api.md#introduction)",
+        "[Introduction](guide.md#introduction)",
+        "[Setup](guide.md#setup)",
+    )
+
+    docs_all = query_vfs(
+        workspace,
+        VfsQuery(select="traverse | md_link"),
+        root=VfsPath.parse("docs"),
+    )
+    assert docs_all.items == (
+        "[api.md](api.md)",
+        "[Introduction](api.md#introduction)",
+        "[logo.png](assets/logo.png)",
+        "[guide.md](guide.md)",
+        "[Introduction](guide.md#introduction)",
+        "[Setup](guide.md#setup)",
+    )
+
+    override = query_vfs(
+        workspace,
+        VfsQuery(select='traverse | sections | md_link_from("out/")'),
+        root=VfsPath.parse("docs"),
+    )
+    assert override.items == (
+        "[Introduction](../docs/api.md#introduction)",
+        "[Introduction](../docs/guide.md#introduction)",
+        "[Setup](../docs/guide.md#setup)",
+    )
+
+
+def test_document_and_section_queries_keep_local_section_links() -> None:
+    workspace = FileSystem(
+        Snapshot({PurePosixPath("docs/guide.md"): b"# Introduction\n## Setup\n"})
+    ).workspace
+
+    doc_link = query_vfs(
+        workspace, VfsQuery(select="md_link"), root=VfsPath.parse("docs/guide.md")
+    )
+    assert doc_link.items == ("[guide.md](docs/guide.md)",)
+
+    doc_toc = query_vfs(
+        workspace, VfsQuery(select="toc"), root=VfsPath.parse("docs/guide.md")
+    )
+    assert doc_toc.items == (
+        "- [Introduction](#introduction)",
+        "  - [Setup](#setup)",
+    )
+
+    section_links = query_vfs(
+        workspace,
+        VfsQuery(select="md_link, toc"),
+        root=VfsPath.parse("docs/guide.md/# Introduction"),
+    )
+    assert section_links.items == (
+        "[Introduction](#introduction)",
+        "- [Setup](#setup)",
+    )
+
+
+@pytest.mark.parametrize("use_absolute", [False, True], ids=["relative", "absolute"])
+def test_external_same_drive_directory_query_links_relative_to_directory(
+    tmp_path: Path, use_absolute: bool
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    external = tmp_path / "notes"
+    (external / "sub").mkdir(parents=True)
+    (external / "guide.md").write_bytes(b"# Intro\n")
+    (external / "sub" / "api.md").write_bytes(b"# API\n")
+    (external / "logo.png").write_bytes(b"png")
+
+    workspace = FileSystem(project).workspace
+    root = VfsPath.parse_read(external.as_posix() if use_absolute else "../notes")
+
+    toc = query_vfs(workspace, VfsQuery(select="toc"), root=root)
+    assert toc.items == (
+        "- [Intro](guide.md#intro)",
+        "- [API](sub/api.md#api)",
+    )
+
+    all_links = query_vfs(workspace, VfsQuery(select="traverse | md_link"), root=root)
+    assert all_links.items == (
+        "[guide.md](guide.md)",
+        "[Intro](guide.md#intro)",
+        "[logo.png](logo.png)",
+        "[api.md](sub/api.md)",
+        "[API](sub/api.md#api)",
+    )
+
+
+def test_cross_drive_directory_query_links_relative_to_selected_directory() -> None:
+    source = "D:/notes"
+    origin = ("D:", "notes", "")
+    section = {
+        "kind": "section",
+        "document": "D:/notes/guide.md",
+        "title": "Intro",
+        "slug": "intro",
+    }
+    doc = {"kind": "document", "path": "D:/notes/guide.md", "name": "guide.md"}
+    asset = {"kind": "file", "path": "D:/notes/sub/logo.png", "name": "logo.png"}
+    link_filter = Selection.compile("md_link")
+
+    assert tuple(
+        link_filter.run(section, source=source, relative=None, output_origin=origin)
+    ) == ("[Intro](guide.md#intro)",)
+    assert tuple(
+        link_filter.run(doc, source=source, relative=None, output_origin=origin)
+    ) == ("[guide.md](guide.md)",)
+    assert tuple(
+        link_filter.run(asset, source=source, relative=None, output_origin=origin)
+    ) == ("[logo.png](sub/logo.png)",)
+
+    for expr in ('md_link_from("out/")', 'md_link_from("/")'):
+        with raises_input(InputErrorCode.INVALID_QUERY, match="across drives"):
+            tuple(
+                Selection.compile(expr).run(
+                    section, source=source, relative=None, output_origin=origin
+                )
+            )
+
+    with raises_input(InputErrorCode.INVALID_QUERY, match="across drives"):
+        tuple(
+            link_filter.run(
+                section,
+                source=source,
+                relative=None,
+                output=VfsPath.parse("index.md"),
+            )
+        )
+
+    other_drive = {
+        "kind": "document",
+        "path": "C:/workspace/other.md",
+        "name": "other.md",
+    }
+    with raises_input(InputErrorCode.INVALID_QUERY, match="across drives"):
+        tuple(
+            link_filter.run(
+                other_drive, source=source, relative=None, output_origin=origin
+            )
+        )
+
+
+@pytest.mark.parametrize("source_root", ["D:/notes", "D:/notes/a.md"])
+def test_format_markdown_link_cross_drive_file_origin_uses_local_fragment(
+    source_root: str,
+) -> None:
+    assert (
+        format_markdown_link(
+            kind="section",
+            label="Intro",
+            target="D:/notes/a.md",
+            slug="intro",
+            origin=("D:", "notes", "a.md"),
+            source_root=source_root,
+            relative_root=None,
+        )
+        == "[Intro](#intro)"
+    )

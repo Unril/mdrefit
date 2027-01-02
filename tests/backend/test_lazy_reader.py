@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from mdrefit._compat import freeze
+from mdrefit.backend import EditId
 from mdrefit.common import MAX_FILE_BYTES
 from mdrefit.domain.changes import FileDigest, Relocation
 from mdrefit.domain.documents import Document
@@ -15,6 +16,7 @@ from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Update, UpdateScope
 from mdrefit.domain.paths import VfsPath, VfsPathPart
 from mdrefit.domain.workspace import ListingOptions, VfsEntryKind
+from mdrefit.engine import AppliedEdit
 from mdrefit.errors import Reason, StorageErrorCode
 from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.batch import (
@@ -48,6 +50,7 @@ from .support import (
     commit_validated,
     move_file,
     plan,
+    prepare_undo,
     publish,
 )
 from .support import section_update as update
@@ -131,7 +134,7 @@ def test_body_transaction_does_not_discover_unrelated_markdown() -> None:
     retry = CountingReader(live)
     committed.verify_applied(retry)
     undo = CountingReader(live)
-    assert publish(live, committed.prepare_undo(undo).inverse) == base
+    assert publish(live, prepare_undo(committed, undo).inverse) == base
     assert not any(fs.listed for fs in (reader, apply, retry, undo))
     for fs in (reader, apply, retry, undo):
         assert fs.text_reads == [path]
@@ -161,7 +164,7 @@ def test_mixed_eol_physical_move_reads_no_text_without_link_repair() -> None:
     retry = CountingReader(live)
     committed.verify_applied(retry)
     undo = CountingReader(live)
-    assert publish(live, committed.prepare_undo(undo).inverse) == base
+    assert publish(live, prepare_undo(committed, undo).inverse) == base
     assert not any(pass_reader.read for pass_reader in (fs, apply, retry, undo))
 
 
@@ -233,17 +236,17 @@ def test_prefix_relocation_rewrites_destination_in_source_format_without_reading
     validated = tx.revalidate(FileSystem(base))
     committed, live = commit_validated(base, validated)
     committed.verify_applied(FileSystem(live))
-    assert publish(live, committed.prepare_undo(FileSystem(live)).inverse) == base
+    assert publish(live, prepare_undo(committed, FileSystem(live)).inverse) == base
     added = Snapshot(
         dict(live.files) | {destination / "late.bin": b"\xff"}, live.directories
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(FileSystem(added))
+        prepare_undo(committed, FileSystem(added))
 
 
 def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
     path = PurePosixPath("guide.md")
-    original = FileIdentity(1, 1)
+    original = FileIdentity(device=1, inode=1)
     raw = b"## Installation\n\nUse Python.\n"
     base = Snapshot({path: raw}, identities={path: original})
     tx, preview = plan(FileSystem(base), (update("Python", "Rust"),))
@@ -256,7 +259,7 @@ def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
         (change,) = preview.batch.files
         assert (change.before, change.after) == (raw, expected)
 
-    late = Snapshot({path: raw}, identities={path: FileIdentity(1, 2)})
+    late = Snapshot({path: raw}, identities={path: FileIdentity(device=1, inode=2)})
     # Surviving text files revalidate logically across inode changes; publish TOCTOU stays strict.
     revalidated = tx.revalidate(FileSystem(late))
     refreshed = revalidated.candidate.batch.guards[path]
@@ -272,14 +275,17 @@ def test_revalidation_refreshes_guards_without_mutating_the_preview() -> None:
         )
     assert_original_preview()
     published = Snapshot(
-        publish(base, validated.candidate).files, identities={path: FileIdentity(1, 3)}
+        publish(base, validated.candidate).files,
+        identities={path: FileIdentity(device=1, inode=3)},
     )
     committed = commit_published(validated, published)
     assert committed.summary == validated.candidate.effects
     committed.verify_applied(FileSystem(published))
-    atomically_saved = Snapshot(published.files, identities={path: FileIdentity(1, 9)})
+    atomically_saved = Snapshot(
+        published.files, identities={path: FileIdentity(device=1, inode=9)}
+    )
     committed.verify_applied(FileSystem(atomically_saved))
-    inverse = committed.prepare_undo(FileSystem(atomically_saved)).inverse
+    inverse = prepare_undo(committed, FileSystem(atomically_saved)).inverse
     restored = publish(atomically_saved, inverse)
     assert restored.files == base.files
     assert_original_preview()
@@ -361,7 +367,7 @@ def test_include_ignored_glob_skips_unrelated_ignored_dirs_and_propagates_to_rel
     committed, applied = commit(base, tx)
     assert applied.files[PurePosixPath("ignored.md")] == b"See [Guide](manual.md).\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -441,7 +447,7 @@ def test_list_directory_skips_symlinks_while_resolve_rejects_them(
 
 def test_opaque_file_undo_guards_current_identity_without_reading_bytes() -> None:
     old, new = PurePosixPath("asset.bin"), PurePosixPath("docs/asset.bin")
-    identity = FileIdentity(1, 17)
+    identity = FileIdentity(device=1, inode=17)
     base = Snapshot({old: b"\xff"}, identities={old: identity})
     tx, _ = plan(CountingReader(base), (move_file(old, new),))
     validated = tx.revalidate(CountingReader(base))
@@ -454,10 +460,10 @@ def test_opaque_file_undo_guards_current_identity_without_reading_bytes() -> Non
     live = CountingReader(published)
     committed.verify_applied(live)
     assert not live.read
-    replacement = FileIdentity(1, 18)
+    replacement = FileIdentity(device=1, inode=18)
     replaced = Snapshot({new: b"\xfe"}, identities={new: replacement})
     current = CountingReader(replaced)
-    inverse = committed.prepare_undo(current).inverse
+    inverse = prepare_undo(committed, current).inverse
     assert not current.read
     restored = publish(replaced, inverse)
     assert restored.files == {old: b"\xfe"}
@@ -609,7 +615,7 @@ def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refre
     path = PurePosixPath("guide.md")
     initial = Snapshot(
         {path: b"## Installation\n\nUse Python.\n\nStore data in SQLite.\n"},
-        identities={path: FileIdentity(1, 1)},
+        identities={path: FileIdentity(device=1, inode=1)},
     )
     inodes = count(2)
     first, _ = plan(initial, (update("Python", "Rust"),))
@@ -626,13 +632,18 @@ def test_overlapping_text_edits_succeed_across_inode_changes_without_guard_refre
     first_committed.verify_applied(after_both)
     second_committed.verify_applied(after_both)
 
-    first_inv = first_committed.prepare_undo(after_both).inverse
+    first_inv = first_committed.prepare_undo(
+        after_both,
+        later_committed=(
+            AppliedEdit(edit_id=EditId("00000002"), transaction=second_committed),
+        ),
+    ).inverse
     after_undo_first = publish(after_both, first_inv, inodes=inodes)
     assert after_undo_first.files[path] == (
         b"## Installation\n\nUse Python.\n\nStore data in PostgreSQL.\n"
     )
 
-    second_inv = second_committed.prepare_undo(after_undo_first).inverse
+    second_inv = prepare_undo(second_committed, after_undo_first).inverse
     restored = publish(after_undo_first, second_inv, inodes=inodes)
     assert restored.files == initial.files
     revisions = (initial, after_first, after_both, after_undo_first, restored)
@@ -650,7 +661,10 @@ def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> No
             source: b"# Guide\n\n[Index](../index.md)\n",
             index: b"# Index\n",
         },
-        identities={source: FileIdentity(1, 10), index: FileIdentity(1, 20)},
+        identities={
+            source: FileIdentity(device=1, inode=10),
+            index: FileIdentity(device=1, inode=20),
+        },
     )
     tx, _ = plan(FileSystem(base), (move_file(source, destination),), repair_links=True)
     validated = tx.revalidate(FileSystem(base))
@@ -660,22 +674,28 @@ def test_moved_and_rewritten_file_refreshes_relocation_identity_for_undo() -> No
     # Publication renames docs/guide.md then replaces guide.md with a new inode.
     published = Snapshot(
         published_files,
-        identities={destination: FileIdentity(1, 99), index: FileIdentity(1, 20)},
+        identities={
+            destination: FileIdentity(device=1, inode=99),
+            index: FileIdentity(device=1, inode=20),
+        },
     )
     assert source not in published.files
     committed = commit_published(validated, published)
 
     committed.verify_applied(FileSystem(published))
-    inverse = committed.prepare_undo(FileSystem(published)).inverse
+    inverse = prepare_undo(committed, FileSystem(published)).inverse
     assert publish(published, inverse).files == base.files
 
     # A later atomic save changes identity. Undo must guard the current revision.
     replaced = Snapshot(
         published_files,
-        identities={destination: FileIdentity(1, 100), index: FileIdentity(1, 20)},
+        identities={
+            destination: FileIdentity(device=1, inode=100),
+            index: FileIdentity(device=1, inode=20),
+        },
     )
     committed.verify_applied(FileSystem(replaced))
-    fresh = committed.prepare_undo(FileSystem(replaced)).inverse
+    fresh = prepare_undo(committed, FileSystem(replaced)).inverse
     assert publish(replaced, fresh).files == base.files
 
 

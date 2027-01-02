@@ -606,7 +606,7 @@ def test_set_metadata_has_stable_order_and_inline_reads_parse_once() -> None:
             }
         )
     ).workspace
-    with patch.object(ParsedSource, "from_body", wraps=ParsedSource.from_body) as parse:
+    with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
         page = query_vfs(workspace, VfsQuery(select=".links | length"), root=path)
         assert page.items == (1,)
         parse.assert_called_once()

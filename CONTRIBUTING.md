@@ -23,7 +23,12 @@ Site recipes install locked npm dependencies when `docs/node_modules` is missing
 
 ## Updating documentation dependencies
 
-Run `npm --prefix docs outdated` to compare installed, wanted and latest versions. Use `just docs-update` to update within the ranges in `docs/package.json`. Review `docs/package-lock.json`, then run `just docs-check` and `just docs-build`. The broader `just update` also updates GitHub Actions pins, upgrades Python dependencies and dprint plugins and starts the interactive Astro upgrade.
+- `just docs-outdated` shows available upgrades, including major releases, without editing the project.
+- `just docs-update` uses [npm-check-updates](https://github.com/raineorshine/npm-check-updates) to raise minor and patch versions in `docs/package.json` without prompting, then runs `npm update` to refresh installed dependencies and the lockfile. Minor releases of `0.x` packages can cross the previous version range.
+- `just docs-update-major` runs the [Astro upgrade tool](https://docs.astro.build/en/upgrade-astro/) first, then lets you select remaining upgrades in npm-check-updates. Select major releases explicitly. npm installs the selected versions.
+- `just docs-astro-upgrade` runs only the Astro upgrade tool for Astro and official integrations.
+
+Of these recipes, `just update` runs only `docs-update`. After updating, review `docs/package.json` and `docs/package-lock.json`, then run `just docs-check` and `just docs-build`.
 
 ## Updating GitHub Actions
 
@@ -54,7 +59,7 @@ By default, each stage prints its result and elapsed time. Warnings and failed c
 - Keep **jq examples** with their [fields](docs-source/jq/types.yaml) or [helpers](docs-source/jq/functions.yaml). The first selector appears in the public reference and CLI help. Keep task recipes, samples and shared guidance in [queries.yaml](docs-source/jq/queries.yaml). Set `group` on the first query in each section. Single-quote selectors and record exact stdout from a wide terminal with `--color never`. Use `|` for multiline results and `''` for no output. Keep JSON quotes inside the output. Add `related` entries for useful links to other selectors or helpers. Run `just docs` to refresh `describe` types and offline `mdrefit help jq` topics.
 - Edit the [CLI output reference](docs/src/content/docs/reference/output-formats.md) directly. Keep exact output and exit-code expectations in [CLI tests](tests/cli/).
 - **Runnable workflows** belong in [cli-examples.yaml](docs-source/cli-examples.yaml). Each workflow runs on a fresh copy of Project Atlas. Put one placeholder such as `<!-- {example.heading-tree} -->` on its own line. Reuse an ID across pages. Keep shell pipelines and one-off illustrations in Markdown.
-- **[Portable skill](src/mdrefit/skills/mdrefit/SKILL.md)**. Edit the entry point, CLI and editing guides directly. Edit the [skill templates](docs-source/skill/) for layout and task-specific guidance. The generator fills each slot such as `<!-- {fields.node} -->` once per page and publishes clean Markdown. Keep extended helper guidance in `detail` and use examples that work without the tutorial workspace.
+- **[Portable skill](src/mdrefit/skills/mdrefit/SKILL.md)**. Edit the entry point, CLI and editing guides directly. Edit the [skill templates](docs-source/skill/) for layout and task-specific guidance. The generator fills each slot such as `<!-- {fields.node} -->` once per page and publishes clean Markdown. In `functions.yaml` and `queries.yaml`, `reference` routes entries to `docs-source/skill/<reference>.md` (helpers default to `mdrefit-jq`, matching `mdrefit-jq.md`). Keep extended helper guidance in `detail` and use examples that work without the tutorial workspace.
 
 Start each workflow with a short `description` of the reader's goal. It appears above the example on every destination page. Put essential prerequisites in the description or the surrounding guide.
 

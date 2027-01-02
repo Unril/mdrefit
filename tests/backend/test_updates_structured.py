@@ -1,5 +1,6 @@
 """ALL scope, heading, Setext/H6, frontmatter, multi-document Update, and suggestion tests."""
 
+from functools import partial
 from pathlib import PurePosixPath
 
 import pytest
@@ -17,7 +18,7 @@ from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, guide_snapshot, move_file, plan, publish
+from .support import commit, guide_snapshot, move_file, plan, prepare_undo, publish
 
 
 def test_body_update_with_unclosed_fence_reports_fence_error() -> None:
@@ -51,7 +52,7 @@ def test_all_scope_updates_heading_and_its_body() -> None:
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert live.files[path] == b"# PostgreSQL\n\nPostgreSQL\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize(
@@ -87,7 +88,7 @@ def test_heading_update_on_list_owned_atx_heading_matching_list_marker(
     committed, live = commit(base, tx)
     assert live.files[PurePosixPath("a.md")] == expected
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize(
@@ -135,7 +136,7 @@ def test_reapply_indexed_update_after_undo_keeps_the_normalized_byte_guard(
     pending, _ = plan(base, steps)
     committed, applied = commit(base, pending)
     assert applied.files[result_path] == b"## Dup\n\nChanged\n\n## Dup\n\nRevised\n"
-    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    restored = publish(applied, prepare_undo(committed, applied).inverse)
     assert restored.files[path] == raw.replace(b"\r\n", b"\n")
     retry = committed.as_pending()
     assert commit(restored, retry)[1].files == applied.files
@@ -160,7 +161,7 @@ def test_update_whole_body_with_old_none_replaces_and_undoes() -> None:
         live.files[guide]
         == b"---\ntitle: Old\n---\n\n# Guide\n\nReplaced body.\n\n## Sub\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -187,7 +188,7 @@ def test_update_frontmatter_yaml_supports_body_and_all(scope: UpdateScope) -> No
         fm_live.files[guide]
         == b"---\ntitle: New\n---\n\n# Guide\n\nBody text.\n\n## Sub\n"
     )
-    assert publish(fm_live, committed.prepare_undo(fm_live).inverse) == base
+    assert publish(fm_live, prepare_undo(committed, fm_live).inverse) == base
 
 
 def test_update_heading_level_respects_hierarchy_and_h6() -> None:
@@ -206,7 +207,7 @@ def test_update_heading_level_respects_hierarchy_and_h6() -> None:
     )
     committed, lvl_live = commit(level_base, lvl_tx)
     assert lvl_live.files[guide] == b"# Top\n\n### Mid\n\n#### Leaf\n"
-    assert publish(lvl_live, committed.prepare_undo(lvl_live).inverse) == level_base
+    assert publish(lvl_live, prepare_undo(committed, lvl_live).inverse) == level_base
     with raises_conflict(Reason.CONSTRAINT):
         plan(
             level_base,
@@ -239,7 +240,7 @@ def test_full_document_insert_into_vacant_path_and_undo() -> None:
     committed, ins_live = commit(base, ins_tx)
     assert ins_live.files[PurePosixPath("new.md")] == full_doc.encode()
     committed.verify_applied(ins_live)
-    assert publish(ins_live, committed.prepare_undo(ins_live).inverse) == base
+    assert publish(ins_live, prepare_undo(committed, ins_live).inverse) == base
 
 
 def test_move_merges_donor_frontmatter_and_restores_on_undo() -> None:
@@ -255,7 +256,7 @@ def test_move_merges_donor_frontmatter_and_restores_on_undo() -> None:
     assert (
         merged.files[recv] == b"---\ntitle: Guide\n---\n# Recv\n\n# Donor\n\nPayload.\n"
     )
-    restored = publish(merged, committed.prepare_undo(merged).inverse)
+    restored = publish(merged, prepare_undo(committed, merged).inverse)
     assert restored.files == merge_base.files
 
 
@@ -304,7 +305,7 @@ def test_setext_heading_level_update_and_undo(old: str, new: str) -> None:
     )
     committed, live = commit(base, tx)
     assert live.files[doc] == b"Title\n-----\n\nBody.\n"
-    undone = publish(live, committed.prepare_undo(live).inverse)
+    undone = publish(live, prepare_undo(committed, live).inverse)
     assert undone.files[doc] == base.files[doc]
 
 
@@ -356,7 +357,7 @@ def test_heading_level_edit_uses_matched_spans_not_substrings() -> None:
     )
     committed, live_setext = commit(setext_base, tx_setext)
     assert live_setext.files[setext_doc] == b"A --- B\n===\n\nBody.\n"
-    undone = publish(live_setext, committed.prepare_undo(live_setext).inverse)
+    undone = publish(live_setext, prepare_undo(committed, live_setext).inverse)
     assert undone.files[setext_doc] == setext_base.files[setext_doc]
 
 
@@ -379,7 +380,7 @@ def test_update_heading_and_body_hoisted_addresses_and_replacement_accumulation(
     )
     committed, live = commit(base, tx)
     assert live.files[doc] == b"# Bar\n\nBar one.\n\n## Bar Sub\n\nBar two.\n"
-    undone = publish(live, committed.prepare_undo(live).inverse)
+    undone = publish(live, prepare_undo(committed, live).inverse)
     assert undone.files[doc] == base.files[doc]
 
     acc_base = Snapshot({doc: b"---\ntitle: Alpha\n---\n\nOld body.\n"})
@@ -477,7 +478,6 @@ def test_update_scope_and_metadata_constraint_errors(
     base = Snapshot(
         {
             PurePosixPath("doc.md"): b"# Guide\n\nBody.\n",
-            PurePosixPath("fm.md"): b"---\ntitle: Hi\n---\n\nBody.\n",
             PurePosixPath("data.bin"): b"\x00\x01",
         }
     )
@@ -515,7 +515,7 @@ def test_multi_document_update_lifecycle_counts_and_scoped_undo(
     drifted = Snapshot(
         dict(live.files) | {b: b"# Guide\n\nOur mdrefit-powered workflow.\n"}
     )
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.MODIFIED):
             check(drifted)
 
@@ -524,17 +524,33 @@ def test_multi_document_update_lifecycle_counts_and_scoped_undo(
         dict(drifted.files) | {b: b"# Guide\n\nOur mdrefit-powered mdrefit workflow.\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(colliding)
+        prepare_undo(committed, colliding)
+
+
+def test_ordered_updates_reject_duplicate_document_second_match() -> None:
+    base = Snapshot(
+        {
+            PurePosixPath("a.md"): b"# A\n\nOld.\n",
+            PurePosixPath("b.md"): b"# B\n\nOld.\n",
+        }
+    )
+    update = Update(
+        target=VfsPath.parse("a.md"),
+        scope=UpdateScope.PROSE,
+        old="Old",
+        new="New",
+    )
+    with raises_conflict(Reason.MISSING):
+        plan(base, (update, update))
 
 
 @pytest.mark.parametrize(
     ("target_a", "target_b", "scope"),
     [
-        ("a.md", "a.md", UpdateScope.PROSE),
         ("a.md/# A", "b.md/# B", UpdateScope.BODY),
         ("a.md/# A", "b.md", UpdateScope.PROSE),
     ],
-    ids=["duplicate-doc", "body-scope", "section-target"],
+    ids=["body-scope", "section-target"],
 )
 def test_ordered_updates_resolve_each_scope_and_own_each_match(
     target_a: str, target_b: str, scope: UpdateScope
@@ -545,21 +561,6 @@ def test_ordered_updates_resolve_each_scope_and_own_each_match(
             PurePosixPath("b.md"): b"# B\n\nOld.\n",
         }
     )
-    if target_a == target_b:
-        with raises_conflict(Reason.MISSING):
-            plan(
-                base,
-                (
-                    Update(
-                        target=VfsPath.parse(target_a),
-                        scope=scope,
-                        old="Old",
-                        new="New",
-                    ),
-                )
-                * 2,
-            )
-        return
     tx, _ = plan(
         base,
         (
@@ -586,7 +587,7 @@ def test_update_all_replaces_full_document_preserving_heading_keys() -> None:
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert live.files[doc] == b"# Old\n\nReplaced.\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_multi_target_literal_update_fails_when_any_target_is_missing() -> None:
@@ -727,4 +728,4 @@ def test_cross_file_move_keeps_blank_line_before_donor_references() -> None:
         live.files[donor]
         == b"# Donor\n\n## Keep\n\nSee [r].\n\n[r]: https://example.com\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base

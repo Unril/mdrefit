@@ -297,7 +297,7 @@ def test_link_exclusions_and_definitions_follow_document_edits() -> None:
         "icon.png",
     ]
     assert effective_definitions(path, document) == {
-        "ASSET": DefinitionTarget(DefinitionTargetKind.LOCAL, "icon.png")
+        "ASSET": DefinitionTarget(kind=DefinitionTargetKind.LOCAL, target="icon.png")
     }
 
 

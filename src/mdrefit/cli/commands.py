@@ -296,6 +296,21 @@ class QueryFlagOptions:
         )
 
 
+def _parse_query_root(raw_root: str) -> QueryRoot:
+    """Normalize a CLI query root and distinguish malformed relative refs from unknown flags."""
+    root = normalize_cli_path(raw_root)
+    if root.startswith("-"):
+        head = root.partition("/")[0]
+        if not EditRef.is_valid(head):
+            if EditRef.is_relative_spelling(head):
+                EditRef.parse(head)
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                f"Unknown option {root!r}. Prefix a live path with ./ or use query --help.",
+            )
+    return QueryRoot.parse(root)
+
+
 @app.command(name="query", group=_INSPECT_GROUP, usage="mdrefit query [ROOT] [OPTIONS]")
 def cmd_query(
     root: _RootArg = "",
@@ -316,16 +331,7 @@ def cmd_query(
     """
     ctx = active_context()
     opts = options or QueryFlagOptions()
-    root = normalize_cli_path(root)
-    if root.startswith("-"):
-        head = root.partition("/")[0]
-        if not head[1:].isdecimal():
-            raise InputError(
-                InputErrorCode.INVALID_QUERY,
-                f"Unknown option {root!r}. Prefix a live path with ./ or use query --help.",
-            )
-        EditRef.parse(head)
-    address = QueryRoot.parse(root)
+    address = _parse_query_root(root)
     edit = address.ref is not None and address.path is None
     fmt = opts.output_format or default_format(ctx)
     view = choose_view(fmt, opts.select, edit=edit)

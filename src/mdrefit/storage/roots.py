@@ -21,7 +21,6 @@ __all__ = [
     "discover_workspace",
     "explicit_workspace",
     "global_state_dir",
-    "lock_file_path",
     "lock_path_for_key",
     "resolve_cli_workspace",
     "safe_resolve_dir",
@@ -241,11 +240,6 @@ def global_state_dir() -> Path:
 def state_db_path() -> Path:
     """Return the global SQLite transaction database path (`~/.mdrefit/state.db`)."""
     return global_state_dir() / DEFAULT_STATE_DB_NAME
-
-
-def lock_file_path(root: Path) -> Path:
-    """Return the persistent 0-byte OS lock anchor path under `~/.mdrefit/locks/<sha256>.lock`."""
-    return lock_path_for_key(canonical_workspace_key(root))
 
 
 def lock_path_for_key(key: str) -> Path:

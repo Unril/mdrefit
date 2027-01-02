@@ -38,10 +38,6 @@ class Edit:
         """Return the signed length change introduced by this replacement."""
         return len(self.text) - (self.end - self.start)
 
-    def contains(self, offset: CharOffset) -> bool:
-        """Test whether offset falls within the replaced half-open span."""
-        return self.start <= offset < self.end
-
 
 type Edits = tuple[Edit, ...]
 

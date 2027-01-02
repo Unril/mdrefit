@@ -75,7 +75,6 @@ def test_normalized_markdown_payloads() -> None:
         ("guide.md/# Guide", UpdateScope.ALL, None, None),
         ("guide.md", UpdateScope.HEADING, "Guide", None),
         ("# Guide.md", UpdateScope.HEADING, "Guide", None),
-        ("guide.md/@frontmatter.yaml", UpdateScope.PROSE, "Hi", None),
         ("guide.md/@references", UpdateScope.HEADING, None, None),
     ],
 )
@@ -232,7 +231,6 @@ def test_inverse_rejects_overlapping_reordered_edits() -> None:
 def test_offset_at_insertion_follows_inserted_text() -> None:
     offset = CharOffset(1)
     insertion = Edit(start=offset, end=offset, text="🙂")
-    assert not insertion.contains(offset)
     assert shift_offset((insertion,), offset) == 2
 
 

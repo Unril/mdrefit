@@ -151,7 +151,7 @@ def resolve_rename_path(root: Path, path: PurePath | str) -> Path:
     return root.joinpath(*rel_parts)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class FileIdentity:
     """Use device and inode to guard ownership independently of a path or its bytes."""
 
@@ -161,7 +161,7 @@ class FileIdentity:
     @classmethod
     def from_stat(cls, info: os.stat_result) -> FileIdentity:
         """Extract device and inode identity from a stat result."""
-        return cls(info.st_dev, info.st_ino)
+        return cls(device=info.st_dev, inode=info.st_ino)
 
 
 # Permission and special bits retained by stat.S_IMODE for chmod.

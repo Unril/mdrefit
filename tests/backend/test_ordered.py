@@ -24,7 +24,15 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
 from .pub_helpers import create_symlink_or_skip
-from .support import commit, move_file, plan, prepare, publish, section_update
+from .support import (
+    commit,
+    move_file,
+    plan,
+    prepare,
+    prepare_undo,
+    publish,
+    section_update,
+)
 
 
 @pytest.mark.parametrize(
@@ -516,7 +524,9 @@ def test_updated_text_is_visible_to_the_next_step_and_undo() -> None:
     committed, applied = commit(base, review)
     assert applied.files == {path: b"## Installation\n\nUse Go.\n"}
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_prose_update_protects_code_after_reinserting_identical_section() -> None:
@@ -538,7 +548,9 @@ def test_prose_update_protects_code_after_reinserting_identical_section() -> Non
     committed, applied = commit(base, review)
     assert applied.files == {path: b"# Topic\n\nFinal and `needle`\n"}
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_edited_text_copy_renamed_to_markdown_keeps_its_format(tmp_path: Path) -> None:
@@ -583,7 +595,7 @@ def test_merge_after_reverting_a_donor_uses_its_original_content() -> None:
     )
     committed, applied = commit(base, review)
     assert applied.files == {receiver: b"# Manual\n" + original}
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize("heading_break", [b"\n", b"\r\n"])
@@ -1041,7 +1053,9 @@ def test_anchor_rebinding_keeps_earlier_edits_and_indexes_the_staged_backlink() 
     committed, applied = commit(base, review)
     assert b"Changed." in applied.files[guide]
     assert applied.files[ref] == b"[Topic](guide.md#shownref)\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_copy_then_move_rejects_independent_edits_on_retry_and_undo(
@@ -1187,7 +1201,7 @@ def test_reapply_tracks_mixed_donor_through_copy_steps(
     committed, applied = commit(base, pending)
     assert applied.files[copy] == donor_bytes
     assert applied.files[literal] == b"Literal\n"
-    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    restored = publish(applied, prepare_undo(committed, applied).inverse)
     assert restored.files == dict(base.files) | {source: raw.replace(b"\r\n", b"\n")}
     _, reapplied = commit(restored, committed.as_pending())
     assert reapplied.files == {
@@ -1492,7 +1506,7 @@ def test_distinct_unicode_creations_share_one_edit(first: str, second: str) -> N
     assert live.files == {
         PurePosixPath(name): name.encode() for name in (first, second)
     }
-    assert not publish(live, committed.prepare_undo(live).inverse).files
+    assert not publish(live, prepare_undo(committed, live).inverse).files
 
 
 def test_directory_replacement_does_not_pair_every_deleted_and_created_file() -> None:
@@ -1522,7 +1536,7 @@ def test_directory_replacement_does_not_pair_every_deleted_and_created_file() ->
         for folder in ("docs", "donor")
         for i in range(count)
     }
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize(
@@ -1678,7 +1692,7 @@ def test_move_into_subdir_then_remove_subdir_cancels_move_for_undo_and_reuse() -
     committed, applied = commit(base, tx)
     assert PurePosixPath("a.md") not in applied.files
     assert PurePosixPath("sub/a.md") not in applied.files
-    undo_candidate = committed.prepare_undo(applied)
+    undo_candidate = prepare_undo(committed, applied)
     assert not undo_candidate.inverse.batch.directories
     assert publish(applied, undo_candidate.inverse) == base
 
@@ -1712,7 +1726,7 @@ def test_no_repair_links_undo_cleans_empty_parent_without_scanning_bad_utf8() ->
     assert FileSystem(applied).is_dir_no_follow(PurePosixPath("nested"))
     assert applied.files[PurePosixPath("nested/a.md")] == b"# A\n"
     assert PurePosixPath("a.md") not in applied.files
-    undone = publish(applied, committed.prepare_undo(applied).inverse)
+    undone = publish(applied, prepare_undo(committed, applied).inverse)
     assert undone == base
 
 
@@ -1732,7 +1746,7 @@ def test_verify_evidence_detects_deleted_case_aliased_replacement() -> None:
         case_insensitive=True,
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(removed_alias)
+        prepare_undo(committed, removed_alias)
 
 
 @pytest.mark.parametrize(
@@ -1819,7 +1833,7 @@ def test_replay_preserves_ordered_name_reuse(
     committed, applied = commit(base, tx)
 
     assert applied.files == expected_files
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_replay_preserves_case_only_move_on_case_insensitive_workspace() -> None:
@@ -1833,7 +1847,7 @@ def test_replay_preserves_case_only_move_on_case_insensitive_workspace() -> None
     committed, applied = commit(base, tx)
 
     assert applied.files == {dest: b"# A\n"}
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_plan_rejects_cyclic_three_way_swap() -> None:

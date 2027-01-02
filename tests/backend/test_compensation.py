@@ -386,13 +386,13 @@ def test_end_to_end_s15_extract_and_dir_cleanup_on_real_disk(
     # Adding a new link to the extracted receiver warns on undo rather than blocking it.
     extra = root / "extra.md"
     extra.write_bytes(b"See [Setup](tutorials/setup.md).\n")
-    warned_inv = committed.prepare_undo(FileSystem(root))
+    warned_inv = committed.prepare_undo(FileSystem(root), later_committed=())
     assert any("tutorials/setup.md" in w for w in warned_inv.inverse.effects.warnings)
     assert (root / "tutorials/setup.md").exists()
     extra.unlink()
 
     # Undo cleanly removes receiver and tracked empty tutorials/ parent.
-    inverse = committed.prepare_undo(FileSystem(root))
+    inverse = committed.prepare_undo(FileSystem(root), later_committed=())
     FileSystem(root).publish(inverse.inverse.batch)
     assert guide.read_bytes() == guide_raw
     assert index.read_bytes() == index_raw

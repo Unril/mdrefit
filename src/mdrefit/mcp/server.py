@@ -235,6 +235,11 @@ def _register_edit_tools(
     ) -> PreviewResponse:
         """Plan ordered operations. Resolve guide.md#setup against each step's draft. Select .changes[].diff for diffs or .changes[].trimmed for excerpts."""
         with tool_errors():
+            query = VfsQuery(
+                select=select,
+                limit=_DEFAULT_LIMIT,
+                max_page_bytes=_PAGE_BYTES,
+            )
             steps = expand_steps(operations)
 
         raw = await _run_edit(
@@ -242,9 +247,7 @@ def _register_edit_tools(
             workspace,
             lambda backend: backend.prepare(
                 steps,
-                select=select,
-                limit=_DEFAULT_LIMIT,
-                max_page_bytes=_PAGE_BYTES,
+                query=query,
                 max_noop_examples=MAX_EXAMPLES,
             ).to_dict(),
         )

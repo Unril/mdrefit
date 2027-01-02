@@ -50,7 +50,7 @@ __all__ = [
 ]
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CompletedFileWrite:
     """Record a completed file mutation for reverse-order compensation."""
 
@@ -529,7 +529,9 @@ class PublicationSession:
         after = self.apply_file_transition(
             path, before=before, after_bytes=after_bytes, create_mode=None
         )
-        self._completed.append(CompletedFileWrite(path, before, after, moved=moved))
+        self._completed.append(
+            CompletedFileWrite(path=path, before=before, after=after, moved=moved)
+        )
         return after
 
     def apply_file_transition(

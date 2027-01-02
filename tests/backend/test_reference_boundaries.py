@@ -10,7 +10,7 @@ from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot
 from tests.assertions import raises_conflict
 
-from .support import commit, plan, publish
+from .support import commit, plan, prepare_undo, publish
 
 
 @pytest.mark.parametrize(
@@ -59,7 +59,7 @@ def test_restoring_workspace_text_also_restores_reference_ownership(
     committed, applied = commit(base, tx)
     assert applied.files[path] == expected
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -77,7 +77,7 @@ def test_undo_restores_chapter_at_original_boundary_after_unrelated_edit(
     assert applied.files[path] == b"# A\n\n[x]: x.md\n\n[y]: old.md\n"
     edited = Snapshot({path: b"# A\n\n[x]: x.md\n\n[y]: mine.md\n"})
     committed.verify_applied(edited)
-    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    restored = publish(edited, prepare_undo(committed, edited).inverse)
     assert restored.files[path] == original + b"[y]: mine.md\n"
 
 
@@ -101,7 +101,7 @@ def test_remove_last_chapter_exposes_definitions_for_next_step(closing: bytes) -
     committed, applied = commit(base, tx)
     assert applied.files[path] == prefix + b"[x]: new.md\n\n" + closing
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_undo_refuses_edited_exposed_definition() -> None:
@@ -111,7 +111,7 @@ def test_undo_refuses_edited_exposed_definition() -> None:
     committed, applied = commit(base, tx)
     edited = Snapshot({path: applied.files[path].replace(b"old.md", b"mine.md")})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
 
 def test_copy_with_embedded_definitions_to_new_document() -> None:
@@ -129,4 +129,4 @@ def test_copy_with_embedded_definitions_to_new_document() -> None:
     committed, applied = commit(base, tx)
     assert applied.files[PurePosixPath("new.md")] == chapter
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base

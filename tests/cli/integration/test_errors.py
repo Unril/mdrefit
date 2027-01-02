@@ -441,9 +441,16 @@ def test_interactive_update_requires_new() -> None:
         pytest.param(
             ["prepare", "move", "--from-json", "-", "--to", "dest"],
             "[]",
-            ExitCode.INVALID_INPUT,
+            ExitCode.CONFLICT,
             "empty",
             id="move-json-empty-array",
+        ),
+        pytest.param(
+            ["prepare", "remove", "--from-json", "-"],
+            "[]",
+            ExitCode.CONFLICT,
+            "empty",
+            id="remove-json-empty-array",
         ),
         pytest.param(
             ["prepare", "move", "--from-json", "-", "--to", "dest"],
@@ -590,7 +597,20 @@ def test_cli_input_validation_errors(
             id="prepare-unknown-flag",
         ),
         pytest.param(["query", "--unknown[1]"], "unknown option", "invalid_path"),
+        pytest.param(["query", "--bogus"], "unknown option", "invalid_operation"),
+        pytest.param(
+            ["query", "-\u0661"],
+            "unknown option",
+            "invalid_operation",
+            id="query-non-ascii-digit",
+        ),
         pytest.param(["query", "-0"], "invalid_operation", "unknown option"),
+        pytest.param(
+            ["query", "-01"],
+            "invalid_operation",
+            "unknown option",
+            id="query-leading-zero",
+        ),
         pytest.param(["apply", "-0"], "invalid_operation", None, id="apply-zero"),
         pytest.param(
             ["undo", "-01"], "invalid_operation", None, id="undo-leading-zero"

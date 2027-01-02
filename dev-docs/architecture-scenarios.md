@@ -590,23 +590,23 @@ sequenceDiagram
     actor C as MCP client
     participant M as MCP
     participant B as Backend
-    participant T as Transaction
+    participant E as Engine
     participant V as VfsDraft
     participant S as FileSystem
     C->>M: Preview directory relocation
     M->>B: prepare(steps, select=.diff)
     B->>B: Acquire workspace lock
-    B->>T: plan(session, steps)
-    T->>V: Stage Relocation & propose link repairs
-    T->>S: compile_batch(fs, spec) with relocation inventory
-    T-->>B: PendingTransaction and CommitCandidate
+    B->>E: plan(session, steps)
+    E->>V: Stage Relocation & propose link repairs
+    E->>S: compile_batch(fs, spec) with relocation inventory
+    E-->>B: PendingTransaction and CommitCandidate
     B->>B: Build diff, register e8 and release lock
     B-->>M: EditResult(e8)
     M-->>C: Diff page with full ID
     C->>M: query(root=e8/learning, select=traverse | .backlinks[])
     M->>B: query(e8/learning, subtree backlinks)
     B->>B: Acquire lock and resolve e8
-    B->>T: Revalidate pending steps
+    B->>E: Revalidate pending steps
     B->>B: Read backlinks and release lock
     B-->>M: Incoming links over the staged workspace
     M-->>C: Repaired and unchanged referrers
@@ -614,8 +614,8 @@ sequenceDiagram
     C->>M: Apply e8
     M->>B: apply(e8)
     B->>B: Acquire lock and resolve e8
-    B->>T: pending.revalidate(session)
-    T-->>B: ConflictError(Reason.MODIFIED)
+    B->>E: pending.revalidate(session)
+    E-->>B: ConflictError(Reason.MODIFIED)
     B->>B: Release lock
     B-->>M: TransactionError(FILE_CHANGED)
     Note over C,S: Prepare a fresh edit e8b and apply it via S01
@@ -623,8 +623,8 @@ sequenceDiagram
     C->>M: Undo e8b
     M->>B: undo(e8b)
     B->>B: Acquire lock and resolve e8b
-    B->>T: committed.prepare_undo(session)
-    T-->>B: ConflictError(Reason.MODIFIED)
+    B->>E: committed.prepare_undo(session)
+    E-->>B: ConflictError(Reason.MODIFIED)
     B->>B: Release lock
     B-->>M: TransactionError(UNDO_FILE_CHANGED)
 ```

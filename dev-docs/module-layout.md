@@ -10,6 +10,7 @@ Use this map to locate the modules and tests responsible for each [architecture 
 | - | - |
 | `__init__.py` | Package marker docstring |
 | `_compat.py` | Python 3.15 compatibility helper (`freeze` -> `frozendict`) |
+| `_json.py` | Reusable `jsonyx` compact encoder/decoder (`dumps`, `loads`) and `DECODE_ERRORS` |
 | `common.py` | Full `EditId`, unresolved `EditRef`, `EditRef.parse`, shared size limits |
 | `errors.py` | Typed exceptions and their shared CLI and MCP diagnostics ([error taxonomy](./architecture-contracts.md#unified-error-taxonomy)) |
 
@@ -25,12 +26,12 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | `domain/paths.py` | `VfsPath`, path parts, destinations, `filename_key`, escaping and glob matching ([address syntax](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter)) |
 | `domain/workspace.py` | `VfsEntry`, `resolve_virtual_path`, vacant destinations, listing and discovery, `VirtualWorkspace` and `EditWorkspace` ([workspace contracts](./architecture-contracts.md#virtual-workspace-port-and-draft)) |
 | `domain/markdown.py` | CommonMark blocks, `ParsedSource` coordinates, heading hierarchy, ranges and closing reference spans |
-| `domain/links.py` | `LinkScan`, protected spans, relative URL spelling and decoded path validation ([reference resolution](./architecture-contracts.md#reference-resolution)) |
+| `domain/links.py` | `LinkScan`, protected spans, relative URL spelling, decoded path validation and Markdown link formatting ([reference resolution](./architecture-contracts.md#reference-resolution)) |
 | `domain/intents.py` | `Move`, `Insert`, `Remove`, `Update`, `Patch` intents, `Step` (`payload_bytes` and options), `UpdateScope` and target/backlink predicates ([operations](./architecture-contracts.md#operations)) |
 | `domain/documents.py` | Editable tree, source reuse, fragment traversal and address collection ([document model](./architecture-contracts.md#virtual-addresses-document-model-and-frontmatter)) |
 | `domain/changes.py` | `ChangeSet` aggregates ordered effects and computes undo costs. `Relocation.apply` maps one subtree. `DraftOutputs.moved_cleanup_dirs` and `surviving_restored_files` track owned paths through successive moves. See the structural evidence ([changesets](./architecture-contracts.md#logical-changesets-and-immutable-transactions)) |
 | `domain/v4a.py` | V4A patch parser (`parse_v4a`, `resolve_hunks`, `anchor_context`; MIT notice retained) ([V4A translation](./architecture-contracts.md#update-examples-and-v4a-translation)) |
-| `domain/link_checks.py` | Resolve workspace targets, spell heading fragments and check shared merge definitions ([reference resolution](./architecture-contracts.md#reference-resolution)) |
+| `domain/link_checks.py` | Resolve workspace targets, canonicalize document fragments, spell heading fragments and check shared merge definitions ([reference resolution](./architecture-contracts.md#reference-resolution)) |
 | `domain/references.py` | `ReferenceIndex` binds links, plans forward repairs and checks unchanged links during reversal ([reference resolution](./architecture-contracts.md#reference-resolution)) |
 | `domain/virtual_overlay.py` | `VirtualOverlay` tracks file and directory membership across steps, cancels renames of deleted trees before paths can be reused and supplies current paths to `DraftWorkspace` for filtered reads and empty-directory cleanup |
 | `domain/draft.py` | `VfsDraft` owns the [editable workspace](./architecture-contracts.md#virtual-workspace-port-and-draft), staged files, document mutations and retries. |
@@ -45,14 +46,15 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | `domain/staging.py` | `stage()` applies one ordered step to a draft and returns its `ChangeSet`. Build the reference index only when needed ([request boundaries](./architecture.md#request-boundaries)) |
 | `domain/replay.py` | `stage_inverse` reverses one committed step, including saved destination edits before a physical move back ([operations & compensation](./architecture-contracts.md#operations-and-compensation)) |
 | `domain/verification.py` | Check reviewed context and patch hunks before applying. Verify each committed step against the draft during retry, including section ownership, text, anchors and links ([live input checks](./architecture-contracts.md#live-input-checks)). |
-| `domain/preview.py` | `PreviewMode` and `Review` combine logical changes and `BatchPreview` into file and directory records, cache counts and check patch representability. Keep deletion and restoration at the same path distinct. |
+| `domain/preview.py` | `PreviewMode` and `Review` combine logical changes and `BatchPreview` into file and directory records, cache diffs and counts and check patch representability. Keep deletion and restoration at the same path distinct. |
 | `domain/diff.py` | Render Git patches and trimmed excerpts. Count added and removed lines before clipping. |
 
-### Read-only query layer (`src/mdrefit/query.py`)
+### Read-only query layer
 
 | Module | Ownership |
 | - | - |
 | `query.py` | Resolve [query roots](./query-and-preview.md#views-and-scope) and evaluate VFS and review queries (`query_vfs`, `query_review`). `VfsQuery` validates options, compiles the filter and pages results. `GeneratedContent` reuses filters across steps while reading fresh draft data. |
+| `source.py` | Presentation hints (`CodeBlock`, `SourceString`) carrying source code and language metadata for terminal display outside the JSON data model. |
 | `jq/selection.py` | Compile and evaluate one expression with bindings and shared Markdown helpers. |
 | `jq/records.py`, `jq/nodes.py`, `jq/links.py`, `jq/edits.py` | Expose records to jq. `jq/_field_types.py` supplies types generated from [types.yaml](../docs-source/jq/types.yaml). Keep purejq registration in `jq/_compat.py`. |
 
@@ -130,7 +132,7 @@ flowchart TD
     accTitle: mdrefit intra-package import graph
     accDescr: Acyclic dependency flow from adapters through backend orchestration into pure domain, query, storage, and persistence subpackages.
     Adapters["cli/ / mcp/ / operations.py"] --> Backend["backend.py"]
-    Adapters --> Query["query.py / jq/"]
+    Adapters --> Query["query.py / source.py / jq/"]
     Backend --> Query
     Adapters --> Domain["domain/"]
     Backend --> Persistence["persistence/"]
@@ -146,7 +148,7 @@ flowchart TD
     Engine --> Domain
     Query --> Domain
     Storage --> Domain
-    Domain --> Primitives["_compat.py / common.py / errors.py"]
+    Domain --> Primitives["_compat.py / _json.py / common.py / errors.py"]
     Storage --> Primitives
     Persistence --> Primitives
     Engine --> Primitives
@@ -154,11 +156,11 @@ flowchart TD
     Adapters --> Primitives
 ```
 
-[`pyscn` rules](../.pyscn.toml) check the implemented dependencies. The [architecture test](../tests/test_architecture.py) checks for `pathlib` imports in selected modules. Review call sites to verify who publishes writes and which objects cross each boundary.
+[`pyscn` rules](../.pyscn.toml) check the implemented dependencies. The [architecture test](../tests/test_architecture.py) checks that every source module maps to a configured `pyscn` layer and that `pathlib` imports stay outside the virtual layers. Review call sites to verify who publishes writes and which objects cross each boundary.
 
 - Eight layers match the package layout directly: `primitives`, `domain`, `storage`, `engine`, `persistence`, `backend`, `query`, and `adapters`.
 - `persistence/` implements `TransactionStore` without importing `backend.py`. Shared identifiers and errors live in the primitives layer.
-- Pure virtual modules (`domain/`, `query.py`, `jq/`), `operations.py`, `mcp/`, `cli/{commands,inputs,operations,output,prepare,rendering}.py`, `common.py` and `errors.py` exclude `pathlib` and `storage/`. The CLI context can read local file arguments.
+- Pure virtual modules (`domain/`, `query.py`, `source.py`, `jq/`), `operations.py`, `mcp/`, `cli/{commands,inputs,operations,output,prepare,rendering}.py`, `_json.py`, `common.py` and `errors.py` exclude `pathlib` and `storage/`. The CLI context can read local file arguments.
 - `engine.py` excludes `pathlib`. It evaluates generated inputs through the read-only query layer on the current projection, enforces the undo budget and pairs verified effects with batch previews. Storage verifies physical identities and file contents.
 - `domain/preview.py` consumes the ordered `ChangeSet` values and one net `BatchPreview`. The engine supplies virtual values so query and preview need no engine or storage imports.
 - `domain/staging.py` and `domain/replay.py` are independent siblings under `engine.py`; `domain/updates.py` separates `Update` execution from `VfsDraft`.
@@ -177,8 +179,11 @@ flowchart TD
 | [`tests/fixtures/workspace/`](../tests/fixtures/workspace) | Shared Atlas Markdown fixture workspace exercising splits, merges, moves, link repair, and undo (always copied before writing) |
 | [`tests/mcp/`](../tests/mcp) | Unit tests for operations and workspace selection, FastMCP integration tests for dispatch and schema budgets, and end-to-end workflows for persistence, recovery and edits |
 | [`tests/cli/`](../tests/cli) | Unit tests for parsing and formatting, integration tests through `main(argv, deps=...)`, and end-to-end workflows for pipelines, CLI and MCP interoperability and `python -m mdrefit` |
+| [`tests/conftest.py`](../tests/conftest.py) | Shared pytest options (`--installed`, `--dist-dir`), Hypothesis profiles, `atlas_source` and `atlas_dir` fixtures and autouse `MDREFIT_STATE_DIR` isolation |
 | [`tests/assertions.py`](../tests/assertions.py) | Shared `raises_*` typed error context managers (`__tracebackhide__ = True`, `mdrefit.errors` only) and `snapshot_tree()` |
 | [`tests/fakes.py`](../tests/fakes.py) | CLI and MCP integration fixtures. `snapshot_workspace` uses the real reader over in-memory files. `FakeBackend` records calls and supplies results or failures. |
+| [`tests/op_strategies.py`](../tests/op_strategies.py) | Shared Hypothesis strategies for Markdown text and CLI/MCP edit operation payloads |
 | [`tests/benchmarks/`](../tests/benchmarks) | Opt-in workflow timing benchmarks (`workflows.py`) and cProfile hotspot summary helper (`hotspots.py`) |
-| [`tests/smoke/`](../tests/smoke) | Installed stdio MCP smoke harness exercising the optional workspace tool and all six MCP edit operations, including `patch`, outside the checkout |
-| [`tests/test_distribution.py`](../tests/test_distribution.py) | Opt-in wheel and sdist installation checks covering the CLI and stdio MCP entry points (`--installed`) |
+| [`tests/evals/`](../tests/evals) | Opt-in live Codex evaluation cases (`just eval`), result checks and offline trace-reader tests |
+| [`tests/smoke/`](../tests/smoke) | Fresh-process CLI runner (`cli.py`) and installed stdio MCP smoke harness (`installed_mcp.py`) exercising `--workspace-tool`, `--skill` and all six MCP edit operations, including `patch`, outside the checkout |
+| [`tests/`](../tests) root suites | Repository and packaging checks: [`test_architecture.py`](../tests/test_architecture.py) (layer mapping and `pathlib` boundaries), [`test_check_all.py`](../tests/test_check_all.py) (local check runner), [`test_github_workflows.py`](../tests/test_github_workflows.py) (release and CI wiring), [`test_hotspots.py`](../tests/test_hotspots.py) (benchmark profile selection) and [`test_distribution.py`](../tests/test_distribution.py) (opt-in wheel and sdist `--installed` checks) |

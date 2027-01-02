@@ -240,7 +240,9 @@ def test_schema_reset_warning_keeps_json_error_parseable(
     code, _, err = cli.run("--error-format", "json", "status")
     assert code is ExitCode.SUCCESS
     assert "schema version mismatch" in err
-    assert cli.run("--error-format", "json", "status")[2] == ""
+    code, _, err = cli.run("--error-format", "json", "status")
+    assert code is ExitCode.SUCCESS
+    assert err == ""
 
 
 def test_gc_zero_duration_removes_pending_edit(tmp_path: Path) -> None:
@@ -396,15 +398,19 @@ def test_version_and_live_query_load_only_their_dependencies(tmp_path: Path) -> 
     script = """
 import sys
 from mdrefit.cli import main
-assert main(["--version"]) == 0
-assert not {"mdrefit.backend", "mdrefit.operations", "jsonyx"} & sys.modules.keys()
-assert main(["--workspace", sys.argv[1], "query", "guide.md"]) == 0
+if main(["--version"]) != 0:
+    raise SystemExit("version failed")
+if unexpected := {"mdrefit.backend", "mdrefit.operations", "jsonyx"} & sys.modules.keys():
+    raise SystemExit(f"unexpected version imports: {sorted(unexpected)}")
+if main(["--workspace", sys.argv[1], "query", "guide.md"]) != 0:
+    raise SystemExit("query failed")
 unneeded = {
     "mdrefit.engine", "mdrefit.persistence.store", "mdrefit.persistence.codec",
     "mdrefit.storage.compilation", "mdrefit.storage.publication", "sqlite3",
     "fastmcp", "mdrefit.mcp", "pydantic",
 }
-assert not (loaded := unneeded & sys.modules.keys()), loaded
+if loaded := unneeded & sys.modules.keys():
+    raise SystemExit(f"unexpected query imports: {sorted(loaded)}")
 """
     subprocess.run(
         [sys.executable, "-c", script, str(tmp_path)], check=True, timeout=30

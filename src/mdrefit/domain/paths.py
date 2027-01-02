@@ -38,6 +38,9 @@ REFERENCES_NAME = "@references"
 _ADDRESS_PART = re.compile(
     r"((?:\\[/\\\[\]]|[^/\\\[\]\x00\r\n])+)(?:\[([1-9][0-9]*)\])?(?=/|$)"
 )
+_SIBLING_PART = re.compile(
+    r"((?:\\[/\\\[\]]|\\(?![/\\\[\]\x00\r\n])|[^/\\\[\]\x00\r\n])+)(?:\[([1-9][0-9]*)\])?$"
+)
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
 _DOCUMENT_FRAGMENT = re.compile(r"(.+\.md)(#.*)", re.IGNORECASE)
 _METADATA_NAMES = {fmt.name_in_document: fmt for fmt in FrontmatterFormat}
@@ -121,6 +124,24 @@ def address_parts(text: str) -> Iterator[tuple[str, int | None]]:
         raise InputError(
             InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
         )
+
+
+def _parse_sibling_part(text: str) -> tuple[str, int | None]:
+    """Parse one sibling name, recognizing `\\/`, `\\\\`, `\\[`, `\\]` and keeping other backslashes literal."""
+    match = _SIBLING_PART.fullmatch(text)
+    if match is None:
+        raise InputError(
+            InputErrorCode.INVALID_PATH,
+            f"before anchor must be a single path segment, got {text!r}",
+        )
+    name, occurrence = match.groups()
+    try:
+        index = int(occurrence) if occurrence else None
+    except ValueError as exc:
+        raise InputError(
+            InputErrorCode.INVALID_PATH, f"Invalid occurrence in {match.group()!r}"
+        ) from exc
+    return _unescape_part(name), index
 
 
 def valid_disk_part(name: str) -> bool:
@@ -553,7 +574,7 @@ class VfsPath:
 
     @classmethod
     def parse(cls, text: str) -> VfsPath:
-        """Parse a virtual address, normalizing a trailing `/` on physical paths only."""
+        """Parse a virtual address, normalizing a single unescaped trailing `/`."""
         trailing = _has_unescaped_trailing_slash(text)
         source = text[:-1] if trailing else text
         parts = tuple(VfsPathPart(name, occ) for name, occ in address_parts(source))
@@ -570,10 +591,6 @@ class VfsPath:
                 raise InputError(
                     InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
                 )
-        if trailing and any(part.is_virtual for part in parts):
-            raise InputError(
-                InputErrorCode.INVALID_PATH, f"Invalid virtual address: {text}"
-            )
         return cls(parts)
 
     @classmethod
@@ -639,22 +656,33 @@ class VfsDestination:
     before_fragment: VfsPath | None = None
 
     @classmethod
+    def parse_fragment_anchor(cls, text: str) -> VfsPath | None:
+        """Return a fragment anchor path unless `text` is a single virtual segment or invalid."""
+        try:
+            candidate = VfsPath.parse_operation(text)
+        except InputError:
+            return None
+        if len(candidate.parts) == 1 and candidate.parts[0].is_virtual:
+            return None
+        if any(candidate.fragment_candidates()):
+            return candidate
+        return None
+
+    @classmethod
     def parse(cls, path: str, *, before: str | None = None) -> VfsDestination:
         """Parse a writable target and an optional sibling name relative to it."""
         target = VfsPath.parse_operation(path)
         if before is None:
             return cls(target)
-        if ".md#" in before.lower() and not before.startswith("#"):
-            candidate = VfsPath.parse_operation(before)
-            if any(candidate.fragment_candidates()):
-                return cls(target, before_fragment=candidate)
-        parts = tuple(address_parts(before))
-        if len(parts) != 1 or parts[0][0] in (".", ".."):
+        if (fragment := cls.parse_fragment_anchor(before)) is not None:
+            return cls(target, before_fragment=fragment)
+        name, occ = _parse_sibling_part(before)
+        if name in (".", ".."):
             raise InputError(
                 InputErrorCode.INVALID_PATH,
                 f"before anchor must be a single path segment, got {before!r}",
             )
-        anchor = VfsPathPart(*parts[0])
+        anchor = VfsPathPart(name, occ)
         if not anchor.is_virtual and not valid_disk_part(anchor.name):
             raise InputError(
                 InputErrorCode.INVALID_PATH, f"Invalid sibling: {before!r}"

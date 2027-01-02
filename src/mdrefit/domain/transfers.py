@@ -217,8 +217,7 @@ def _move_section(
     assert old_parent is not None
     addresses = source.addresses()
     before = PlacedSection.capture(old_parent, node, addresses)
-    if node.in_list:
-        raise ConflictError(Reason.CONSTRAINT, "Cannot transfer a list-owned heading")
+    node.check_subtree()
     old_index = old_parent.children.index(node)
     if isinstance(parent, Section) and node.contains(parent):
         raise ConflictError(Reason.CONSTRAINT, "Cannot move a section into its subtree")
@@ -234,7 +233,6 @@ def _move_section(
             destination=VfsDestination(gap.parent, gap.right),
         )
     )
-    node.check_subtree()
     old_parent.children.remove(node)
     # Undo will restore into this gap after detaching the receiver.
     restore_gap = GapEvidence.capture(old_parent, old_index, source.addresses())
@@ -387,18 +385,27 @@ class TransferTracker:
         return self._creation
 
     def _transfer_references(
-        self, source: VfsPath, slot: VfsDestination, *, remove_source: bool
+        self,
+        source: VfsPath,
+        target: ResolvedDestination,
+        slot: VfsDestination,
+        *,
+        remove_source: bool,
     ) -> None:
         """Transfer one closing block to a document or its definitions child."""
         if slot.before is not None:
             raise ConflictError(
                 Reason.CONSTRAINT, "Closing definitions cannot select a sibling"
             )
-        target = slot.path.parent if slot.path.is_references else slot.path
-        if target == source.parent:
+        receiver = (
+            target.path.parent
+            if target.kind == VfsEntryKind.REFERENCES
+            else target.path
+        )
+        if receiver == source.parent:
             return
         self._merger.transfer_references(
-            source.parent, target, remove_source=remove_source
+            source.parent, receiver, remove_source=remove_source
         )
         if remove_source:
             self._draft.step.record_move(
@@ -480,21 +487,25 @@ class TransferTracker:
             self._copy_mappings[cloned_owner] = group_mapping
 
     def _copy_file_physical(
-        self, source: VfsPath, target: ResolvedDestination, before: VfsPathPart | None
+        self,
+        source: VfsEntry,
+        target: ResolvedDestination,
+        before: VfsPathPart | None,
     ) -> None:
         """Copy a document or opaque file to a vacant file path or existing directory."""
-        dest_path = self._resolve_physical_copy_dest(source, target, before)
-        if not source.is_markdown and dest_path.is_markdown:
+        dest_path = self._resolve_physical_copy_dest(source.path, target, before)
+        dest_kind = VfsEntryKind.for_file(dest_path)
+        if source.kind != VfsEntryKind.DOCUMENT and dest_kind == VfsEntryKind.DOCUMENT:
             raise ConflictError(
                 Reason.CONSTRAINT,
                 "Cannot copy a non-Markdown file to a Markdown path",
             )
         creation = self._begin_creation(dest_path)
-        if source.is_markdown and dest_path.is_markdown:
-            group_mapping = freeze({source: dest_path})
-            self._clone_document_to(creation, source, dest_path, group_mapping)
+        if source.kind == VfsEntryKind.DOCUMENT and dest_kind == VfsEntryKind.DOCUMENT:
+            group_mapping = freeze({source.path: dest_path})
+            self._clone_document_to(creation, source.path, dest_path, group_mapping)
         else:
-            creation.copy_raw_file(source, dest_path)
+            creation.copy_raw_file(source.path, dest_path)
 
     def _copy_directory_physical(
         self, source: VfsPath, target: ResolvedDestination, before: VfsPathPart | None
@@ -626,7 +637,7 @@ class TransferTracker:
                 source, target, slot.before, remove_source=remove_source
             )
         elif kind == MoveKind.MOVE_REFERENCES:
-            self._transfer_references(source, slot, remove_source=remove_source)
+            self._transfer_references(source, target, slot, remove_source=remove_source)
         elif kind in (MoveKind.MERGE_DOCUMENT, MoveKind.MERGE_DIRECTORY):
             self._merger.merge(
                 kind,
@@ -638,7 +649,7 @@ class TransferTracker:
         elif bound.entry.kind == VfsEntryKind.DIRECTORY:
             self._copy_directory_physical(source, target, slot.before)
         else:
-            self._copy_file_physical(source, target, slot.before)
+            self._copy_file_physical(bound.entry, target, slot.before)
 
     def _insert_full_document(
         self, parsed: Document, target: VacantDestination, before: VfsPathPart | None
@@ -664,17 +675,17 @@ class TransferTracker:
             return
         parsed = Document.parse(operation.content)
         if (
+            isinstance(target, VacantDestination)
+            and target.kind == VfsEntryKind.DOCUMENT
+        ):
+            self._insert_full_document(parsed, target, slot.before)
+            return
+        if (
             parsed.frontmatter is not None
             or parsed.body
             or parsed.references
             or len(parsed.children) != 1
         ):
-            if (
-                isinstance(target, VacantDestination)
-                and target.kind == VfsEntryKind.DOCUMENT
-            ):
-                self._insert_full_document(parsed, target, slot.before)
-                return
             raise ConflictError(Reason.CONSTRAINT, _insert_section_error(parsed))
         node = parsed.children[0]
         node.check_subtree()

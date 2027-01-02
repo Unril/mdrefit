@@ -1,12 +1,10 @@
 """Handle UTF-8 line-ending decoding, LF-delimited lines, and half-open character spans."""
 
 import re
-from bisect import bisect_right
 from codecs import BOM_UTF8
 from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import accumulate
-from operator import itemgetter
 from typing import Literal
 
 from ..common import check_file_size
@@ -16,7 +14,6 @@ from .edits import CharOffset
 __all__ = [
     "FileTextFormat",
     "Span",
-    "contains_offset",
     "decode_utf8",
     "is_escaped",
     "line_count",
@@ -124,10 +121,12 @@ def split_lines_keepends(source: str) -> list[str]:
     """Split strictly on LF (`\\n`) preserving trailing LFs and ignoring Unicode/control breaks."""
     if not source:
         return []
-    parts = source.split("\n")
-    lines = [f"{part}\n" for part in parts[:-1]]
-    if parts[-1]:
-        lines.append(parts[-1])
+    lines = source.split("\n")
+    last = lines.pop()
+    for index, part in enumerate(lines):
+        lines[index] = f"{part}\n"
+    if last:
+        lines.append(last)
     return lines
 
 
@@ -159,12 +158,6 @@ def missing_blank_separator(text: str) -> str:
     if text.endswith("\n\n"):
         return ""
     return "\n" if text.endswith("\n") else "\n\n"
-
-
-def contains_offset(spans: Sequence[Span], offset: int) -> bool:
-    """Test membership in sorted, nonoverlapping half-open spans."""
-    index = bisect_right(spans, offset, key=itemgetter(0))
-    return index > 0 and offset < spans[index - 1][1]
 
 
 def merge_overlapping_spans(spans: Sequence[Span]) -> list[Span]:

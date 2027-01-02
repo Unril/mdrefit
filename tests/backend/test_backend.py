@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 from threading import Thread
 from types import TracebackType
 from typing import Literal
+from unittest.mock import patch
 
 import pytest
 
@@ -53,11 +54,16 @@ from mdrefit.errors import (
     TransactionError,
 )
 from mdrefit.persistence import PublicationGuard
+from mdrefit.persistence import store as history_mod
 from mdrefit.storage import fs_staging
-from mdrefit.storage.batch import FileBatch, PhysicalEvidence
+from mdrefit.storage.batch import (
+    FileBatch,
+    PhysicalEvidence,
+    RestoredPublicationError,
+)
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.locks import WorkspaceLock, try_workspace_lock
-from mdrefit.storage.roots import canonical_workspace_key, lock_file_path
+from mdrefit.storage.roots import canonical_workspace_key
 from mdrefit.storage.signals import defer_sigint
 from tests.assertions import (
     raises_conflict,
@@ -68,13 +74,13 @@ from tests.assertions import (
 )
 from tests.backend.support import inspect_edit, prepare
 
-from .pub_helpers import patch_uncertain_creation
+from .pub_helpers import fail_revision_assembly, patch_uncertain_creation
 from .store_helpers import blob_count as _blob_count
 from .store_helpers import body_update as _body_update
 from .store_helpers import build_backend
 from .store_helpers import build_store as _make_store
 from .store_helpers import write_text as _write_text
-from .support import move_file
+from .support import lock_file_path, move_file
 
 
 @pytest.mark.parametrize(
@@ -489,12 +495,46 @@ def test_oversized_review_can_be_requeried_without_preparing_again(
     backend = build_backend(tmp_path, store)
     steps = (Step(operation=_body_update()),)
     with raises_input(InputErrorCode.INVALID_QUERY) as failure:
-        backend.prepare(steps, max_page_bytes=8)
+        backend.prepare(steps, query=backend_mod.VfsQuery(max_page_bytes=8))
     (saved,) = store.list_records()
     assert saved.edit_id in str(failure.value)
     assert backend.query(
         saved.edit_id, query=backend_mod.VfsQuery(select=".changes[].path")
     ).items == ("doc.md",)
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        backend_mod.VfsQuery(no_ignore=True),
+        backend_mod.VfsQuery(exclude=("docs/**",)),
+    ],
+    ids=["no_ignore", "exclude"],
+)
+def test_prepare_rejects_traversal_query_options_before_locking(
+    tmp_path: Path, query: backend_mod.VfsQuery
+) -> None:
+    """Backend.prepare rejects no_ignore and exclude before entering the workspace lock."""
+    _write_text(tmp_path / "doc.md", "# Guide\n\nalpha\n")
+    store = _make_store(tmp_path)
+    lock_entered = False
+
+    class _FailIfEnteredLock:
+        def __enter__(self) -> None:
+            nonlocal lock_entered
+            lock_entered = True
+            raise AssertionError("workspace lock must not be entered")
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    backend = backend_mod.Backend(
+        lambda: FileSystem(tmp_path), store, _FailIfEnteredLock()
+    )
+    with raises_input(InputErrorCode.INVALID_QUERY, match="no_ignore or exclude"):
+        backend.prepare((Step(operation=_body_update()),), query=query)
+    assert not lock_entered
+    assert store.list_records() == ()
 
 
 def test_prepare_preserves_storage_error_path(
@@ -1350,14 +1390,14 @@ def test_undo_detects_kind_change_and_recreated_removed_entries(
 
     # Recreating removed file as a directory blocks undo with UNDO_FILE_CHANGED.
     doc.mkdir()
-    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.OCCUPIED):
         backend.undo(rm.edit_id)
     assert doc.is_dir()
 
     # Recreating removed file as a regular file blocks undo and preserves foreign bytes.
     doc.rmdir()
     doc.write_text("# Foreign\n", encoding="utf-8")
-    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED, reason=Reason.OCCUPIED):
         backend.undo(rm.edit_id)
     assert doc.read_text(encoding="utf-8") == "# Foreign\n"
 
@@ -1391,3 +1431,365 @@ def test_try_workspace_lock_skips_busy_but_surfaces_corrupt_lock_entry(
         try_workspace_lock(canonical_workspace_key(resolved)),
     ):
         pass
+
+
+def test_f08_backend_undo_preview_and_execution_report_newest_structural_blocker(
+    tmp_path: Path,
+) -> None:
+    """F08: undo preview and undo refuse with newest blocker ID and path; safe reverse restores seed."""
+    ws = tmp_path / "ws"
+    guide_text = "# Guide\n\n## Setup\n\nInstall.\n\n## Usage\n\nRun.\n"
+    _write_text(ws / "guide.md", guide_text)
+    store = _make_store(
+        ws, db_path=tmp_path / "state.db", ids=["00000001", "00000002", "00000003"]
+    )
+    backend = build_backend(ws, store)
+
+    e1 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Setup"),
+            scope=UpdateScope.HEADING,
+            old="Setup",
+            new="Install",
+        ),
+    ).edit_id
+    backend.apply(e1)
+
+    e2 = prepare(
+        backend,
+        Insert(
+            content="### Prereqs\n\nPython.\n",
+            destination=VfsDestination.parse("guide.md/# Guide/## Install"),
+        ),
+    ).edit_id
+    backend.apply(e2)
+
+    e3 = prepare(
+        backend,
+        Insert(
+            content="### Verify\n\nCheck.\n",
+            destination=VfsDestination.parse("guide.md/# Guide/## Install"),
+        ),
+    ).edit_id
+    backend.apply(e3)
+
+    before_bytes = (ws / "guide.md").read_bytes()
+    expected_pattern = rf"Later edit {e3} changed .*Undo {e3} first, then retry\."
+    with raises_transaction(
+        TransactionCode.UNDO_FILE_CHANGED,
+        reason=Reason.MODIFIED,
+        match=expected_pattern,
+    ):
+        inspect_edit(backend, e1)
+    with raises_transaction(
+        TransactionCode.UNDO_FILE_CHANGED,
+        reason=Reason.MODIFIED,
+        match=expected_pattern,
+    ):
+        backend.undo(e1)
+
+    assert (ws / "guide.md").read_bytes() == before_bytes
+    assert {r.edit_id: r.status for r in backend.list_records()} == {
+        e1: TransactionStatus.COMMITTED,
+        e2: TransactionStatus.COMMITTED,
+        e3: TransactionStatus.COMMITTED,
+    }
+
+    # Safe reverse order restores exact seed bytes.
+    assert backend.undo(e3).status is ApplyStatus.UNDONE
+    assert backend.undo(e2).status is ApplyStatus.UNDONE
+    assert backend.undo(e1).status is ApplyStatus.UNDONE
+    assert (ws / "guide.md").read_bytes() == guide_text.encode("utf-8")
+
+
+def _row_meta(db: Path, edit_id: EditId) -> tuple[str, int | None, str]:
+    with closing(sqlite3.connect(db)) as conn:
+        row = conn.execute(
+            "SELECT status, applied_seq, updated_at FROM transactions WHERE edit_id = ?",
+            (str(edit_id),),
+        ).fetchone()
+    assert row is not None
+    return str(row[0]), row[1], str(row[2])
+
+
+def test_prose_undo_skips_decoding_later_committed_edits(tmp_path: Path) -> None:
+    """R08: prose-only undo preview and execution skip decoding later committed rows."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Guide\n\n## Setup\n\nUse alpha here.\n")
+    store = _make_store(
+        ws, db_path=tmp_path / "state.db", ids=["00000001", "00000002", "00000003"]
+    )
+    backend = build_backend(ws, store)
+
+    e1 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Setup"),
+            scope=UpdateScope.BODY,
+            old="alpha",
+            new="beta",
+        ),
+    ).edit_id
+    backend.apply(e1)
+    e2 = prepare(
+        backend,
+        Insert(
+            content="## Extra\n\nAdded.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+    backend.apply(e2)
+    e3 = prepare(
+        backend,
+        Insert(
+            content="## Tail\n\nLast.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+    backend.apply(e3)
+
+    with patch.object(
+        history_mod, "decode_record", wraps=history_mod.decode_record
+    ) as decode:
+        inspect_edit(backend, e1)
+        assert decode.call_count == 1
+        decode.reset_mock()
+        assert backend.undo(e1).status is ApplyStatus.UNDONE
+        assert decode.call_count == 1
+    assert b"Use alpha here." in (ws / "guide.md").read_bytes()
+
+
+@pytest.mark.parametrize("busy", [2, "yes"])
+@pytest.mark.parametrize("committed", [False, True], ids=["pending", "committed"])
+@pytest.mark.parametrize("preview", [True, False], ids=["preview", "undo"])
+def test_corrupt_later_busy_flag_blocks_structural_undo(
+    tmp_path: Path, busy: int | str, committed: bool, preview: bool
+) -> None:
+    ws = tmp_path / "ws"
+    guide = ws / "guide.md"
+    _write_text(guide, "# Guide\n")
+    db = tmp_path / "state.db"
+    store = _make_store(ws, db_path=db, ids=["00000001", "00000002"])
+    backend = build_backend(ws, store)
+    destination = VfsDestination.parse("guide.md/# Guide")
+    first = prepare(
+        backend, Insert(content="## One\n", destination=destination)
+    ).edit_id
+    backend.apply(first)
+    later = prepare(
+        backend, Insert(content="## Two\n", destination=destination)
+    ).edit_id
+    if committed:
+        backend.apply(later)
+
+    before = guide.read_bytes()
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET busy = ? WHERE edit_id = ?", (busy, str(later))
+        )
+        conn.commit()
+        history = "SELECT * FROM transactions ORDER BY edit_id"
+        rows = conn.execute(history).fetchall()
+
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="busy"):
+            if preview:
+                inspect_edit(backend, first)
+            else:
+                backend.undo(first)
+
+        assert guide.read_bytes() == before
+        assert conn.execute(history).fetchall() == rows
+
+
+def test_later_busy_committed_and_unsequenced_rows_block_undo_before_decoding_later_payloads(
+    tmp_path: Path,
+) -> None:
+    """D4/R08: later busy committed or unsequenced rows fail EDIT_INCOMPLETE before decoding later rows."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Guide\n\n## Setup\n\nSteps.\n")
+    db = tmp_path / "state.db"
+    store = _make_store(
+        ws, db_path=db, ids=["00000001", "00000002", "00000003", "00000004"]
+    )
+    backend = build_backend(ws, store)
+
+    e1 = prepare(
+        backend,
+        Insert(
+            content="## One\n\n1.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+    backend.apply(e1)
+    e2 = prepare(
+        backend,
+        Insert(
+            content="## Two\n\n2.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+    backend.apply(e2)
+    e3 = prepare(
+        backend,
+        Insert(
+            content="## Three\n\n3.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+    backend.apply(e3)
+    e4_unseq = prepare(
+        backend,
+        Insert(
+            content="## Four\n\n4.\n",
+            destination=VfsDestination.parse("guide.md/# Guide"),
+        ),
+    ).edit_id
+
+    # Mark e3 (later committed) busy=1 with corrupt payload to prove payload is NOT decoded.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET busy = 1, uncertain_paths = ?, payload = jsonb('{\"bad\":1}') "
+            "WHERE edit_id = ?",
+            (json.dumps(["guide.md", "notes.md"]), str(e3)),
+        )
+        conn.commit()
+
+    with patch.object(
+        history_mod, "decode_record", wraps=history_mod.decode_record
+    ) as decode:
+        with raises_transaction(
+            TransactionCode.EDIT_INCOMPLETE, match=rf"later edit '{e3}'"
+        ) as exc_preview:
+            inspect_edit(backend, e1)
+        assert exc_preview.value.uncertain_paths == ("guide.md", "notes.md")
+        assert decode.call_count == 1
+        decode.reset_mock()
+
+        with raises_transaction(
+            TransactionCode.EDIT_INCOMPLETE, match=rf"later edit '{e3}'"
+        ) as exc_undo:
+            backend.undo(e1)
+        assert exc_undo.value.uncertain_paths == ("guide.md", "notes.md")
+        assert decode.call_count == 1
+
+    # Also mark e4_unseq (unsequenced busy=1, applied_seq IS NULL): newest-first selects e4_unseq and deduplicates paths.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET busy = 1, uncertain_paths = ? WHERE edit_id = ?",
+            (json.dumps(["notes.md", "extra.md"]), str(e4_unseq)),
+        )
+        conn.commit()
+
+    with patch.object(
+        history_mod, "decode_record", wraps=history_mod.decode_record
+    ) as decode:
+        with raises_transaction(
+            TransactionCode.EDIT_INCOMPLETE, match=rf"later edit '{e4_unseq}'"
+        ) as exc_unseq:
+            backend.undo(e1)
+        assert exc_unseq.value.uncertain_paths == ("notes.md", "extra.md", "guide.md")
+        assert decode.call_count == 1
+
+    # Clear e3/e4 busy and mark e1 busy: undoing LATER edit e2 is NOT blocked by earlier e1 (applied_seq < e2).
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET busy = 0, uncertain_paths = '[]' WHERE edit_id IN (?, ?)",
+            (str(e3), str(e4_unseq)),
+        )
+        conn.execute("DELETE FROM transactions WHERE edit_id = ?", (str(e3),))
+        conn.execute(
+            "UPDATE transactions SET busy = 1, uncertain_paths = '[\"guide.md\"]' WHERE edit_id = ?",
+            (str(e1),),
+        )
+        conn.commit()
+    assert backend.undo(e2).status is ApplyStatus.UNDONE
+
+
+def test_applied_seq_lifecycle_reapply_retry_compensated_refresh_and_display_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R02/D2: apply/reapply allocate new seqs; preview/retry preserve seq+ts; compensated undo preserves seq; display order stays created_at DESC."""
+    ws = tmp_path / "ws"
+    _write_text(
+        ws / "guide.md", "# Guide\n\n## Setup\n\nSteps.\n\n## Usage\n\nAlpha.\n"
+    )
+    _write_text(ws / "index.md", "See [Setup](guide.md#setup).\n")
+    now = [datetime(2026, 12, 1, 12, 0, tzinfo=UTC)]
+    db = tmp_path / "state.db"
+    store = _make_store(
+        ws, db_path=db, ids=["00000001", "00000002"], clock=lambda: now[0]
+    )
+    backend = build_backend(ws, store)
+
+    e1 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Setup"),
+            scope=UpdateScope.HEADING,
+            old="Setup",
+            new="Install",
+        ),
+    ).edit_id
+    now[0] += timedelta(minutes=1)
+    e2 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md"),
+            scope=UpdateScope.PROSE,
+            old="Alpha.",
+            new="Beta.",
+        ),
+    ).edit_id
+
+    # Apply e2 BEFORE e1: applied_seq reflects application order, display order stays preparation order.
+    now[0] += timedelta(minutes=1)
+    backend.apply(e2)
+    now[0] += timedelta(minutes=1)
+    backend.apply(e1)
+    assert _row_meta(db, e2)[:2] == ("committed", 1)
+    assert _row_meta(db, e1)[:2] == ("committed", 2)
+    assert [row.edit_id for row in backend.list_records()] == [e2, e1]
+    with closing(sqlite3.connect(db)) as conn:
+        readable = [
+            row[0] for row in conn.execute("SELECT edit_id FROM transactions_readable")
+        ]
+    assert readable == [str(e2), str(e1)]
+
+    # Preview and verified retry leave applied_seq and updated_at unchanged.
+    _, seq_before, ts_before = _row_meta(db, e1)
+    now[0] += timedelta(hours=1)
+    inspect_edit(backend, e1)
+    assert backend.apply(e1).status is ApplyStatus.VERIFIED
+    assert _row_meta(db, e1) == ("committed", seq_before, ts_before)
+
+    # Compensated undo refresh advances updated_at while preserving applied_seq.
+    now[0] += timedelta(hours=1)
+    with monkeypatch.context() as mp:
+        fail_revision_assembly(mp)
+        with pytest.raises(RestoredPublicationError):
+            backend.undo(e1)
+    status_comp, seq_comp, ts_comp = _row_meta(db, e1)
+    assert status_comp == "committed"
+    assert seq_comp == seq_before
+    assert ts_comp > ts_before
+    assert not store.list_records()[1].busy
+
+    # Undo clears applied_seq to NULL; reapply allocates a new strictly higher applied_seq.
+    now[0] += timedelta(hours=1)
+    assert backend.undo(e1).status is ApplyStatus.UNDONE
+    assert _row_meta(db, e1)[:2] == ("undone", None)
+    now[0] += timedelta(hours=1)
+    assert backend.apply(e1).status is ApplyStatus.APPLIED
+    status_re, seq_re, _ = _row_meta(db, e1)
+    assert status_re == "committed"
+    assert seq_re == 2  # max surviving seq was 1 (e2), so next is 2 > 1.
+
+    # Reapply after another higher commit allocates max + 1.
+    now[0] += timedelta(hours=1)
+    assert backend.undo(e2).status is ApplyStatus.UNDONE
+    assert _row_meta(db, e2)[:2] == ("undone", None)
+    now[0] += timedelta(hours=1)
+    assert backend.apply(e2).status is ApplyStatus.APPLIED
+    assert _row_meta(db, e2)[:2] == ("committed", 3)
+    assert [row.edit_id for row in backend.list_records()] == [e2, e1]

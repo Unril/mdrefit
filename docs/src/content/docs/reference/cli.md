@@ -346,9 +346,9 @@ Start the FastMCP stdio server.
 | Exit | Meaning |
 | -: | - |
 | `0` | Success, including a no-op or a verified `apply` retry |
-| `1` | File, symlink or storage failure, including `WRITE_FAILED` and `EDIT_INCOMPLETE` |
-| `2` | Invalid input, such as a bad flag, JSON value, glob, path or workspace root |
-| `3` | Conflict (including an ambiguous edit ID, `FILE_CHANGED` or `UNDO_FILE_CHANGED`), `EDIT_EXPIRED`, `WORKSPACE_BUSY` or no results with `-e` |
+| `1` | File, symlink or storage failure (`STORE_ERROR`, `SYMLINK_UNSUPPORTED`, `DECODE_ERROR`, `IO_ERROR`, `FILE_TOO_LARGE`, `UNSUPPORTED_LINE_ENDINGS`), including `WRITE_FAILED` and `EDIT_INCOMPLETE` |
+| `2` | Invalid input, such as a bad flag, JSON value, glob, or `StorageErrorCode` path/workspace error (`PATH_RESERVED`, `PATH_OUTSIDE_WORKSPACE`, `INVALID_WORKSPACE`) |
+| `3` | Conflict (`missing`, `ambiguous`, `occupied`, `modified`, `constraint`, including an ambiguous edit ID, `FILE_CHANGED` or `UNDO_FILE_CHANGED`), `EDIT_EXPIRED`, `WORKSPACE_BUSY` or no results with `-e` |
 | `4` | `--fail-if-any` found at least one result |
 | `5` | The link audit skipped paths |
 | `130` | Interrupted by Ctrl+C (`SIGINT`) |

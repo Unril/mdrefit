@@ -54,7 +54,7 @@ A section includes its heading and all descendants. To replace just its text bef
 
 ## Address files, headings, and frontmatter
 
-Use an empty string for the workspace root. Omit the trailing slash for directories and include the extension for files.
+Use an empty string for the workspace root. Include the extension for files. A single unescaped trailing `/` is accepted and normalized, and canonical output omits it.
 
 | Target | Example `VfsPath` |
 | - | - |

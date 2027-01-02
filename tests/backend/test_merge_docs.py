@@ -1,5 +1,6 @@
 """Document merge lifecycle, ownership reversal, H6 bounds, and endpoint guards."""
 
+from functools import partial
 from pathlib import PurePosixPath
 
 import pytest
@@ -20,7 +21,7 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_storage
 
-from .support import commit, commit_validated, move_file, plan, publish
+from .support import commit, commit_validated, move_file, plan, prepare_undo, publish
 
 
 @pytest.mark.parametrize(
@@ -47,7 +48,7 @@ def test_merge_conforms_safe_headings_and_undo(
         applied.files[target]
         == receiver + (b"\n" if not expected.startswith(b"#") else b"") + expected
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_merge_reuses_titles_under_different_parents_and_renumbers_siblings() -> None:
@@ -64,7 +65,7 @@ def test_merge_reuses_titles_under_different_parents_and_renumbers_siblings() ->
     committed, applied = commit(base, tx)
     assert applied.files == {target: receiver + donor}
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_merge_retry_and_undo_reject_changed_donor_body() -> None:
@@ -76,7 +77,7 @@ def test_merge_retry_and_undo_reject_changed_donor_body() -> None:
         {receiver: applied.files[receiver].replace(b"Original.", b"Changed.")}
     )
 
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.MODIFIED):
             check(edited)
 
@@ -94,7 +95,7 @@ def test_eof_terminated_frontmatter_merge_onto_nonempty_body_and_undo() -> None:
     )
     committed, applied = commit(base, tx)
     assert applied.files[PurePosixPath("recv.md")] == b"---\na: 1\n---\n# Body\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_merge_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
@@ -109,7 +110,7 @@ def test_merge_donor_frontmatter_with_preamble_avoids_triple_newline() -> None:
         text
         == "---\ntitle: Guide\n---\n# Recv\n\nPreamble.\n\n# One\n\nA.\n\n# Two\n\nB.\n"
     )
-    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    restored = publish(applied, prepare_undo(committed, applied).inverse)
     assert restored.files[donor] == donor_raw
 
 
@@ -203,7 +204,7 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     mixed_committed, mixed_applied = commit(mixed, mixed_tx)
     assert mixed_applied.files == {receiver: metadata + receiver_text + owned}
     restored = publish(
-        mixed_applied, mixed_committed.prepare_undo(mixed_applied).inverse
+        mixed_applied, prepare_undo(mixed_committed, mixed_applied).inverse
     )
     assert restored.files == mixed.files
     assert (
@@ -241,14 +242,14 @@ def test_document_merge_preserves_format_and_reverses_ownership(
     committed, applied = commit_validated(base, validated)
     assert applied.files == {receiver: metadata + receiver_text + owned}
     committed.verify_applied(applied)
-    inverse = committed.prepare_undo(applied).inverse
+    inverse = prepare_undo(committed, applied).inverse
     assert inverse.batch.dependencies == (
         WriteDependency(donor=receiver, receiver=donor),
     )
     assert publish(applied, inverse) == base
     for recreated in (original, b"\xff"):
         occupied = Snapshot(dict(applied.files) | {donor: recreated})
-        for check in (committed.verify_applied, committed.prepare_undo):
+        for check in (committed.verify_applied, partial(prepare_undo, committed)):
             with raises_conflict(Reason.OCCUPIED):
                 check(occupied)
 
@@ -262,7 +263,7 @@ def test_merge_restores_mixed_donor_edited_in_prior_step() -> None:
     tx, _ = plan(base, (update, move_file(donor, receiver)))
     committed, applied = commit(base, tx)
     assert applied.files == {receiver: b"Old.\n\nFirst.\n\nChanged."}
-    restored = publish(applied, committed.prepare_undo(applied).inverse)
+    restored = publish(applied, prepare_undo(committed, applied).inverse)
     assert restored.files == base.files
 
 
@@ -294,7 +295,7 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
         | {receiver: applied.files[receiver].replace(b"Before.", b"After.")}
     )
     committed.verify_applied(independent)
-    assert publish(independent, committed.prepare_undo(independent).inverse).files == {
+    assert publish(independent, prepare_undo(committed, independent).inverse).files == {
         donor: base.files[donor],
         receiver: original.replace(b"Keep.", b"After."),
         index: base.files[index],
@@ -307,7 +308,7 @@ def test_document_merge_preserves_unrelated_receiver_edits_and_refuses_a_changed
             )
         }
     )
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.AMBIGUOUS):
             check(changed)
 
@@ -323,7 +324,7 @@ def test_merge_donor_prose_into_unterminated_frontmatter_round_trips() -> None:
     committed.verify_applied(applied)
 
     assert applied.files[receiver] == b"---\ntitle: Hi\n---\nPreamble.\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_merge_appended_prose_undo_ignores_unrelated_substring() -> None:
@@ -347,7 +348,7 @@ def test_merge_appended_prose_undo_ignores_unrelated_substring() -> None:
     )
 
     committed.verify_applied(drifted)
-    undone = publish(drifted, committed.prepare_undo(drifted).inverse)
+    undone = publish(drifted, prepare_undo(committed, drifted).inverse)
 
     assert undone.files[receiver] == (
         b"# Receiver\n\nMentions Shared donor note.\n\nOriginal.\n\n"
@@ -472,7 +473,7 @@ def test_document_merge_with_repair_links_false_revalidates_cleanly() -> None:
         live.files[PurePosixPath("other.md")] == base.files[PurePosixPath("other.md")]
     )
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize(
@@ -510,7 +511,7 @@ def test_merge_changes_only_owned_keys_on_undo(
     independent = Snapshot(
         {receiver: applied.files[receiver].replace(b"one", b"unrelated edit")}
     )
-    restored = publish(independent, committed.prepare_undo(independent).inverse)
+    restored = publish(independent, prepare_undo(committed, independent).inverse)
     assert restored.files[receiver] == base.files[receiver].replace(
         b"one", b"unrelated edit"
     )
@@ -519,7 +520,7 @@ def test_merge_changes_only_owned_keys_on_undo(
         {receiver: applied.files[receiver].replace(b"ready", b"changed")}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(changed)
+        prepare_undo(committed, changed)
 
 
 def test_folder_append_reverses_nested_roots_and_prose_in_order() -> None:
@@ -534,7 +535,7 @@ def test_folder_append_reverses_nested_roots_and_prose_in_order() -> None:
     tx, _ = plan(base, (move_file(PurePosixPath("sources"), receiver),))
     committed, applied = commit(base, tx)
     assert applied.files[receiver] == b"Intro.\n## One\n\nText.\n\n#### Deep\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -570,7 +571,7 @@ def test_repeated_frontmatter_donor_keys_reverse_to_initial_receiver_values() ->
         == b"---\nstatus: two\n---\n# Receiver\n# First\n# Last\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -600,7 +601,7 @@ def test_merge_undo_restores_replaced_keys_and_keeps_later_metadata(
     assert applied.files == {receiver: merged + b"# Guide\n# Notes\n"}
     edited = Snapshot({receiver: applied.files[receiver].replace(b"'ops'", b"'docs'")})
     committed.verify_applied(edited)
-    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    restored = publish(edited, prepare_undo(committed, edited).inverse)
     assert restored.files == {
         donor: base.files[donor],
         receiver: base.files[receiver].replace(b"'ops'", b"'docs'"),
@@ -667,7 +668,7 @@ def test_owned_frontmatter_key_drift_blocks_retry_and_undo(
     merged = applied.files[receiver]
     assert incoming.encode() in merged
     edited = Snapshot({receiver: merged.replace(incoming.encode(), drift.encode())})
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.MODIFIED, match=key):
             check(edited)
 
@@ -691,7 +692,7 @@ def test_frontmatter_adoption_preserves_later_receiver_keys_on_undo(
     edited = Snapshot(
         {receiver: applied.files[receiver].replace(adopted, adopted + added)}
     )
-    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    restored = publish(edited, prepare_undo(committed, edited).inverse)
     assert restored.files == {
         receiver: fence + added + fence + b"Old.\n",
         donor: base.files[donor],
@@ -717,7 +718,7 @@ def test_chained_merges_verify_each_version_of_the_same_key() -> None:
     assert b"status: ready" in merged
     edited = Snapshot({receiver: merged.replace(b"ops", b"ops # independent")})
     committed.verify_applied(edited)
-    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    restored = publish(edited, prepare_undo(committed, edited).inverse)
     assert restored.files[receiver] == base.files[receiver].replace(
         b"ops", b"ops # independent"
     )
@@ -743,4 +744,4 @@ def test_copy_document_rebases_only_the_appended_preamble() -> None:
     committed, applied = commit(base, tx)
     assert applied.files[source] == base.files[source]
     assert applied.files[receiver] == b"Old.\n\nSee [chart](notes/chart.png).\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base

@@ -4,7 +4,7 @@ import json
 from collections.abc import Callable
 from dataclasses import replace
 from functools import cache
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import cast
 
 import pytest
@@ -24,9 +24,9 @@ from mdrefit.domain.v4a import parse_v4a
 from mdrefit.engine import CommittedTransaction, PendingTransaction
 from mdrefit.errors import Reason, StorageErrorCode
 from mdrefit.persistence.codec import decode_record, encode_record
-from mdrefit.storage.filesystem import Snapshot
+from mdrefit.storage.filesystem import FileSystem, Snapshot
 from tests.assertions import raises_conflict, raises_storage
-from tests.backend.support import commit, move_file, plan, publish
+from tests.backend.support import commit, move_file, plan, prepare_undo, publish
 
 from .store_helpers import body_update as _body_update
 
@@ -56,7 +56,7 @@ def test_copy_checks_exact_repaired_bytes_without_retaining_a_blob(
     committed, live = commit(original, restored)
     assert live.files[PurePosixPath("new") / name] == raw
     assert not encode_record(committed)[1]
-    assert publish(live, committed.prepare_undo(live).inverse).files == original.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == original.files
 
 
 def test_saved_move_undo_distinguishes_prior_and_repaired_duplicate_headings() -> None:
@@ -76,7 +76,7 @@ def test_saved_move_undo_distinguishes_prior_and_repaired_duplicate_headings() -
     record = decode_record(*encode_record(committed))
     assert isinstance(record, CommittedTransaction)
     record.verify_applied(live)
-    assert publish(live, record.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(record, live).inverse).files == base.files
 
 
 def _record(value: object) -> dict[str, object]:
@@ -356,18 +356,23 @@ def _encoded_codec_fixtures() -> tuple[_EncodedRecord, _EncodedRecord]:
 
 
 @pytest.mark.parametrize("generated", [False, True], ids=["copy", "query"])
-def test_codec_preserves_external_copy_and_query_sources(generated: bool) -> None:
-    base = Snapshot({PurePosixPath("doc.md"): b"# Guide\n\nalpha\n"})
-    pending, _ = plan(base, (_body_update(),))
+def test_codec_preserves_external_copy_and_query_sources(
+    tmp_path: Path, generated: bool
+) -> None:
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "doc.md").write_bytes(b"# Guide\n\nalpha\n")
+    (tmp_path / "guide.md").write_bytes(b"# External\n")
+    fs = FileSystem(ws)
     donor = VfsPath.parse_read("../guide.md")
     destination = VfsDestination.parse("doc.md")
     if generated:
+        pending, _ = plan(fs, (_body_update(),))
         source = QuerySource(root=donor, select=".body")
         fp = replace(pending.steps[0].fingerprint, source=source)
         pending = replace(pending, steps=(replace(pending.steps[0], fingerprint=fp),))
     else:
-        step = Step(operation=Insert(content=donor, destination=destination))
-        pending = replace(pending, steps=(replace(pending.steps[0], step=step),))
+        pending, _ = plan(fs, (Insert(content=donor, destination=destination),))
     assert decode_record(*encode_record(pending)) == pending
 
 
@@ -449,7 +454,7 @@ def test_committed_round_trip_retains_forward_review_for_reapplication() -> None
     assert record.diff_stats == "+1 -1"
     assert record.steps[0].fingerprint == pending.steps[0].fingerprint
     assert record.steps[0].fingerprint.merge_donor_digests
-    restored = publish(applied, record.prepare_undo(applied).inverse)
+    restored = publish(applied, prepare_undo(record, applied).inverse)
     forward = decode_record(*encode_record(record.as_pending()))
     assert isinstance(forward, PendingTransaction)
     assert forward.steps == pending.steps
@@ -485,7 +490,7 @@ def test_prose_batch_shares_protection_and_keeps_each_replacement_on_disk() -> N
     saved = decode_record(*encode_record(committed))
     assert isinstance(saved, CommittedTransaction)
     saved.verify_applied(applied)
-    assert publish(applied, saved.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(saved, applied).inverse) == base
 
 
 def test_codec_preserves_span_covering_the_entire_source() -> None:
@@ -531,7 +536,7 @@ def test_codec_corrupt_json_always_raises_store_error(payload: str) -> None:
 
 @given(data=st.data())
 def test_codec_mutated_real_record_fails_closed(data: st.DataObject) -> None:
-    """Mutations to real encoded pending/committed records always raise STORE_ERROR."""
+    """Top-level key/type mutations or bad op.target paths on real records raise STORE_ERROR."""
     encoded_pending, encoded_committed = _encoded_codec_fixtures()
     record_json, blobs = (
         encoded_pending if data.draw(st.booleans()) else encoded_committed

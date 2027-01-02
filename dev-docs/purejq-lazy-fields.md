@@ -359,7 +359,7 @@ assert BookRecord not in ranks
 
 Different key sets can settle a comparison without reading values. Equal key sets may require comparing every field.
 
-Before compiling a query, [the adapter](../src/mdrefit/jq/_compat.py) registers `LazyRecord` with the object comparison rank and adds the private `_mdrefit_record_description` filter. Both entries last for the interpreter's lifetime. Public helpers stay local to each compiled program. Remove the rank registration and its typing stub once the minimum supported purejq release ranks dictionary subclasses correctly.
+Before compiling a query, [the adapter](../src/mdrefit/jq/_compat.py) registers two subclass ranks (`LazyRecord` with `_ranks[dict]` and `SourceString` with `_ranks[str]`) and adds five private builtins (`_mdrefit_record_description`, `_mdrefit_tree_line`, `_mdrefit_section_caption`, `_mdrefit_markdown`, `_mdrefit_md_link`). Both registrations last for the interpreter's lifetime. Public helpers stay local to each compiled program. Remove the rank registrations and their typing stub once the minimum supported purejq release ranks dictionary and string subclasses correctly.
 
 Of 49 expressions over nested edits and nodes, 12 raised `KeyError` without registration. Registering only a base class left the same failures. Using the single registered record type matched eager JSON in all 49 cases. On the local Python build, a three-key record occupied 192 bytes with either one explicit slot or slotted `attrs` with weak references disabled. The equivalent dictionary occupied 184 bytes. These shallow sizes exclude the loader, captured inputs and values.
 

@@ -9,7 +9,7 @@ __lazy_modules__ = [
     "mdrefit.storage.signals",
 ]
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
@@ -24,6 +24,7 @@ from .domain.paths import VfsPath
 from .domain.preview import PreviewMode
 from .domain.workspace import VirtualWorkspace
 from .engine import (
+    AppliedEdit,
     CommitCandidate,
     CommittedTransaction,
     NoopResult,
@@ -38,7 +39,6 @@ from .errors import (
     InputErrorCode,
     Reason,
     StorageError,
-    StorageErrorCode,
     TransactionCode,
     TransactionError,
 )
@@ -191,6 +191,9 @@ class ApplyResult:
         }
 
 
+_DEFAULT_QUERY = VfsQuery()
+
+
 class EditBackend(Protocol):
     """Edit and history operations shared by the CLI and MCP adapters."""
 
@@ -214,11 +217,7 @@ class EditBackend(Protocol):
         self,
         steps: tuple[Step, ...],
         *,
-        select: str | None = None,
-        patch: bool = False,
-        max_lines: int | None = None,
-        limit: int | None = None,
-        max_page_bytes: int | None = None,
+        query: VfsQuery = _DEFAULT_QUERY,
         max_noop_examples: int | None = None,
     ) -> PreparedEdit | NoopResult:
         """Review steps in order. Only a nonempty result enters history."""
@@ -275,6 +274,19 @@ def _validate[T](
                 " or prepare a new edit at its current path."
             )
         raise TransactionError(code, message, reason=err.reason) from err
+
+
+def _validate_undo(
+    tx: CommittedTransaction,
+    later_committed: Sequence[AppliedEdit],
+    session: FileSystem,
+) -> ValidatedUndo:
+    """Validate undo order and inverse compilation with shared boundary error translation."""
+    return _validate(
+        lambda live: tx.prepare_undo(live, later_committed=later_committed),
+        session,
+        TransactionCode.UNDO_FILE_CHANGED,
+    )
 
 
 def _publish_inverse(
@@ -391,8 +403,7 @@ class Backend:
         for root in flagged:
             with try_workspace_lock(root) as acquired:
                 if acquired:
-                    current = self._store.list_records(workspace_root=root)
-                    incomplete.update(row.edit_id for row in current if row.busy)
+                    incomplete.update(self._store.busy_edit_ids(root))
         return incomplete
 
     def sweep_expired(
@@ -417,21 +428,15 @@ class Backend:
         self,
         steps: tuple[Step, ...],
         *,
-        select: str | None = None,
-        patch: bool = False,
-        max_lines: int | None = None,
-        limit: int | None = None,
-        max_page_bytes: int | None = None,
+        query: VfsQuery = _DEFAULT_QUERY,
         max_noop_examples: int | None = None,
     ) -> PreparedEdit | NoopResult:
         """Review one ordered request before registering it under a single ID."""
-        query = VfsQuery(
-            select=select,
-            patch=patch,
-            max_lines=max_lines,
-            limit=limit,
-            max_page_bytes=max_page_bytes,
-        )
+        if query.no_ignore or query.exclude:
+            raise InputError(
+                InputErrorCode.INVALID_QUERY,
+                "Edit preparation does not accept no_ignore or exclude query options.",
+            )
         with self._workspace_lock:
             check_cancellation()
             session = self._open_session()
@@ -475,7 +480,7 @@ class Backend:
                 items=page.items,
                 truncated=page.truncated,
                 next_skip=page.next_skip,
-                patch_error=review.patch_error if patch else None,
+                patch_error=review.patch_error if query.patch else None,
             )
 
     def query(
@@ -489,7 +494,9 @@ class Backend:
         with self._workspace_lock:
             check_cancellation()
             edit_id = self._resolve_edit_ref(ref)
-            status, tx = self._store.require(edit_id)
+            status, tx, later_committed = self._store.require_for_query(
+                edit_id, need_undo_history=(path is None)
+            )
             session = self._open_session()
             mode = PreviewMode.PREVIEW
             if isinstance(tx, PendingTransaction):
@@ -505,9 +512,7 @@ class Backend:
                 page = query_vfs(session.workspace, query, root=path)
                 return EditResult.from_page(page, edit_id, mode, tx.summary.warnings)
             else:
-                candidate = _validate(
-                    tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
-                ).inverse
+                candidate = _validate_undo(tx, later_committed, session).inverse
                 mode = PreviewMode.UNDO_PREVIEW
 
             review = candidate.review(session.workspace)
@@ -574,18 +579,12 @@ class Backend:
                     if prior is TransactionStatus.PENDING
                     else ApplyStatus.NOOP,
                 )
-            tx = self._store.get_if_present(edit_id)
-            if tx is None:
+            loaded = self._store.load_for_undo(edit_id)
+            if loaded is None:
                 return ApplyResult(edit_id=edit_id, status=ApplyStatus.NOOP)
-            if not isinstance(tx, CommittedTransaction):
-                raise StorageError(
-                    StorageErrorCode.STORE_ERROR,
-                    f"Expected committed transaction for {edit_id}.",
-                )
+            tx, later_committed = loaded
             session = self._open_session()
-            validated = _validate(
-                tx.prepare_undo, session, TransactionCode.UNDO_FILE_CHANGED
-            )
+            validated = _validate_undo(tx, later_committed, session)
             check_cancellation()
             with defer_sigint(), ExitStack() as stack:
                 try:

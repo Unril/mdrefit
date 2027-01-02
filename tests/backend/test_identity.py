@@ -7,17 +7,17 @@ from typing import Never
 
 import pytest
 
-from mdrefit.backend import ApplyStatus, Backend
+from mdrefit.backend import ApplyStatus, Backend, EditId
 from mdrefit.domain.intents import Insert, Move
 from mdrefit.domain.paths import VfsDestination, VfsPath
-from mdrefit.engine import CommittedTransaction, PendingTransaction
+from mdrefit.engine import AppliedEdit, CommittedTransaction, PendingTransaction
 from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.storage.filesystem import FileSystem
 from mdrefit.storage.workspace import FileRevision, read_revision
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
 from .pub_helpers import fail_replace_once
-from .support import move_file, plan, prepare
+from .support import move_file, plan, prepare, prepare_undo
 from .support import section_update as _update
 
 _FILE = Path("guide.md")
@@ -102,11 +102,16 @@ def test_independent_edits_survive_real_publication_without_guard_refresh(
         committed1.verify_applied(FileSystem(root))
         committed2.verify_applied(FileSystem(root))
 
-    u1 = committed1.prepare_undo(FileSystem(root))
+    u1 = committed1.prepare_undo(
+        FileSystem(root),
+        later_committed=(
+            AppliedEdit(edit_id=EditId("00000002"), transaction=committed2),
+        ),
+    )
     FileSystem(root).publish(u1.inverse.batch)
     assert path.read_bytes() == _SECOND
 
-    u2 = committed2.prepare_undo(FileSystem(root))
+    u2 = prepare_undo(committed2, FileSystem(root))
     FileSystem(root).publish(u2.inverse.batch)
     assert path.read_bytes() == _BASE
     assert list(root.iterdir()) == [path]
@@ -145,7 +150,7 @@ def test_surviving_text_accepts_external_atomic_save_while_publish_enforces_toct
         batch = tx.revalidate(FileSystem(root)).candidate.batch
     else:
         assert committed is not None
-        batch = committed.prepare_undo(FileSystem(root)).inverse.batch
+        batch = prepare_undo(committed, FileSystem(root)).inverse.batch
 
     # Strict TOCTOU: another atomic save between validation and publish MUST be rejected.
     drifted = _atomic_external_replace(path, current_raw)
@@ -161,7 +166,7 @@ def test_surviving_text_accepts_external_atomic_save_while_publish_enforces_toct
         assert path.read_bytes() == _FIRST
     else:
         assert committed is not None
-        fresh_undo = committed.prepare_undo(FileSystem(root))
+        fresh_undo = prepare_undo(committed, FileSystem(root))
         FileSystem(root).publish(fresh_undo.inverse.batch)
         assert path.read_bytes() == _BASE
 
@@ -174,7 +179,7 @@ def test_compensated_undo_failure_retains_commit_and_retries_cleanly(
     committed = _commit_on_disk(root, tx)
     assert path.read_bytes() == _FIRST
 
-    inverse = committed.prepare_undo(FileSystem(root))
+    inverse = prepare_undo(committed, FileSystem(root))
     fail_replace_once(
         monkeypatch,
         path,
@@ -188,7 +193,7 @@ def test_compensated_undo_failure_retains_commit_and_retries_cleanly(
 
     # D2: verified rollback changed guide.md's inode; retry still succeeds with no refresh_guards.
     committed.verify_applied(FileSystem(root))
-    retry_inverse = committed.prepare_undo(FileSystem(root))
+    retry_inverse = prepare_undo(committed, FileSystem(root))
     FileSystem(root).publish(retry_inverse.inverse.batch)
     assert path.read_bytes() == _BASE
     assert list(root.iterdir()) == [path]
@@ -206,7 +211,7 @@ def test_relocation_refreshes_rewritten_member_identity_for_undo(
     assert ref.read_bytes() == b"[doc](nested/new.md)\n"
     assert set(committed.evidence.created) == {PurePosixPath("nested")}
 
-    inverse = committed.prepare_undo(FileSystem(root))
+    inverse = prepare_undo(committed, FileSystem(root))
     FileSystem(root).publish(inverse.inverse.batch)
     assert src.read_bytes() == b"[img](asset.png)\n"
     assert ref.read_bytes() == b"[doc](old.md)\n"
@@ -214,7 +219,7 @@ def test_relocation_refreshes_rewritten_member_identity_for_undo(
 
     fresh = _commit_on_disk(root, committed.as_pending())
     assert dst.read_bytes() == b"[img](../asset.png)\n"
-    FileSystem(root).publish(fresh.prepare_undo(FileSystem(root)).inverse.batch)
+    FileSystem(root).publish(prepare_undo(fresh, FileSystem(root)).inverse.batch)
     assert src.read_bytes() == b"[img](asset.png)\n"
     assert ref.read_bytes() == b"[doc](old.md)\n"
 
@@ -291,13 +296,13 @@ def test_move_undo_checks_live_identity_until_publication(tmp_path: Path) -> Non
     committed = _move_linked_page(root)
     dst = root / "nested/new.md"
     _atomic_external_replace(dst, dst.read_bytes() + b"More text.\n")
-    inverse = committed.prepare_undo(FileSystem(root)).inverse
+    inverse = prepare_undo(committed, FileSystem(root)).inverse
     _atomic_external_replace(dst, dst.read_bytes())
     before = snapshot_tree(root)
     with raises_transaction(TransactionCode.FILE_CHANGED):
         FileSystem(root).publish(inverse.batch)
     assert snapshot_tree(root) == before
-    fresh = committed.prepare_undo(FileSystem(root)).inverse
+    fresh = prepare_undo(committed, FileSystem(root)).inverse
     FileSystem(root).publish(fresh.batch)
     assert snapshot_tree(root) == {
         "old.md": b"[img](asset.png)\nMore text.\n",
@@ -351,7 +356,7 @@ def test_directory_move_rejects_externally_replaced_member(tmp_path: Path) -> No
     committed = _commit_on_disk(root, tx)
     _atomic_external_replace(root / "dst/guide.md", _BASE)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(FileSystem(root))
+        prepare_undo(committed, FileSystem(root))
     assert snapshot_tree(root) == {"dst/guide.md": _BASE}
 
 
@@ -365,7 +370,7 @@ def test_archive_replacement_still_requires_the_original_archive(
     committed = _commit_on_disk(root, tx)
     _atomic_external_replace(root / "archive.md", _BASE)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(FileSystem(root))
+        prepare_undo(committed, FileSystem(root))
     assert snapshot_tree(root) == {"archive.md": _BASE, "guide.md": b"New.\n"}
 
 
@@ -398,5 +403,5 @@ def test_created_directory_identity_guard_blocks_undo_after_replace(
     (tutorials / "setup.md").write_bytes(extracted_bytes)
 
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(FileSystem(root))
+        prepare_undo(committed, FileSystem(root))
     assert tutorials.is_dir()

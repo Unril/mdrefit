@@ -20,4 +20,4 @@ For insert and update, pair `--from ROOT` with `-s EXPR` instead of literal text
 
 In MCP, put `{"root":"guide.md","select":"toc(3)"}` in `content` (insert) or `new` (update). For copy, set `select` on the operation.
 
-Strings join with LF. Emit a final empty string as above to end a nonempty list with LF. Empty streams insert or copy empty text. Updates reject them. Emit `""` alone to clear text.
+Strings join with LF. Emit a final empty string as above to end a nonempty list with LF. Empty streams fail across insert, copy and update. Emit `""` alone to clear text or produce empty text.

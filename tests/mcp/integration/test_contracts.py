@@ -156,10 +156,13 @@ async def test_mcp_tool_annotations_and_common_schema_invariants() -> None:
     """All 5 tools hide ctx, set open_world_hint=False, and expose accurate annotations."""
     async with Client(create_server(workspace_tool=True)) as client:
         tools = {tool.name: tool for tool in await client.list_tools()}
+        unknown_arg_error = await call_error_payload(
+            client, "workspace", {"unknown": True}
+        )
     hints = {}
     for tool in tools.values():
         assert "ctx" not in tool.input_schema.get("properties", {})
-        assert tool.input_schema.get("additionalProperties") is not True
+        assert tool.input_schema["additionalProperties"] is False
         assert tool.output_schema is not None
         Draft202012Validator.check_schema(tool.input_schema)
         Draft202012Validator.check_schema(tool.output_schema)
@@ -202,7 +205,15 @@ async def test_mcp_tool_annotations_and_common_schema_invariants() -> None:
 
     assert tools["apply_edit"].input_schema.get("required") == ["edit_id"]
     assert tools["undo_edit"].input_schema.get("required") == ["edit_id"]
-    assert {"path", "reset"} <= set(tools["workspace"].input_schema["properties"])
+    workspace_schema = tools["workspace"].input_schema
+    assert {"path", "reset"} <= set(workspace_schema["properties"])
+    validate({"path": "/ws", "reset": False}, workspace_schema)
+    with pytest.raises(ValidationError):
+        validate({"path": 123}, workspace_schema)
+    with pytest.raises(ValidationError):
+        validate({"unknown": True}, workspace_schema)
+    assert unknown_arg_error["code"] == "INVALID_OPERATION"
+    assert "unknown" in unknown_arg_error["message"]
     for name in tools.keys() - {"workspace"}:
         assert "workspace" in tools[name].input_schema["properties"]
 
@@ -251,11 +262,13 @@ async def test_mcp_query_and_prepare_edit_parameter_and_op_variant_schemas(
         assert forbidden not in update
 
 
-async def test_prepare_rejects_prose_in_references_after_schema_validation() -> None:
+async def test_prepare_rejects_heading_scope_on_document_after_schema_validation() -> (
+    None
+):
     operation = {
         "op": "update",
-        "paths": ["guide.md/@references"],
-        "scope": "prose",
+        "paths": ["guide.md"],
+        "scope": "heading",
         "old": "a",
         "new": "b",
     }
@@ -266,7 +279,8 @@ async def test_prepare_rejects_prose_in_references_after_schema_validation() -> 
         validate(payload, tools["prepare_edit"].input_schema)
         error = await call_error_payload(client, "prepare_edit", payload)
     assert error["code"] == "INVALID_OPERATION"
-    assert "@references" in error["message"]
+    assert "heading update requires a section" in error["message"]
+    assert "guide.md" in error["message"]
     assert calls == []
 
 

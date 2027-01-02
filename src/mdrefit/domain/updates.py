@@ -22,6 +22,7 @@ from .intents import Update, UpdateScope
 from .markdown import OpenFence
 from .matching import is_heading_level_edit, replacement_starts, substitution_edits
 from .text import missing_blank_separator
+from .workspace import VfsEntryKind
 
 __all__ = [
     "apply_update",
@@ -59,10 +60,14 @@ def _match_count(matches: list[_Match]) -> int:
 
 
 def _match_update(
-    owner: Owner, operation: Update, exclusions: ProseExclusions | None
+    owner: Owner,
+    operation: Update,
+    exclusions: ProseExclusions | None,
+    *,
+    kind: VfsEntryKind,
 ) -> list[_Match]:
     """Keep offsets on their owners unless a document match crosses fragment boundaries."""
-    if operation.target.is_references:
+    if kind == VfsEntryKind.REFERENCES:
         assert isinstance(owner, Document)
         starts = replacement_starts(owner.references, operation)
         return [(owner, Fragment.REFERENCES, starts)] if starts else []
@@ -98,7 +103,14 @@ def review_update(draft: VfsDraft, operation: Update, effects: ChangeSet) -> Cha
     if operation.is_trackable and operation.old and not effects.edits_heading:
         bound = draft.bindings.bind_owner(operation.target)
         exclusions = _match_scope(bound, operation)
-        count = _match_count(_match_update(bound.owner, operation, exclusions))
+        kind = (
+            VfsEntryKind.DOCUMENT
+            if isinstance(bound.owner, Document)
+            else VfsEntryKind.SECTION
+        )
+        count = _match_count(
+            _match_update(bound.owner, operation, exclusions, kind=kind)
+        )
         effects = replace(effects, target_counts={operation.target: count})
     if effects.replacements is None:
         return effects.with_direct_replacements()
@@ -166,18 +178,18 @@ def _body_separator(document: Document, owner: Owner, replacement: str) -> str:
 
 
 def _whole_fragment_update(
-    draft: VfsDraft, bound: BoundOwner, operation: Update
+    draft: VfsDraft,
+    bound: BoundOwner,
+    operation: Update,
+    *,
+    kind: VfsEntryKind,
 ) -> None:
     """Replace an entire document, body, or heading fragment when `operation.old` is None."""
     owner = bound.owner
-    if operation.target.is_references:
+    if kind == VfsEntryKind.REFERENCES:
         fragment, current = Fragment.REFERENCES, bound.document.references
     elif operation.scope is UpdateScope.ALL:
-        if not isinstance(owner, Document):
-            raise ConflictError(
-                Reason.CONSTRAINT,
-                "Omitting 'old' with scope='all' requires a document target",
-            )
+        assert isinstance(owner, Document)
         fragment, current = Fragment.DOCUMENT, owner.markdown()
     else:
         ((_, fragment, current),) = _fragments(owner, operation.scope)
@@ -213,6 +225,8 @@ def _record_replacements(
     operation: Update,
     exclusions: ProseExclusions | None,
     splices: list[TextSplice],
+    *,
+    kind: VfsEntryKind,
 ) -> None:
     """Count changes and check collisions using the text each splice will write."""
     replacements = Counter(
@@ -226,7 +240,9 @@ def _record_replacements(
         if not text:
             continue
         destination = replace(operation, old=text, context=None)
-        collisions = _match_count(_match_update(owner, destination, exclusions))
+        collisions = _match_count(
+            _match_update(owner, destination, exclusions, kind=kind)
+        )
         if collisions:
             draft.step.warn(
                 f"{operation.target}: {collisions} existing destination occurrence(s) of {text!r}; "
@@ -265,15 +281,11 @@ def _splice_selected_matches(
             addresses.update(bound.addresses())
 
 
-def _validate_match_count(owner: Owner, operation: Update, count: int) -> None:
+def _validate_match_count(operation: Update, count: int, *, kind: VfsEntryKind) -> None:
     """Explain which target failed without echoing potentially large input text."""
     if count == 0:
         detail = f"No match in {operation.target} (scope={operation.scope.value})."
-        if (
-            operation.scope == UpdateScope.BODY
-            and isinstance(owner, Document)
-            and not operation.target.is_references
-        ):
+        if operation.scope == UpdateScope.BODY and kind == VfsEntryKind.DOCUMENT:
             detail += " Document body covers only text before the first heading. Target a section or use scope=prose."
         raise ConflictError(Reason.MISSING, detail)
     if operation.context is not None and count != 1:
@@ -284,13 +296,17 @@ def _validate_match_count(owner: Owner, operation: Update, count: int) -> None:
 
 
 def _apply_matched_update(
-    draft: VfsDraft, bound: BoundOwner, operation: Update
+    draft: VfsDraft,
+    bound: BoundOwner,
+    operation: Update,
+    *,
+    kind: VfsEntryKind,
 ) -> None:
     """Locate and splice non-empty scoped or contextual matches from descendants upward."""
     owner = bound.owner
     exclusions = _match_scope(bound, operation)
-    matches = _match_update(owner, operation, exclusions)
-    _validate_match_count(owner, operation, _match_count(matches))
+    matches = _match_update(owner, operation, exclusions, kind=kind)
+    _validate_match_count(operation, _match_count(matches), kind=kind)
     splices = [
         TextSplice(
             node,
@@ -303,7 +319,7 @@ def _apply_matched_update(
         )
         for node, fragment, starts in reversed(matches)
     ]
-    _record_replacements(draft, owner, operation, exclusions, splices)
+    _record_replacements(draft, owner, operation, exclusions, splices, kind=kind)
     if exclusions is None:
         _splice_selected_matches(draft, bound, operation, splices)
     else:
@@ -312,16 +328,51 @@ def _apply_matched_update(
         )
 
 
+def _validate_resolved_scope(kind: VfsEntryKind, operation: Update) -> None:
+    """Enforce scope compatibility against the resolved entry kind."""
+    scope = operation.scope
+    if kind == VfsEntryKind.FRONTMATTER:
+        if scope not in (UpdateScope.BODY, UpdateScope.ALL):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Scope {scope.value!r} cannot target frontmatter. Use body or all.",
+            )
+        return
+    if kind == VfsEntryKind.REFERENCES:
+        if scope not in (UpdateScope.BODY, UpdateScope.ALL):
+            raise ConflictError(
+                Reason.CONSTRAINT,
+                f"Scope {scope.value!r} cannot target @references. Use body, all or file_link.",
+            )
+        return
+    if kind not in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION):
+        raise ConflictError(Reason.MISSING, f"Document missing: {operation.target}")
+    if scope == UpdateScope.HEADING and kind != VfsEntryKind.SECTION:
+        raise ConflictError(Reason.CONSTRAINT, "A heading update requires a section")
+    if (
+        scope == UpdateScope.ALL
+        and operation.old is None
+        and kind != VfsEntryKind.DOCUMENT
+    ):
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Omitting 'old' with scope='all' requires a document target",
+        )
+
+
 def apply_update(draft: VfsDraft, operation: Update) -> None:
     """Apply a contextual, whole-fragment, or scoped update and record undo warnings."""
-    if operation.target.is_references:
-        bound = draft.bindings.bind_block(operation.target)
-    elif operation.target.is_metadata:
+    entry = draft.bindings.require_entry(operation.target)
+    _validate_resolved_scope(entry.kind, operation)
+    if entry.kind == VfsEntryKind.FRONTMATTER:
         _update_metadata(draft, operation)
         return
-    else:
-        bound = draft.bindings.bind_owner(operation.target)
+    bound = (
+        draft.bindings.bind_block(operation.target)
+        if entry.kind == VfsEntryKind.REFERENCES
+        else draft.bindings.bind_owner(operation.target)
+    )
     if operation.old is None:
-        _whole_fragment_update(draft, bound, operation)
+        _whole_fragment_update(draft, bound, operation, kind=entry.kind)
         return
-    _apply_matched_update(draft, bound, operation)
+    _apply_matched_update(draft, bound, operation, kind=entry.kind)

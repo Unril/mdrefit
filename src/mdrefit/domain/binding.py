@@ -248,6 +248,24 @@ class DraftBindings:
             return None
         return VfsEntry(path, VfsEntryKind.SECTION)
 
+    def _vacant_virtual_destination(
+        self,
+        path: VfsPath,
+        physical: VfsPath,
+        existing: VfsEntry | None,
+        inner: VirtualTail,
+    ) -> ResolvedDestination | None:
+        """Resolve a vacant virtual document leaf, rejecting missing document containers."""
+        if not inner:
+            return None
+        if inner.is_references:
+            if existing is not None:
+                return VacantDestination(path, existing, VfsEntryKind.REFERENCES)
+            raise ConflictError(Reason.MISSING, f"Document missing: {path.parent}")
+        if (fmt := inner.metadata_format) is not None:
+            return self._metadata_destination(path, physical, existing, fmt)
+        return None
+
     def resolve_destination(
         self, path: VfsPath, *, source: VfsEntry | None = None
     ) -> ResolvedDestination:
@@ -260,13 +278,9 @@ class DraftBindings:
         )
         if entry is not None:
             return entry
-        if inner:
-            if inner.is_references and existing is not None:
-                return VacantDestination(path, existing, VfsEntryKind.REFERENCES)
-            if (fmt := inner.metadata_format) is not None:
-                return self._metadata_destination(path, physical, existing, fmt)
-        if path.is_metadata or path.is_references:
-            raise ConflictError(Reason.MISSING, f"Document missing: {path.parent}")
+        virtual = self._vacant_virtual_destination(path, physical, existing, inner)
+        if virtual is not None:
+            return virtual
         source_file = None
         if source is not None and source.kind != VfsEntryKind.SECTION:
             source_file = source.path if source.kind.is_physical else source.path.parent
@@ -339,6 +353,16 @@ class DraftBindings:
             parent = owner
             owner = self._select_with_suggestions(doc, physical, owner, part)
         return BoundOwner(physical=physical, document=doc, owner=owner, parent=parent)
+
+    def require_entry(self, target: VfsPath) -> VfsEntry:
+        """Resolve an update or patch target strictly, raising MISSING with diagnostics when absent."""
+        entry = self.resolve(target, require_heading=True)
+        if entry is None:
+            if target.is_references or target.is_metadata:
+                self.bind_block(target)
+            self.bind_owner(target)
+            raise AssertionError("unreachable")
+        return entry
 
     def bind_block(self, path: VfsPath) -> BoundOwner:
         """Require the addressed metadata or closing definitions before editing them."""

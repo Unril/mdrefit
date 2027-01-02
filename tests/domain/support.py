@@ -10,7 +10,7 @@ from mdrefit.domain.markdown import LineNumber, ParsedSource
 def scan_links(text: str) -> tuple[Link, ...]:
     """Report body links in the coordinates of the complete YAML or TOML fixture."""
     frontmatter, body = Frontmatter.extract(text)
-    links = LinkScan(ParsedSource.from_body(body)).links
+    links = LinkScan(ParsedSource(body)).links
     if frontmatter is None:
         return links
     char_shift = frontmatter.end

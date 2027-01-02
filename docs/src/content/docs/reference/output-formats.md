@@ -9,9 +9,9 @@ mdrefit uses `text` when stdout goes to a terminal and `ndjson` when you pipe or
 
 | Format | Use it for | Commands |
 | - | - | - |
-| `text` | Read results and review edits | All |
-| `ndjson` | Stream one JSON value per line | All |
-| `json` | Parse one complete JSON document | All |
+| `text` | Read results and review edits | All data commands |
+| `ndjson` | Stream one JSON value per line | All data commands |
+| `json` | Parse one complete JSON document | All data commands |
 | `table` | Compare records in columns | [`query`](/mdrefit/reference/cli/#mdrefit-query), [`prepare`](/mdrefit/reference/cli/#mdrefit-prepare), [`status`](/mdrefit/reference/cli/#mdrefit-status) |
 | `raw` | Export one scalar without adding a newline | [`query`](/mdrefit/reference/cli/#mdrefit-query), [`prepare`](/mdrefit/reference/cli/#mdrefit-prepare) |
 | `patch` | Export a unified diff | [`query`](/mdrefit/reference/cli/#mdrefit-query), [`prepare`](/mdrefit/reference/cli/#mdrefit-prepare) |
@@ -110,6 +110,8 @@ Missing keys leave blank cells. Explicit nulls appear as `null`, dimmed when sty
 
 To compare highlighted code with its location, run `mdrefit query guide.md -s '.all_code_blocks[] | {line, code}' -F table`. The terminal uses the source language for each code cell. In `mdrefit status`, styling distinguishes edit IDs, states and timestamps.
 
+For a stream of arrays such as `.links` across multiple documents, flatten each array with `.[]?` before building a table: `mdrefit query docs -s 'traverse | documents | .links[]?' -F table`.
+
 ## Select from a saved edit
 
 Use `query -s EXPR` to select from a saved review or `prepare --result EXPR` to select while preparing it. Inside a preparation step, `-s` generates input. This query streams one change per line.
@@ -136,12 +138,14 @@ Scan diagnostics can appear on stderr in any format. For saved edits, check the 
 | - | - | - | - |
 | JSON | Review, preparation or projected path | Object with ID and warnings | No edit messages |
 | NDJSON | Full review or preparation | Object with ID and warnings | No edit messages |
-| Text | Full preparation | Summary with ID | Warnings |
-| Text | Full saved review | Summary | Edit label and warnings |
+| Text | Full preparation | Summary with ID | Warnings (up to 5 unresolved references) |
+| Text | Full saved review | Summary | Edit label and warnings (up to 5 unresolved references) |
 | Text or NDJSON | Selection or projected path | Values | Edit label and warnings |
 | Raw, table or patch | Any supported export | Export | Edit label and warnings |
 
-An empty selection still reports the prepared edit ID. A no-op has no ID. With `--result`, a no-op in text or NDJSON emits only warnings on stderr.
+Text output caps unresolved-reference warnings at five (showing a count and follow-up command for the rest) in full preparation, full saved review, and `apply`/`undo`.
+
+An empty selection still reports the prepared edit ID. A no-op has no ID. With `--result` (`text`, `ndjson`, `table`, `raw`) or bare `patch`, a no-op emits only warnings on stderr.
 
 If rendering fails after preparation, check stderr for the saved ID. For example, `--result '.changes[].after' -F raw` fails when two files change. Inspect the saved edit with `mdrefit query EDIT_ID -s '.changes[].path'` to avoid preparing it again.
 
@@ -149,7 +153,7 @@ If rendering fails after preparation, check stderr for the saved ID. For example
 
 Check stderr even when stdout is empty. Exclusions follow scan rules. Skipped paths mean coverage is incomplete. Read `.audit.skipped[]` for details. [MCP audit metadata](/mdrefit/reference/mcp-tools/#results-and-errors) samples long lists and reports full counts.
 
-Use `--error-format json` to receive CLI errors as one JSON object on stderr, including invalid global options. The optional `warnings` array lists storage warnings. Ctrl+C prints a text diagnostic and exits with code 130.
+Use `--error-format json` to receive CLI errors as one JSON object on stderr, including invalid global options. Errors share the envelope `error`, `message`, optional `code`, `reason`, `path` (on `CommitError`), `uncertain_paths` (on `EDIT_INCOMPLETE`), `cleanup_warnings` (on `CommitError`), and CLI `warnings` (storage warnings emitted during the failed command). `--error-format json` governs errors only; warnings from successful commands remain human-readable on stderr. Ctrl+C prints a text diagnostic and exits with code 130.
 
 A completed query can return a nonzero status without a JSON error. Check the [exit codes](/mdrefit/reference/cli/#exit-codes) for an empty selection with `-e`, a match with `--fail-if-any` or an incomplete audit.
 

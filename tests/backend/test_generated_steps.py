@@ -23,7 +23,7 @@ from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from mdrefit.storage.projection import ProjectedWorkspace
 from tests.assertions import raises_conflict, raises_input, raises_storage
 
-from .support import commit, move_file, prepare, publish
+from .support import commit, move_file, prepare, prepare_undo, publish
 
 
 def test_skipped_children_abort_reads_backlinks_and_generated_indexes() -> None:
@@ -173,7 +173,7 @@ def test_reused_filter_binds_the_receiving_document_for_each_step_and_replay() -
     assert applied.files[guide] == (
         b"# Guide\n## Index\n[Start](#start)\n[Start](/docs/guide.md#start)\n## Start\n"
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_generated_toc_from_an_absolute_input_uses_the_receiving_page(
@@ -307,7 +307,9 @@ def test_generated_index_observes_destination_ignores_and_live_order(
     )
     projected = ProjectedWorkspace(FileSystem(base).workspace, candidate.batch)
     assert query_vfs(projected, query, root=source.root).items == live
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 @pytest.mark.parametrize("filename", [".gitignore", ".GITIGNORE"])
@@ -374,7 +376,9 @@ def test_generated_query_uses_the_renamed_file_kind(
     )
     committed, applied = commit(base, review)
     assert applied.files[PurePosixPath("index.md")] == kind.encode()
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_repeated_selection_reads_current_entries_and_replays_each_step() -> None:
@@ -409,4 +413,87 @@ def test_repeated_selection_reads_current_entries_and_replays_each_step() -> Non
     committed, applied = commit(base, review)
     assert applied.files[PurePosixPath("first.md")] == b"new/a.md 4\nnew/b.md 4"
     assert applied.files[PurePosixPath("second.md")] == b"new/a.md 4\nnew/sub/c.md 7"
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
+
+
+@pytest.mark.parametrize(
+    "op_kind", ["insert", "copy_select", "update"], ids=["insert", "copy", "update"]
+)
+def test_generated_empty_stream_fails_consistently_while_explicit_empty_string_succeeds(
+    op_kind: str,
+) -> None:
+    """Empty generated selector streams raise INVALID_QUERY for insert, copy -s, and update; explicit '' succeeds."""
+    from mdrefit.operations import (
+        ContentQuery,
+        CopyOp,
+        InsertOp,
+        UpdateOp,
+        expand_steps,
+    )
+
+    base = Snapshot({PurePosixPath("guide.md"): b"# Guide\nKeep\n"})
+
+    def make_steps(expr: str) -> tuple[Step, ...]:
+        if op_kind == "insert":
+            return expand_steps(
+                [
+                    InsertOp(
+                        op="insert",
+                        destination="out.md",
+                        content=ContentQuery(root="guide.md", select=expr),
+                    )
+                ]
+            )
+        if op_kind == "copy_select":
+            return expand_steps(
+                [
+                    CopyOp(
+                        op="copy",
+                        paths=("guide.md",),
+                        destination="out.md",
+                        select=expr,
+                    )
+                ]
+            )
+        return expand_steps(
+            [
+                UpdateOp(
+                    op="update",
+                    paths=("guide.md/# Guide",),
+                    scope=UpdateScope.BODY,
+                    new=ContentQuery(root="guide.md", select=expr),
+                )
+            ]
+        )
+
+    with raises_input(InputErrorCode.INVALID_QUERY, match="no results"):
+        plan(base, make_steps("empty"))
+
+    with raises_input(InputErrorCode.INVALID_QUERY):
+        plan(base, make_steps("123"))
+
+    planned_empty = plan(base, make_steps('""'))
+    assert isinstance(planned_empty, tuple)
+    _, applied_empty = commit(base, planned_empty[0])
+    if op_kind == "update":
+        assert applied_empty.files[PurePosixPath("guide.md")] == b"# Guide\n"
+    else:
+        assert applied_empty.files[PurePosixPath("out.md")] == b""
+
+    planned_single = plan(base, make_steps('"Solo"'))
+    assert isinstance(planned_single, tuple)
+    _, applied_single = commit(base, planned_single[0])
+    if op_kind == "update":
+        assert applied_single.files[PurePosixPath("guide.md")] == b"# Guide\nSolo"
+    else:
+        assert applied_single.files[PurePosixPath("out.md")] == b"Solo"
+
+    planned_multi = plan(base, make_steps('"One", "Two"'))
+    assert isinstance(planned_multi, tuple)
+    _, applied_multi = commit(base, planned_multi[0])
+    if op_kind == "update":
+        assert applied_multi.files[PurePosixPath("guide.md")] == b"# Guide\nOne\nTwo"
+    else:
+        assert applied_multi.files[PurePosixPath("out.md")] == b"One\nTwo"

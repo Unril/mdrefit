@@ -22,7 +22,7 @@ from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_input, raises_transaction
 from tests.op_strategies import PLAIN_WORD
 
-from .support import commit, plan, prepare, publish
+from .support import commit, plan, prepare, prepare_undo, publish
 
 GUIDE = PurePosixPath("guide.md")
 GUIDE_VFS = path_to_vfs(GUIDE)
@@ -35,7 +35,10 @@ SOURCE = b"## Installation\nInstall using pip.\nRun python.\n### Advanced\nInsta
     "hunks",
     [
         (),
-        (PatchHunk("", "Last\n", eof=True), PatchHunk("a\n", "b\n")),
+        (
+            PatchHunk(old="", new="Last\n", eof=True),
+            PatchHunk(old="a\n", new="b\n"),
+        ),
     ],
     ids=["empty", "after-eof"],
 )
@@ -45,8 +48,9 @@ def test_patch_rejects_invalid_construction(hunks: tuple[PatchHunk, ...]) -> Non
 
 
 def test_patch_refuses_frontmatter() -> None:
-    with raises_input(InputErrorCode.INVALID_OPERATION):
-        parse_v4a(VfsPath.parse("guide.md/@frontmatter.yaml"), PATCH)
+    base = Snapshot({GUIDE: b"---\ntitle: Guide\n---\n" + SOURCE})
+    with raises_conflict(Reason.CONSTRAINT, match="frontmatter"):
+        plan(base, (parse_v4a(VfsPath.parse("guide.md/@frontmatter.yaml"), PATCH),))
 
 
 @pytest.mark.parametrize(
@@ -56,7 +60,7 @@ def test_patch_refuses_frontmatter() -> None:
 )
 def test_patch_hunk_rejects_invalid_lines(old: str, new: str) -> None:
     with raises_input(InputErrorCode.INVALID_OPERATION):
-        PatchHunk(old, new)
+        PatchHunk(old=old, new=new)
 
 
 def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None:
@@ -67,7 +71,7 @@ def test_patch_changes_only_the_selected_body_and_reverses_as_one_edit() -> None
     committed, applied = commit(base, tx)
     assert applied.files[GUIDE] == expected
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize("header", ["@@ # Intro", "@@"])
@@ -114,7 +118,7 @@ def test_document_patch_edits_whole_post_frontmatter_document() -> None:
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == metadata + body + b"\n# Installation\nInstall new\n"
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_missing_unified_anchor_suggests_v4a_syntax() -> None:
@@ -129,7 +133,7 @@ def test_undo_restores_adjacent_deletions_in_source_order() -> None:
     tx, _ = plan(base, (parse_v4a(INSTALL, "@@\n-Zulu\n@@\n-Alpha"),))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nKeep\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_stale_second_hunk_rejects_the_entire_patch() -> None:
@@ -283,7 +287,7 @@ def test_two_edits_separated_by_context_in_one_hunk_fail_together_on_drift() -> 
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == b"## Installation\nOne\nContext\nTwo\nTail\n"
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
@@ -292,7 +296,7 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
         INSTALL,
         "@@\n-Marker\n+Marker!\n@@\n-Same\n+Different\n@@\n+☕\n*** End of File",
     )
-    assert op.hunks[1] == PatchHunk("Same\n", "Different\n")
+    assert op.hunks[1] == PatchHunk(old="Same\n", new="Different\n")
     with raises_conflict(Reason.AMBIGUOUS):
         plan(
             base,
@@ -312,7 +316,7 @@ def test_bare_header_uses_cursor_and_keeps_disjoint_unicode_edits() -> None:
         live.files[GUIDE]
         == "## Installation\nCafé\nSame\nMarker!\nDifferent\n☕".encode()
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_patch_eof_is_the_end_of_the_direct_body() -> None:
@@ -358,7 +362,7 @@ def test_revalidation_preserves_a_harmless_appended_anchor() -> None:
     committed, applied = commit(live, tx)
     assert applied.files[GUIDE] == b"## Installation\nEnv\nnew\nEnv\nUnrelated.\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == live
+    assert publish(applied, prepare_undo(committed, applied).inverse) == live
 
 
 @pytest.mark.parametrize(
@@ -412,7 +416,7 @@ def test_terminate_frontmatter_before_inserting_body(op: Patch | Update) -> None
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == source + b"\nInserted"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_patch_add_blank_after_unterminated_metadata() -> None:
@@ -422,7 +426,7 @@ def test_patch_add_blank_after_unterminated_metadata() -> None:
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live.files[GUIDE] == source + b"\nBody\n\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("end", [b"", b"\n"], ids=["no-eof-lf", "eof-lf"])
@@ -435,7 +439,7 @@ def test_empty_body_eof_insertion_owns_only_a_needed_heading_separator(
     assert live.files[GUIDE] == b"## Installation\nInserted" + end
     assert committed.steps[0].effects.replacements == 1
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_revalidation_preserves_unrelated_changes_outside_patch_context() -> None:
@@ -496,5 +500,5 @@ def test_v4a_structured_patch_apply_and_undo_roundtrip(
     committed, after = commit(base, pending)
     assert after.files[GUIDE].decode("utf-8") == modified_doc
     committed.verify_applied(after)
-    restored = publish(after, committed.prepare_undo(after).inverse)
+    restored = publish(after, prepare_undo(committed, after).inverse)
     assert restored.files == base.files

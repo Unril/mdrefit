@@ -97,3 +97,24 @@ def test_only_an_explicit_empty_string_can_clear_a_body(tmp_path: Path) -> None:
     cli.text(*command, '""')
     cli.text("apply", "-1")
     assert guide.read_bytes() == b"# Guide\n"
+
+
+def test_generated_insert_and_copy_reject_empty_stream_but_accept_explicit_empty_string(
+    tmp_path: Path,
+) -> None:
+    guide = tmp_path / "guide.md"
+    guide.write_bytes(b"# Guide\n")
+    cli = DiskCli(tmp_path)
+
+    for cmd in (
+        ("prepare", "insert", "out.md", "--from", "guide.md", "-s", "empty"),
+        ("prepare", "copy", "guide.md", "--to", "out.md", "-s", "empty"),
+    ):
+        code, _, err = cli.run(*cmd)
+        assert code is ExitCode.INVALID_INPUT
+        assert "no results" in err
+    assert cli.json("status") == []
+
+    cli.text("prepare", "copy", "guide.md", "--to", "out.md", "-s", '""')
+    cli.text("apply", "-1")
+    assert (tmp_path / "out.md").read_bytes() == b""

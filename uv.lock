@@ -1026,7 +1026,6 @@ dependencies = [
     { name = "jsonyx" },
     { name = "markdown-it-py" },
     { name = "mcp" },
-    { name = "mdit-py-plugins" },
     { name = "more-itertools" },
     { name = "purejq" },
     { name = "pydantic" },
@@ -1087,7 +1086,6 @@ requires-dist = [
     { name = "jsonyx", specifier = ">=2.8.0" },
     { name = "markdown-it-py", specifier = ">=4.4.0" },
     { name = "mcp", specifier = ">=2.4.1" },
-    { name = "mdit-py-plugins", specifier = ">=0.8.0" },
     { name = "more-itertools", specifier = ">=11.2.1" },
     { name = "purejq", specifier = ">=0.3.1" },
     { name = "pydantic", specifier = ">=2.14.4" },
@@ -1448,11 +1446,11 @@ wheels = [
 
 [[package]]
 name = "pyjwt"
-version = "2.15.1"
+version = "2.16.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/43/ea/5194e52748b0da83d71e082d75496eaec6e58f419f5e184786ded517e6a9/pyjwt-2.15.1.tar.gz", hash = "sha256:4f259e80cdfb6b3fc18a7de51fd1ef9ec79652f25019bae68975ca2468a34df8", size = 121252, upload-time = "2026-09-28T18:40:42.598Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cb/da/c7f7193452951b53fd0d97ce560a1401bdaf4d70f2dede9c5c34c4d21f1d/pyjwt-2.16.0.tar.gz", hash = "sha256:c61db05c385e8117bc93db9e11ab9859115c584741106fb692204e27dbc14515", size = 300131, upload-time = "2027-01-02T14:02:57.795Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/ca/44de4e75f8aadc457f0634be3b542815078ded46dca30efb960edeecad6e/pyjwt-2.15.1-py3-none-any.whl", hash = "sha256:42d59d631f7768a1028a64c7ff581a9bf7519804daf91fc5b6c56e30eec5e193", size = 33860, upload-time = "2026-09-28T18:40:41.429Z" },
+    { url = "https://files.pythonhosted.org/packages/95/1d/0b80d5bc6d62f282ca49a57572f9f689d8862395cab93b041463e97d397d/pyjwt-2.16.0-py3-none-any.whl", hash = "sha256:d1d87272dffbefcb212f91ddd9788886db8574e9a8ca200a9c00eb4f074f6cbe", size = 44994, upload-time = "2027-01-02T14:02:55.997Z" },
 ]
 
 [package.optional-dependencies]
@@ -1966,11 +1964,11 @@ wheels = [
 
 [[package]]
 name = "vulture"
-version = "2.17"
+version = "2.18"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/60/5a/4bdb4bfa3d7d0199668cf425b08fa8d8924049e00ab41a60650f15ac03e7/vulture-2.17.tar.gz", hash = "sha256:b4356e4971ee408a90dfb201cdc7d37b2147d44df81812bf87bd09f68d626864", size = 52733, upload-time = "2026-12-31T02:27:04.002Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d7/d2/f49bef61a345198e54b3e6fffc7b85936ec36bc10c06e07cd44010103609/vulture-2.18.tar.gz", hash = "sha256:988d5b6c77ecc6260ac4f344cb287358a4f3099fe058485b8c91ed9839729509", size = 62682, upload-time = "2027-01-02T10:10:21.01Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/8f/86/f98f9669a0efccc47befbb7c7f554a849cbe55d2daa1034e232e402bf06c/vulture-2.17-py3-none-any.whl", hash = "sha256:46e17380ff394ab343fe052a8740a8996725860aae8a48ec0619c8bcf00e3395", size = 26589, upload-time = "2026-12-31T02:27:02.987Z" },
+    { url = "https://files.pythonhosted.org/packages/c0/ad/70f411ed754c636d747a4304871c5acc1b20e8123fcb6b5617725d537a7d/vulture-2.18-py3-none-any.whl", hash = "sha256:98307ddb3bdc67156fcd524aed763d74c7f1ca8d3972cf424274f965cdc76454", size = 30228, upload-time = "2027-01-02T10:10:20.136Z" },
 ]
 
 [[package]]

@@ -69,7 +69,7 @@ Check [prerequisites](../CONTRIBUTING.md#prerequisites) and run `just` at the re
 - For Markdown, run `just md-check {path}` and `just mdrefit query {path} -s '.audit.broken[]' --fail-if-any`.
 - `just check` stops at the first failed workflow, static check, test suite or site check. The [final check](../scripts/check_all.py) also runs Markdown lint and each link audit independently and lists failed stages with their exit codes. Use `just check-all -v` or `just check --verbose` for live output. Keep tool commands in the [recipes](../justfile) shared by both modes. Any pytest flag selects native pytest output.
 - After editing GitHub workflows or [Dependabot](../.github/dependabot.yml), run `just test tests/test_github_workflows.py` and `just workflows`. See [CI guidance](ci-and-publishing.md#dependency-updates-and-code-scanning).
-- Use `just docs-update` for [npm-only updates](../CONTRIBUTING.md#updating-documentation-dependencies) and `just update` for all toolchains. Both `just update` and `just actions-update` [rewrite action pins in place](../CONTRIBUTING.md#updating-github-actions).
+- See [documentation dependency updates](../CONTRIBUTING.md#updating-documentation-dependencies) for routine updates and the separate Astro upgrader. Both `just update` and `just actions-update` [rewrite action pins in place](../CONTRIBUTING.md#updating-github-actions).
 - `just clean` removes caches, build outputs and `docs/node_modules` but preserves `.venv`, `work/` and mutation results. Use `just mutate-clean` only for an explicitly requested reset.
 
 ## Optional diagnostics

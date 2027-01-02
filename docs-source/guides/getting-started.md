@@ -9,7 +9,8 @@ Use `mdrefit query` to inspect Markdown files, headings and links. Preview edits
 
 Install [`uv`](https://docs.astral.sh/uv/). It can download Python 3.15 for you. Until the first PyPI release, install or run directly from Git, or use the root of a local checkout. The Git commands require Git on your `PATH` and access to the repository.
 
-If you're upgrading, [finish any edits you need to keep](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history) before opening older history with this version.
+> [!WARNING]
+> **Upgrading?** Opening an older, incompatible history database clears saved edits and undo data across all workspaces. Your Markdown files stay in place. [Finish any edits you need to apply or undo](/mdrefit/concepts/safety-and-transactions/#upgrading-to-retained-history) with the previous version first.
 
 :::code-tabs{sync="install"}
 
@@ -62,15 +63,25 @@ New-Item -ItemType Directory -Path ../atlas-demo &&
 
 ## Inspect a workspace
 
-From `atlas-demo`, run the commands below with an installed `mdrefit`. For a local checkout, replace `mdrefit` with `uv run --locked --project "/absolute/path/to/mdrefit" mdrefit`. For a one-off run, use the Git prefix from [Install mdrefit](#install-mdrefit).
+Run the examples from `atlas-demo`. If you installed `mdrefit`, use the commands as shown.
+
+- **Run once.** In the [Run once command](#install-mdrefit), keep everything through the final `mdrefit`. Replace `--version` with the arguments from each example, starting with `query docs/setup.md -s tree`.
+- **Local checkout.** Replace the leading `mdrefit` with `uv run --locked --project "/absolute/path/to/mdrefit" mdrefit`. Use the absolute path to your checkout.
+
+mdrefit includes jq, a language for selecting and transforming data. The `-s` option tells mdrefit what to return. For example, `-s tree` shows the heading outline.
 
 <!-- {example.heading-tree} -->
 
 <!-- {example.incoming-pages} -->
 
+`.backlinks[]` finds links to the exact heading or file you name. To include links to headings anywhere in a file, query the file with `-s 'traverse | .backlinks[]'`. [Compare both queries](/mdrefit/guides/querying-with-jq/#find-incoming-links).
+
 ## Preview, apply, and undo an edit
 
 `mdrefit prepare` saves a preview outside your workspace. It returns an eight-character edit ID. Your files stay unchanged until you apply the edit.
+
+> [!WARNING]
+> **Choose an unused filename for a rename.** If the destination is an existing Markdown document, applying the move [merges the documents](/mdrefit/guides/cli-workflows/#rename-a-file-or-directory) and removes the source file.
 
 <!-- {example.rename-file} -->
 

@@ -14,7 +14,6 @@ from .changes import (
     SubtreeChange,
 )
 from .documents import (
-    Document,
     Fragment,
     Owner,
     collect_addresses,
@@ -361,24 +360,63 @@ def stage(draft: VfsDraft, step: Step, *, discover_links: bool = False) -> Chang
 
 
 def _patch_body(draft: VfsDraft, patch: Patch) -> None:
-    """Apply exact-offset V4A hunks to a section body or whole post-frontmatter document."""
+    """Apply exact-offset V4A hunks to a section body, post-frontmatter document or @references."""
     target = patch.target
-    if target.is_references:
+    entry = draft.bindings.require_entry(target)
+    if entry.kind == VfsEntryKind.FRONTMATTER:
+        raise ConflictError(
+            Reason.CONSTRAINT, "Patch the body or @references, not frontmatter"
+        )
+    if entry.kind == VfsEntryKind.REFERENCES:
         bound = draft.bindings.bind_block(target)
         body = bound.document.references
         target = bound.physical
         fragment = Fragment.REFERENCES
-    else:
+    elif entry.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION):
         bound = draft.bindings.bind_owner(target)
         fragment = (
-            Fragment.DOCUMENT if isinstance(bound.owner, Document) else Fragment.BODY
+            Fragment.DOCUMENT if entry.kind == VfsEntryKind.DOCUMENT else Fragment.BODY
         )
         body = fragment.read(bound.owner)
+    else:
+        raise ConflictError(Reason.MISSING, f"Document missing: {target}")
     owner = bound.owner
     edits = resolve_hunks(body, patch.hunks)
     if not body and join_empty_body(draft, bound):
         edits = tuple(replace(edit, text=without_final_lf(edit.text)) for edit in edits)
     draft.splice(target, fragment, edits, owner=owner, replay_mode=ReplayMode.EXACT)
+
+
+def _apply_file_link_update(
+    draft: VfsDraft,
+    index: ReferenceIndex,
+    operation: Update,
+    sources: ReferenceDocuments,
+) -> None:
+    """Resolve the target kind before running explicit FILE_LINK rewrites."""
+    entry = draft.bindings.require_entry(operation.target)
+    if entry.kind == VfsEntryKind.FRONTMATTER:
+        raise ConflictError(
+            Reason.CONSTRAINT,
+            "Scope 'file_link' cannot target frontmatter. Use body or all.",
+        )
+    if entry.kind == VfsEntryKind.REFERENCES:
+        owner = draft.bindings.bind_block(operation.target).owner
+    elif entry.kind in (VfsEntryKind.DOCUMENT, VfsEntryKind.SECTION):
+        owner = draft.bindings.bind_owner(operation.target).owner
+    else:
+        raise ConflictError(Reason.MISSING, f"Document missing: {operation.target}")
+    assert operation.old
+    edits = index.explicit(
+        sources,
+        owner,
+        VfsPath.parse(operation.old),
+        VfsPath.parse(operation.replacement),
+        target_is_references=entry.kind == VfsEntryKind.REFERENCES,
+    )
+    if not edits:
+        raise ConflictError(Reason.MISSING, "FILE_LINK target missing")
+    draft.splice_links(edits, context=operation.context)
 
 
 def _execute(
@@ -394,22 +432,7 @@ def _execute(
         return None
     if isinstance(operation, Update) and operation.scope == UpdateScope.FILE_LINK:
         assert index is not None
-        owner = draft.bindings.resolve_owner(
-            operation.target.parent
-            if operation.target.is_references
-            else operation.target
-        )
-        assert operation.old
-        edits = index.explicit(
-            sources,
-            owner,
-            VfsPath.parse(operation.old),
-            VfsPath.parse(operation.replacement),
-            target_is_references=operation.target.is_references,
-        )
-        if not edits:
-            raise ConflictError(Reason.MISSING, "FILE_LINK target missing")
-        draft.splice_links(edits, context=operation.context)
+        _apply_file_link_update(draft, index, operation, sources)
         return None
     if isinstance(operation, Update):
         apply_update(draft, operation)

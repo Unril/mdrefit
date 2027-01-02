@@ -36,9 +36,9 @@ Use `mdrefit query guide.md -s '.all_code_blocks[]' -F table` to locate examples
 
 In `prepare`, `-s` generates text. `--result` selects from the review without changing the edit.
 
-Terminals default to text, pipes and files to NDJSON. Use `-F raw` for one complete scalar without an added newline, `-F table` for object rows and `-F patch` for a complete unfiltered edit.
+Terminals default to text, pipes and files to NDJSON. Terminal `text` previews summary fields and formatted output; use `-F json`, `-F ndjson`, `-F raw` or explicit field selection for complete or exact values. Use `-F raw` for one complete scalar without an added newline, `-F table` for object rows and `-F patch` for a complete unfiltered edit.
 
-`-F json` returns an array for live queries and an object for saved edits, including `ID/path`. Read selected edit values from `.items`. Selected text and NDJSON send the edit ID and warnings to stderr.
+`-F json` returns an array for live queries and an object for saved edits, including `ID/path`. Read selected edit values from `.items`. Selected text and NDJSON, plus `raw`, `table`, `patch` and full saved-review `text`, send the edit ID and warnings to stderr.
 
 ## Interpret exit codes
 

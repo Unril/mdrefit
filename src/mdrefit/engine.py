@@ -1,11 +1,12 @@
 """Plan isolated transactions, build storage-neutral BatchSpecs, and guard replay."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import Literal
 
 from ._compat import freeze
-from .common import check_undo_budget
+from .common import EditId, check_undo_budget
 from .domain.changes import (
     ChangeSet,
     ConsumedDocument,
@@ -27,9 +28,19 @@ from .domain.intents import (
     Step,
     operation_targets,
 )
+from .domain.link_checks import (
+    canonical_destination,
+    canonical_path,
+    fragment_resolver,
+)
 from .domain.paths import VfsPath
 from .domain.preview import Review, diff_stats
 from .domain.replay import stage_inverse
+from .domain.restore import (
+    CommittedUndoEntry,
+    structural_footprint,
+    verify_undo_order,
+)
 from .domain.staging import stage
 from .domain.verification import (
     indexed_paths,
@@ -43,7 +54,7 @@ from .errors import (
     InputError,
     Reason,
 )
-from .query import GeneratedContent, ScanTracker
+from .query import GeneratedContent
 from .storage.batch import (
     BatchSpec,
     FileBatch,
@@ -60,6 +71,7 @@ from .storage.evidence import (
 from .storage.filesystem import FileSystem, Snapshot, session
 
 __all__ = [
+    "AppliedEdit",
     "CommitCandidate",
     "CommittedTransaction",
     "NoopResult",
@@ -451,6 +463,14 @@ class ValidatedUndo:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class AppliedEdit:
+    """Active committed edit paired with its EditId in application order."""
+
+    edit_id: EditId
+    transaction: CommittedTransaction
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class CommittedTransaction:
     """Immutable compact committed record authorizing write-free retries and guarded undo."""
 
@@ -465,6 +485,34 @@ class CommittedTransaction:
     def summary(self) -> ChangeSet:
         """Aggregate applied warnings and replacement totals in order."""
         return ChangeSet.summarize(tuple(item.effects for item in self.steps))
+
+    def _undo_footprint_inputs(
+        self,
+    ) -> tuple[tuple[ChangeSet, ...], tuple[VfsPath, ...]]:
+        return (
+            tuple(step.effects for step in self.steps),
+            tuple(
+                path
+                for step in self.steps
+                for path in step.fingerprint.created_receivers
+            ),
+        )
+
+    def _to_undo_entry(self, edit_id: EditId) -> CommittedUndoEntry:
+        effects, created_receivers = self._undo_footprint_inputs()
+        return CommittedUndoEntry(
+            edit_id=edit_id,
+            effects=effects,
+            created_receivers=created_receivers,
+        )
+
+    @property
+    def needs_later_history(self) -> bool:
+        """Report whether undo must inspect later committed edits in the same workspace."""
+        effects, created_receivers = self._undo_footprint_inputs()
+        return not structural_footprint(
+            effects, created_receivers=created_receivers
+        ).is_empty
 
     def as_pending(self) -> PendingTransaction:
         """Retain steps, effects and the review fingerprint while dropping committed file guards after undo."""
@@ -484,8 +532,24 @@ class CommittedTransaction:
             if position < len(self.steps):
                 reviewed.reverse(draft, scope)
 
-    def prepare_undo(self, live: Snapshot | FileSystem) -> ValidatedUndo:
-        """Validate all inverse transitions before compiling their net writes."""
+    def prepare_undo(
+        self,
+        live: Snapshot | FileSystem,
+        *,
+        later_committed: Sequence[AppliedEdit] | None,
+    ) -> ValidatedUndo:
+        """Validate ordering and all inverse transitions before compiling their net writes."""
+        effects, created_receivers = self._undo_footprint_inputs()
+        verify_undo_order(
+            effects,
+            None
+            if later_committed is None
+            else tuple(
+                entry.transaction._to_undo_entry(entry.edit_id)
+                for entry in later_committed
+            ),
+            target_created_receivers=created_receivers,
+        )
         fs = session(live)
         scope = self._verified_scope(fs)
         draft = VfsDraft(fs.workspace)
@@ -575,9 +639,10 @@ def plan(
     generation = GeneratedContent()
     for submitted in steps:
         draft.begin_step(include_ignored_glob=submitted.include_ignored_glob)
-        tracker = ScanTracker(draft.view)
+        resolver = fragment_resolver(draft.view)
         request = submitted.bind_paths(
-            tracker.canonical_path, tracker.canonical_destination
+            partial(canonical_path, draft.view, resolve_fragment=resolver),
+            partial(canonical_destination, draft.view, resolve_fragment=resolver),
         )
         source = request.query_source
         step = (

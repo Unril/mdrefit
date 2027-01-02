@@ -16,6 +16,8 @@ import attrs
 from ..domain.frontmatter import Frontmatter
 from ..domain.link_checks import (
     anchor_slug,
+    canonical_destination,
+    canonical_path,
     resolve_local_path,
 )
 from ..domain.links import (
@@ -139,40 +141,20 @@ class ScanTracker:
             self.sources[path] = DocumentFields(path, self)
         return self.sources[path]
 
+    def _fragment_path(self, document: VfsPath, fragment: str) -> VfsPath:
+        return self.document(document).fragment_path(fragment)
+
     def canonical_path(self, path: VfsPath) -> VfsPath:
         """Expand a fragment only after ruling out a literal workspace entry."""
-        for literal, document, fragment in path.fragment_candidates():
-            if literal.parts[-1].is_virtual and literal.parent.parts:
-                parent = self.workspace.resolve(literal.parent)
-                if parent is None or parent.kind != VfsEntryKind.DIRECTORY:
-                    return path
-            if self.workspace.resolve(literal) is not None:
-                continue
-            entry = self.workspace.resolve(document)
-            if entry is None or entry.kind != VfsEntryKind.DOCUMENT:
-                raise ConflictError(Reason.MISSING, f"Document not found: {document}")
-            owner = self.document(document).fragment_path(fragment)
-            return path.rebased(literal, onto=owner)
-        return path
+        return canonical_path(
+            self.workspace, path, resolve_fragment=self._fragment_path
+        )
 
     def canonical_destination(self, slot: VfsDestination) -> VfsDestination:
         """Resolve a sibling fragment relative to the workspace after literal siblings."""
-        path = self.canonical_path(slot.path)
-        anchor = slot.before_fragment
-        if anchor is None:
-            return VfsDestination(path, slot.before)
-        if (
-            len(anchor.parts) == 1
-            and path.has_physical_spelling
-            and self.workspace.resolve(path.child(anchor.name))
-        ):
-            return VfsDestination(path, anchor.parts[0])
-        sibling = self.canonical_path(anchor)
-        if sibling == anchor or sibling.parent != path:
-            raise ConflictError(
-                Reason.CONSTRAINT, f"{sibling} is not a heading under {path}"
-            )
-        return VfsDestination(path, sibling.parts[-1])
+        return canonical_destination(
+            self.workspace, slot, resolve_fragment=self._fragment_path
+        )
 
     def _resolve_cached(self, path: VfsPath) -> VfsEntry | None:
         """Share successful lookups and confirmed misses, never interrupted probes."""
@@ -360,7 +342,7 @@ class DocumentFields:
     def _parse(self, *, inline: bool) -> ParsedSource:
         if self._parsed is None or (inline and not self._parsed.inline):
             start = self.frontmatter.end if self.frontmatter else 0
-            self._parsed = ParsedSource.from_body(self.text[start:], inline=inline)
+            self._parsed = ParsedSource(self.text[start:], inline=inline)
         return self._parsed
 
     @property

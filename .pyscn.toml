@@ -15,12 +15,10 @@ exclude_patterns = [
   "**/dist/**",
   "**/.venv/**",
   "**/venv/**",
-  "**/.tox/**",
   "**/__pycache__",
   "**/__pycache__/**",
   "**/.pytest_cache/**",
   "**/.ruff_cache/**",
-  "**/.mypy_cache/**",
   "**/.pyscn/**",
 ]
 
@@ -79,18 +77,7 @@ description = "Thin CLI, MCP, and wire-schema adapters"
 packages = [
   "mdrefit.__main__",
   "mdrefit.cli",
-  "mdrefit.cli.context",
-  "mdrefit.cli.inputs",
-  "mdrefit.cli.operations",
-  "mdrefit.cli.output",
-  "mdrefit.cli.prepare",
-  "mdrefit.cli.rendering",
-  "mdrefit.cli.commands",
   "mdrefit.mcp",
-  "mdrefit.mcp.operations",
-  "mdrefit.mcp.responses",
-  "mdrefit.mcp.server",
-  "mdrefit.mcp.workspace",
   "mdrefit.operations",
 ]
 
@@ -106,8 +93,6 @@ name = "persistence"
 description = "Physical persistence adapter (SqliteTransactionStore and compact validated JSONB codec)"
 packages = [
   "mdrefit.persistence",
-  "mdrefit.persistence.store",
-  "mdrefit.persistence.codec",
 ]
 
 [[architecture.layers]]
@@ -122,13 +107,8 @@ name = "query"
 description = "Read-only VFS and link query layer"
 packages = [
   "mdrefit.query",
+  "mdrefit.source",
   "mdrefit.jq",
-  "mdrefit.jq._compat",
-  "mdrefit.jq.edits",
-  "mdrefit.jq.links",
-  "mdrefit.jq.nodes",
-  "mdrefit.jq.records",
-  "mdrefit.jq.selection",
 ]
 
 [[architecture.layers]]
@@ -136,21 +116,6 @@ name = "storage"
 description = "Physical filesystem, relocations, locking, staging, compensation, batch compilation, and guarded publication"
 packages = [
   "mdrefit.storage",
-  "mdrefit.storage.filesystem",
-  "mdrefit.storage.evidence",
-  "mdrefit.storage.compilation",
-  "mdrefit.storage.publication",
-  "mdrefit.storage.publication_session",
-  "mdrefit.storage.locks",
-  "mdrefit.storage.signals",
-  "mdrefit.storage.roots",
-  "mdrefit.storage.ignores",
-  "mdrefit.storage.fs_staging",
-  "mdrefit.storage.compensation",
-  "mdrefit.storage.batch",
-  "mdrefit.storage.relocations",
-  "mdrefit.storage.projection",
-  "mdrefit.storage.workspace",
 ]
 
 [[architecture.layers]]
@@ -158,42 +123,15 @@ name = "domain"
 description = "Pure virtual domain: VfsPath, Document, Frontmatter, VirtualOverlay, VfsDraft, staging, replay, references, V4A, verification, preview"
 packages = [
   "mdrefit.domain",
-  "mdrefit.domain.edits",
-  "mdrefit.domain.text",
-  "mdrefit.domain.frontmatter",
-  "mdrefit.domain.paths",
-  "mdrefit.domain.workspace",
-  "mdrefit.domain.markdown",
-  "mdrefit.domain.links",
-  "mdrefit.domain.intents",
-  "mdrefit.domain.documents",
-  "mdrefit.domain.changes",
-  "mdrefit.domain.v4a",
-  "mdrefit.domain.link_checks",
-  "mdrefit.domain.references",
-  "mdrefit.domain.virtual_overlay",
-  "mdrefit.domain.binding",
-  "mdrefit.domain.ledger",
-  "mdrefit.domain.draft",
-  "mdrefit.domain.updates",
-  "mdrefit.domain.matching",
-  "mdrefit.domain.restore",
-  "mdrefit.domain.transfer_finalizer",
-  "mdrefit.domain.merges",
-  "mdrefit.domain.transfers",
-  "mdrefit.domain.staging",
-  "mdrefit.domain.replay",
-  "mdrefit.domain.verification",
-  "mdrefit.domain.preview",
-  "mdrefit.domain.diff",
 ]
 
 [[architecture.layers]]
 name = "primitives"
-description = "Shared types, limits, errors, package marker and stdlib compatibility helpers"
+description = "Shared types, limits, errors, JSON codecs, package marker and stdlib compatibility helpers"
 packages = [
   "mdrefit",
   "mdrefit._compat",
+  "mdrefit._json",
   "mdrefit.common",
   "mdrefit.errors",
 ]

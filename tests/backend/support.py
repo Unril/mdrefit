@@ -6,8 +6,8 @@ are verified separately against real temporary workspaces in `test_publication.p
 `test_compensation.py`.
 """
 
-from collections.abc import Iterator
-from pathlib import PurePosixPath
+from collections.abc import Iterator, Sequence
+from pathlib import Path, PurePosixPath
 
 from mdrefit import engine
 from mdrefit.backend import Backend, EditResult, PreparedEdit
@@ -22,10 +22,12 @@ from mdrefit.domain.intents import (
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.engine import (
+    AppliedEdit,
     CommitCandidate,
     CommittedTransaction,
     PendingTransaction,
     ValidatedCommit,
+    ValidatedUndo,
 )
 from mdrefit.query import VfsQuery
 from mdrefit.storage.batch import (
@@ -38,7 +40,13 @@ from mdrefit.storage.batch import (
 )
 from mdrefit.storage.evidence import verify_physical_guards
 from mdrefit.storage.filesystem import FileSystem, Snapshot
+from mdrefit.storage.roots import canonical_workspace_key, lock_path_for_key
 from mdrefit.storage.workspace import FileIdentity, path_to_vfs
+
+
+def lock_file_path(root: Path) -> Path:
+    """Return the global 0-byte OS lock anchor path for a workspace root."""
+    return lock_path_for_key(canonical_workspace_key(root))
 
 
 def _steps(
@@ -68,9 +76,7 @@ def prepare(
     """Prepare a fixture expected to make at least one change."""
     result = backend.prepare(
         _steps(operations, repair_links, include_ignored_glob),
-        select=select,
-        patch=patch,
-        max_lines=max_lines,
+        query=VfsQuery(select=select, patch=patch, max_lines=max_lines),
     )
     assert isinstance(result, PreparedEdit), result
     return result
@@ -211,6 +217,17 @@ def commit_validated(
     return commit_published(validated, published), published
 
 
+def prepare_undo(
+    tx: CommittedTransaction,
+    live: Snapshot | FileSystem,
+    *,
+    later: Sequence[AppliedEdit] | None = (),
+) -> ValidatedUndo:
+    """Prepare an isolated undo with explicit later committed history (default empty)."""
+    __tracebackhide__ = True
+    return tx.prepare_undo(live, later_committed=later)
+
+
 def move_file(source: PurePosixPath, destination: PurePosixPath) -> Move:
     return Move(
         source=path_to_vfs(source),
@@ -250,7 +267,7 @@ def _apply_file_change(
         return
     files[path] = change.after
     if inodes is not None:
-        identities[path] = FileIdentity(1, next(inodes))
+        identities[path] = FileIdentity(device=1, inode=next(inodes))
 
 
 def publish(

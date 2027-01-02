@@ -17,7 +17,7 @@ from mdrefit.domain.intents import (
     UpdateContext,
     UpdateScope,
 )
-from mdrefit.domain.paths import VfsDestination, VfsPath
+from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from tests.cli.helpers import make_cli
 
 
@@ -26,7 +26,9 @@ from tests.cli.helpers import make_cli
     [
         (["-F", "raw"], "Select a scalar"),
         (["-F", "plain"], "plain"),
-        (["-F", "patch", "--max-lines", "2"], "untrimmed"),
+        (["-F", "patch", "--max-lines", "2"], "clipping"),
+        (["-F", "patch", "--result", ".diff"], "unfiltered"),
+        (["--result", "[invalid"], "invalid_query"),
         (["-F", "text", "+", "remove", "y.md", "-F", "json"], "only once"),
     ],
 )
@@ -35,7 +37,7 @@ def test_invalid_review_flags_fail_before_backend(
 ) -> None:
     cli = make_cli()
     assert cli.run(["prepare", "remove", "x.md", *options]) is ExitCode.INVALID_INPUT
-    assert message in cli.err.getvalue()
+    assert message.lower() in cli.err.getvalue().lower()
     assert not cli.calls
 
 
@@ -61,8 +63,8 @@ def test_merged_review_options_reach_one_preparation() -> None:
         is ExitCode.SUCCESS
     )
     request = cli.prepared_call()
-    assert request.select == ".diff"
-    assert request.max_lines == 2
+    assert request.query.select == ".diff"
+    assert request.query.max_lines == 2
     assert cli.out.getvalue().endswith("-old\n+new\n")
 
 
@@ -572,8 +574,8 @@ def test_prepare_update_contextual_flags_and_include_ignored() -> None:
     )
     assert code is ExitCode.SUCCESS, cli.err.getvalue()
     call = cli.prepared_call()
-    assert call.select == ".diff"
-    assert call.patch is False
+    assert call.query.select == ".diff"
+    assert call.query.patch is False
     assert call.steps == (
         Step(
             operation=Update(
@@ -711,3 +713,153 @@ def test_query_input_is_unambiguous(extra: list[str]) -> None:
     cli = make_cli()
     assert cli.run(["prepare", "insert", "out.md", *extra]) is ExitCode.INVALID_INPUT
     assert "--from" in cli.err.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("before", "expected"),
+    [
+        (
+            "## Setup",
+            VfsDestination(VfsPath.parse("guide.md"), VfsPathPart.heading("Setup", 2)),
+        ),
+        (
+            "## Setup[2]",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                VfsPathPart.heading("Setup", 2, occurrence=2),
+            ),
+        ),
+        (
+            r"## Setup\[2\]",
+            VfsDestination(
+                VfsPath.parse("guide.md"), VfsPathPart.heading("Setup[2]", 2)
+            ),
+        ),
+        (
+            r"## C:\Tools",
+            VfsDestination(
+                VfsPath.parse("guide.md"), VfsPathPart.heading(r"C:\Tools", 2)
+            ),
+        ),
+        (
+            r"## C:\\Tools",
+            VfsDestination(
+                VfsPath.parse("guide.md"), VfsPathPart.heading(r"C:\Tools", 2)
+            ),
+        ),
+        (
+            r"## C:\notes.md#tip",
+            VfsDestination(
+                VfsPath.parse("guide.md"), VfsPathPart.heading(r"C:\notes.md#tip", 2)
+            ),
+        ),
+        (
+            r"## API\/CLI",
+            VfsDestination(
+                VfsPath.parse("guide.md"), VfsPathPart.heading("API/CLI", 2)
+            ),
+        ),
+        (
+            r".\docs\guide.md#setup",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                before_fragment=VfsPath.parse("docs/guide.md#setup"),
+            ),
+        ),
+        (
+            "./docs/guide.md#setup",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                before_fragment=VfsPath.parse("docs/guide.md#setup"),
+            ),
+        ),
+        (
+            r"docs\guide.md#setup",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                before_fragment=VfsPath.parse("docs/guide.md#setup"),
+            ),
+        ),
+        (
+            r"#dir\guide.md#setup",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                before_fragment=VfsPath.parse("#dir/guide.md#setup"),
+            ),
+        ),
+        (
+            "# Notes/guide.md#setup",
+            VfsDestination(
+                VfsPath.parse("guide.md"),
+                before_fragment=VfsPath.parse("# Notes/guide.md#setup"),
+            ),
+        ),
+    ],
+)
+@pytest.mark.parametrize("verb", ["insert", "move"])
+def test_cli_before_parses_siblings_and_fragments_consistently(
+    verb: str, before: str, expected: VfsDestination
+) -> None:
+    cli = make_cli()
+    argv = (
+        ["prepare", "insert", "guide.md", "--before", before, "--content", "## X\n"]
+        if verb == "insert"
+        else ["prepare", "move", "other.md/## A", "guide.md", "--before", before]
+    )
+    assert cli.run(argv) is ExitCode.SUCCESS, cli.err.getvalue()
+    (step,) = cli.prepared_call().steps
+    assert isinstance(step.operation, (Insert, Move))
+    assert step.operation.destination == expected
+
+
+@pytest.mark.parametrize("verb", ["insert", "move"])
+def test_cli_before_rejects_backslash_in_physical_sibling(verb: str) -> None:
+    cli = make_cli()
+    argv = (
+        [
+            "prepare",
+            "insert",
+            "docs",
+            "--before",
+            r"file\name.md",
+            "--content",
+            "# X\n",
+        ]
+        if verb == "insert"
+        else ["prepare", "move", "other.md", "docs", "--before", r"file\name.md"]
+    )
+    assert cli.run(argv) is ExitCode.INVALID_INPUT
+    assert not cli.calls
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--result", "[invalid"],
+        ["-F", "patch", "--result", ".diff"],
+        ["-F", "patch", "--max-lines", "10"],
+    ],
+    ids=["invalid-result", "patch-with-result", "patch-with-max-lines"],
+)
+def test_cli_prepare_invalid_query_fails_before_opening_workspace_or_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+) -> None:
+    from mdrefit.cli import main
+
+    state_dir = tmp_path / "state"
+    missing_ws = tmp_path / "does-not-exist"
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state_dir))
+    code = main(["--workspace", str(missing_ws), "prepare", "remove", "a.md", *flags])
+    assert code is ExitCode.INVALID_INPUT
+    assert "INVALID_QUERY" in capsys.readouterr().err
+    assert not state_dir.exists()
+
+
+def test_cli_query_relative_ref_valid_still_dispatches() -> None:
+    cli = make_cli()
+    assert cli.run(["query", "-1"]) is ExitCode.SUCCESS, cli.err.getvalue()
+    assert cli.calls
+    assert cli.calls[0][0] == "query"

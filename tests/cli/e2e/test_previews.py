@@ -46,6 +46,34 @@ def test_fragment_before_inserts_at_the_resolved_sibling(guide_cli: DiskCli) -> 
     assert "## First\n\n## Alpha" in projected
 
 
+def test_before_supports_literal_backslash_siblings_and_hash_dir_fragments(
+    tmp_path: Path,
+) -> None:
+    notes = tmp_path / "# Notes"
+    notes.mkdir()
+    guide = notes / "guide.md"
+    guide.write_bytes(b"# Guide\n\n## C:\\Tools\n\n## Setup\n\n## Setup\n")
+    cli = DiskCli(tmp_path)
+
+    for before, heading, expected_pair in (
+        (r"## C:\Tools", "## First\n", "## First\n\n## C:\\Tools"),
+        ("## Setup[2]", "## Mid\n", "## Mid\n\n## Setup"),
+        ("# Notes/guide.md#setup", "## BeforeSetup\n", "## BeforeSetup\n\n## Setup"),
+    ):
+        preview = cli.json(
+            "prepare",
+            "insert",
+            "# Notes/guide.md/# Guide",
+            "--before",
+            before,
+            stdin=heading,
+        )
+        projected = cli.text(
+            "query", f"{preview['edit_id']}/# Notes/guide.md", "-F", "raw"
+        )
+        assert expected_pair in projected
+
+
 @pytest.mark.parametrize("destination", ["docs/guide.md#absent", "missing.md#absent"])
 def test_unresolved_fragment_cannot_create_a_file(
     guide_cli: DiskCli, destination: str

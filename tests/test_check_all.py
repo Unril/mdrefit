@@ -55,14 +55,16 @@ def test_compact_test_keeps_counts_and_warning_context(
 
 
 def test_arch_shows_warnings_but_hides_informational_clones(
-    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    import sys
+    output = "⚠ Found 1 clone (informational)\nwarning: missing config\n"
 
-    script = (
-        "print('⚠ Found 1 clone (informational)'); print('warning: missing config')"
-    )
-    assert main(["arch", sys.executable, "-X", "utf8", "-c", script, "--"]) == 0
+    def run(command: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert command == ["pyscn", "check"]
+        return subprocess.CompletedProcess(command, 0, stdout=output)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert main(["arch", "pyscn", "check", "--"]) == 0
     report = capsys.readouterr().out
     assert "warning: missing config" in report
     assert "clone" not in report

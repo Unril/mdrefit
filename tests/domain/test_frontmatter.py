@@ -3,6 +3,7 @@
 import pytest
 
 from mdrefit._compat import freeze
+from mdrefit.domain.documents import Document, Heading
 from mdrefit.domain.frontmatter import (
     Frontmatter,
     FrontmatterFormat,
@@ -599,3 +600,179 @@ def test_yaml_merge_preserves_nested_and_shared_aliases_when_anchor_changes(
     if "# keep" in base_text:
         assert "# keep" in merged.block.interior
         assert "# inline" in merged.block.interior
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_format"),
+    [
+        pytest.param(
+            "---\n"
+            'title: "# Fake Heading"\n'
+            'link: "[fake](a.md)"\n'
+            "code: |\n"
+            "  ```py\n"
+            "  x = 1\n"
+            "  ```\n"
+            "---\n\n"
+            "# Real Heading\n\n"
+            "[real](b.md)\n",
+            FrontmatterFormat.YAML,
+            id="yaml-markdown-like",
+        ),
+        pytest.param(
+            "+++\n"
+            'title = "# Fake Heading"\n'
+            'link = "[fake](a.md)"\n'
+            'code = """\n'
+            "```py\n"
+            "x = 1\n"
+            "```\n"
+            '"""\n'
+            "+++\n\n"
+            "# Real Heading\n\n"
+            "[real](b.md)\n",
+            FrontmatterFormat.TOML,
+            id="toml-markdown-like",
+        ),
+    ],
+)
+def test_frontmatter_markdown_like_content_excluded_from_document_structure(
+    source: str, expected_format: FrontmatterFormat
+) -> None:
+    """YAML and TOML frontmatter headings, links and fences stay outside Markdown parsing."""
+    doc = Document.parse(source)
+    assert doc.frontmatter is not None
+    assert doc.frontmatter.format is expected_format
+    assert [node.heading.name for node in doc.children.walk()] == ["# Real Heading"]
+    assert [link.target for link in doc.analysis().links] == ["b.md"]
+    assert [
+        token for token in doc.analysis().source.tokens if token.type == "fence"
+    ] == []
+
+
+@pytest.mark.parametrize(
+    ("source", "has_frontmatter", "expected_headings"),
+    [
+        pytest.param(
+            "---\ntitle: Unclosed\n# Real\n",
+            False,
+            ["# Real"],
+            id="unterminated-yaml",
+        ),
+        pytest.param(
+            '+++\ntitle = "Unclosed"\n# Real\n',
+            False,
+            ["# Real"],
+            id="unterminated-toml",
+        ),
+        pytest.param(
+            "---\nbroken: [\n# Fake\n---\n# Real\n",
+            True,
+            ["# Real"],
+            id="invalid-yaml",
+        ),
+        pytest.param(
+            "+++\nbroken = [\n# Fake\n+++\n# Real\n",
+            True,
+            ["# Real"],
+            id="invalid-toml",
+        ),
+    ],
+)
+def test_invalid_or_unterminated_frontmatter_preserves_document_headings(
+    source: str, has_frontmatter: bool, expected_headings: list[str]
+) -> None:
+    """Invalid frontmatter stays bounded by delimiters; unterminated blocks remain Markdown."""
+    doc = Document.parse(source)
+    assert (doc.frontmatter is not None) is has_frontmatter
+    if doc.frontmatter is not None:
+        assert doc.frontmatter.data() is None
+    assert [node.heading.name for node in doc.children.walk()] == expected_headings
+    assert doc.render() == source
+
+
+@pytest.mark.parametrize(
+    ("source", "has_frontmatter", "expected_headings"),
+    [
+        pytest.param(
+            "# Guide\n\n---\n\ntitle: Not Frontmatter\n\n---\n\n[real](a.md)\n",
+            False,
+            ["# Guide"],
+            id="body-dashes-without-leading-frontmatter",
+        ),
+        pytest.param(
+            "---\ntitle: Lead\n---\n\n# Guide\n\n---\n\nbody: text\n\n---\n\n[real](a.md)\n",
+            True,
+            ["# Guide"],
+            id="body-dashes-after-leading-frontmatter",
+        ),
+    ],
+)
+def test_frontmatter_like_blocks_inside_body_stay_body_markdown(
+    source: str, has_frontmatter: bool, expected_headings: list[str]
+) -> None:
+    """Frontmatter-like --- blocks inside document bodies remain ordinary body Markdown."""
+    doc = Document.parse(source)
+    assert (doc.frontmatter is not None) is has_frontmatter
+    assert [node.heading.name for node in doc.children.walk()] == expected_headings
+    assert [link.target for link in doc.analysis().links] == ["a.md"]
+    assert doc.render() == source
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("---\n", id="bare-dashes"),
+        pytest.param("+++\n", id="bare-pluses"),
+        pytest.param("---\n# Fake\n---\n", id="yaml-wrapped-heading"),
+        pytest.param("+++\n# Fake\n+++\n", id="toml-wrapped-heading"),
+        pytest.param("---\nTitle\n---\n", id="dashes-before-setext"),
+    ],
+)
+def test_heading_with_source_rejects_delimiter_prefixed_replacements(
+    source: str,
+) -> None:
+    """Heading replacements beginning with frontmatter delimiters fail validation."""
+    heading = Heading.atx("Title", 1)
+    with raises_conflict(Reason.CONSTRAINT):
+        heading.with_source(source)
+
+
+def test_heading_format_replacement_handles_delimiter_prefixed_titles() -> None:
+    """ATX headings accept literal delimiter titles; Setext rejects --- as a thematic break."""
+    atx = Heading.atx("Title", 1)
+    assert atx.format_replacement("---") == "# ---\n"
+    assert atx.format_replacement("+++") == "# +++\n"
+
+    setext = Document.parse("Title\n=====\n").children[0].heading
+    with raises_conflict(Reason.CONSTRAINT):
+        setext.format_replacement("---")
+    assert setext.format_replacement("+++") == "+++\n=====\n"
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_headings", "expected_preamble"),
+    [
+        pytest.param(
+            "---\n\n# Heading\n\nBody.\n",
+            ["# Heading"],
+            "---\n\n",
+            id="leading-thematic-break",
+        ),
+        pytest.param(
+            "Title\n---\n\nBody.\n",
+            ["## Title"],
+            "",
+            id="leading-setext-h2",
+        ),
+    ],
+)
+def test_ordinary_markdown_starting_with_thematic_break_or_setext_heading(
+    source: str, expected_headings: list[str], expected_preamble: str
+) -> None:
+    """Ordinary Markdown starting with --- or a Setext heading has no frontmatter."""
+    doc = Document.parse(source)
+    assert doc.frontmatter is None
+    assert doc.body == expected_preamble
+    assert [node.heading.name for node in doc.children.walk()] == expected_headings
+    assert doc.render() == source

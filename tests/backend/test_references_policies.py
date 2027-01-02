@@ -20,7 +20,7 @@ from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, commit_validated, move_file, plan, publish
+from .support import commit, commit_validated, move_file, plan, prepare_undo, publish
 
 
 def test_undo_insert_preserves_existing_backlinks_and_refuses_new_occurrences() -> None:
@@ -34,11 +34,11 @@ def test_undo_insert_preserves_existing_backlinks_and_refuses_new_occurrences() 
     tx, _ = plan(base, (insert,))
     committed, live = commit(base, tx)
 
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
     for extra in (backlink, b"[New](guide.md#ref)\n"):
         changed = Snapshot(dict(live.files) | {notes: backlink + extra})
         with raises_conflict(Reason.MODIFIED):
-            committed.prepare_undo(changed)
+            prepare_undo(committed, changed)
 
 
 def test_undo_insert_matches_backlink_after_duplicate_heading_renumbering() -> None:
@@ -52,7 +52,7 @@ def test_undo_insert_matches_backlink_after_duplicate_heading_renumbering() -> N
     tx, _ = plan(base, (insert,))
     committed, live = commit(base, tx)
 
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_undo_move_restores_a_dangling_backlink_but_rejects_a_duplicate() -> None:
@@ -68,10 +68,10 @@ def test_undo_move_restores_a_dangling_backlink_but_rejects_a_duplicate() -> Non
     tx, _ = plan(base, (move,))
     committed, live = commit(base, tx)
 
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
     changed = Snapshot(dict(live.files) | {notes: live.files[notes] + backlink})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(changed)
+        prepare_undo(committed, changed)
 
 
 def test_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly() -> None:
@@ -103,7 +103,7 @@ def test_section_move_repair_links_false_skips_rewrites_and_undoes_cleanly() -> 
     assert b"[Asset](../img.png)" in live.files[dest]
     committed.verify_applied(live)
     # Undo succeeds even though the moved link was un-rebased.
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_heading_rename_repair_links_false_warns_and_allows_late_backlinks() -> None:
@@ -133,7 +133,7 @@ def test_heading_rename_repair_links_false_warns_and_allows_late_backlinks() -> 
     assert live.files[guide] == b"## Setup\n\nBody.\n"
     assert live.files[index] == base.files[index]
     # Undo also succeeds without refusing on late links.
-    assert publish(live, committed.prepare_undo(live).inverse) == with_late
+    assert publish(live, prepare_undo(committed, live).inverse) == with_late
 
 
 def test_extraction_repair_links_false_warns_without_blocking_undo() -> None:
@@ -152,10 +152,10 @@ def test_extraction_repair_links_false_warns_without_blocking_undo() -> None:
     tx, _ = plan(base, (move,), repair_links=False)
     committed, live = commit(base, tx)
     # Prior dangling placeholder allows undo.
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
     # New link added after apply also allows undo with a dangling-link warning.
     added = Snapshot(dict(live.files) | {PurePosixPath("new.md"): b"[New](setup.md)\n"})
-    inverse = committed.prepare_undo(added).inverse
+    inverse = prepare_undo(committed, added).inverse
     assert any("Unresolved reference" in w for w in inverse.effects.warnings)
     assert publish(added, inverse) == Snapshot(
         dict(base.files) | {PurePosixPath("new.md"): b"[New](setup.md)\n"}
@@ -241,12 +241,12 @@ def test_undo_of_unrebased_self_link_in_extracted_section_succeeds() -> None:
     committed, live = commit(base, tx)
     assert b"[Guide](guide.md)" in live.files[extracted]
     # Clean undo succeeds without rejecting the moved un-rebased link.
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
     # External link to the created receiver warns on undo rather than blocking it.
     with_ext = Snapshot(
         dict(live.files) | {PurePosixPath("index.md"): b"[T](tutorials/guide.md)\n"}
     )
-    ext_inv = committed.prepare_undo(with_ext).inverse
+    ext_inv = prepare_undo(committed, with_ext).inverse
     assert any("Unresolved reference" in w for w in ext_inv.effects.warnings)
 
 
@@ -322,7 +322,9 @@ def test_directory_move_rebases_selected_sources_before_changing_scope(
         applied.files[PurePosixPath("hidden/manual/r.md")]
         == b"[Guide](../../guide.md)\n"
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_directory_undo_cannot_rebase_a_link_excluded_from_review() -> None:
@@ -342,7 +344,7 @@ def test_directory_undo_cannot_rebase_a_link_excluded_from_review() -> None:
         == base.files[PurePosixPath("docs/r.md")]
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(applied)
+        prepare_undo(committed, applied)
 
 
 def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -> None:
@@ -364,13 +366,13 @@ def test_physical_move_preserves_missing_local_target_and_refuses_late_links() -
         dict(live.files) | {readme: live.files[readme] + b"[Late](docs/a.md)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
     late_file = Snapshot(
         dict(live.files) | {PurePosixPath("late.md"): b"[Late](docs/a.md)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(late_file)
+        prepare_undo(committed, late_file)
 
 
 def _setup_extraction(reference: bytes) -> tuple[Snapshot, Move]:
@@ -393,7 +395,7 @@ def test_undo_created_receiver_warns_on_late_plain_file_link() -> None:
     committed, live = commit(base, tx)
     late = {readme: b"[Late](setup.md)\n"}
     edited = Snapshot(dict(live.files) | late)
-    inverse = committed.prepare_undo(edited).inverse
+    inverse = prepare_undo(committed, edited).inverse
     assert any("Unresolved reference" in w for w in inverse.effects.warnings)
     assert publish(edited, inverse).files == dict(base.files) | late
 
@@ -405,7 +407,7 @@ def test_undo_warns_on_prior_dangling_file_reference_to_created_receiver() -> No
     tx, _ = plan(base, (move,), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[readme] == reference
-    inverse = committed.prepare_undo(live).inverse
+    inverse = prepare_undo(committed, live).inverse
     assert any("setup.md" in w for w in inverse.effects.warnings)
     assert publish(live, inverse).files == base.files
 
@@ -418,7 +420,7 @@ def test_undo_refuses_prior_fragment_reference_that_now_resolves() -> None:
     committed, live = commit(base, tx)
     assert live.files[readme] == reference
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(live)
+        prepare_undo(committed, live)
 
 
 def test_physical_undo_leaves_previously_dangling_links_alone() -> None:
@@ -432,10 +434,10 @@ def test_physical_undo_leaves_previously_dangling_links_alone() -> None:
     committed, live = commit(base, tx)
     assert live.files[new] == b"[Prior](a.md)\n"
     assert live.files[index] == base.files[index]
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
     extra = Snapshot(dict(live.files) | {index: live.files[index] * 2})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(extra)
+        prepare_undo(committed, extra)
 
 
 @pytest.mark.parametrize("heading", [b"", b"#\n"])
@@ -451,13 +453,13 @@ def test_physical_undo_restores_exact_spellings_and_refuses_late_link(
     base = Snapshot({old: b"# Docs\n", index: original})
     tx, _ = plan(base, (move_file(old, new),), repair_links=True)
     committed, live = commit(base, tx)
-    assert publish(live, committed.prepare_undo(live).inverse).files[index] == original
+    assert publish(live, prepare_undo(committed, live).inverse).files[index] == original
     edited = Snapshot(
         dict(live.files)
         | {index: live.files[index] + heading + b"[Late](moved/a.md)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
 
 def test_relocation_undo_preserves_changed_label_and_original_destination() -> None:
@@ -473,7 +475,7 @@ def test_relocation_undo_preserves_changed_label_and_original_destination() -> N
         dict(live.files) | {index: b'[New label](sub/a.md#docs "Title")\n'}
     )
     committed.verify_applied(edited)
-    restored = publish(edited, committed.prepare_undo(edited).inverse)
+    restored = publish(edited, prepare_undo(committed, edited).inverse)
     assert restored.files[index] == b'[New label](./a.md#docs "Title")\n'
     assert (
         publish(restored, committed.as_pending().replay(restored)).files == edited.files
@@ -493,7 +495,7 @@ def test_relabeling_a_heading_link_changes_its_owner_address() -> None:
     with raises_conflict(Reason.MISSING):
         committed.verify_applied(edited)
     with raises_conflict(Reason.MISSING):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
     renamed = Snapshot(dict(base.files) | {index: b"# [New](a.md)\n"})
     with raises_conflict(Reason.MODIFIED):
         committed.as_pending().replay(renamed)
@@ -527,7 +529,7 @@ def test_relocation_undo_rejects_ambiguous_link_substitution(
     committed, live = commit(base, tx)
     edited = Snapshot(dict(live.files) | {index: replacement})
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
 
 @pytest.mark.parametrize(
@@ -554,4 +556,4 @@ def test_relocation_undo_refuses_new_outbound_link_needing_rebase(
         dict(live.files) | {new / member: f"# Docs\n[Late]({target})\n".encode()}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)

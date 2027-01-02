@@ -1,7 +1,6 @@
 """Check the published jq catalogue against the public reference."""
 
 import re
-from pathlib import Path
 
 from mdrefit.jq import selection
 from scripts.docs.jq import catalogue
@@ -22,7 +21,7 @@ def test_common_queries_follow_catalogue_groups_and_questions() -> None:
 
 
 def test_catalogue_covers_public_jq_helpers() -> None:
-    source = Path(selection.__file__).read_text(encoding="utf-8")
+    source = selection._MARKDOWN  # pyright: ignore[reportPrivateUsage]
     signatures = re.findall(r"^def ([a-z]\w*(?:\([^)]*\))?):", source, re.MULTILINE)
     assert set(catalogue()["functions"]) == set(signatures)
 

@@ -9,6 +9,7 @@ from functools import cache, cached_property, partial
 from typing import NamedTuple
 
 from ..domain.frontmatter import Frontmatter, FrontmatterFormat
+from ..domain.links import split_link_path
 from ..domain.markdown import LineIndex, LineNumber
 from ..domain.paths import (
     REFERENCES_NAME,
@@ -453,6 +454,13 @@ class NodeTree:
             None if all_sections else row.node.path, []
         )
 
+    def _directory_origin(self, path: VfsPath) -> tuple[str, ...]:
+        """Express a directory root as a link origin matching rebased or cross-drive targets."""
+        relative = self.tracker.workspace.relative_input(path)
+        if relative is not None:
+            return (*(part.name for part in relative.parts), "")
+        return (*split_link_path(str(self._display(path))), "")
+
     def select(
         self, row: _Row, selection: Selection, *, output: VfsPath | None = None
     ) -> Iterator[object]:
@@ -462,9 +470,15 @@ class NodeTree:
             if output is not None
             else None
         )
+        directory_origin = (
+            self._directory_origin(row.node.path)
+            if output is None and row.node.kind == VfsEntryKind.DIRECTORY
+            else None
+        )
         return selection.run(
             self.record(row),
             output=document,
+            output_origin=directory_origin,
             source=self._source,
             relative=self._relative,
         )

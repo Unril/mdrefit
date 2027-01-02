@@ -69,7 +69,9 @@ def test_built_metadata(artifact_dir: Path) -> None:
     prefix = f"mdrefit-{version}"
     package = ROOT / "src" / "mdrefit"
     expected = {
-        path.relative_to(ROOT / "src").as_posix() for path in package.rglob("*.py")
+        path.relative_to(ROOT / "src").as_posix()
+        for pattern in ("*.py", "*.md")
+        for path in package.rglob(pattern)
     }
     expected.add("mdrefit/py.typed")
     license_bytes = (ROOT / "LICENSE").read_bytes()

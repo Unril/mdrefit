@@ -19,8 +19,10 @@ from ..common import MAX_TRIMMED_LINES
 from ..domain.intents import UpdateScope
 from ..errors import InputError, InputErrorCode
 from ..operations import ContentQuery, expand_steps
+from ..query import VfsQuery
 from .context import CliContext, ExitCode, active_context, validate_single_stdin
 from .inputs import (
+    normalize_cli_before,
     normalize_cli_path,
     parse_from_lines,
     parse_operations,
@@ -291,15 +293,9 @@ def prepare_chain(ctx: CliContext, tokens: Sequence[str]) -> ExitCode:
     fmt = options.output_format or default_format(ctx)
     view = choose_view(fmt, options.result, edit=True)
     patch = fmt == "patch"
-    if patch and options.max_lines is not None:
-        raise InputError(
-            InputErrorCode.INVALID_OPERATION,
-            "Patch export requires a complete untrimmed edit.",
-        )
+    query = VfsQuery(select=options.result, patch=patch, max_lines=options.max_lines)
     steps = expand_steps(plans)
-    result = ctx.deps.open_backend(ctx.workspace).prepare(
-        steps, select=options.result, patch=patch, max_lines=options.max_lines
-    )
+    result = ctx.deps.open_backend(ctx.workspace).prepare(steps, query=query)
     emit_page(ctx, result, fmt, view=view)
     return ExitCode.SUCCESS
 
@@ -395,7 +391,7 @@ def _transfer(
     op = transfer(
         paths=paths,
         destination=normalize_cli_path(dest),
-        before=normalize_cli_path(opts.before) if opts.before else opts.before,
+        before=normalize_cli_before(opts.before) if opts.before else opts.before,
         repair_links=not opts.no_repair_links,
         include_ignored_glob=opts.include_ignored,
     )
@@ -457,7 +453,7 @@ def cmd_prepare_insert(
     op = CliInsertOp(
         op="insert",
         destination=normalize_cli_path(destination),
-        before=normalize_cli_path(before) if before else before,
+        before=normalize_cli_before(before) if before else before,
         content=body,
         repair_links=not no_repair_links,
         include_ignored_glob=include_ignored,

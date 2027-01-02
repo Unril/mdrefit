@@ -61,16 +61,18 @@ def _round_trip(
 
     rounds = count()
 
-    def setup() -> tuple[tuple[Backend], dict[str, object]]:
+    def setup() -> tuple[tuple[Backend, Path], dict[str, object]]:
         state = tmp_path / f"state-{next(rounds)}"
         with pytest.MonkeyPatch.context() as env:
             env.setenv("MDREFIT_STATE_DIR", str(state))
-            return (Backend.for_workspace(root),), {}
+            return (Backend.for_workspace(root), state), {}
 
-    def workflow(backend: Backend) -> None:
-        preview = prepare(backend, *operations, select=".changes[].diff")
-        backend.apply(preview.edit_id)
-        backend.undo(preview.edit_id)
+    def workflow(backend: Backend, state: Path) -> None:
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("MDREFIT_STATE_DIR", str(state))
+            preview = prepare(backend, *operations, select=".changes[].diff")
+            backend.apply(preview.edit_id)
+            backend.undo(preview.edit_id)
 
     def check_workspace(expected: dict[str, bytes]) -> None:
         assert snapshot_tree(root) == expected
@@ -80,14 +82,16 @@ def _round_trip(
             parent for name in expected for parent in Path(name).parents if parent.parts
         }
 
-    (backend,), _ = setup()
-    preview = prepare(backend, *operations, select=".changes[].diff")
-    if preview_text is not None:
-        assert preview_text in str(preview.items)
-    backend.apply(preview.edit_id)
-    check_workspace(applied)
-    backend.undo(preview.edit_id)
-    check_workspace(initial)
+    (backend, state), _ = setup()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("MDREFIT_STATE_DIR", str(state))
+        preview = prepare(backend, *operations, select=".changes[].diff")
+        if preview_text is not None:
+            assert preview_text in str(preview.items)
+        backend.apply(preview.edit_id)
+        check_workspace(applied)
+        backend.undo(preview.edit_id)
+        check_workspace(initial)
     benchmark.pedantic(workflow, setup=setup, rounds=5, warmup_rounds=1)  # pyright: ignore[reportUnknownMemberType]
 
 

@@ -19,7 +19,15 @@ from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_input
 
-from .support import CountingReader, commit, commit_validated, move_file, plan, publish
+from .support import (
+    CountingReader,
+    commit,
+    commit_validated,
+    move_file,
+    plan,
+    prepare_undo,
+    publish,
+)
 
 
 def test_empty_fragment_stays_with_file_when_empty_slug_heading_moves() -> None:
@@ -70,13 +78,13 @@ def test_document_merge_binds_plain_links_and_duplicate_fragments_to_final_roots
     )
     assert applied.files[asset] == base.files[asset]
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
     late = Snapshot(
         dict(applied.files)
         | {PurePosixPath("late.md"): b"[Late](handbook.md#example-2)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(late)
+        prepare_undo(committed, late)
 
 
 @pytest.mark.parametrize(
@@ -117,7 +125,7 @@ def test_document_merge_refuses_conflicting_effective_definitions(
         tx.revalidate(base)
     committed, applied = commit(distinct, tx)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == distinct
+    assert publish(applied, prepare_undo(committed, applied).inverse) == distinct
 
 
 @pytest.mark.parametrize(
@@ -151,7 +159,7 @@ def test_merge_before_section_keeps_receiver_definition_for_same_asset(
     assert b"shadowed.png" not in applied.files[receiver]
     assert applied.files[receiver].count(b"[asset]:") == 1
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_document_merge_preserves_the_heading_after_blank_lines() -> None:
@@ -175,7 +183,7 @@ def test_document_merge_preserves_the_heading_after_blank_lines() -> None:
     )
     assert applied.files[index] == b"[Notes](handbook.md)\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_document_merge_maps_a_plain_link_even_without_a_slug() -> None:
@@ -198,7 +206,7 @@ def test_repair_links_in_heading_and_its_descendants() -> None:
     tx, _ = plan(base, (move_file(source, target),), repair_links=True)
     committed, live = commit(base, tx)
     assert live.files[index] == text.replace(b"a.md", b"b.md")
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_relocation_undo_nested_and_duplicate_linked_headings() -> None:
@@ -224,7 +232,7 @@ def test_relocation_undo_nested_and_duplicate_linked_headings() -> None:
     committed, live = commit(base, tx)
     assert live.files[index] == text.replace(b"a.md", b"sub/a.md")
     assert live.files[target] == moved_text.replace(b"x.md", b"../x.md")
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize("authored", [False, True], ids=["repair", "new-link"])
@@ -294,7 +302,7 @@ def test_heading_rename_repairs_incoming_links_and_reverses(
     assert live.files[guide] == renamed + b"\n[Self](#install)\n"
     assert live.files[readme] == b"[Guide](docs/guide.md?x=1#install)\n"
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
@@ -323,7 +331,7 @@ def test_ignored_explicit_heading_repairs_external_backlinks() -> None:
         "Unresolved reference" in warning for warning in committed.summary.warnings
     )
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def _plan_definition_removal(
@@ -365,13 +373,13 @@ def test_definition_change_reconciles_existing_and_absent_backlinks(
     else:
         assert index not in live.files
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
     new_backlink = Snapshot(
         dict(live.files) | {PurePosixPath("late.md"): b"[Guide](guide.md#shownref)\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(new_backlink)
+        prepare_undo(committed, new_backlink)
 
     drifted = Snapshot(
         dict(live.files)
@@ -415,7 +423,7 @@ def test_anchor_retry_retains_earlier_edits_and_reverses_both_steps() -> None:
     assert applied.files[guide] == b"# [Shown][ref]\n\nSecond.\n\n"
     assert applied.files[index] == b"[Reviewed](guide.md#shownref)\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def _review_anchor_change() -> tuple[Snapshot, PendingTransaction]:
@@ -492,7 +500,7 @@ def test_reorder_duplicate_slugs_preserves_both_original_targets() -> None:
         live.files[path]
         == b"[First](#notes-1) [Second](#notes)\n\n## Notes\n\nSecond.\n\n## Notes\n\nFirst.\n\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_remove_target_warns_but_refuses_silent_duplicate_switch() -> None:
@@ -536,7 +544,7 @@ def test_file_link_chains_a_document_update_and_a_closing_definition_update() ->
     tx, _ = plan(base, (first, second))
     committed, applied = commit(base, tx)
     assert applied.files[path] == b"[one](b.md)\n\n[ref]: c.md\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_file_link_update_stays_inside_each_inline_block() -> None:
@@ -553,7 +561,7 @@ def test_file_link_update_stays_inside_each_inline_block() -> None:
     tx, _ = plan(base, (update,))
     committed, applied = commit(base, tx)
     assert applied.files[path] == literal + b"[multi\nline](b.md)\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_file_link_update_resolves_relative_spellings_and_preserves_query() -> None:
@@ -621,7 +629,9 @@ def test_extraction_repairs_heading_link_and_backlink_to_generated_slug() -> Non
         == b"### [Notes](../asset.md)\n\nSecond.\n"
     )
     assert applied.files[index] == b"[Second](docs/notes-1.md#notes)\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
@@ -642,7 +652,7 @@ def test_section_transfer_rejects_late_unreviewed_repairs() -> None:
     committed, live = commit(base, tx)
     edited = Snapshot(dict(live.files) | {readme: b"[Late](setup.md#setup)\n"})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
 
 @pytest.mark.parametrize(
@@ -676,7 +686,7 @@ def test_file_link_update_only_touches_markdown_after_metadata(
     committed, live = commit(base, tx)
     assert live.files[path] == metadata + b"[Intro](new.md)" + eol + b"# Visible" + eol
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("relocate", [False, True], ids=["explicit", "repair"])
@@ -698,7 +708,7 @@ def test_link_updates_retry_after_headings_become_duplicates(*, relocate: bool) 
     committed, live = commit(base, tx)
     assert live.files[page] == text.replace(b"old.md", b"new.md")
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
@@ -715,14 +725,14 @@ def test_file_link_retry_and_undo_require_a_live_reviewed_link() -> None:
     assert live.files[path] == b"Prior\n[Use](new.md)\n"
     shifted = Snapshot({path: b"Intro.\n\nPrior\n[Use](new.md)\n"})
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse).files[path] == (
+    assert publish(shifted, prepare_undo(committed, shifted).inverse).files[path] == (
         b"Intro.\n\nPrior\n[Use](old.md)\n"
     )
     edited = Snapshot({path: b"Prior\n\n```markdown\n[Use](new.md)\n```\n"})
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(edited)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(edited)
+        prepare_undo(committed, edited)
 
 
 def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
@@ -744,7 +754,7 @@ def test_document_splice_shifts_unedited_reference_inside_a_body() -> None:
     )
     committed, live = commit(base, tx)
     assert live.files[path] == source.replace(old.encode(), new.encode())
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_heading_repair_uses_the_previously_relocated_link_source() -> None:
@@ -763,7 +773,7 @@ def test_heading_repair_uses_the_previously_relocated_link_source() -> None:
     tx, _ = plan(base, (move_file(original, relocated), rename))
     committed, applied = commit(base, tx)
     assert applied.files[relocated] == b"[Read](guide.md#notes)\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_document_splice_skips_reference_index_per_contract() -> None:
@@ -784,7 +794,7 @@ def test_document_splice_skips_reference_index_per_contract() -> None:
     assert other not in reader.read
     committed, live = commit(base, tx)
     assert b"```\n[Ref](target.md)" in live.files[path]
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_case_only_directory_rename_repairs_descendant_links() -> None:
@@ -802,7 +812,7 @@ def test_case_only_directory_rename_repairs_descendant_links() -> None:
     committed, live = commit(base, tx)
     assert live.files[PurePosixPath("index.md")] == b"See [Guide](Docs/guide.md).\n"
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize(
@@ -951,7 +961,7 @@ def test_insert_anchor_shift_repairs_links_by_default() -> None:
     tx, _, _ = planned
     committed, live = commit(base, tx)
     assert live.files[index] == b"See [Notes](guide.md#notes-1).\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
@@ -977,7 +987,7 @@ def test_commonmark_titled_and_angle_links_rebase_with_angle_wrapping() -> None:
         b"[Ref][r]\n\n"
         b'[r]: <my guide.md> "Ref Title"\n'
     )
-    undone = publish(live, committed.prepare_undo(live).inverse)
+    undone = publish(live, prepare_undo(committed, live).inverse)
     assert undone.files == base.files
 
 
@@ -996,5 +1006,5 @@ def test_moving_file_repairs_outer_linked_image_badge() -> None:
     tx, _ = plan(base, (move_file(old_doc, new_doc),))
     committed, live = commit(base, tx)
     assert live.files[readme] == b"[![Badge](img.png)](guides/guide.md)\n"
-    undone = publish(live, committed.prepare_undo(live).inverse)
+    undone = publish(live, prepare_undo(committed, live).inverse)
     assert undone.files[readme] == base.files[readme]

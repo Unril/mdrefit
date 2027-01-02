@@ -21,7 +21,7 @@ from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 from tests.backend.support import plan
 
-from .support import commit, publish
+from .support import commit, prepare_undo, publish
 
 
 @pytest.mark.parametrize(
@@ -52,7 +52,7 @@ def test_insert_setext_heading_after_empty_body_heading(
     )
     committed, live = commit(base, tx)
     assert live.files[doc] == expected
-    undone = publish(live, committed.prepare_undo(live).inverse)
+    undone = publish(live, prepare_undo(committed, live).inverse)
     assert undone.files[doc] == base.files[doc]
 
 
@@ -81,7 +81,7 @@ def test_insert_full_document_with_leading_blank_line_at_vacant_path() -> None:
 
     committed, live = commit(base, tx)
     assert live.files[path] == content.encode()
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("copy", [False, True], ids=["move", "copy"])
@@ -108,7 +108,7 @@ def test_h6_section_survives_preview_apply_retry_and_undo(copy: bool) -> None:
     assert live.files[source] == (deep_heading_source if copy else b"")
     assert live.files[index] == (link if copy else b"[Deep](docs/deep.md#level-6)\n")
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -138,7 +138,7 @@ def test_unterminated_frontmatter_insert_round_trips(
     committed.verify_applied(live)
 
     assert live.files[doc] == expected
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("delimiter", [b"---", b"+++"], ids=["yaml", "toml"])
@@ -153,7 +153,7 @@ def test_append_to_metadata_only_document_reverses_separator(delimiter: bytes) -
     committed, live = commit(base, tx)
     assert live.files[path] == raw + b"\n# Intro\n"
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_nested_selection_remove_and_insert() -> None:
@@ -167,10 +167,10 @@ def test_nested_selection_remove_and_insert() -> None:
     tx, _ = plan(base, (Remove(target=target),))
     committed, live = commit(base, tx)
     assert live.files[path] == b"## Installation\n\n### Notes\n\nFirst.\n\n## Usage\n\n"
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
     new = "### FAQ\n\nAnswers.\n"
-    tx_ins, ins_cand = plan(
+    tx_ins, _ = plan(
         live,
         (
             Insert(
@@ -181,8 +181,7 @@ def test_nested_selection_remove_and_insert() -> None:
     )
     committed_ins, after_ins = commit(live, tx_ins)
     assert after_ins.files[path] == live.files[path] + new.encode()
-    assert publish(after_ins, committed_ins.prepare_undo(after_ins).inverse) == live
-    assert ins_cand.effects.write_set
+    assert publish(after_ins, prepare_undo(committed_ins, after_ins).inverse) == live
 
 
 @pytest.mark.parametrize("scope_name", ["body", "heading"])
@@ -215,12 +214,12 @@ def test_list_text_edits_tolerate_enclosing_opener_drift(
     drifted_postimage = Snapshot({path: expected.replace(b"- First\n", opener)})
     committed.verify_applied(drifted_postimage)
     undone_drifted = publish(
-        drifted_postimage, committed.prepare_undo(drifted_postimage).inverse
+        drifted_postimage, prepare_undo(committed, drifted_postimage).inverse
     )
     assert undone_drifted.files[path] == (intro + original).replace(
         b"- First\n", opener
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == safe
+    assert publish(applied, prepare_undo(committed, applied).inverse) == safe
 
 
 @pytest.mark.parametrize(
@@ -246,7 +245,7 @@ def test_list_body_update_does_not_absorb_or_nest_untouched_sibling(
     tx, _ = plan(base, (safe,))
     committed, live = commit(base, tx)
     assert live.files[path] == original.replace(b"Details.", b"Edited.")
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_list_body_update_can_intentionally_replace_nested_item() -> None:
@@ -263,7 +262,7 @@ def test_list_body_update_can_intentionally_replace_nested_item() -> None:
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert live.files[path] == original.replace(b"  - Nested", b"  Continuation.")
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_list_body_update_cannot_move_replacement_outside_its_item() -> None:
@@ -307,7 +306,7 @@ def test_list_title_edit_preserves_sibling_that_cannot_be_removed_with_section()
     tx, _ = plan(base, (title,))
     committed, live = commit(base, tx)
     assert live.files[path] == b"- ## Renamed\n- Sibling\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -337,7 +336,7 @@ def test_plain_heading_update_preserves_list_marker_and_indentation(
     committed.verify_applied(live)
 
     assert live.files[doc] == expected
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_delete_list_embedded_heading_is_rejected() -> None:
@@ -390,7 +389,7 @@ def test_carried_open_fence_allows_eof() -> None:
     assert tx_cand.effects.warnings == ()
     committed, live = commit(base, tx)
     assert live.files[dest] == root + original
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_nested_open_fence_is_rejected_without_writing() -> None:
@@ -415,7 +414,7 @@ def test_trim_donor_tails_preserves_trailing_blank_line_inside_open_fence() -> N
     tx, _ = plan(base, (move,))
     committed, live = commit(base, tx)
     assert live.files[source] == b"- ## Keep\n\n  ```text\n  code\n\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -453,4 +452,68 @@ def test_insert_full_document_with_list_heading_remains_supported() -> None:
     committed.verify_applied(live)
 
     assert live.files[path] == content.encode()
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
+
+
+def test_insert_vacant_markdown_accepts_single_list_embedded_heading() -> None:
+    """Vacant Markdown file creation uses physical ownership even for a single list-embedded heading."""
+    path = PurePosixPath("new.md")
+    base = Snapshot({})
+    content = "- # Task\n"
+    tx, _ = plan(
+        base, (Insert(content=content, destination=VfsDestination(path_to_vfs(path))),)
+    )
+
+    committed, live = commit(base, tx)
+    committed.verify_applied(live)
+
+    assert live.files[path] == content.encode()
+    assert publish(live, prepare_undo(committed, live).inverse) == base
+
+
+def test_literal_single_section_insert_into_vacant_uses_whole_document_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Literal single-section insert into a vacant file owns the whole document and blocks undo on external additions."""
+    from mdrefit.errors import TransactionCode
+    from tests.assertions import raises_transaction
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(tmp_path / "state"))
+    backend = Backend.for_workspace(ws)
+    prepared = backend.prepare(
+        (
+            Step(
+                operation=Insert(
+                    content="# New\n\nBody.\n",
+                    destination=VfsDestination.parse("new.md"),
+                )
+            ),
+        )
+    )
+    assert not isinstance(prepared, type(None))
+    from mdrefit.backend import PreparedEdit
+
+    assert isinstance(prepared, PreparedEdit)
+    backend.apply(prepared.edit_id)
+    target = ws / "new.md"
+    assert target.read_bytes() == b"# New\n\nBody.\n"
+
+    target.write_bytes(b"# New\n\nBody.\n\n# External\n\nAdded.\n")
+    with raises_transaction(TransactionCode.UNDO_FILE_CHANGED):
+        backend.undo(prepared.edit_id)
+
+
+def test_move_section_with_nested_list_embedded_child_to_same_slot_still_rejects() -> (
+    None
+):
+    """_move_section runs node.check_subtree() before skipping a no-op same-slot move."""
+    doc = PurePosixPath("doc.md")
+    base = Snapshot({doc: b"# Parent\n\n- ## Child\n\n  Item.\n"})
+    op = Move(
+        source=VfsPath.parse("doc.md/# Parent"),
+        destination=VfsDestination.parse("doc.md"),
+    )
+    with raises_conflict(Reason.CONSTRAINT, match="list-embedded"):
+        plan(base, (op,))

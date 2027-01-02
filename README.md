@@ -14,7 +14,7 @@
 
 Use [uv](https://docs.astral.sh/uv/) to install the CLI and MCP server together. uv can download Python 3.15 for you.
 
-**Upgrading?** Use your previous version to finish any edits you still need. Opening an older database [clears saved edits across all workspaces][upgrade]. Your files stay in place.
+**Upgrading?** Use your previous version to finish any edits you still need. Opening an incompatible database [clears saved edits across all workspaces][upgrade]. Your files stay in place.
 
 **Available now from Git.** Make sure Git is on your `PATH`.
 
@@ -155,6 +155,7 @@ Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTIN
 | Design | [Architecture and trade-offs][dev-architecture], [contracts][dev-contracts] and [worked scenarios][dev-scenarios] |
 | Interfaces | [CLI and MCP design][dev-adapters], [generated CLI reference][cli] and [query and preview data][dev-query] |
 | Implementation | [Module layout][dev-layout], [lazy jq fields][dev-lazy] and [benchmarks][dev-performance] |
+| Evaluation | [Skill evaluation strategy][dev-evals] |
 | Artwork | [Icon and social preview][dev-artwork] |
 | Releases | [CI and publishing][dev-ci] and [distribution strategy][dev-distribution] |
 
@@ -206,6 +207,7 @@ Start with [Contributing](https://github.com/Unril/mdrefit/blob/main/CONTRIBUTIN
 [dev-layout]: https://github.com/Unril/mdrefit/blob/main/dev-docs/module-layout.md
 [dev-lazy]: https://github.com/Unril/mdrefit/blob/main/dev-docs/purejq-lazy-fields.md
 [dev-performance]: https://github.com/Unril/mdrefit/blob/main/dev-docs/performance.md
+[dev-evals]: https://github.com/Unril/mdrefit/blob/main/dev-docs/evals.md
 [dev-artwork]: https://github.com/Unril/mdrefit/blob/main/dev-docs/icon-and-social-preview.md
 [dev-ci]: https://github.com/Unril/mdrefit/blob/main/dev-docs/ci-and-publishing.md
 [dev-distribution]: https://github.com/Unril/mdrefit/blob/main/dev-docs/distribution-and-launch.md

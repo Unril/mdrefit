@@ -136,7 +136,6 @@ def test_external_sections_keep_escaped_titles_and_occurrences(address: str) -> 
         "//a",
         "..//a",
         ".././b",
-        "../a.md/# H/",
         r"\/a",
         r"C:\/a",
         r"../a\/b",
@@ -361,22 +360,69 @@ def test_virtual_overlay_remaps_case_alias_under_relocated_dir() -> None:
     assert chained_entry.path == VfsPath.parse("new/sub/Guide.md")
 
 
-def test_trailing_slash_normalizes_physical_paths_and_rejects_invalid_forms() -> None:
-    """Single unescaped trailing '/' normalizes on physical paths; invalid forms fail."""
-    assert VfsPath.parse("docs/") == VfsPath.parse("docs")
-    assert VfsPath.parse("docs/guides/") == VfsPath.parse("docs/guides")
+def test_trailing_slash_normalizes_universally_and_rejects_invalid_forms() -> None:
+    """Single unescaped trailing '/' normalizes away universally; double slashes and escaped slashes keep distinct meaning."""
+    for raw, expected in (
+        ("docs/", "docs"),
+        ("docs/guides/", "docs/guides"),
+        ("# Notes/", "# Notes"),
+        ("docs/# Notes/", "docs/# Notes"),
+        ("docs/sub/# Notes/", "docs/sub/# Notes"),
+        ("docs/@references/", "docs/@references"),
+        ("guide.md/", "guide.md"),
+        ("guide.md/# Installation/", "guide.md/# Installation"),
+        ("guide.md/@references/", "guide.md/@references"),
+        ("guide.md/@frontmatter.yaml/", "guide.md/@frontmatter.yaml"),
+    ):
+        assert VfsPath.parse(raw) == VfsPath.parse(expected)
+    assert VfsPath.parse_read("C:/# Notes/") == VfsPath.parse_read("C:/# Notes")
+    assert VfsPath.parse_read("../a.md/# H/") == VfsPath.parse_read("../a.md/# H")
     assert VfsPath.parse(r"docs/guide.md/# a\/b").parts[2].name == "# a/b"
     assert VfsPath.parse(r"docs/guide.md/# a\/").parts[2].name == "# a/"
+    assert VfsPath.parse(r"# Title\/").parts[0].name == "# Title/"
+    assert VfsPath.parse(r"# Title\\/").parts[0].name == "# Title\\"
     for bad in (
         "/",
         "docs//",
         r"docs/a\/b",
         r"docs/a\\b",
-        "guide.md/# Title/",
-        "guide.md/@frontmatter.yaml/",
     ):
         with raises_input(InputErrorCode.INVALID_PATH):
             VfsPath.parse(bad)
+
+
+@pytest.mark.parametrize(
+    ("before", "expected_part", "expected_fragment"),
+    [
+        ("## Setup", VfsPathPart.heading("Setup", 2), None),
+        ("## Setup[2]", VfsPathPart.heading("Setup", 2, occurrence=2), None),
+        (r"## Setup\[2\]", VfsPathPart.heading("Setup[2]", 2), None),
+        (r"## C:\Tools", VfsPathPart.heading(r"C:\Tools", 2), None),
+        (r"## C:\\Tools", VfsPathPart.heading(r"C:\Tools", 2), None),
+        (r"## C:\notes.md#tip", VfsPathPart.heading(r"C:\notes.md#tip", 2), None),
+        (r"## API\/CLI", VfsPathPart.heading("API/CLI", 2), None),
+        (r"## Title\\", VfsPathPart.heading("Title\\", 2), None),
+        ("## Title\\", VfsPathPart.heading("Title\\", 2), None),
+        (r"## Title\\[2]", VfsPathPart.heading("Title\\", 2, occurrence=2), None),
+        ("## guide.md#tip", VfsPathPart.heading("guide.md#tip", 2), None),
+        ("./docs/guide.md#setup", None, VfsPath.parse("docs/guide.md#setup")),
+        ("# Notes/guide.md#setup", None, VfsPath.parse("# Notes/guide.md#setup")),
+    ],
+)
+def test_destination_before_handles_sibling_escapes_and_fragments(
+    before: str,
+    expected_part: VfsPathPart | None,
+    expected_fragment: VfsPath | None,
+) -> None:
+    dest = VfsDestination.parse("doc.md", before=before)
+    assert dest.before == expected_part
+    assert dest.before_fragment == expected_fragment
+
+
+def test_destination_before_rejects_backslash_in_physical_sibling() -> None:
+    for before in (r"file\name.md", r"## Title\[2]"):
+        with raises_input(InputErrorCode.INVALID_PATH):
+            VfsDestination.parse("docs", before=before)
 
 
 def test_glob_matches_parts_keeps_posix_separators() -> None:

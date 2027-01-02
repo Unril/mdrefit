@@ -4,7 +4,6 @@
 __lazy_modules__ = [
     "markdown_it",
     "markdown_it.token",
-    "mdit_py_plugins.front_matter",
 ]
 
 import re
@@ -16,14 +15,13 @@ from dataclasses import dataclass
 from functools import cache, cached_property
 from typing import Literal, NamedTuple, NewType
 
-from attrs import field, frozen
+from attrs import frozen
 from markdown_it import MarkdownIt
 from markdown_it.token import Token
-from mdit_py_plugins.front_matter import front_matter_plugin
 
 from ..errors import ConflictError, Reason
 from .edits import CharOffset, Edit, Edits, inverse, shift_offset
-from .text import Span, line_count, line_offsets
+from .text import line_count, line_offsets
 
 __all__ = [
     "COMMONMARK_DEPTH",
@@ -83,29 +81,25 @@ type _Tokens = tuple[Token, ...]
 
 
 @cache
-def _markdown_parser(*, inline: bool, frontmatter: bool) -> MarkdownIt:
+def _markdown_parser(*, inline: bool) -> MarkdownIt:
     """Keep the block-only configuration separate from the full parser."""
     parser = MarkdownIt(
         "commonmark", {"inline_definitions": True, "store_labels": True}
     )
-    if frontmatter:
-        parser.use(front_matter_plugin)
     if not inline:
         parser.disable(["inline", "text_join"])
     return parser
 
 
-def parse_blocks(
-    text: str, *, inline: bool = True, frontmatter: bool = True
-) -> list[Token]:
-    """Parse CommonMark blocks, recognizing frontmatter only on complete inputs."""
-    return _markdown_parser(inline=inline, frontmatter=frontmatter).parse(text)
+def parse_blocks(text: str, *, inline: bool = True) -> list[Token]:
+    """Parse CommonMark blocks on post-frontmatter Markdown without frontmatter detection."""
+    return _markdown_parser(inline=inline).parse(text)
 
 
 def parse_reference_uses(text: str, labels: set[str]) -> Token:
     """Recheck an affected inline block with the lost labels available for resolution."""
     references = {label: {"href": "", "title": ""} for label in labels}
-    parser = _markdown_parser(inline=True, frontmatter=False)
+    parser = _markdown_parser(inline=True)
     return parser.parseInline(text, {"references": references})[0]
 
 
@@ -137,9 +131,7 @@ class OpenFence(NamedTuple):
         """Parse a detached fragment when no document outline is available."""
         if "```" not in text and "~~~" not in text:
             return None
-        return _terminal_open_fence(
-            parse_blocks(text, inline=False, frontmatter=False), text
-        )
+        return _terminal_open_fence(parse_blocks(text, inline=False), text)
 
     def refuse(self) -> None:
         """Reject inserting or moving content after an unclosed code fence."""
@@ -247,19 +239,11 @@ class ParsedSource:
 
     text: str
     inline: bool = True
-    frontmatter: bool = field(default=True, kw_only=True)
-
-    @classmethod
-    def from_body(cls, text: str, *, inline: bool = True) -> ParsedSource:
-        """Keep body coordinates exact even when the first line is a thematic break."""
-        return cls(text, inline=inline, frontmatter=False)
 
     @cached_property
     def tokens(self) -> _Tokens:
         """Parse block tokens once per source revision for outline and code-block spans."""
-        return tuple(
-            parse_blocks(self.text, inline=self.inline, frontmatter=self.frontmatter)
-        )
+        return tuple(parse_blocks(self.text, inline=self.inline))
 
     @cached_property
     def definition_labels(self) -> frozenset[str]:
@@ -404,17 +388,6 @@ class ParsedSource:
         """Return the half-open line range, preserving its original LF separators."""
         return self.text[self.offset(start_line) : self.offset(end_line)]
 
-    def code_block_spans(self) -> tuple[Span, ...]:
-        """Return half-open character ranges for fenced and indented code blocks."""
-        spans: list[Span] = []
-        for token in self.tokens:
-            if token.type in ("fence", "code_block"):
-                first, last = token.require_map()
-                spans.append(
-                    (self.offset(LineIndex(first)), self.offset(LineIndex(last)))
-                )
-        return tuple(spans)
-
     def preamble_text(self) -> str:
         """Return direct Markdown before headings and closing definitions."""
         return self.slice(LineIndex(0), self.preamble_end)
@@ -456,7 +429,7 @@ class ParsedSource:
     ) -> bool:
         """Check list ownership in the full document in both directions."""
         start, end = self.offset(heading.body_start), self.offset(heading.body_end)
-        changed = ParsedSource.from_body(self.text[:start] + result + self.text[end:])
+        changed = ParsedSource(self.text[:start] + result + self.text[end:])
         after = changed.heading_at(heading.start)
         return (
             after is not None

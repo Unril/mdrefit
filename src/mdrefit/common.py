@@ -28,6 +28,7 @@ __all__ = [
 MAX_FILE_BYTES = 5 * 1024 * 1024
 MAX_UNDO_PAYLOAD_BYTES = 20 * 1024 * 1024
 MAX_TRIMMED_LINES = 500
+_RELATIVE_REF_RE = re.compile(r"-[0-9]+")
 
 
 def check_file_size(size_bytes: int) -> None:
@@ -65,6 +66,11 @@ class EditRef(str):
     def is_valid(text: str) -> bool:
         """Recognize full IDs, prefixes and recent positions without reading history."""
         return re.fullmatch(r"[0-9a-f]{3,8}|-[1-9][0-9]*", text) is not None
+
+    @staticmethod
+    def is_relative_spelling(text: str) -> bool:
+        """Recognize ASCII relative-index spellings such as `-0`, `-01` or `-1`."""
+        return _RELATIVE_REF_RE.fullmatch(text) is not None
 
     @classmethod
     def parse(cls, text: str) -> EditRef:

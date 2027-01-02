@@ -104,7 +104,7 @@ def test_block_fields_share_one_header_decode_and_skip_unrequested_work() -> Non
         )
         leading.assert_not_called()
     with patch.object(
-        Frontmatter, "data", autospec=True, return_value={"name": "first"}
+        Frontmatter, "data", autospec=True, wraps=Frontmatter.data
     ) as decode:
         assert _read(source, ".all_code_blocks[].body, .code_blocks[].frontmatter") == (
             "x\n",

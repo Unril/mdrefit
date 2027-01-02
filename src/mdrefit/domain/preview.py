@@ -24,7 +24,7 @@ from .changes import (
     SubtreeChange,
     TextChange,
 )
-from .diff import count_file_lines, render_file, render_rename
+from .diff import FileDiff, count_file_lines, diff_file, render_file, render_rename
 from .documents import Fragment
 from .paths import VfsPath
 from .workspace import VirtualWorkspace
@@ -356,7 +356,7 @@ class Review:
     effects: ChangeSet
     workspace: VirtualWorkspace
     batch: BatchPreview
-    _counts: dict[FilePreview, tuple[int, int]] = field(factory=dict, init=False)
+    _diffs: dict[FilePreview, FileDiff] = field(factory=dict, init=False)
     _moved_text: dict[VfsPath, str | None] = field(factory=dict, init=False)
 
     @cached_property
@@ -398,20 +398,23 @@ class Review:
                 full=full,
                 max_lines=max_lines,
             )
-        rendered, self._counts[entry.edit] = render_file(
+        rendered, self._diffs[entry.edit] = render_file(
             entry.edit,
             full=full,
             max_lines=max_lines,
             rename_from=entry.source.as_posix() if entry.source else None,
+            diff=self._diffs.get(entry.edit),
         )
         return rendered
 
     def counts(self, entry: Entry) -> tuple[int, int]:
         if entry.edit is None:
             return 0, 0
-        if entry.edit not in self._counts:
-            self._counts[entry.edit] = count_file_lines(entry.edit)
-        return self._counts[entry.edit]
+        cached = self._diffs.get(entry.edit)
+        if cached is None:
+            cached = diff_file(entry.edit)
+            self._diffs[entry.edit] = cached
+        return cached.counts
 
     def sides(self, entry: Entry) -> tuple[str | None, str | None]:
         """Only unchanged relocations need a source read, shared by both sides."""

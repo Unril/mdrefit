@@ -139,7 +139,7 @@ On a directory, `.` returns the directory’s path and kind. Use `traverse_fs | 
 
 Use `-s toc` to list a document's headings as linked Markdown bullets. Like `tree`, `toc` visits descendants itself. On a section, it starts with the section's children. Only headings in the list add indentation, so a jump from H2 to H4 adds one step.
 
-In a query on `docs/setup.md`, `toc` produces local links such as `#install`. In a prepared edit, it builds links relative to the file receiving the contents list.
+In a query on `docs/setup.md`, `toc` produces local links such as `#install`. In a query on a directory such as `docs`, `toc` and `md_link` build links relative to that directory (such as `setup.md#install`). In a prepared edit, they build links relative to the file receiving the contents list.
 
 Keep these previews unapplied. Atlas has an index in `docs` and no `index.md` at the workspace root. After each successful `prepare`, use `-1` to query that preview before preparing another. Stop on `noop` or an error. The sample ID `a1b2c3d4` stands for the ID you receive.
 

@@ -9,9 +9,9 @@ All notable changes to `mdrefit` are documented in this file. The format follows
 ### Added
 
 - Query a Markdown node or saved edit with jq. Read exact source, list files with `traverse_fs`, explore headings with `traverse`, inspect backlinks and audit missing targets with `.audit.broken[]`.
-- Return only eager fields for whole jq records. Select additional fields explicitly, for example `{path, body}`.
+- Return only summary fields for whole jq records (`path`, `kind` on nodes; `edit_id`, `status`, `mode`, `warnings` on edits; `path`, `action`, `old_path` on changes). Select additional fields explicitly, for example `{path, body}`.
 - Read mixed line endings and warn before rewriting them as LF. Undo keeps LF on surviving files. Removed files return with their original bytes.
-- Default CLI output to `text` in terminals and `ndjson` when captured, piped or redirected. Use `text` for the former `plain` format and `-F raw` for a single exact string.
+- Default CLI output to `text` in terminals and `ndjson` when captured, piped or redirected. Use `-F text` for unquoted lines in a pipeline and `-F raw` for a single exact string.
 - Move, copy, insert, remove or update content. Split and merge documents with automatic link repair and merge frontmatter by key.
 - Prepare an ordered transaction with `+` in the CLI or an operation array in MCP. Inspect the projected workspace with `query`, review `.trimmed` or export a complete diff with `-F patch`.
 - Apply, undo and reapply edits by ID across CLI and MCP restarts. Undo independent edits out of order. Conflicting changes stop publication. If recovery is uncertain, `EDIT_INCOMPLETE` blocks replay of that edit.

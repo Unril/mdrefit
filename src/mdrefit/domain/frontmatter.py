@@ -66,6 +66,20 @@ class FrontmatterFormat(StrEnum):
         return fence == "..." or (len(fence) >= opening_len and not fence.strip("-"))
 
 
+def _freeze_mapping(
+    mapping: Mapping[object, object], active: set[int]
+) -> frozendict[str, object]:
+    """Freeze a mapping while requiring string keys."""
+    frozen: dict[str, object] = {}
+    for key, item in mapping.items():
+        if not isinstance(key, str):
+            raise TypeError(
+                f"Frontmatter mapping keys must be strings, got {type(key).__name__}"
+            )
+        frozen[key] = _freeze_value(item, active)
+    return freeze(frozen)
+
+
 def _freeze_value(value: object, active: set[int] | None = None) -> object:
     """Recursively freeze parsed mappings, lists, and sets while requiring string mapping keys."""
     if not isinstance(value, (Mapping, list, tuple, set)):
@@ -77,15 +91,7 @@ def _freeze_value(value: object, active: set[int] | None = None) -> object:
     seen.add(obj_id)
     try:
         if isinstance(value, Mapping):
-            mapping = cast(Mapping[object, object], value)
-            frozen: dict[str, object] = {}
-            for key, item in mapping.items():
-                if not isinstance(key, str):
-                    raise TypeError(
-                        f"Frontmatter mapping keys must be strings, got {type(key).__name__}"
-                    )
-                frozen[key] = _freeze_value(item, seen)
-            return freeze(frozen)
+            return _freeze_mapping(cast(Mapping[object, object], value), seen)
         if isinstance(value, (list, tuple)):
             items = cast(list[object] | tuple[object, ...], value)
             return tuple(_freeze_value(item, seen) for item in items)
@@ -98,7 +104,7 @@ def _freeze_value(value: object, active: set[int] | None = None) -> object:
 def _typed_value(value: object) -> object:
     """Compare frozen metadata without Python equating True, 1 and 1.0."""
     if isinstance(value, Mapping):
-        items = cast(Mapping[str, object], value)
+        items = cast(Mapping[object, object], value)
         return {key: _typed_value(item) for key, item in items.items()}
     if isinstance(value, tuple):
         return tuple(_typed_value(item) for item in cast(tuple[object, ...], value))
@@ -316,7 +322,8 @@ class Frontmatter:
 def _mapping(raw: object) -> frozendict[str, object]:
     if not isinstance(raw, Mapping):
         raise TypeError("Expected a mapping")
-    return cast(frozendict[str, object], _freeze_value(cast(Mapping[str, object], raw)))
+    mapping = cast(Mapping[object, object], raw)
+    return _freeze_mapping(mapping, {id(mapping)})
 
 
 def _verify_values(actual: object, expected: Mapping[str, object]) -> None:
@@ -536,7 +543,7 @@ def _toml_annotations(item: Item) -> Iterator[str]:
             yield from _toml_annotations(child)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _YamlEntry:
     """Source range of a key and value, excluding its final line separator."""
 
@@ -654,7 +661,12 @@ def _yaml_entry(source: str, start: int, colon: int, value: Node) -> _YamlEntry:
         end = _collection_end(source, value)
         block = isinstance(value, (MappingNode, SequenceNode)) and not value.flow_style
     block = block or "\n" in source[colon + 1 : min(value_start, end)]
-    return _YamlEntry(start, colon, end - int(source[end - 1] == "\n"), block)
+    return _YamlEntry(
+        start=start,
+        colon=colon,
+        end=end - int(source[end - 1] == "\n"),
+        block=block,
+    )
 
 
 def _roundtrip_yaml(base: str, incoming: str, keys: tuple[str, ...]) -> str:

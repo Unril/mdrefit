@@ -528,7 +528,9 @@ class SubtreeChange:
         match phase:
             case ReferencePhase.RETRY:
                 result = (
-                    [self.after.path] if isinstance(self.after, PlacedSection) else []
+                    list(self.after.paths())
+                    if isinstance(self.after, PlacedSection)
+                    else []
                 )
                 if self.final_donor is not None:
                     result.append(self.final_donor)

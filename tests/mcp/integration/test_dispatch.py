@@ -97,8 +97,8 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
             operation=Patch(
                 target=index,
                 hunks=(
-                    PatchHunk("one\n", "two\n"),
-                    PatchHunk("three\n", "four\n"),
+                    PatchHunk(old="one\n", new="two\n"),
+                    PatchHunk(old="three\n", new="four\n"),
                 ),
             )
         ),
@@ -110,11 +110,11 @@ async def test_prepare_forwards_ordered_steps_and_deferred_selectors() -> None:
             "/ws/a",
             PrepareCall(
                 steps=steps,
-                select=".changes[].diff",
-                patch=False,
-                max_lines=None,
-                limit=100,
-                max_page_bytes=32_768,
+                query=VfsQuery(
+                    select=".changes[].diff",
+                    limit=100,
+                    max_page_bytes=32_768,
+                ),
                 max_noop_examples=5,
             ),
         )

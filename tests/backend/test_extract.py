@@ -18,7 +18,7 @@ from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, commit_validated, plan, publish
+from .support import commit, commit_validated, plan, prepare_undo, publish
 
 
 def test_extraction_refuses_generated_slug_drift_at_apply() -> None:
@@ -99,7 +99,9 @@ def test_extraction_uses_original_slug_and_preserves_depth_in_both_destination_f
         == b"\xef\xbb\xbf# Guide\r\n\r\n### Notes\r\n\r\nFirst.\r\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 @pytest.mark.parametrize(
@@ -142,7 +144,7 @@ def test_repeated_heading_is_resolved_after_the_previous_extraction() -> None:
     committed, applied = commit(base, transaction)
     assert applied.files[PurePosixPath("first.md")] == b"## Notes\n\nFirst.\n\n"
     assert applied.files[PurePosixPath("second.md")] == b"## Notes\n\nSecond.\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -171,7 +173,7 @@ def test_extraction_preserves_section_bytes(source: str, section: bytes) -> None
     committed, applied = commit(base, tx)
     assert applied.files[receiver] == section
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize("destination", ["notes.md", "docs"])
@@ -238,7 +240,7 @@ def test_adjacent_extractions_restore_per_step_gaps_in_reverse_order() -> None:
     ] == [f"{title.lower()}.md" for title in order]
     committed, applied = commit_validated(base, validated)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
     occupied = Snapshot(
         dict(applied.files)
         | {
@@ -248,12 +250,12 @@ def test_adjacent_extractions_restore_per_step_gaps_in_reverse_order() -> None:
         }
     )
     with raises_conflict(Reason.OCCUPIED):
-        committed.prepare_undo(occupied)
+        prepare_undo(committed, occupied)
     edited = Snapshot(
         dict(applied.files)
         | {guide: applied.files[guide].replace(b"Intro body.", b"Independent edit.")}
     )
-    inverse = committed.prepare_undo(edited).inverse
+    inverse = prepare_undo(committed, edited).inverse
     assert [dependency.donor.name for dependency in inverse.batch.dependencies] == [
         f"{title.lower()}.md" for title in reversed(order)
     ]
@@ -294,7 +296,7 @@ def test_s21_multi_section_extraction_into_absent_file_preserves_levels_and_undo
     assert live.files[index] == b"[A](docs/faq.md#faq) and [B](docs/faq.md#faq-1)\n"
     committed.verify_applied(live)
     # Clean undo deletes the created faq.md file completely and restores donors & links.
-    restored = publish(live, committed.prepare_undo(live).inverse)
+    restored = publish(live, prepare_undo(committed, live).inverse)
     assert faq not in restored.files
     assert restored == base
 
@@ -328,7 +330,7 @@ def test_s21_multi_section_extraction_retains_independent_edits() -> None:
         dict(live.files) | {setup: live.files[setup] + b"## Extra\n\nKeep me.\n"}
     )
     committed.verify_applied(with_extra)
-    undone = publish(with_extra, committed.prepare_undo(with_extra).inverse)
+    undone = publish(with_extra, prepare_undo(committed, with_extra).inverse)
     assert undone.files[a] == base.files[a]
     assert undone.files[b] == base.files[b]
     assert undone.files[setup] == b"## Extra\n\nKeep me.\n"

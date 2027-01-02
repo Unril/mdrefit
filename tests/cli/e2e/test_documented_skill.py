@@ -87,12 +87,35 @@ def test_skill_workflows_prepare_independent_edits(tmp_path: Path) -> None:
     previews = [
         cli.text(*shlex.split(command), stdin="## Tips\n") for command in commands
     ]
-    [inserted] = [preview for preview in previews if "## Tips" in preview]
-    assert inserted.index("## Tips") < inserted.index("## Release")
-    assert any(
-        "- [Calls](api.md#calls)" in preview and "[Contents]" not in preview
-        for preview in previews
+    moved_and_renamed = json.loads(previews[0])
+    assert {
+        (item["old_path"], item["path"]) for item in moved_and_renamed["items"]
+    } == {("intro.md", "docs/intro.md"), ("guide.md", "docs/guide.md")}
+    assert cli.text(
+        "query", f"{moved_and_renamed['edit_id']}/docs/intro.md", "-F", "raw"
+    ).splitlines() == ["# Start"]
+
+    reordered_preview = json.loads(previews[1])
+    reordered = cli.text(
+        "query", f"{reordered_preview['edit_id']}/guide.md", "-F", "raw"
     )
+    assert reordered.index("## Tests") < reordered.index("## Release")
+
+    assert previews[2].index("## Tips") < previews[2].index("## Release")
+
+    retargeted_preview = json.loads(previews[3])
+    assert retargeted_preview["replacements"] == 1
+    assert "[sdk]: docs/sdk.md" in cli.text(
+        "query", f"{retargeted_preview['edit_id']}/guide.md", "-F", "raw"
+    )
+
+    assert "- [Guide](guide.md#guide)" in previews[4]
+    assert "  - [Release](guide.md#release)" in previews[4]
+    assert "  - [Tests](guide.md#tests)" in previews[4]
+
+    assert "- [Calls](api.md#calls)" in previews[5]
+    assert "[Contents]" not in previews[5]
+
     reviews = cli.json("status")
     assert len(reviews) == len(commands)
     assert all(review["status"] == "pending" for review in reviews)

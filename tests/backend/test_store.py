@@ -579,14 +579,14 @@ def test_query_keeps_status_when_gc_collects_a_loaded_edit(tmp_path: Path) -> No
     backend = build_backend(tmp_path, store)
     edit_id = prepare(backend, _body_update()).edit_id
     backend.undo(edit_id)
-    require = store.require
+    require_for_query = store.require_for_query
 
-    def load_then_collect(ref: EditId) -> object:
-        loaded = require(ref)
+    def load_then_collect(ref: EditId, *, need_undo_history: bool) -> object:
+        loaded = require_for_query(ref, need_undo_history=need_undo_history)
         assert store.sweep_expired(older_than=timedelta(0)) == 1
         return loaded
 
-    with patch.object(store, "require", side_effect=load_then_collect):
+    with patch.object(store, "require_for_query", side_effect=load_then_collect):
         assert inspect_edit(backend, edit_id, select=".status").items == ("undone",)
     with raises_transaction(TransactionCode.EDIT_EXPIRED):
         inspect_edit(backend, edit_id, select=".status")
@@ -1010,3 +1010,494 @@ def test_normalize_utc_converts_naive_and_offset_timestamps(
     result = normalize_utc(value)
     assert result == expected
     assert result.tzinfo is UTC
+
+
+def test_schema_19_disposable_reset_to_schema_20(
+    ws: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Opening a disposable Schema 19 DB resets cleanly to SCHEMA_VERSION 20 with applied_seq."""
+    assert SCHEMA_VERSION == 20
+    db = tmp_path / "schema19.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE transactions (
+                edit_id TEXT PRIMARY KEY,
+                workspace_root TEXT NOT NULL,
+                status TEXT NOT NULL,
+                busy INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                uncertain_paths TEXT NOT NULL,
+                diff_stats TEXT NOT NULL DEFAULT '',
+                payload BLOB NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO transactions VALUES "
+            "('00000001', 'ws', 'pending', 0, '2026-01-01T00:00:00+00:00', "
+            "'2026-01-01T00:00:00+00:00', '[]', '+1 -1', jsonb('{}'))"
+        )
+        conn.execute("PRAGMA user_version = 19")
+        conn.commit()
+
+    with caplog.at_level(logging.WARNING):
+        store = SqliteTransactionStore(ws, db_path=db)
+    assert store.list_records() == ()
+    assert any("19 != 20" in rec.message for rec in caplog.records)
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()
+        }
+    assert "applied_seq" in cols
+
+
+def test_applied_seq_check_and_unique_constraints(ws: Path, tmp_path: Path) -> None:
+    """SQLite enforces committed<->applied_seq CHECK, positive applied_seq CHECK, and UNIQUE(ws, seq)."""
+    db = tmp_path / "constraints.db"
+    store = _make_store(ws, db_path=db, ids=["00000001", "00000002"])
+    backend = build_backend(ws, store)
+    e1 = prepare(backend, _body_update("alpha", "beta")).edit_id
+    backend.apply(e1)
+    e2 = prepare(backend, _body_update("beta", "gamma")).edit_id
+
+    with closing(sqlite3.connect(db)) as conn:
+        # Committed with NULL applied_seq -> CHECK failure.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE transactions SET applied_seq = NULL WHERE edit_id = ?",
+                (str(e1),),
+            )
+        # Non-committed with non-NULL applied_seq -> CHECK failure.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE transactions SET applied_seq = 5 WHERE edit_id = ?",
+                (str(e2),),
+            )
+        # Non-positive applied_seq -> CHECK failure.
+        for bad_seq in (0, -1):
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(
+                    "UPDATE transactions SET applied_seq = ? WHERE edit_id = ?",
+                    (bad_seq, str(e1)),
+                )
+        # Duplicate (workspace_root, applied_seq) -> UNIQUE failure.
+        with pytest.raises(sqlite3.IntegrityError):
+            conn.execute(
+                "UPDATE transactions SET status = 'committed', applied_seq = 1 WHERE edit_id = ?",
+                (str(e2),),
+            )
+
+
+def _set_row(
+    db: Path,
+    edit_id: EditId,
+    *,
+    updated_at: datetime | None = None,
+    busy: int | None = None,
+) -> None:
+    with closing(sqlite3.connect(db)) as conn:
+        if updated_at is not None:
+            conn.execute(
+                "UPDATE transactions SET updated_at = ? WHERE edit_id = ?",
+                (normalize_utc(updated_at).isoformat(), str(edit_id)),
+            )
+        if busy is not None:
+            conn.execute(
+                "UPDATE transactions SET busy = ? WHERE edit_id = ?",
+                (busy, str(edit_id)),
+            )
+        conn.commit()
+
+
+def _commit_chain(
+    ws: Path,
+    db: Path,
+    clock_box: list[datetime],
+    count: int,
+    *,
+    ids: list[str],
+) -> tuple[SqliteTransactionStore, list[EditId]]:
+    _write_text(ws / "doc.md", "# Guide\n\nstep0\n")
+    store = _make_store(ws, db_path=db, ids=ids, clock=lambda: clock_box[0])
+    backend = build_backend(ws, store)
+    committed_ids: list[EditId] = []
+    for idx in range(count):
+        eid = prepare(backend, _body_update(f"step{idx}", f"step{idx + 1}")).edit_id
+        backend.apply(eid)
+        committed_ids.append(eid)
+    return store, committed_ids
+
+
+def test_r03_age_gc_suffix_closed_committed_chains_and_independent_non_committed(
+    tmp_path: Path,
+) -> None:
+    """R03: age GC collects oldest committed prefix per workspace, stops at recent/busy-unheld, and leaves non-committed/other workspaces independent."""
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    old_ts = t0 - timedelta(days=3)
+    recent_ts = t0 - timedelta(hours=1)
+    now = [t0]
+    db = tmp_path / "r03_age.db"
+
+    # Case 1: old [1], recent [2] -> deletes 1, keeps 2.
+    ws1 = tmp_path / "ws1"
+    s1, (c1, c2) = _commit_chain(ws1, db, now, 2, ids=["10000001", "10000002"])
+    _set_row(db, c1, updated_at=old_ts)
+    _set_row(db, c2, updated_at=recent_ts)
+    assert s1.sweep_expired(workspace_root=s1.workspace_root) == 1
+    assert (_row_count(db, c1), _row_count(db, c2)) == (0, 1)
+
+    # Case 2: recent [1], old [2] -> keeps both (suffix-closed).
+    ws2 = tmp_path / "ws2"
+    s2, (d1, d2) = _commit_chain(ws2, db, now, 2, ids=["20000001", "20000002"])
+    _set_row(db, d1, updated_at=recent_ts)
+    _set_row(db, d2, updated_at=old_ts)
+    assert s2.sweep_expired(workspace_root=s2.workspace_root) == 0
+    assert (_row_count(db, d1), _row_count(db, d2)) == (1, 1)
+
+    # Case 3: old [1], recent [2] (protected middle), old [3] -> deletes 1, keeps 2 & 3.
+    ws3 = tmp_path / "ws3"
+    s3, (m1, m2, m3) = _commit_chain(
+        ws3, db, now, 3, ids=["30000001", "30000002", "30000003"]
+    )
+    _set_row(db, m1, updated_at=old_ts)
+    _set_row(db, m2, updated_at=recent_ts)
+    _set_row(db, m3, updated_at=old_ts)
+    assert s3.sweep_expired(workspace_root=s3.workspace_root) == 1
+    assert (_row_count(db, m1), _row_count(db, m2), _row_count(db, m3)) == (0, 1, 1)
+
+    # Case 4: busy-unheld [1] blocks [2]; old [1] before busy-unheld [2] deletes [1] and keeps [2],[3].
+    ws4 = tmp_path / "ws4"
+    s4, (b1, b2, b3) = _commit_chain(
+        ws4, db, now, 3, ids=["40000001", "40000002", "40000003"]
+    )
+    for eid in (b1, b2, b3):
+        _set_row(db, eid, updated_at=old_ts)
+    _set_row(db, b2, busy=1)
+    with WorkspaceLock(ws4):
+        assert s4.sweep_expired(workspace_root=s4.workspace_root) == 1
+    assert (_row_count(db, b1), _row_count(db, b2), _row_count(db, b3)) == (0, 1, 1)
+    with WorkspaceLock(ws4):
+        assert s4.sweep_expired(workspace_root=s4.workspace_root) == 0
+    assert (_row_count(db, b2), _row_count(db, b3)) == (1, 1)
+
+    # Case 5: pending and undone rows collect independently while committed suffix stays protected.
+    ws5 = tmp_path / "ws5"
+    _write_text(ws5 / "doc.md", "# Guide\n\nstep0\n")
+    s5 = _make_store(
+        ws5,
+        db_path=db,
+        ids=["50000001", "50000002", "50000003", "50000004"],
+        clock=lambda: now[0],
+    )
+    be5 = build_backend(ws5, s5)
+    k1 = prepare(be5, _body_update("step0", "step1")).edit_id
+    be5.apply(k1)
+    k2 = prepare(be5, _body_update("step1", "step2")).edit_id
+    be5.apply(k2)
+    pend = prepare(be5, _body_update("step2", "step3")).edit_id
+    undone_id = prepare(be5, _body_update("step2", "step4")).edit_id
+    be5.undo(undone_id)
+    _set_row(db, k1, updated_at=recent_ts)
+    _set_row(db, k2, updated_at=old_ts)
+    _set_row(db, pend, updated_at=old_ts)
+    _set_row(db, undone_id, updated_at=old_ts)
+    assert s5.sweep_expired(workspace_root=s5.workspace_root) == 2
+    assert (
+        _row_count(db, k1),
+        _row_count(db, k2),
+        _row_count(db, pend),
+        _row_count(db, undone_id),
+    ) == (1, 1, 0, 0)
+
+    # Case 6: independent workspaces in global sweep (ws2 & locked ws4 stay protected while ws6 old commits sweep).
+    ws6 = tmp_path / "ws6"
+    s6, (g1, g2) = _commit_chain(ws6, db, now, 2, ids=["60000001", "60000002"])
+    _set_row(db, g1, updated_at=old_ts)
+    _set_row(db, g2, updated_at=old_ts)
+    with WorkspaceLock(ws4):
+        assert s6.sweep_expired(workspace_root=None) == 2
+    assert (_row_count(db, g1), _row_count(db, g2)) == (0, 0)
+    assert (_row_count(db, d1), _row_count(db, d2)) == (1, 1)
+    assert (_row_count(db, b2), _row_count(db, b3)) == (1, 1)
+
+
+def test_r03_size_pressure_gc_suffix_closed_busy_barrier_and_true_recency_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R03: size-pressure GC preserves committed suffixes, stops at busy-unheld rows, and counts true recency."""
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    old_ts = t0 - timedelta(days=3)
+    recent_ts = t0 - timedelta(hours=1)
+    now = [t0]
+
+    # Part A: recent [seq 1] protects old [seq 2] while another workspace's old row satisfies pressure.
+    db_a = tmp_path / "size_a.db"
+    ws_a = tmp_path / "ws_a"
+    ws_other = tmp_path / "ws_other"
+    _store_a, (a1, a2) = _commit_chain(ws_a, db_a, now, 2, ids=["a0000001", "a0000002"])
+    _set_row(db_a, a1, updated_at=recent_ts)
+    _set_row(db_a, a2, updated_at=old_ts)
+    _write_text(ws_other / "doc.md", "# Guide\n\nalpha\n")
+    (ws_other / "big.bin").write_bytes(b"\x00" * 100_000)
+    s_other = _make_store(
+        ws_other, db_path=db_a, ids=["b0000001", "b0000002"], clock=lambda: now[0]
+    )
+    be_other = build_backend(ws_other, s_other)
+    big_old = prepare(be_other, Remove(target=VfsPath.parse("big.bin"))).edit_id
+    _set_row(db_a, big_old, updated_at=old_ts)
+
+    monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 50_000)
+    reg = prepare(be_other, _body_update("alpha", "beta"))
+    assert reg.warnings == ()
+    assert _row_count(db_a, big_old) == 0
+    assert (_row_count(db_a, a1), _row_count(db_a, a2)) == (1, 1)
+
+    # Part B: extreme pressure evicts [a1 (recent), a2 (old)] in seq order and counts ONLY 1 true recent edit.
+    # Also add a locked workspace with busy [seq 1] + non-busy [seq 2]: neither may be evicted.
+    ws_locked = tmp_path / "ws_locked"
+    _, (l1, l2) = _commit_chain(ws_locked, db_a, now, 2, ids=["c0000001", "c0000002"])
+    _set_row(db_a, l1, updated_at=old_ts, busy=1)
+    _set_row(db_a, l2, updated_at=old_ts)
+    monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 1)
+    with WorkspaceLock(ws_locked):
+        # Register in ws_other (note reg is also recent, so expect 2 true recent: a1 and reg, NOT a2!).
+        s_other_2 = _make_store(
+            ws_other, db_path=db_a, ids=["b0000003"], clock=lambda: now[0]
+        )
+        res2 = prepare(
+            build_backend(ws_other, s_other_2), _body_update("alpha", "gamma")
+        )
+    assert (_row_count(db_a, a1), _row_count(db_a, a2)) == (0, 0)
+    assert (_row_count(db_a, l1), _row_count(db_a, l2)) == (1, 1)
+    assert res2.warnings == (
+        "History size limit removed 2 recent edit(s) across workspaces.",
+    )
+
+
+def test_corrupt_applied_seq_and_corrupt_later_payload_fail_closed_with_store_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Corrupt applied_seq or corrupt later committed payload fail closed with STORE_ERROR."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "guide.md", "# Guide\n\n## Setup\n\nBody.\n")
+    db = tmp_path / "corrupt.db"
+    store = _make_store(ws, db_path=db, ids=["00000001", "00000002", "00000003"])
+    backend = build_backend(ws, store)
+    e1 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Setup"),
+            scope=UpdateScope.HEADING,
+            old="Setup",
+            new="Install",
+        ),
+    ).edit_id
+    backend.apply(e1)
+    e2 = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Install"),
+            scope=UpdateScope.HEADING,
+            old="Install",
+            new="Bootstrap",
+        ),
+    ).edit_id
+    backend.apply(e2)
+
+    # 1. Corrupt later payload -> STORE_ERROR on require_for_query and load_for_undo.
+    with closing(sqlite3.connect(db)) as conn:
+        orig_payload = conn.execute(
+            "SELECT payload FROM transactions WHERE edit_id = ?", (str(e2),)
+        ).fetchone()[0]
+        conn.execute(
+            "UPDATE transactions SET payload = jsonb('{\"bad\":1}') WHERE edit_id = ?",
+            (str(e2),),
+        )
+        conn.commit()
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        store.require_for_query(e1, need_undo_history=True)
+    with raises_storage(StorageErrorCode.STORE_ERROR):
+        store.load_for_undo(e1)
+
+    # 2. Restore payload and corrupt applied_seq with text ('bad' passes SQLite > 0 CHECK!).
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET payload = ?, applied_seq = 'bad' WHERE edit_id = ?",
+            (orig_payload, str(e2)),
+        )
+        conn.commit()
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.require_for_query(e1, need_undo_history=True)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.load_for_undo(e1)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.sweep_expired(older_than=timedelta(0))
+    monkeypatch.setattr(history, "_HISTORY_TARGET_BYTES", 1)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        prepare(
+            backend,
+            Update(
+                target=VfsPath.parse("guide.md/# Guide/## Bootstrap"),
+                scope=UpdateScope.BODY,
+                old="Body.",
+                new="Text.",
+            ),
+        )
+
+
+def test_f04_corrupt_busy_prose_applied_seq_real_seq_and_int64_overflow(
+    tmp_path: Path,
+) -> None:
+    """F04: _read_snapshot rejects corrupt busy and prose committed applied_seq; _finish_publication rejects REAL applied_seq and INT64_MAX overflow."""
+    ws = tmp_path / "ws"
+    _write_text(ws / "doc.md", "# Guide\n\nalpha\n")
+    db = tmp_path / "f04.db"
+    store = _make_store(ws, db_path=db, ids=["00000001", "00000002", "00000003"])
+    backend = build_backend(ws, store)
+
+    # Prose-only committed edit (needs_later_history is False).
+    e1 = prepare(backend, _body_update("alpha", "beta")).edit_id
+    backend.apply(e1)
+
+    # 1. Corrupt busy value (non-binary int or string) -> STORE_ERROR in _read_snapshot.
+    for bad_busy in (2, "yes"):
+        with closing(sqlite3.connect(db)) as conn:
+            conn.execute(
+                "UPDATE transactions SET busy = ? WHERE edit_id = ?",
+                (bad_busy, str(e1)),
+            )
+            conn.commit()
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="busy"):
+            store.require(e1)
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="busy"):
+            store.require_for_query(e1, need_undo_history=True)
+        with raises_storage(StorageErrorCode.STORE_ERROR, match="busy"):
+            store.load_for_undo(e1)
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("UPDATE transactions SET busy = 0 WHERE edit_id = ?", (str(e1),))
+        conn.commit()
+
+    # 2. Prose-only committed row with corrupt applied_seq -> STORE_ERROR even though needs_later_history is False.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET applied_seq = 'bad' WHERE edit_id = ?", (str(e1),)
+        )
+        conn.commit()
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.require(e1)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.require_for_query(e1, need_undo_history=True)
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"):
+        store.load_for_undo(e1)
+
+    # 3. REAL applied_seq (1.5) sitting below integer max (2) -> STORE_ERROR in _finish_publication.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET applied_seq = 1 WHERE edit_id = ?", (str(e1),)
+        )
+        conn.commit()
+    e2 = prepare(backend, _body_update("beta", "gamma")).edit_id
+    backend.apply(e2)
+    e3 = prepare(backend, _body_update("gamma", "delta")).edit_id
+    _, pending_e3 = store.require(e3)
+    assert isinstance(pending_e3, PendingTransaction)
+    committed_e3 = CommittedTransaction(
+        steps=pending_e3.steps,
+        stats=FileChangeStats(),
+        diff_stats="+1 -1",
+        evidence=PhysicalEvidence(),
+    )
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET applied_seq = 1.5 WHERE edit_id = ?", (str(e1),)
+        )
+        conn.commit()
+    with (
+        store.publication(e3) as guard,
+        raises_storage(StorageErrorCode.STORE_ERROR, match="applied_seq"),
+    ):
+        guard.complete_commit(committed_e3)
+
+    # 4. INT64_MAX overflow on applied_seq -> STORE_ERROR in _finish_publication (no OverflowError).
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET applied_seq = 1 WHERE edit_id = ?", (str(e1),)
+        )
+        conn.execute(
+            "UPDATE transactions SET applied_seq = ? WHERE edit_id = ?",
+            ((1 << 63) - 1, str(e2)),
+        )
+        conn.commit()
+    with (
+        store.publication(e3) as guard,
+        raises_storage(StorageErrorCode.STORE_ERROR, match="overflow"),
+    ):
+        guard.complete_commit(committed_e3)
+
+
+def test_sweep_expired_zero_timedelta_respects_busy_committed_barrier_under_lock(
+    tmp_path: Path,
+) -> None:
+    """Direct sweep_expired(older_than=0) keeps busy committed row and suffix while locked, deletes all when unlocked."""
+    t0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    now = [t0]
+    ws = tmp_path / "ws"
+    db = tmp_path / "zero_sweep.db"
+    store, (c1, c2, c3) = _commit_chain(
+        ws, db, now, 3, ids=["70000001", "70000002", "70000003"]
+    )
+    _set_row(db, c2, busy=1)
+
+    with WorkspaceLock(ws):
+        assert (
+            store.sweep_expired(
+                workspace_root=store.workspace_root, older_than=timedelta(0)
+            )
+            == 1
+        )
+    assert (_row_count(db, c1), _row_count(db, c2), _row_count(db, c3)) == (0, 1, 1)
+
+    assert (
+        store.sweep_expired(
+            workspace_root=store.workspace_root, older_than=timedelta(0)
+        )
+        == 2
+    )
+    assert (_row_count(db, c1), _row_count(db, c2), _row_count(db, c3)) == (0, 0, 0)
+
+
+def test_busy_edit_ids_filters_workspace_and_rejects_corrupt_ids(
+    tmp_path: Path,
+) -> None:
+    """busy_edit_ids returns only busy=1 edit IDs for the requested workspace and validates them."""
+    db = tmp_path / "busy.db"
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    _write_text(ws_a / "doc.md", "# Guide\n\nalpha\n")
+    _write_text(ws_b / "doc.md", "# Guide\n\nalpha\n")
+    store_a = _make_store(ws_a, db_path=db, ids=["a0000001", "a0000002"])
+    store_b = _make_store(ws_b, db_path=db, ids=["b0000001"])
+    be_a = build_backend(ws_a, store_a)
+    be_b = build_backend(ws_b, store_b)
+
+    e_a1 = prepare(be_a, _body_update("alpha", "beta")).edit_id
+    e_a2 = prepare(be_a, _body_update("alpha", "gamma")).edit_id
+    e_b1 = prepare(be_b, _body_update("alpha", "delta")).edit_id
+    _set_row(db, e_a2, busy=1)
+    _set_row(db, e_b1, busy=1)
+
+    assert store_a.busy_edit_ids(store_a.workspace_root) == frozenset({e_a2})
+    assert store_a.busy_edit_ids(store_b.workspace_root) == frozenset({e_b1})
+    assert e_a1 not in store_a.busy_edit_ids(store_a.workspace_root)
+
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute(
+            "UPDATE transactions SET edit_id = 'bad-id' WHERE edit_id = ?",
+            (str(e_a2),),
+        )
+        conn.commit()
+    with raises_storage(StorageErrorCode.STORE_ERROR, match="Corrupt edit ID"):
+        store_a.busy_edit_ids(store_a.workspace_root)

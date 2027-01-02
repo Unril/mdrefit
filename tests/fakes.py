@@ -39,7 +39,11 @@ def snapshot_workspace(docs: Mapping[str, str | bytes]) -> Workspace:
 
 
 def _review_page(
-    query: VfsQuery, diff: str, warnings: tuple[str, ...]
+    query: VfsQuery,
+    diff: str,
+    warnings: tuple[str, ...],
+    *,
+    undo: bool = False,
 ) -> tuple[QueryPage[object], tuple[str, ...]]:
     item: dict[str, object] = {
         "path": "docs/guide.md",
@@ -58,21 +62,21 @@ def _review_page(
                 }
             )
         )
-        return page, (*warnings, "Applying this edit changes 1 file.")
+        verb = "Undoing" if undo else "Applying"
+        return page, (*warnings, f"{verb} this edit changes 1 file.")
     if query.patch:
         item["diff"] = diff
     return query.paginate(iter((item,))), warnings
+
+
+_DEFAULT_QUERY = VfsQuery()
 
 
 class PrepareCall(NamedTuple):
     """Recorded arguments for one `FakeBackend.prepare` invocation."""
 
     steps: tuple[Step, ...]
-    select: str | None = None
-    patch: bool = False
-    max_lines: int | None = None
-    limit: int | None = None
-    max_page_bytes: int | None = None
+    query: VfsQuery = _DEFAULT_QUERY
     max_noop_examples: int | None = None
 
 
@@ -138,31 +142,16 @@ class FakeBackend:
         self,
         steps: tuple[Step, ...],
         *,
-        select: str | None = None,
-        patch: bool = False,
-        max_lines: int | None = None,
-        limit: int | None = None,
-        max_page_bytes: int | None = None,
+        query: VfsQuery = _DEFAULT_QUERY,
         max_noop_examples: int | None = None,
     ) -> PreparedEdit:
         self._record(
             "prepare",
             PrepareCall(
                 steps=steps,
-                select=select,
-                patch=patch,
-                max_lines=max_lines,
-                limit=limit,
-                max_page_bytes=max_page_bytes,
+                query=query,
                 max_noop_examples=max_noop_examples,
             ),
-        )
-        query = VfsQuery(
-            select=select,
-            patch=patch,
-            max_lines=max_lines,
-            limit=limit,
-            max_page_bytes=max_page_bytes,
         )
         page, warnings = _review_page(query, DEFAULT_DIFF, self._preview_warnings)
         return PreparedEdit(
@@ -205,6 +194,7 @@ class FakeBackend:
             query,
             DEFAULT_UNDO_DIFF if undo else DEFAULT_DIFF,
             self._undo_warnings if undo else self._preview_warnings,
+            undo=undo,
         )
         return EditResult.from_page(
             page,

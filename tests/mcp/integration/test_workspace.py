@@ -254,11 +254,7 @@ async def test_workspace_per_call_override_does_not_mutate_session() -> None:
             "/ws/b",
             PrepareCall(
                 steps=(step,),
-                select=None,
-                patch=False,
-                max_lines=None,
-                limit=100,
-                max_page_bytes=32_768,
+                query=VfsQuery(limit=100, max_page_bytes=32_768),
                 max_noop_examples=5,
             ),
         ),

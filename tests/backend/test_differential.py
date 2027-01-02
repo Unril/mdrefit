@@ -12,7 +12,7 @@ from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, 
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.storage.filesystem import Snapshot
-from tests.backend.support import commit, plan, publish
+from tests.backend.support import commit, plan, prepare_undo, publish
 
 _NOTES_CYCLE = ("notes.md", "sub/notes.md", "a/b/notes.md")
 
@@ -215,7 +215,7 @@ def test_append_first_sibling_preserves_reciprocal_links_and_undo() -> None:
     oracle.move_section("guide.md", 0, "guide.md", None)
     assert [section.title for section in guide.sections] == ["Usage", "Setup"]
     _assert_matches_oracle(applied, oracle)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 class DifferentialWorkspaceMachine(RuleBasedStateMachine):

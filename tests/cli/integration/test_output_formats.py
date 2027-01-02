@@ -1,15 +1,20 @@
 """CLI output formats, terminal rendering and redirected streams."""
 
 import json
+import re
 import sys
 from dataclasses import replace
 from io import BytesIO, TextIOWrapper
+from pathlib import Path
+from typing import get_args
 
 import pytest
 from inline_snapshot import snapshot
 from rich.text import Text
 
 from mdrefit.cli import ExitCode, main
+from mdrefit.cli.context import ValueFormat
+from mdrefit.cli.output import QueryFormat, StatusFormat
 from tests.cli.helpers import make_cli
 
 
@@ -319,12 +324,12 @@ def test_selected_text_highlights_only_structured_values(options: list[str]) -> 
         ("table", ".path", "stream of objects"),
         ("table", "[{path}, null]", "array of objects"),
         ("table", "[{path}], [{path}]", ".[]"),
-        ("raw", "empty", "raw"),
+        ("raw", "empty", "exactly one scalar"),
         ("raw", ".children", "scalar"),
         ("raw", "{}", "scalar"),
         ("raw", "[]", "scalar"),
         ("table", "{a:1}, null", "stream of objects"),
-        ("raw", '"one", "two"', "raw"),
+        ("raw", '"one", "two"', "exactly one scalar"),
     ],
     ids=[
         "table-rejects-scalars",
@@ -422,11 +427,12 @@ def test_table_uses_ascii_separators_and_keeps_literal_strings_on_a_limited_term
 
 @pytest.mark.parametrize("fmt", ["json", "raw", "ndjson"])
 @pytest.mark.parametrize(
-    "selector",
+    ("selector", "expected_detail"),
     [
-        "[nan, infinite]",
+        ("[nan, infinite]", "NaN or infinity"),
         pytest.param(
             f"reduce range({sys.get_int_max_str_digits()}) as $i (1; . * 10)",
+            "integer digit limit",
             marks=pytest.mark.skipif(
                 not sys.get_int_max_str_digits(), reason="Integer digit limit disabled"
             ),
@@ -435,7 +441,7 @@ def test_table_uses_ascii_separators_and_keeps_literal_strings_on_a_limited_term
     ],
 )
 def test_query_rejects_unencodable_numbers_before_output(
-    fmt: str, selector: str
+    fmt: str, selector: str, expected_detail: str
 ) -> None:
     cli = make_cli({"guide.md": "# Guide\n"})
     assert (
@@ -443,19 +449,9 @@ def test_query_rejects_unencodable_numbers_before_output(
         == ExitCode.INVALID_INPUT
     )
     assert cli.out.getvalue() == ""
-    assert "INVALID_QUERY" in cli.err.getvalue()
-
-
-def test_raw_refuses_a_truncated_stream() -> None:
-    cli = make_cli()
-    assert (
-        cli.run(
-            ["query", "docs", "-s", ".children[].path", "--limit", "1", "-F", "raw"]
-        )
-        is ExitCode.INVALID_INPUT
-    )
-    assert cli.out.getvalue() == ""
-    assert "raw" in cli.err.getvalue().lower()
+    err = cli.err.getvalue()
+    assert "INVALID_QUERY" in err
+    assert expected_detail in err
 
 
 def test_forced_color_preserves_raw_content(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,8 +472,59 @@ def test_colored_json(monkeypatch: pytest.MonkeyPatch) -> None:
         json_cli.run(["--color", "always", "query", "guide.md", "-F", "json"])
         == ExitCode.SUCCESS
     )
-    assert "\x1b[" in json_cli.out.getvalue()
-    assert "# Guide" in json_cli.out.getvalue()
+    output = json_cli.out.getvalue()
+    assert "\x1b[" in output
+    assert json.loads(Text.from_ansi(output).plain) == ["# Guide\n\nIntro.\n"]
+
+
+def test_output_formats_doc_matches_cli_literals_and_defaults() -> None:
+    doc = (
+        Path(__file__).resolve().parents[3]
+        / "docs/src/content/docs/reference/output-formats.md"
+    ).read_text(encoding="utf-8")
+    section = doc.split("## Choose a format\n", 1)[1].split("\n## ", 1)[0]
+    rows: dict[str, str] = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        rows[cells[0].strip("`")] = cells[2]
+
+    value_formats = set(get_args(ValueFormat))
+    status_formats = set(get_args(StatusFormat))
+    query_formats = set(get_args(QueryFormat))
+    assert set(rows) == query_formats
+    for fmt, commands in rows.items():
+        if fmt in value_formats:
+            assert commands.startswith("All")
+        elif fmt in status_formats:
+            assert set(re.findall(r"`([a-z]+)`", commands)) == {
+                "query",
+                "prepare",
+                "status",
+            }
+        else:
+            assert set(re.findall(r"`([a-z]+)`", commands)) == {"query", "prepare"}
+
+    tty = make_cli({"a.md": "# A\n"}, is_tty=True)
+    assert tty.run(["--color", "never", "query", "a.md"]) is ExitCode.SUCCESS
+    assert tty.out.getvalue() == "# A\n"
+    piped = make_cli({"a.md": "# A\n"}, is_tty=False)
+    assert piped.run(["query", "a.md"]) is ExitCode.SUCCESS
+    assert piped.out.getvalue() == '"# A\\n"\n'
+
+    for fmt in status_formats:
+        cli = make_cli()
+        assert cli.run(["status", "-F", fmt]) is ExitCode.SUCCESS
+    for fmt in query_formats - status_formats:
+        cli = make_cli()
+        assert cli.run(["status", "-F", fmt]) is ExitCode.INVALID_INPUT
+
+    for fmt in query_formats - {"raw"}:
+        cli = make_cli()
+        assert cli.run(["query", "-1", "-F", fmt]) is ExitCode.SUCCESS
+    raw_cli = make_cli({"a.md": "# A\n"})
+    assert raw_cli.run(["query", "a.md", "-F", "raw"]) is ExitCode.SUCCESS
 
 
 def test_colored_ndjson_on_narrow_encoding_pipe_writes_utf8_with_ansi(

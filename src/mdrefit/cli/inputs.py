@@ -11,10 +11,12 @@ from typing import cast
 from pydantic import ConfigDict, TypeAdapter, ValidationError
 
 from .._json import DECODE_ERRORS, loads
+from ..domain.paths import VfsDestination
 from ..errors import ConflictError, InputError, InputErrorCode, Reason
 from .operations import CliEditOperation
 
 __all__ = [
+    "normalize_cli_before",
     "normalize_cli_path",
     "parse_duration",
     "parse_from_lines",
@@ -25,6 +27,7 @@ __all__ = [
 
 _DURATION_RE = re.compile(r"^(-?\d+)([smhd])$")
 _DURATION_SECONDS: dict[str, int] = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+_HEADING_PREFIX_RE = re.compile(r"#{1,6} ")
 
 
 def normalize_cli_path(text: str) -> str:
@@ -33,6 +36,16 @@ def normalize_cli_path(text: str) -> str:
         return text
     # Consume escape pairs first. A leading backslash is not a POSIX root.
     return re.sub(r"(\\[/\\\[\]])|(?<=.)\\", lambda match: match[1] or "/", text)
+
+
+def normalize_cli_before(text: str) -> str:
+    """Normalize CLI backslashes on `--before` only when not heading-prefixed and a fragment anchor."""
+    if "\\" not in text or _HEADING_PREFIX_RE.match(text) is not None:
+        return text
+    normalized = normalize_cli_path(text)
+    if VfsDestination.parse_fragment_anchor(normalized) is not None:
+        return normalized
+    return text
 
 
 @cache
@@ -63,7 +76,7 @@ def parse_paths_json(raw: str) -> list[str]:
     else:
         records = cast(list[object], parsed) if isinstance(parsed, list) else [parsed]
     if not records:
-        raise InputError(InputErrorCode.INVALID_OPERATION, "Empty --from-json array.")
+        raise ConflictError(Reason.MISSING, "Empty --from-json input.")
     if not all(isinstance(record, str) for record in records):
         raise InputError(
             InputErrorCode.INVALID_OPERATION,

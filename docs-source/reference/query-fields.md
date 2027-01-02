@@ -122,9 +122,9 @@ mdrefit adds these helpers to every `-s` / `select` program. See the [jq manual]
 
 <!-- {jq.functions} -->
 
-On a section, `toc` lists its direct subsections flush left and indents their children. On a directory, it lists headings from each document in traversal order.
+On a section, `toc` lists its direct subsections flush left and indents their children. On a directory, it lists headings from each document in traversal order with paths relative to that directory.
 
-Both link helpers escape labels, collapse multiline titles and URI-encode path segments. A same-document section uses just its fragment. Empty slugs omit the `#`.
+Both link helpers escape labels, collapse multiline titles and URI-encode path segments. A document or section query links sections with just their fragment; a directory query links files, documents and sections relative to the selected directory. Empty slugs omit the `#`.
 
 Give `md_link_from` a workspace-relative origin such as `"docs/index.md"` or `"docs/"`. Avoid `..` segments, drive paths, URLs and absolute paths other than `"/"`. Relative links cannot cross drives. Site-root links require a target inside the workspace.
 

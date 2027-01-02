@@ -414,7 +414,7 @@ types:
     description: >-
       `.source` is the owning node, `.document` its file and `.target` the destination as written.
       For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment.
-      `broken_file` and `external` have null paths. `skipped` means unverified.
+      `broken_file` and `external` have null paths. `skipped` means unverified and retains `.resolved` when a workspace path was parsed.
     detail: |-
       For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
 

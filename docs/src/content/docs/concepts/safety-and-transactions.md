@@ -52,7 +52,7 @@ If a full ID is absent from **all** history, query and apply return `EDIT_EXPIRE
 
 ### Upgrading to retained history
 
-Use the previous version to finish any edits you need to apply or undo. Save diagnostics and resolve [incomplete edits](#incomplete-edits). Opening an older database resets it to the current schema and removes saved edits across all workspaces. Workspace files stay in place. If an active writer blocks the reset, wait for it to finish before retrying.
+Use the previous version to finish any edits you need to apply or undo. Save diagnostics and resolve [incomplete edits](#incomplete-edits). Opening an incompatible database resets it to the current schema and removes saved edits across all workspaces. Workspace files stay in place. If an active writer blocks the reset, wait for it to finish before retrying.
 
 ## Global state directory
 

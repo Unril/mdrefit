@@ -1,11 +1,13 @@
 """Scoped literal/prose/body updates, contextual matching, collisions, drift, and undo."""
 
+from functools import partial
 from itertools import product
 from pathlib import PurePosixPath
 from unittest.mock import patch
 
 import pytest
 
+from mdrefit.backend import EditId
 from mdrefit.domain import markdown
 from mdrefit.domain.changes import TextChange
 from mdrefit.domain.intents import (
@@ -16,13 +18,13 @@ from mdrefit.domain.intents import (
     UpdateScope,
 )
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import CommittedTransaction
+from mdrefit.engine import AppliedEdit, CommittedTransaction
 from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, guide_snapshot, move_file, plan, publish
+from .support import commit, guide_snapshot, move_file, plan, prepare_undo, publish
 from .support import section_update as update
 
 
@@ -49,8 +51,18 @@ def test_independent_previews_in_one_body(
     assert second.steps[0].effects != transactions[apply_order[1]].steps[0].effects
     assert second.steps == committed_list[1].steps
     by_idx = dict(zip(apply_order, committed_list, strict=True))
+    applied_entries = {
+        idx: AppliedEdit(edit_id=EditId(f"{pos + 1:08x}"), transaction=tx)
+        for pos, (idx, tx) in enumerate(zip(apply_order, committed_list, strict=True))
+    }
+    remaining = list(apply_order)
     for i in undo_order:
-        live = publish(live, by_idx[i].prepare_undo(live).inverse)
+        pos = remaining.index(i)
+        later = tuple(applied_entries[j] for j in remaining[pos + 1 :])
+        remaining.pop(pos)
+        live = publish(
+            live, by_idx[i].prepare_undo(live, later_committed=later).inverse
+        )
     assert live.files == base.files
 
 
@@ -75,7 +87,7 @@ def test_document_update_preserves_bom_on_retry_and_undo(
     committed, applied = commit(base, tx)
     assert applied.files[path] == prefix + expected.encode()
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -102,7 +114,7 @@ def test_update_ignores_bom_only_at_file_start(
     committed, applied = commit(base, tx)
     assert applied == guide_snapshot(expected)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -146,7 +158,7 @@ def test_update_after_unterminated_heading_can_undo_join() -> None:
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live == guide_snapshot("## Installation\nText")
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_update_before_setext_preserves_heading_and_undo() -> None:
@@ -155,7 +167,7 @@ def test_update_before_setext_preserves_heading_and_undo() -> None:
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live.files[PurePosixPath("guide.md")] == b"Changed\n\nNext\n===\n"
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_undo_last_line_after_unrelated_append() -> None:
@@ -165,7 +177,7 @@ def test_undo_last_line_after_unrelated_append() -> None:
     )
     committed, _ = commit(guide_snapshot("## Installation\nold"), tx)
     live = guide_snapshot("## Installation\nnew\n\nExtra\n")
-    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
+    assert publish(live, prepare_undo(committed, live).inverse) == guide_snapshot(
         "## Installation\nold\n\nExtra\n"
     )
 
@@ -176,7 +188,7 @@ def test_named_section_beside_untitled_branch_is_editable_and_suggested() -> Non
     tx, _ = plan(base, (update("body", "done"),))
     committed, applied = commit(base, tx)
     assert applied == guide_snapshot("## Installation\ndone\n" + tail)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
     with raises_conflict(Reason.MISSING) as missing:
         plan(base, (update("body", "done", title="Install"),))
@@ -208,7 +220,7 @@ def test_contextual_selection_and_gap() -> None:
     )
     committed, live = commit(base, tx)
     assert live.files == guide_snapshot("## Installation\n\nbar bar foo\n").files
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
     base = guide_snapshot("## Installation\n\na blue door\n")
     tx, tx_cand = plan(
         base,
@@ -217,8 +229,8 @@ def test_contextual_selection_and_gap() -> None:
     committed, live = commit(base, tx)
     assert live.files == guide_snapshot("## Installation\n\na door\n").files
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(guide_snapshot("## Installation\n\na red door\n"))
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+        prepare_undo(committed, guide_snapshot("## Installation\n\na red door\n"))
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 def test_context_moving_to_another_match_does_not_redirect_a_review() -> None:
@@ -257,7 +269,7 @@ def test_retry_verifies_committed_scoped_outcomes() -> None:
     committed.verify_applied(applied)
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(guide_snapshot(heading + "First: B.\n\nSecond: C.\n"))
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(("left", "right"), [("See", "guide"), ("Read", "manual")])
@@ -272,11 +284,11 @@ def test_scoped_update_requires_both_adjacent_words(left: str, right: str) -> No
     committed, applied = commit(distant, tx)
     assert applied == guide_snapshot(heading + "Read green guide tomorrow\n")
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(
-            guide_snapshot(heading + f"{left} green {right} tomorrow\n")
+        prepare_undo(
+            committed, guide_snapshot(heading + f"{left} green {right} tomorrow\n")
         )
     later = guide_snapshot(heading + "Read green guide later\n")
-    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
+    assert publish(later, prepare_undo(committed, later).inverse) == guide_snapshot(
         heading + "Read blue guide later\n"
     )
 
@@ -313,13 +325,13 @@ def test_retry_and_undo_refuse_ambiguous_drift(
     committed, applied = commit(preapply, tx)
     assert applied == guide_snapshot(heading + "B\nB\nTail\n")
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == preapply
+    assert publish(applied, prepare_undo(committed, applied).inverse) == preapply
 
     drift = guide_snapshot(heading + drift_body)
     with raises_conflict(expected_reason):
         committed.verify_applied(drift)
     with raises_conflict(expected_reason):
-        committed.prepare_undo(drift)
+        prepare_undo(committed, drift)
 
 
 @pytest.mark.parametrize("other", ["Other:\n", "Other:\nB\n"], ids=["removed", "kept"])
@@ -329,18 +341,18 @@ def test_explicit_context_distinguishes_owned_line_after_drift(other: str) -> No
     tx, _ = plan(base, (update("A", "B", context=UpdateContext(before="Owned:\n")),))
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
     drift = guide_snapshot(heading + f"Note.\n\nOwned:\nB\n{other}")
     committed.verify_applied(drift)
-    assert publish(drift, committed.prepare_undo(drift).inverse) == guide_snapshot(
+    assert publish(drift, prepare_undo(committed, drift).inverse) == guide_snapshot(
         heading + f"Note.\n\nOwned:\nA\n{other}"
     )
     unrelated = guide_snapshot(heading + "Owned:\nOther:\nB\n")
     with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(unrelated)
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(unrelated)
+        prepare_undo(committed, unrelated)
 
 
 @pytest.mark.parametrize("phase", ["retry", "undo"])
@@ -361,9 +373,13 @@ def test_exact_evidence_rejects_overlapping_candidates(
     committed, applied = commit(base, tx)
     assert applied == guide_snapshot(heading + committed_body)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
-    verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
+    verify = (
+        committed.verify_applied
+        if phase == "retry"
+        else partial(prepare_undo, committed)
+    )
     with raises_conflict(Reason.AMBIGUOUS):
         verify(guide_snapshot(heading + drift_body))
 
@@ -383,7 +399,7 @@ def test_explicit_context_distinguishes_overlapping_candidates(
 
     drift = guide_snapshot(heading + "Note.\n\nB\nB\nB\nTail\n")
     committed.verify_applied(drift)
-    assert publish(drift, committed.prepare_undo(drift).inverse) == guide_snapshot(
+    assert publish(drift, prepare_undo(committed, drift).inverse) == guide_snapshot(
         heading + "Note.\n\nB\nA\nX\nTail\n"
     )
 
@@ -419,7 +435,7 @@ def test_partial_prose_satisfaction_rejected_and_offsets_tracked() -> None:
         tx.revalidate(preapply)
     committed, applied = commit(base, tx)
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
@@ -436,7 +452,7 @@ def test_scoped_reversal_after_rewrite_and_body_boundary() -> None:
         "## Installation\n\nOur PostgreSQL-inspired design.\n\n### Advanced\n\nSQLite\n"
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(live)
+        prepare_undo(committed, live)
 
     tx, tx_cand = plan(
         base, (update("", "new ", context=UpdateContext(after="SQLite")),)
@@ -467,8 +483,8 @@ def test_new_sibling_and_scoped_prose_moved_into_code_refused() -> None:
         tx.revalidate(guide_snapshot("## Installation\n\n```\nSQLite\n```\n"))
     committed = commit(base, tx)[0]
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(
-            guide_snapshot("## Installation\n\n```\nPostgreSQL\n```\n")
+        prepare_undo(
+            committed, guide_snapshot("## Installation\n\n```\nPostgreSQL\n```\n")
         )
 
 
@@ -489,7 +505,7 @@ def test_literal_crossing_section_boundary_keeps_unrelated_edits() -> None:
     assert live.files[path] == (
         b"## Installation\n\nChanged first.\n\n## Usage\n\nChanged second.\n\nUnrelated tail.\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse).files == live_in.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == live_in.files
 
 
 def test_retry_verifies_effect_and_undo_lifecycle() -> None:
@@ -507,9 +523,9 @@ def test_retry_verifies_effect_and_undo_lifecycle() -> None:
     with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(changed)
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(changed)
+        prepare_undo(committed, changed)
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("new", ["Rust", ""])
@@ -537,7 +553,7 @@ def test_prose_ignores_code_drift_through_apply_retry_and_undo(new: str) -> None
     later_code = "\n`Python Rust`\n"
     later = guide_snapshot(heading + f"Note.\n\nUse {new} here.\n" + code + later_code)
     committed.verify_applied(later)
-    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
+    assert publish(later, prepare_undo(committed, later).inverse) == guide_snapshot(
         heading + "Note.\n\nUse Python here.\n" + code + later_code
     )
 
@@ -568,7 +584,7 @@ def test_prose_batches_separate_bodies_without_parsing_partial_replacements() ->
     live = guide_snapshot(expected + note)
     committed.verify_applied(live)
     with patch.object(markdown, "parse_blocks", wraps=markdown.parse_blocks) as parse:
-        restored = publish(live, committed.prepare_undo(live).inverse)
+        restored = publish(live, prepare_undo(committed, live).inverse)
     assert restored == guide_snapshot(original + note)
     assert [call.args[0] for call in parse.call_args_list] == [
         expected + note,
@@ -589,7 +605,7 @@ def test_prose_exclusion_boundaries(old: str, new: str, expected: str) -> None:
     tx, _ = plan(base, (update(old, new, scope=UpdateScope.PROSE),))
     committed, applied = commit(base, tx)
     assert applied == guide_snapshot(heading + expected + "\n")
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -617,14 +633,14 @@ def test_prose_protects_definitions_and_titles_but_edits_visible_labels(
     tx, _ = plan(base, (update("Secret", "public", scope=UpdateScope.PROSE),))
     committed, applied = commit(base, tx)
     assert applied == guide_snapshot(heading + definitions + after + "\n")
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_prose_undo_and_retry_report_missing_document() -> None:
     base = guide_snapshot("## Installation\n\nUse Python.\n")
     tx, _ = plan(base, (update("Python", "Rust", scope=UpdateScope.PROSE),))
     committed, _ = commit(base, tx)
-    for check in (committed.prepare_undo, committed.verify_applied):
+    for check in (partial(prepare_undo, committed), committed.verify_applied):
         with raises_conflict(Reason.MISSING):
             check(Snapshot({}))
 
@@ -644,7 +660,7 @@ def test_section_thematic_breaks_do_not_create_frontmatter() -> None:
     assert publish(base, tx_cand) == expected
     committed = commit(base, tx)[0]
     committed.verify_applied(expected)
-    assert publish(expected, committed.prepare_undo(expected).inverse) == base
+    assert publish(expected, prepare_undo(committed, expected).inverse) == base
 
 
 @pytest.mark.parametrize("markers", [("---", "..."), ("+++", "+++")])
@@ -676,7 +692,7 @@ def test_document_update_leaves_metadata_outside_markdown_scopes(
     assert publish(base, tx_cand) == expected
     committed = commit(base, tx)[0]
     committed.verify_applied(expected)
-    assert publish(expected, committed.prepare_undo(expected).inverse) == base
+    assert publish(expected, prepare_undo(committed, expected).inverse) == base
 
 
 def test_empty_introduction_is_a_distinct_body() -> None:
@@ -691,7 +707,7 @@ def test_empty_introduction_is_a_distinct_body() -> None:
     assert live == guide_snapshot(
         "---\n# Metadata comment\n...\nIntro.\n\n# Visible\n\nBody.\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_contextual_eof_insert_preserves_crlf_and_shifted_undo_coordinates() -> None:
@@ -705,7 +721,7 @@ def test_contextual_eof_insert_preserves_crlf_and_shifted_undo_coordinates() -> 
     assert applied == guide_snapshot("## Installation\r\n\r\nIntro.\r\n\r\nCafé ☕")
     later = guide_snapshot("## Installation\r\n\r\nA longer intro.\r\n\r\nCafé ☕")
     committed.verify_applied(later)
-    assert publish(later, committed.prepare_undo(later).inverse) == guide_snapshot(
+    assert publish(later, prepare_undo(committed, later).inverse) == guide_snapshot(
         "## Installation\r\n\r\nA longer intro.\r\n\r\nCafé"
     )
 
@@ -718,20 +734,20 @@ def test_prose_undo_uses_exact_owned_code_postimage_after_shift() -> None:
     committed, applied = commit(base, tx)
     assert applied == expected
     committed.verify_applied(expected)
-    assert publish(expected, committed.prepare_undo(expected).inverse) == base
+    assert publish(expected, prepare_undo(committed, expected).inverse) == base
 
     shifted = guide_snapshot(
         "## Installation\n\nNote.\n\nUse `Rust`.\n\nUnowned `Rust`.\n"
     )
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
+    assert publish(shifted, prepare_undo(committed, shifted).inverse) == guide_snapshot(
         "## Installation\n\nNote.\n\nUse Python.\n\nUnowned `Rust`.\n"
     )
     now_fenced = guide_snapshot("## Installation\n\n```text\nUse `Rust`.\n```\n")
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(now_fenced)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(now_fenced)
+        prepare_undo(committed, now_fenced)
 
 
 _GUIDE_PROSE_UPDATE = Update(
@@ -757,7 +773,7 @@ def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
         "## Installation\n\nNote.\n\nUse Rust.\n\n### Child\n\nRust.\n"
     )
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
+    assert publish(shifted, prepare_undo(committed, shifted).inverse) == guide_snapshot(
         "## Installation\n\nNote.\n\nUse Python.\n\n### Child\n\nRust.\n"
     )
     rewritten = guide_snapshot(
@@ -766,7 +782,7 @@ def test_cross_fragment_collision_requires_the_exact_owned_occurrence() -> None:
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(rewritten)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(rewritten)
+        prepare_undo(committed, rewritten)
 
 
 @pytest.mark.parametrize("phase", ["retry", "undo"])
@@ -783,13 +799,17 @@ def test_later_cross_fragment_collision_does_not_claim_unowned_values(
     # An independent destination is not owned, but exact undo of the actual write is safe.
     live = guide_snapshot(heading + "Note.\n\nUse Rust.\n" + other + "Use Rust.\n")
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
+    assert publish(live, prepare_undo(committed, live).inverse) == guide_snapshot(
         heading + "Note.\n\nUse Python.\n" + other + "Use Rust.\n"
     )
     rewritten = guide_snapshot(
         heading + "A Rust-inspired tool.\n" + other + "Use Rust.\n"
     )
-    verify = committed.verify_applied if phase == "retry" else committed.prepare_undo
+    verify = (
+        committed.verify_applied
+        if phase == "retry"
+        else partial(prepare_undo, committed)
+    )
     with raises_conflict(Reason.MODIFIED):
         verify(rewritten)
 
@@ -861,7 +881,7 @@ def test_scoped_unique_value_ignores_unselected_destinations(
         "`Rust`\n\n~~~\nRust\n~~~\n" if select_document else "Rust.\n"
     )
     live = guide_snapshot(heading + "A Rust-inspired tool.\n" + trailing)
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.MODIFIED):
             check(live)
 
@@ -879,7 +899,7 @@ def test_scoped_reversal_rejects_rewritten_prose_even_when_both_fragments_owned(
     live = guide_snapshot(
         "## Installation\n\nA Rust-inspired tool.\n\n## Other\n\nUse Rust.\n"
     )
-    for check in (committed.verify_applied, committed.prepare_undo):
+    for check in (committed.verify_applied, partial(prepare_undo, committed)):
         with raises_conflict(Reason.MODIFIED):
             check(live)
 
@@ -897,7 +917,7 @@ def test_subtree_update_tracks_renamed_ancestors_and_descendants() -> None:
         "## New\n\nNew body.\n\n### New child\n\nNew text.\n\n## Other\n\nOld.\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_scoped_postimage_follows_the_renamed_selection() -> None:
@@ -913,7 +933,7 @@ def test_scoped_postimage_follows_the_renamed_selection() -> None:
     drift = "\nBody.\n\n## Other\n\nRust.\n"
     live = guide_snapshot("## Rust\n" + drift)
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == guide_snapshot(
+    assert publish(live, prepare_undo(committed, live).inverse) == guide_snapshot(
         "## Python\n" + drift
     )
 
@@ -937,14 +957,14 @@ def test_overlapping_substitution_does_not_reverse_a_new_word(
     assert applied == guide_snapshot(heading + committed_text + "\n")
     shifted = guide_snapshot(heading + "Note.\n\n" + committed_text + "\n")
     committed.verify_applied(shifted)
-    assert publish(shifted, committed.prepare_undo(shifted).inverse) == guide_snapshot(
+    assert publish(shifted, prepare_undo(committed, shifted).inverse) == guide_snapshot(
         heading + "Note.\n\n" + original + "\n"
     )
     rewritten = guide_snapshot(heading + unowned + "\n")
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(rewritten)
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(rewritten)
+        prepare_undo(committed, rewritten)
 
 
 @pytest.mark.parametrize(
@@ -966,11 +986,11 @@ def test_deleted_line_retry_and_undo_require_both_gap_boundaries(
     committed, live = commit(base, tx)
     assert live == guide_snapshot(heading + before + after)
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
     with raises_conflict(Reason.AMBIGUOUS):
         committed.verify_applied(guide_snapshot(heading + drifted))
     with raises_conflict(Reason.AMBIGUOUS):
-        committed.prepare_undo(guide_snapshot(heading + drifted))
+        prepare_undo(committed, guide_snapshot(heading + drifted))
 
 
 @pytest.mark.parametrize("scope", [UpdateScope.HEADING, UpdateScope.ALL])
@@ -1038,6 +1058,6 @@ def test_reordered_prose_undo_normalizes_inverse_edits() -> None:
 
     reordered = Snapshot({doc: b"Beta quux\nAlpha quux\n"})
     committed.verify_applied(reordered)
-    undone = publish(reordered, committed.prepare_undo(reordered).inverse)
+    undone = publish(reordered, prepare_undo(committed, reordered).inverse)
 
     assert undone.files[doc] == b"Beta bar\nAlpha bar\n"

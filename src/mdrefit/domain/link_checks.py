@@ -2,7 +2,7 @@
 
 import posixpath
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from urllib.parse import quote, unquote
@@ -18,21 +18,26 @@ from .links import (
     rebase_spelling,
     target_path,
 )
-from .paths import VfsPath, VfsPathPart, has_drive_prefix
+from .paths import VfsDestination, VfsPath, VfsPathPart, has_drive_prefix
+from .workspace import VfsEntryKind, VirtualWorkspace
 
 __all__ = [
     "DefinitionTarget",
     "DefinitionTargetKind",
+    "FragmentResolver",
     "MergedDocument",
     "Occurrence",
     "ReferenceDocuments",
     "anchor_fragment",
     "anchor_slug",
+    "canonical_destination",
+    "canonical_path",
     "collect_anchors",
     "definition_target",
     "document_anchors",
     "document_occurrences",
     "effective_definitions",
+    "fragment_resolver",
     "link_occurrences",
     "project_definition_target",
     "resolve_local_path",
@@ -45,6 +50,7 @@ __all__ = [
 
 
 type ReferenceDocuments = Mapping[VfsPath, Document]
+type FragmentResolver = Callable[[VfsPath, str], VfsPath]
 
 
 class DefinitionTargetKind(StrEnum):
@@ -63,7 +69,7 @@ class MergedDocument:
     parent: Owner
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class DefinitionTarget:
     """Normalized reference definition target for merge-equivalence checks."""
 
@@ -213,6 +219,92 @@ def anchor_fragment(fragment: str, slug: str) -> str:
     return "#" + (quote(slug) if "%" in fragment else slug)
 
 
+def _document_fragments(path: VfsPath, text: str) -> dict[str, VfsPath]:
+    """Map non-empty heading slugs to addressable virtual paths for one document."""
+    doc = Document.parse(text)
+    addresses = dict(paths(doc, path))
+    sections = tuple(doc.children.walk())
+    return {
+        slug: address
+        for slug, section in zip(doc.analysis().source.slugs, sections, strict=True)
+        if slug and (address := addresses.get(section)) is not None
+    }
+
+
+def fragment_resolver(workspace: VirtualWorkspace) -> FragmentResolver:
+    """Cache parsed document fragment maps across repeated lookups in one pass."""
+    cache: dict[VfsPath, dict[str, VfsPath]] = {}
+
+    def resolve(document: VfsPath, fragment: str) -> VfsPath:
+        if document not in cache:
+            cache[document] = _document_fragments(
+                document, workspace.read_text(document)
+            )
+        slug = anchor_slug(fragment)
+        owner = cache[document].get(slug) if slug else None
+        if owner is None:
+            raise ConflictError(
+                Reason.MISSING, f"Heading not found: {document}{fragment}"
+            )
+        return owner
+
+    return resolve
+
+
+def _missing_virtual_parent(workspace: VirtualWorkspace, literal: VfsPath) -> bool:
+    """Return True when a virtual-looking segment has no physical directory parent."""
+    if not (literal.parts[-1].is_virtual and literal.parent.parts):
+        return False
+    parent = workspace.resolve(literal.parent)
+    return parent is None or parent.kind != VfsEntryKind.DIRECTORY
+
+
+def canonical_path(
+    workspace: VirtualWorkspace,
+    path: VfsPath,
+    *,
+    resolve_fragment: FragmentResolver | None = None,
+) -> VfsPath:
+    """Expand a fragment only after ruling out a literal workspace entry."""
+    for literal, document, fragment in path.fragment_candidates():
+        if _missing_virtual_parent(workspace, literal):
+            return path
+        if workspace.resolve(literal) is not None:
+            continue
+        entry = workspace.resolve(document)
+        if entry is None or entry.kind != VfsEntryKind.DOCUMENT:
+            raise ConflictError(Reason.MISSING, f"Document not found: {document}")
+        resolver = resolve_fragment or fragment_resolver(workspace)
+        return path.rebased(literal, onto=resolver(document, fragment))
+    return path
+
+
+def canonical_destination(
+    workspace: VirtualWorkspace,
+    slot: VfsDestination,
+    *,
+    resolve_fragment: FragmentResolver | None = None,
+) -> VfsDestination:
+    """Resolve a sibling fragment relative to the workspace after literal siblings."""
+    resolver = resolve_fragment or fragment_resolver(workspace)
+    path = canonical_path(workspace, slot.path, resolve_fragment=resolver)
+    anchor = slot.before_fragment
+    if anchor is None:
+        return VfsDestination(path, slot.before)
+    if (
+        len(anchor.parts) == 1
+        and path.has_physical_spelling
+        and workspace.resolve(path.child(anchor.name))
+    ):
+        return VfsDestination(path, anchor.parts[0])
+    sibling = canonical_path(workspace, anchor, resolve_fragment=resolver)
+    if sibling == anchor or sibling.parent != path:
+        raise ConflictError(
+            Reason.CONSTRAINT, f"{sibling} is not a heading under {path}"
+        )
+    return VfsDestination(path, sibling.parts[-1])
+
+
 def document_occurrences(
     path: VfsPath,
     fragments: Iterator[tuple[Owner, Fragment, str, CharOffset]],
@@ -305,15 +397,17 @@ def definition_target(href: str, path: VfsPath) -> DefinitionTarget:
     )
     if destination is not None:
         return DefinitionTarget(
-            DefinitionTargetKind.LOCAL,
-            destination,
-            href[len(spelling) :],
-            spelling.endswith("/"),
+            kind=DefinitionTargetKind.LOCAL,
+            target=destination,
+            suffix=href[len(spelling) :],
+            trailing_slash=spelling.endswith("/"),
         )
     if spelling.startswith(("/", "\\")) or ":" in spelling.split("/", 1)[0]:
-        return DefinitionTarget(DefinitionTargetKind.EXTERNAL, href)
+        return DefinitionTarget(kind=DefinitionTargetKind.EXTERNAL, target=href)
     # For unsupported relative spellings, compare only within the same context.
-    return DefinitionTarget(DefinitionTargetKind.UNRESOLVED, parent, href)
+    return DefinitionTarget(
+        kind=DefinitionTargetKind.UNRESOLVED, target=parent, suffix=href
+    )
 
 
 def effective_definitions(
@@ -397,16 +491,18 @@ def project_definition_target(
     file, parent = root.file, root.parent
     query, sep, frag = target.suffix.partition("#")
     if not sep and isinstance(parent, Document):
-        return DefinitionTarget(DefinitionTargetKind.LOCAL, file.as_posix(), query)
+        return DefinitionTarget(
+            kind=DefinitionTargetKind.LOCAL, target=file.as_posix(), suffix=query
+        )
     fragment = sep + frag
     section = pre_by_anchor.get((donor, anchor_slug(fragment))) if fragment else parent
     if not isinstance(section, Section) or section not in post_anchors:
         return target
     final_path, final_slug = post_anchors[section]
     return DefinitionTarget(
-        DefinitionTargetKind.LOCAL,
-        final_path.as_posix(),
-        query + anchor_fragment(fragment, final_slug),
+        kind=DefinitionTargetKind.LOCAL,
+        target=final_path.as_posix(),
+        suffix=query + anchor_fragment(fragment, final_slug),
     )
 
 

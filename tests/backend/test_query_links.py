@@ -2,10 +2,12 @@
 
 from pathlib import Path, PurePosixPath
 from typing import cast
+from unittest.mock import patch
 
 import pytest
 from dirty_equals import IsPartialDict
 
+from mdrefit.domain.frontmatter import Frontmatter
 from mdrefit.domain.intents import Move
 from mdrefit.domain.links import LinkKind
 from mdrefit.domain.paths import VfsDestination, VfsPath
@@ -14,7 +16,7 @@ from mdrefit.query import LinkStatus, VfsQuery, query_vfs
 from mdrefit.storage.filesystem import FileSystem, Snapshot, Workspace
 from tests.assertions import raises_storage
 
-from .support import CountingReader, commit, plan, publish
+from .support import CountingReader, commit, plan, prepare_undo, publish
 
 
 def test_whole_sections_never_scan_for_backlinks() -> None:
@@ -640,4 +642,64 @@ def test_move_doc_with_escaped_backslash_link_across_dirs_and_undo() -> None:
         VfsQuery(select=".audit.broken[] | [.status, .target]"),
     )
     assert audit.items == (["broken_file", r"a\\b.md"],)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
+
+
+def test_frontmatter_query_excludes_markdown_like_content_and_skips_data_parsing() -> (
+    None
+):
+    """Querying headings, links and code blocks ignores YAML/TOML frontmatter without calling Frontmatter.data."""
+    yaml_doc = (
+        b"---\n"
+        b'title: "# Fake YAML"\n'
+        b'link: "[fake](missing.md)"\n'
+        b"snippet: |\n"
+        b"  ```py\n"
+        b"  x = 1\n"
+        b"  ```\n"
+        b"---\n\n"
+        b"# Real YAML\n\n"
+        b"[ok](toml.md#real-toml)\n"
+    )
+    toml_doc = (
+        b"+++\n"
+        b'title = "# Fake TOML"\n'
+        b'link = "[fake](missing.md)"\n'
+        b'snippet = """\n'
+        b"```py\n"
+        b"y = 2\n"
+        b"```\n"
+        b'"""\n'
+        b"+++\n\n"
+        b"# Real TOML\n\n"
+        b"[ok](yaml.md#real-yaml)\n"
+    )
+    workspace = FileSystem(
+        Snapshot(
+            {
+                PurePosixPath("yaml.md"): yaml_doc,
+                PurePosixPath("toml.md"): toml_doc,
+            }
+        )
+    ).workspace
+
+    with patch.object(
+        Frontmatter, "data", autospec=True, wraps=Frontmatter.data
+    ) as parse_data:
+        headings = query_vfs(
+            workspace, VfsQuery(select="traverse | sections | .path")
+        ).items
+        links = query_vfs(
+            workspace,
+            VfsQuery(
+                select="traverse | sections | .resolved_links[] | [.target, .status]"
+            ),
+        ).items
+        blocks = query_vfs(
+            workspace, VfsQuery(select="traverse | documents | .all_code_blocks[]")
+        ).items
+
+    assert parse_data.call_count == 0
+    assert headings == ("toml.md/# Real TOML", "yaml.md/# Real YAML")
+    assert links == (["yaml.md#real-yaml", "ok"], ["toml.md#real-toml", "ok"])
+    assert blocks == ()

@@ -114,7 +114,7 @@ def _read_hunk(lines: tuple[str, ...], index: int) -> tuple[str, str, int]:
 
 
 def parse_v4a(target: VfsPath, patch: str) -> Patch:
-    """Return an atomic ALL (document) or BODY (section) Patch of complete LF-terminated hunks."""
+    """Return an atomic ALL (document), BODY (section), or @references (Fragment.REFERENCES) Patch of complete LF-terminated hunks."""
     patch = normalize_input(patch)
     if not patch.strip("\n"):
         raise InputError(
@@ -129,7 +129,7 @@ def parse_v4a(target: VfsPath, patch: str) -> Patch:
         eof = lines[index : index + 1] == (_END_FILE,)
         if eof:
             index += 1
-        hunks.append(PatchHunk(old, new, anchors, eof))
+        hunks.append(PatchHunk(old=old, new=new, anchors=anchors, eof=eof))
     return Patch(target=target, hunks=tuple(hunks))
 
 

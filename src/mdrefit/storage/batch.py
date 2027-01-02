@@ -72,7 +72,7 @@ def physical_origin(
     return path
 
 
-UNTRACKED = FileIdentity(0, 0)
+UNTRACKED = FileIdentity(device=0, inode=0)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -12,7 +12,7 @@ from mcp.types import TextResourceContents
 
 from mdrefit.mcp import create_server
 from tests.assertions import snapshot_tree
-from tests.mcp.helpers import call_ok
+from tests.mcp.helpers import call_error_payload, call_ok
 
 
 async def test_skill_appends_a_separated_section(workspace: Path) -> None:
@@ -22,7 +22,8 @@ async def test_skill_appends_a_separated_section(workspace: Path) -> None:
             "skill://mdrefit/references/editing.md"
         )
         assert isinstance(resource, TextResourceContents)
-        (example,) = re.findall(r"```json\n(.*?)\n```", resource.text, re.DOTALL)
+        text = resource.text.replace("\r\n", "\n")
+        (example,) = re.findall(r"```json\n(.*?)\n```", text, re.DOTALL)
         preview = await call_ok(client, "prepare_edit", json.loads(example))
         result = await call_ok(
             client, "query", {"root": f"{preview['edit_id']}/guide.md"}
@@ -387,3 +388,23 @@ async def test_undo_directory_removal_restores_all_files(
 
     await call_ok(mcp_client, "undo_edit", ref)
     assert snapshot_tree(workspace) == before
+
+
+async def test_prepare_edit_invalid_select_fails_before_workspace_or_sqlite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    missing_ws = tmp_path / "missing-workspace"
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state_dir))
+    async with Client(create_server()) as client:
+        error = await call_error_payload(
+            client,
+            "prepare_edit",
+            {
+                "operations": [{"op": "remove", "paths": ["a.md"]}],
+                "select": "[invalid",
+                "workspace": str(missing_ws),
+            },
+        )
+    assert error["code"] == "INVALID_QUERY"
+    assert not state_dir.exists()

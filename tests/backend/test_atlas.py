@@ -13,7 +13,7 @@ from mdrefit.storage.filesystem import Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict
 
-from .support import commit, commit_validated, plan, publish
+from .support import commit, commit_validated, plan, prepare_undo, publish
 
 OPS = PurePosixPath("docs/operations.md")
 HANDBOOK = PurePosixPath("docs/reference/handbook.md")
@@ -65,7 +65,7 @@ def _round_trip(
         assert change.before == files.get(change.path)
     committed, live = commit_validated(base, result)
     committed.verify_applied(live)
-    inverse = committed.prepare_undo(live).inverse
+    inverse = prepare_undo(committed, live).inverse
     assert len(inverse.batch.files) == len(changes)
     assert {c.path: (c.before, c.after) for c in inverse.batch.files} == {
         c.path: (c.after, c.before) for c in changes
@@ -187,7 +187,7 @@ def test_undo_warns_on_plain_late_links(
     atlas: dict[PurePosixPath, bytes], target: str
 ) -> None:
     committed, with_late = _move_then_link(atlas, target)
-    inverse = committed.prepare_undo(with_late).inverse
+    inverse = prepare_undo(committed, with_late).inverse
     assert (
         f"Unresolved reference [New tutorial]({target}) in docs/late.md"
         in inverse.effects.warnings
@@ -199,7 +199,7 @@ def test_undo_refuses_unreviewed_fragment_repairs(
 ) -> None:
     committed, with_late = _move_then_link(atlas, "new/moving.md#move-a-guide")
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(with_late)
+        prepare_undo(committed, with_late)
 
 
 def test_split_adapts_setext_and_preserves_hard_breaks_bom_and_line_endings() -> None:
@@ -297,4 +297,4 @@ def test_prose_edits_visible_labels_without_changing_urls_or_code() -> None:
     tx, _ = plan(base, (op,))
     committed, live = commit(base, tx)
     assert live.files[OPS] == b"[PostgreSQL]" + protected
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base

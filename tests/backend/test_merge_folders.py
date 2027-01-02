@@ -1,24 +1,25 @@
 """Folder merge lifecycle, donor ordering, ignore rules, and EOL tests."""
 
+from functools import partial
 from pathlib import PurePosixPath
 from typing import NamedTuple
 
 import pytest
 
 from mdrefit.domain.changes import ConsumedDocument, GapEvidence, SubtreeChange
-from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Insert, Move, MoveKind, ResolvedMove
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
 from mdrefit.errors import (
     InputErrorCode,
     Reason,
 )
+from mdrefit.query import VfsQuery, query_vfs
 from mdrefit.storage.batch import WriteDependency
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import path_to_vfs
 from tests.assertions import raises_conflict, raises_input
 
-from .support import commit, commit_validated, move_file, plan, publish
+from .support import commit, commit_validated, move_file, plan, prepare_undo, publish
 
 
 class _FolderMergeFixture(NamedTuple):
@@ -157,17 +158,18 @@ def test_folder_merge_under_section_orders_donors_repairs_links_and_reverses() -
         b"[Older](docs/notes/archive/older.md)\n"
     )
 
-    reloaded = VfsDraft(FileSystem(applied).workspace)
     trace_path = VfsPath.parse(
         "docs/installation.md/# Installation/## Setup/### Notes/"
         "#### Debug/##### Logs/###### Trace"
     )
-    assert "Back to [Install](installation.md#notes)" in reloaded.bindings.read_text(
-        trace_path
-    )
+    (trace_body,) = query_vfs(
+        FileSystem(applied).workspace, VfsQuery(select=".body"), root=trace_path
+    ).items
+    assert isinstance(trace_body, str)
+    assert "Back to [Install](installation.md#notes)" in trace_body
 
     committed.verify_applied(applied)
-    inverse = committed.prepare_undo(applied).inverse
+    inverse = prepare_undo(committed, applied).inverse
     assert inverse.batch.dependencies == (
         WriteDependency(donor=receiver, receiver=debug),
         WriteDependency(donor=receiver, receiver=install),
@@ -191,7 +193,7 @@ def test_folder_merge_rejects_recreated_donor_on_retry_and_undo() -> None:
         occupied = Snapshot(
             dict(applied.files) | {donor_path: recreated}, applied.directories
         )
-        for check in (committed.verify_applied, committed.prepare_undo):
+        for check in (committed.verify_applied, partial(prepare_undo, committed)):
             with raises_conflict(Reason.OCCUPIED):
                 check(occupied)
 
@@ -220,7 +222,7 @@ def test_folder_merge_emits_no_depth_warning_through_h6() -> None:
     committed, applied = commit(base, tx)
     assert b"###### C\n" in applied.files[PurePosixPath("docs/guide.md")]
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize("occurrence", [None, 1])
@@ -285,7 +287,7 @@ def test_folder_merge_handles_duplicate_slugs_and_before_anchor(
         b"[A](handbook.md#handbook) [B](handbook.md#handbook)\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def _ignore_bypass_fixture() -> tuple[Snapshot, Move]:
@@ -345,7 +347,7 @@ def test_folder_merge_ignore_rules_bypass_glob_and_harmless_drift() -> None:
         == base.files[PurePosixPath("docs/ref.tmp.md")]
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == harmless
+    assert publish(applied, prepare_undo(committed, applied).inverse) == harmless
 
 
 @pytest.mark.parametrize(
@@ -491,7 +493,7 @@ def test_folder_merge_allows_matching_relative_definitions() -> None:
         applied.files[PurePosixPath("handbook.md")].count(b"[ref]: notes/diagram.png")
         == 1
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == shared_base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == shared_base
 
     # Matching relative, external-relative, percent-encoded, and consumed-donor
     # definitions merge and undo cleanly.
@@ -540,7 +542,7 @@ def test_folder_merge_allows_matching_relative_definitions() -> None:
     assert (
         publish(
             donor_link_applied,
-            donor_committed.prepare_undo(donor_link_applied).inverse,
+            prepare_undo(donor_committed, donor_link_applied).inverse,
         )
         == donor_link_base
     )
@@ -558,7 +560,7 @@ def test_folder_merge_restores_mixed_donor_bytes() -> None:
     committed, applied = commit(mixed, tx)
     assert applied.files[PurePosixPath("handbook.md")] == b"# Handbook\n# A\n\nMixed.\n"
     assert (
-        publish(applied, committed.prepare_undo(applied).inverse).files == mixed.files
+        publish(applied, prepare_undo(committed, applied).inverse).files == mixed.files
     )
 
 
@@ -604,7 +606,7 @@ def test_folder_merge_s17_empty_receiver_preserves_headings_and_undo(
     assert applied.files[index] == b"See [Install](handbook.md).\n"
     committed.verify_applied(applied)
 
-    inverse = committed.prepare_undo(applied).inverse
+    inverse = prepare_undo(committed, applied).inverse
     restored = publish(applied, inverse)
     assert restored == base
     assert handbook in restored.files
@@ -630,7 +632,9 @@ def test_folder_merge_transfers_donor_frontmatter(op: str) -> None:
         assert applied.files[donor] == base.files[donor]
     else:
         assert donor not in applied.files
-    assert publish(applied, committed.prepare_undo(applied).inverse).files == base.files
+    assert (
+        publish(applied, prepare_undo(committed, applied).inverse).files == base.files
+    )
 
 
 @pytest.mark.parametrize("prose", ["notes/0.md", "notes/c.md"])
@@ -657,7 +661,7 @@ def test_folder_merge_preserves_shared_links_and_per_donor_anchors(prose: str) -
     assert b"Check [link](guide.md#caf%C3%A9)" in applied.files[guide]
     assert applied.files[index] == b"# Unrelated\n\n[Go](guide.md#caf%C3%A9-1)\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_folder_merge_single_donor_into_empty_receiver_preserves_heading() -> None:
@@ -669,7 +673,7 @@ def test_folder_merge_single_donor_into_empty_receiver_preserves_heading() -> No
     assert candidate.effects.resolved_moves[0].donors == (path_to_vfs(only),)
     assert applied.files[handbook] == b"# Install\n\nBody.\n"
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
@@ -689,7 +693,7 @@ def test_s18_keeps_separator_on_unterminated_frontmatter_receiver() -> None:
         dict(applied.files) | {handbook: applied.files[handbook] + b"# FAQ\n\nKeep.\n"}
     )
     merge_committed.verify_applied(with_faq)
-    restored = publish(with_faq, merge_committed.prepare_undo(with_faq).inverse)
+    restored = publish(with_faq, prepare_undo(merge_committed, with_faq).inverse)
     assert restored.files[handbook] == b"---\ntitle: Book\n---\n# FAQ\n\nKeep.\n"
 
 
@@ -713,7 +717,7 @@ def test_folder_merge_empty_receiver_leading_blank_line_preserves_blanks(
     committed, applied = commit(base, tx)
     assert applied.files[handbook] == first_raw + second_raw
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_later_donor_prose_and_repairs_belong_to_the_final_placement() -> None:
@@ -736,4 +740,4 @@ def test_later_donor_prose_and_repairs_belong_to_the_final_placement() -> None:
         b"Also [here](notes/other/details.md).\n\n# Topic\n\nEnd.\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base

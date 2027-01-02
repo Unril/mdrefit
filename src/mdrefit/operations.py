@@ -113,14 +113,19 @@ class CopyOp(_TransferOp):
     @override
     def to_steps(self) -> Iterator[Step]:
         dest = VfsDestination.parse(self.destination, before=self.before)
+        if self.select is not None:
+            for path in self.paths:
+                yield self._step(
+                    Insert(
+                        content=ContentQuery(root=path, select=self.select).to_source(),
+                        destination=dest,
+                    ),
+                    repair_links=self.repair_links,
+                )
+            return
         for src in self.targets(read_only=True):
-            content = (
-                QuerySource(root=src, select=self.select)
-                if self.select is not None
-                else src
-            )
             yield self._step(
-                Insert(content=content, destination=dest),
+                Insert(content=src, destination=dest),
                 repair_links=self.repair_links,
             )
 

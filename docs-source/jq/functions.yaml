@@ -146,7 +146,7 @@ functions:
     reference: generation
     input: section, document or file
     output: string
-    description: Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
+    description: Link to the input. Document and section queries use local fragments for sections and workspace-relative document paths. Directory queries use paths relative to the selected directory. Generated edits use the receiving document.
     root: 'guide.md/# FAQ[1]'
     examples:
       'md_link': |
@@ -173,7 +173,7 @@ functions:
     reference: generation
     input: directory, document or section
     output: strings
-    description: List all headings below the input as linked Markdown bullets. On a section, start with its children.
+    description: List all headings below the input as linked Markdown bullets. On a section, start with its children. On a directory, link relative to the selected directory.
     examples:
       'toc': |
         - [FAQ](#faq)

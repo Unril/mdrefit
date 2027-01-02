@@ -83,6 +83,7 @@ class Heading:
     source: str
     title: str
     level: int
+    has_list_marker: bool = False
 
     @staticmethod
     def _validate_level(title: str, level: int) -> None:
@@ -115,11 +116,6 @@ class Heading:
         """Return the canonical ATX key form without trailing newline or source styling."""
         return f"{'#' * self.level} {self.title}"
 
-    @property
-    def has_list_marker(self) -> bool:
-        """Check the local source, since a list can also begin on a preceding line."""
-        return bool(ParsedSource(self.source).headings[0].list_items)
-
     def with_source(self, source: str, *, allow_level_change: bool = False) -> Heading:
         """Replace raw heading text while enforcing CommonMark H1-H6 and boundary rules."""
         parsed = ParsedSource(source)
@@ -133,7 +129,12 @@ class Heading:
             raise ConflictError(
                 Reason.CONSTRAINT, "Replacement crosses the heading boundary"
             )
-        return Heading(source=source, title=heading.title, level=heading.level)
+        return Heading(
+            source=source,
+            title=heading.title,
+            level=heading.level,
+            has_list_marker=heading.start in heading.list_items,
+        )
 
     def regions(self) -> tuple[tuple[int, int], tuple[int, int]]:
         """Return `(title_span, level_marker_span)` for an ATX or Setext heading."""
@@ -200,7 +201,7 @@ class Heading:
         else:
             marker = "=" if self.level == 1 else "-"
             candidate = f"{self.title}\n{marker * max(3, len(self.title))}{ending}"
-        parsed = ParsedSource.from_body(candidate)
+        parsed = ParsedSource(candidate)
         if len(parsed.headings) != 1:
             return self
         heading = parsed.headings[0]
@@ -212,7 +213,7 @@ class Heading:
             or heading.style != style
         ):
             return self
-        return replace(self, source=candidate)
+        return replace(self, source=candidate, has_list_marker=False)
 
     def at_level(self, level: int) -> Heading:
         """Adjust heading depth within CommonMark H1-H6, keeping Setext at levels 1-2."""
@@ -278,6 +279,7 @@ class Sections:
                     source=parsed.heading_text(heading),
                     title=heading.title,
                     level=heading.level,
+                    has_list_marker=heading.start in heading.list_items,
                 ),
                 parsed.body_text(heading, end=end),
                 in_list=bool(heading.list_items),
@@ -387,7 +389,7 @@ class Section:
     @staticmethod
     def parse(source: str) -> Section:
         """Read one saved subtree through EOF, retaining its embedded definitions."""
-        parsed = ParsedSource.from_body(source)
+        parsed = ParsedSource(source)
         roots = Sections.from_source(parsed, final_end=parsed.end)
         if len(roots) != 1 or roots[0].render() != source:
             raise ConflictError(Reason.CONSTRAINT, "Expected exactly one saved subtree")
@@ -637,7 +639,7 @@ class Document:
         cls, source: str, *, frontmatter: Frontmatter | None = None
     ) -> Document:
         """Build a section tree from Markdown, raising if reconstruction alters source text."""
-        return cls._from_analysis(LinkScan(ParsedSource.from_body(source)), frontmatter)
+        return cls._from_analysis(LinkScan(ParsedSource(source)), frontmatter)
 
     @classmethod
     def _from_analysis(
@@ -710,7 +712,7 @@ class Document:
         """Only reuse the full scan for an exact match of the Markdown body."""
         if self._analysis is not None and self._analysis.source.text == text:
             return self._analysis
-        return LinkScan(ParsedSource.from_body(text))
+        return LinkScan(ParsedSource(text))
 
     def analysis(self) -> LinkScan:
         """Share parsed syntax until the Markdown changes, even across tree rebuilds."""

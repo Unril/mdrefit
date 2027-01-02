@@ -17,6 +17,7 @@ from enum import StrEnum
 from functools import cached_property
 from heapq import merge
 from operator import attrgetter, itemgetter, methodcaller
+from typing import Literal
 from urllib.parse import quote, unquote
 
 from attrs import frozen
@@ -35,15 +36,18 @@ from .text import Span, is_escaped, merge_overlapping_spans
 __all__ = [
     "Link",
     "LinkKind",
+    "LinkOrigin",
     "LinkScan",
+    "format_markdown_link",
     "inline_link_tokens",
     "is_backslash_relative_spelling",
-    "is_relative_spelling",
     "is_safe_relative_posix",
     "may_contain_links",
+    "parse_link_origin",
     "posix_parent",
     "rebase_spelling",
     "relabeled_destinations",
+    "split_link_path",
     "target_path",
 ]
 
@@ -51,6 +55,9 @@ _INLINE_TOKEN = re.compile(r"!?\[|\]\(?|`+")
 _LINK_SPACE = re.compile(r"[ \t]*(?:\r?\n[ \t>]*)?")
 _AUTOLINK = re.compile(r"<[A-Za-z][A-Za-z0-9+.\-]{1,31}:[^<>\x00-\x20]*>")
 _BACKTICKS = re.compile(r"`+")
+_ONE_LINE_RE = re.compile(r"[ \t]*\r?\n+[ \t]*")
+_LABEL_ESCAPE_RE = re.compile(r"([\\\[\]*_~<>&`])")
+_ORIGIN_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
 
 class LinkKind(StrEnum):
@@ -61,7 +68,7 @@ class LinkKind(StrEnum):
     DEFINITION = "definition"
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _LinkMatch:
     """Parsed inline link, image, or reference definition span without regex backtracking."""
 
@@ -294,7 +301,6 @@ def _scan_blocks(source: ParsedSource) -> _Markup:
             "definition",
             "fence",
             "code_block",
-            "front_matter",
             "html_block",
         ):
             continue
@@ -465,8 +471,8 @@ def relabeled_destinations(before: str, after: str) -> dict[CharOffset, CharOffs
     """Rebind unique destinations if only the visible labels of a fragment changed."""
     if before == after:
         return {}
-    original = LinkScan(ParsedSource.from_body(before))
-    current = LinkScan(ParsedSource.from_body(after))
+    original = LinkScan(ParsedSource(before))
+    current = LinkScan(ParsedSource(after))
     original_outside = original.outside_labels()
     current_outside = current.outside_labels()
     if (
@@ -499,11 +505,6 @@ def is_safe_relative_posix(path: str) -> bool:
         and "\\" not in path
         and not any(ch in path for ch in ("\x00", "\r", "\n"))
     )
-
-
-def is_relative_spelling(path: str) -> bool:
-    """Allow decoded relative paths, including parent segments before workspace resolution."""
-    return is_safe_relative_posix(path) and ":" not in path.partition("/")[0]
 
 
 def _decode_relative_target(target: str) -> str | None:
@@ -596,3 +597,142 @@ def rebase_spelling(
             f"Cannot represent rewritten link target {relative!r} in supported Markdown syntax.",
         )
     return relative, use_angle
+
+
+type LinkOrigin = Literal["/"] | tuple[str, ...] | None
+
+
+def split_link_path(raw: str) -> tuple[str, ...]:
+    """Decode virtual-path escapes and split a slash-delimited link path."""
+    if "\\" in raw:
+        unescaped = raw.replace("\\\\", "\x00").replace("\\[", "[").replace("\\]", "]")
+        if "\\" in unescaped:
+            raise ValueError(
+                f"Use '/' between path segments in md_link_from: {unescaped}"
+            )
+        raw = unescaped.replace("\x00", "\\")
+    return tuple(part for part in raw.split("/") if part and part != ".")
+
+
+def parse_link_origin(origin: str) -> Literal["/"] | tuple[str, ...]:
+    """Validate and split a workspace-relative md_link_from origin or '/'."""
+    if origin == "/":
+        return "/"
+    if "\\\\" in origin:
+        raise ValueError(f"Use '/' between path segments in md_link_from: {origin}")
+    parts = split_link_path(origin)
+    if (
+        origin.startswith("/")
+        or ".." in parts
+        or _ORIGIN_SCHEME_RE.match(origin) is not None
+    ):
+        raise ValueError("md_link_from expects a workspace-relative path or '/'")
+    # Keep an empty filename so dropping the last part gives the whole directory.
+    return (*parts, "") if origin.endswith("/") else parts
+
+
+def _rebase_external_target(
+    target: str, source_root: str | None, relative_root: str | None
+) -> str:
+    """Map an external query root back to its workspace-relative spelling."""
+    if source_root is None:
+        return target
+    if target != source_root and not target.startswith(source_root + "/"):
+        return target
+    if relative_root is None:
+        raise ValueError("Cannot link across drives")
+    return relative_root + target.removeprefix(source_root)
+
+
+def _encode_uri_parts(parts: Sequence[str]) -> str:
+    return "/".join(quote(part, safe="-_.~") for part in parts)
+
+
+def _relative_href(target: tuple[str, ...], base: tuple[str, ...]) -> str:
+    shared = 0
+    for left, right in zip(base, target, strict=False):
+        if left != right:
+            break
+        shared += 1
+    prefix = "../" * (len(base) - shared)
+    return prefix + _encode_uri_parts(target[shared:])
+
+
+def _cross_drive_target_parts(
+    target: str,
+    origin: LinkOrigin,
+    source_root: str | None,
+    relative_root: str | None,
+) -> tuple[str, ...] | None:
+    """Resolve target parts directly for an external directory origin when no workspace path exists."""
+    if (
+        source_root is None
+        or relative_root is not None
+        or not isinstance(origin, tuple)
+    ):
+        return None
+    source_parts = split_link_path(source_root)
+    if (
+        not source_parts
+        or len(origin) < len(source_parts)
+        or origin[: len(source_parts)] != source_parts
+    ):
+        return None
+    target_parts = split_link_path(target)
+    if target_parts[:1] != source_parts[:1]:
+        raise ValueError("Cannot link across drives")
+    return target_parts
+
+
+def _site_href(target_parts: tuple[str, ...]) -> str:
+    if target_parts and target_parts[0] == "..":
+        raise ValueError("Site link target is outside the workspace")
+    return "/" + _encode_uri_parts(target_parts)
+
+
+def _link_href(
+    *,
+    kind: str,
+    target: str | None,
+    origin: LinkOrigin,
+    source_root: str | None,
+    relative_root: str | None,
+) -> str:
+    if kind == "section" and origin is None:
+        return ""
+    target_parts = _cross_drive_target_parts(
+        target or "", origin, source_root, relative_root
+    )
+    if target_parts is None:
+        rebased = _rebase_external_target(target or "", source_root, relative_root)
+        target_parts = split_link_path(rebased)
+        if origin == "/":
+            return _site_href(target_parts)
+    if kind == "section" and origin == target_parts:
+        return ""
+    base = origin[:-1] if isinstance(origin, tuple) else ()
+    return _relative_href(target_parts, base)
+
+
+def format_markdown_link(
+    *,
+    kind: str,
+    label: str,
+    target: str | None = None,
+    slug: str | None = None,
+    origin: LinkOrigin = None,
+    source_root: str | None = None,
+    relative_root: str | None = None,
+) -> str:
+    """Format a Markdown link for a document, file, or section from an explicit origin."""
+    single_line = _ONE_LINE_RE.sub(" ", label)
+    escaped_label = _LABEL_ESCAPE_RE.sub(r"\\\1", single_line)
+    href = _link_href(
+        kind=kind,
+        target=target,
+        origin=origin,
+        source_root=source_root,
+        relative_root=relative_root,
+    )
+    fragment = f"#{slug}" if slug else ""
+    return f"[{escaped_label}]({href}{fragment})"

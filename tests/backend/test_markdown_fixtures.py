@@ -414,8 +414,8 @@ def test_whole_heading_update_setext_styles(
     )
 
 
-def test_whole_heading_update_atx_to_setext_and_invalid_inputs(tmp_path: Path) -> None:
-    """Explicit Setext converts ATX headings; invalid bare/multi-line inputs are rejected."""
+def test_whole_heading_update_atx_to_setext(tmp_path: Path) -> None:
+    """Explicit Setext syntax converts an ATX heading and round-trips through undo."""
     atx_path = tmp_path / "atx.md"
     atx_original = b"# Alpha\n\nBody.\n"
     atx_path.write_bytes(atx_original)

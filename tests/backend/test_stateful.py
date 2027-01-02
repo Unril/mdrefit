@@ -11,11 +11,11 @@ from hypothesis import assume, event, given, target
 from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from mdrefit.backend import ApplyStatus, Backend
+from mdrefit.backend import ApplyStatus, Backend, EditId
 from mdrefit.domain.documents import Document
 from mdrefit.domain.intents import Insert, Move, Operation, Remove, Update, UpdateScope
 from mdrefit.domain.paths import VfsDestination, VfsPath, VfsPathPart
-from mdrefit.engine import CommittedTransaction, PendingTransaction
+from mdrefit.engine import AppliedEdit, CommittedTransaction, PendingTransaction
 from mdrefit.errors import (
     CommitError,
     ConflictError,
@@ -110,10 +110,12 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         self.live = replace(
             seed,
             identities={
-                path: FileIdentity(1, next(self._inodes)) for path in seed.files
+                path: FileIdentity(device=1, inode=next(self._inodes))
+                for path in seed.files
             },
         )
-        self.history: list[tuple[CommittedTransaction, Snapshot | None]] = []
+        self.history: list[tuple[EditId, CommittedTransaction, Snapshot | None]] = []
+        self._apply_seq: int = 0
         self._counter: int = 0
         self._max_history: int = 0
 
@@ -132,7 +134,8 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
         committed = commit_published(validated, after)
         _assert_codec_roundtrip(committed)
         committed.verify_applied(after)
-        self.history.append((committed, before))
+        self._apply_seq += 1
+        self.history.append((EditId(f"{self._apply_seq:08x}"), committed, before))
         self.live = after
         self._max_history = max(self._max_history, len(self.history))
 
@@ -263,10 +266,14 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
 
     def _undo(self, index: int) -> Reason | None:
         """Return a refusal reason only when another edit could have changed the target."""
-        committed, before = self.history[index]
+        _, committed, before = self.history[index]
         latest = index == len(self.history) - 1
+        later = tuple(
+            AppliedEdit(edit_id=eid, transaction=tx)
+            for eid, tx, _ in self.history[index + 1 :]
+        )
         try:
-            validated = committed.prepare_undo(self.live)
+            validated = committed.prepare_undo(self.live, later_committed=later)
         except ConflictError as err:
             if latest and before is not None:
                 raise
@@ -277,14 +284,14 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
             assert self.live.files == before.files
             assert self.live.directories == before.directories
         for idx in range(index, len(self.history)):
-            tx, _ = self.history[idx]
-            self.history[idx] = (tx, None)
+            eid, tx, _ = self.history[idx]
+            self.history[idx] = (eid, tx, None)
         return None
 
     @precondition(lambda self: bool(self.history))
     @rule()
     def undo_latest(self) -> None:
-        exact = self.history[-1][1] is not None
+        exact = self.history[-1][2] is not None
         if self._undo(len(self.history) - 1) is None:
             event("undo_latest:ok_exact" if exact else "undo_latest:ok_diverged")
         else:
@@ -309,7 +316,7 @@ class MarkdownWorkspaceMachine(RuleBasedStateMachine):
     @invariant()
     def live_links_stay_valid_without_removals(self) -> None:
         operations = (
-            item.step.operation for tx, _ in self.history for item in tx.steps
+            item.step.operation for _, tx, _ in self.history for item in tx.steps
         )
         if any(
             isinstance(op, Remove) and not op.target.is_metadata for op in operations
@@ -373,7 +380,7 @@ def test_independent_updates_survive_shuffled_undo(
 ) -> None:
     """Every intermediate workspace must contain exactly the still-active replacements."""
     live = atlas_snapshot
-    active: dict[int, CommittedTransaction] = {}
+    active: dict[int, AppliedEdit] = {}
 
     def check_workspace() -> None:
         expected = dict(atlas_snapshot.files)
@@ -394,11 +401,15 @@ def test_independent_updates_survive_shuffled_undo(
             new=f"token-{i}",
         )
         pending, _ = plan(live, (update,))
-        active[i], live = commit(live, pending)
+        tx, live = commit(live, pending)
+        active[i] = AppliedEdit(edit_id=EditId(f"{i + 1:08x}"), transaction=tx)
         check_workspace()
 
     for i in data.draw(st.permutations(list(active)), label="undo order"):
-        inverse = active.pop(i).prepare_undo(live).inverse
+        later = tuple(entry for k, entry in active.items() if k > i)
+        inverse = (
+            active.pop(i).transaction.prepare_undo(live, later_committed=later).inverse
+        )
         live = publish(live, inverse)
         check_workspace()
 
@@ -481,7 +492,7 @@ def test_random_edit_sequence_apply_then_undo_all_restores_exact_state(
         stack.append(committed)
 
     for tx in reversed(stack):
-        live = publish(live, tx.prepare_undo(live).inverse)
+        live = publish(live, tx.prepare_undo(live, later_committed=()).inverse)
     assert live.files == initial.files
     assert live.directories == initial.directories
 
@@ -572,102 +583,96 @@ def test_algebraic_forward_inverse_operations_restore_exact_state(
 @pytest.mark.parametrize("bom", [False, True])
 @pytest.mark.parametrize("crlf", [False, True])
 def test_real_disk_backend_undo_reapply_and_conflict_rollback(
-    *, bom: bool, crlf: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, bom: bool, crlf: bool
 ) -> None:
     """Undo and refused reapplication preserve exact BOM and line endings."""
     eol = "\r\n" if crlf else "\n"
     prefix = b"\xef\xbb\xbf" if bom else b""
     guide_raw = prefix + _GUIDE_DOC.replace("\n", eol).encode("utf-8")
     notes_raw = prefix + _NOTES_DOC.replace("\n", eol).encode("utf-8")
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        ws = root / "ws"
-        ws.mkdir()
-        state_dir = root / "state"
-        guide_file = ws / "guide.md"
-        notes_file = ws / "notes.md"
-        guide_file.write_bytes(guide_raw)
-        notes_file.write_bytes(notes_raw)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("MDREFIT_STATE_DIR", str(state_dir))
-            backend = Backend.for_workspace(ws)
-            op = Update(
-                target=VfsPath.parse("guide.md/# Guide/## Setup"),
-                scope=UpdateScope.HEADING,
-                old="Setup",
-                new="Install guide",
-            )
-            edit_id = prepare(backend, op).edit_id
-            assert backend.undo(edit_id).status is ApplyStatus.UNDONE
-            assert guide_file.read_bytes() == guide_raw
-            assert notes_file.read_bytes() == notes_raw
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    guide_file = ws / "guide.md"
+    notes_file = ws / "notes.md"
+    guide_file.write_bytes(guide_raw)
+    notes_file.write_bytes(notes_raw)
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state_dir))
+    backend = Backend.for_workspace(ws)
+    op = Update(
+        target=VfsPath.parse("guide.md/# Guide/## Setup"),
+        scope=UpdateScope.HEADING,
+        old="Setup",
+        new="Install guide",
+    )
+    edit_id = prepare(backend, op).edit_id
+    assert backend.undo(edit_id).status is ApplyStatus.UNDONE
+    assert guide_file.read_bytes() == guide_raw
+    assert notes_file.read_bytes() == notes_raw
 
-            assert backend.apply(edit_id).status is ApplyStatus.APPLIED
-            assert backend.undo(edit_id).status is ApplyStatus.UNDONE
-            assert guide_file.read_bytes() == guide_raw
-            assert notes_file.read_bytes() == notes_raw
+    assert backend.apply(edit_id).status is ApplyStatus.APPLIED
+    assert backend.undo(edit_id).status is ApplyStatus.UNDONE
+    assert guide_file.read_bytes() == guide_raw
+    assert notes_file.read_bytes() == notes_raw
 
-            edited_raw = guide_raw.replace(b"Setup", b"External")
-            guide_file.write_bytes(edited_raw)
-            with raises_transaction(TransactionCode.FILE_CHANGED):
-                backend.apply(edit_id)
-            assert guide_file.read_bytes() == edited_raw
-            assert notes_file.read_bytes() == notes_raw
+    edited_raw = guide_raw.replace(b"Setup", b"External")
+    guide_file.write_bytes(edited_raw)
+    with raises_transaction(TransactionCode.FILE_CHANGED):
+        backend.apply(edit_id)
+    assert guide_file.read_bytes() == edited_raw
+    assert notes_file.read_bytes() == notes_raw
 
 
 @pytest.mark.parametrize("fail_at", [1, 2])
 def test_real_disk_partial_publication_rollback_restores_exact_bytes(
-    fail_at: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fail_at: int
 ) -> None:
     """Mid-publication OSError rolls back every replaced file to exact pre-apply bytes."""
     real_replace = os.replace
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        ws = root / "ws"
-        ws.mkdir()
-        state_dir = root / "state"
-        files = {
-            "guide.md": b"# Guide\n\n## Setup\n\nSteps.\n",
-            "a.md": b"# A\n\nSee [Setup](guide.md#setup).\n",
-            "b.md": b"# B\n\nAlso [Setup](guide.md#setup).\n",
-        }
-        for name, content in files.items():
-            (ws / name).write_bytes(content)
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setenv("MDREFIT_STATE_DIR", str(state_dir))
-            backend = Backend.for_workspace(ws)
-            pending = prepare(
-                backend,
-                Update(
-                    target=VfsPath.parse("guide.md/# Guide/## Setup"),
-                    scope=UpdateScope.HEADING,
-                    old="Setup",
-                    new="Install guide",
-                ),
-            )
-            calls = 0
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    state_dir = tmp_path / "state"
+    files = {
+        "guide.md": b"# Guide\n\n## Setup\n\nSteps.\n",
+        "a.md": b"# A\n\nSee [Setup](guide.md#setup).\n",
+        "b.md": b"# B\n\nAlso [Setup](guide.md#setup).\n",
+    }
+    for name, content in files.items():
+        (ws / name).write_bytes(content)
+    monkeypatch.setenv("MDREFIT_STATE_DIR", str(state_dir))
+    backend = Backend.for_workspace(ws)
+    pending = prepare(
+        backend,
+        Update(
+            target=VfsPath.parse("guide.md/# Guide/## Setup"),
+            scope=UpdateScope.HEADING,
+            old="Setup",
+            new="Install guide",
+        ),
+    )
+    calls = 0
 
-            def failing_replace(
-                src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-                dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
-                *,
-                src_dir_fd: int | None = None,
-                dst_dir_fd: int | None = None,
-            ) -> None:
-                nonlocal calls
-                if Path(os.fsdecode(dst)).resolve().is_relative_to(ws.resolve()):
-                    calls += 1
-                    if calls == fail_at:
-                        raise OSError("injected publication fault")
-                real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+    def failing_replace(
+        src: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        dst: str | bytes | os.PathLike[str] | os.PathLike[bytes],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        nonlocal calls
+        if Path(os.fsdecode(dst)).resolve().is_relative_to(ws.resolve()):
+            calls += 1
+            if calls == fail_at:
+                raise OSError("injected publication fault")
+        real_replace(src, dst, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
 
-            with pytest.MonkeyPatch.context() as mp:
-                mp.setattr(os, "replace", failing_replace)
-                with pytest.raises(CommitError) as exc:
-                    backend.apply(pending.edit_id)
-            assert exc.value.code is TransactionCode.WRITE_FAILED
-            for name, original_raw in files.items():
-                assert (ws / name).read_bytes() == original_raw
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", failing_replace)
+        with pytest.raises(CommitError) as exc:
+            backend.apply(pending.edit_id)
+    assert exc.value.code is TransactionCode.WRITE_FAILED
+    for name, original_raw in files.items():
+        assert (ws / name).read_bytes() == original_raw
 
 
 def test_query_vfs_pagination_invariants() -> None:

@@ -22,7 +22,6 @@ from mdrefit.storage.roots import (
     canonical_workspace_key,
     discover_workspace,
     global_state_dir,
-    lock_file_path,
 )
 from mdrefit.storage.workspace import (
     require_unchanged_root,
@@ -32,6 +31,7 @@ from tests.assertions import raises_storage, raises_transaction
 
 from .pub_helpers import create_symlink_or_skip as _create_symlink_or_skip
 from .pub_helpers import raise_cancelled as _raise_cancelled
+from .support import lock_file_path
 
 
 @pytest.mark.parametrize(
@@ -309,7 +309,7 @@ def test_require_unchanged_root_translates_resolve_os_error(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows NTFS junction test")
-def test_windows_junction_rejected_by_resolve_state_dir_and_lock(
+def test_windows_junction_rejected_by_resolve_and_lock(
     tmp_path: Path,
 ) -> None:
     assert (

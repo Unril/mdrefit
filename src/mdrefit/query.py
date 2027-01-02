@@ -18,14 +18,14 @@ from typing import cast
 
 from ._json import dumps
 from .common import MAX_TRIMMED_LINES, EditRef
-from .domain.intents import QuerySource, Step, Update, operation_targets
+from .domain.intents import QuerySource, Step, operation_targets
 from .domain.paths import VfsPath, validate_glob
 from .domain.preview import PreviewMode
 from .domain.workspace import VfsEntryKind, VirtualWorkspace
 from .errors import InputError, InputErrorCode
 from .jq._field_types import CODE_BLOCK
 from .jq.edits import EditView, summaries
-from .jq.links import LinkStatus, QueryMeta, ScanTracker
+from .jq.links import LinkStatus, QueryMeta
 from .jq.nodes import NodeTree
 from .jq.records import LazyRecord
 from .jq.selection import Selection, string_values
@@ -37,7 +37,6 @@ __all__ = [
     "QueryMeta",
     "QueryPage",
     "QueryRoot",
-    "ScanTracker",
     "VfsQuery",
     "query_review",
     "query_vfs",
@@ -299,9 +298,9 @@ class GeneratedContent:
             raise InputError(
                 InputErrorCode.INVALID_QUERY, f"Incomplete scan: {meta.skipped[0]}"
             )
-        if isinstance(step.operation, Update) and not values:
+        if not values:
             raise InputError(
                 InputErrorCode.INVALID_QUERY,
-                'Replacement query returned no results. Emit "" to clear the text.',
+                'Generated query returned no results. Emit "" to produce empty text.',
             )
         return step.with_generated_text("\n".join(values))

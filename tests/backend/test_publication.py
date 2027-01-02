@@ -30,7 +30,6 @@ from mdrefit.storage.batch import (
     FsEntry,
     FsMove,
     PhysicalEvidence,
-    RestoredPublicationError,
 )
 from mdrefit.storage.evidence import verify_fs_relocation
 from mdrefit.storage.filesystem import FileSystem, Snapshot
@@ -387,7 +386,7 @@ def test_publish_multi_creation_race_with_directory_rolls_back_earlier_write(
     )
     _install_dir_creation_race(monkeypatch, target, via_fallback=via_fallback)
 
-    with pytest.raises(RestoredPublicationError) as exc_info:
+    with pytest.raises(CommitError) as exc_info:
         FileSystem(root).publish(batch)
 
     assert exc_info.value.code is TransactionCode.WRITE_FAILED
@@ -938,7 +937,7 @@ def test_created_directories_cleanup_skips_populated_and_reports_warnings(
     created = {
         PurePosixPath("empty"): FileIdentity.from_stat(empty_dir.lstat()),
         PurePosixPath("populated"): FileIdentity.from_stat(populated_dir.lstat()),
-        PurePosixPath("replaced"): FileIdentity(0, 999_999_999),
+        PurePosixPath("replaced"): FileIdentity(device=0, inode=999_999_999),
         PurePosixPath("warn"): FileIdentity.from_stat(warn_dir.lstat()),
     }
 
@@ -1125,8 +1124,8 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
         source=PurePosixPath("docs"),
         destination=PurePosixPath("guides"),
         members=(
-            FsEntry(PurePosixPath("docs"), FileIdentity(0, 0), True),
-            FsEntry(PurePosixPath("docs/a.md"), FileIdentity(0, 0), False),
+            FsEntry(PurePosixPath("docs"), FileIdentity(device=0, inode=0), True),
+            FsEntry(PurePosixPath("docs/a.md"), FileIdentity(device=0, inode=0), False),
         ),
     )
     reoccupied = Snapshot(
@@ -1139,7 +1138,9 @@ def test_verify_relocation_rejects_case_alias_reoccupation() -> None:
     nested = FsMove(
         source=PurePosixPath("Docs/a.md"),
         destination=PurePosixPath("other/a.md"),
-        members=(FsEntry(PurePosixPath("Docs/a.md"), FileIdentity(0, 0), False),),
+        members=(
+            FsEntry(PurePosixPath("Docs/a.md"), FileIdentity(device=0, inode=0), False),
+        ),
     )
     ancestor_alias = Snapshot(
         {PurePosixPath("other/a.md"): b"# A\n", PurePosixPath("docs/a.md"): b"# A\n"},

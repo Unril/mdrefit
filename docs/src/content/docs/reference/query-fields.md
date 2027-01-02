@@ -909,7 +909,7 @@ Example on `guide.md`: `.resolved_links[] | broken | .target` → `missing.md#fa
 
 [section](#kind-section), [document](#kind-document) or [file](#kind-file) → string
 
-Link to the input. Queries use local fragments for sections and workspace-relative file paths. Generated edits use the receiving document as origin.
+Link to the input. Document and section queries use local fragments for sections and workspace-relative document paths. Directory queries use paths relative to the selected directory. Generated edits use the receiving document.
 
 Example on `guide.md/# FAQ[1]`: `md_link` → `[FAQ](#faq)`
 
@@ -927,7 +927,7 @@ Example on `guide.md/# FAQ[1]`: `md_link_from("docs/index.md")` → `[FAQ](../gu
 
 [directory](#kind-directory), [document](#kind-document) or [section](#kind-section) → string stream
 
-List all headings below the input as linked Markdown bullets. On a section, start with its children.
+List all headings below the input as linked Markdown bullets. On a section, start with its children. On a directory, link relative to the selected directory.
 
 Example on `guide.md`: `toc`
 
@@ -960,9 +960,9 @@ Include headings at relative depths `$from_depth` through `$to_depth`, inclusive
 
 Example on `guide.md`: `toc(2; 3)` → `- [Tips](#tips)`
 
-On a section, `toc` lists its direct subsections flush left and indents their children. On a directory, it lists headings from each document in traversal order.
+On a section, `toc` lists its direct subsections flush left and indents their children. On a directory, it lists headings from each document in traversal order with paths relative to that directory.
 
-Both link helpers escape labels, collapse multiline titles and URI-encode path segments. A same-document section uses just its fragment. Empty slugs omit the `#`.
+Both link helpers escape labels, collapse multiline titles and URI-encode path segments. A document or section query links sections with just their fragment; a directory query links files, documents and sections relative to the selected directory. Empty slugs omit the `#`.
 
 Give `md_link_from` a workspace-relative origin such as `"docs/index.md"` or `"docs/"`. Avoid `..` segments, drive paths, URLs and absolute paths other than `"/"`. Relative links cannot cross drives. Site-root links require a target inside the workspace.
 
@@ -1104,7 +1104,7 @@ null
 
 ### Link fields
 
-`.source` is the owning node, `.document` its file and `.target` the destination as written. For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment. `broken_file` and `external` have null paths. `skipped` means unverified. For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
+`.source` is the owning node, `.document` its file and `.target` the destination as written. For existing local targets keep `.status` values `ok` and `broken_fragment`. Both retain the workspace path in `.resolved`, without the fragment. `broken_file` and `external` have null paths. `skipped` means unverified and retains `.resolved` when a workspace path was parsed. For workspace files, `.source` and `.document` use workspace-relative paths even for absolute queries.
 
 Use `traverse | .links[]?` for outgoing links in a subtree or `traverse | .resolved_links[]?` to include destination status. Links under an untitled heading belong to the nearest section you can address, or to the document. Use `traverse | .backlinks[]` for incoming links to the subtree. [Compare the two directions on Project Atlas](/mdrefit/guides/querying-with-jq/#find-images-and-incoming-links).
 

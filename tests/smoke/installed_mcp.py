@@ -35,12 +35,27 @@ async def _check_discovery_and_reads(
     assert query_ann is not None
     assert query_ann.read_only_hint is True
 
-    jq_uri = "skill://mdrefit/references/mdrefit-jq.md"
+    skill_uris = {
+        "skill://mdrefit/SKILL.md",
+        "skill://mdrefit/references/editing.md",
+        "skill://mdrefit/references/frontmatter.md",
+        "skill://mdrefit/references/generation.md",
+        "skill://mdrefit/references/links.md",
+        "skill://mdrefit/references/mdrefit-cli.md",
+        "skill://mdrefit/references/mdrefit-jq.md",
+    }
     assert client.instructions
-    assert jq_uri in client.instructions
-    (guide,) = await client.read_resource(jq_uri)
-    assert isinstance(guide, TextResourceContents)
-    assert "traverse" in guide.text
+    assert "skill://mdrefit/SKILL.md" in client.instructions
+    assert "skill://mdrefit/references/links.md" in client.instructions
+    assert "skill://mdrefit/references/mdrefit-jq.md" in client.instructions
+    resources = {str(resource.uri) for resource in await client.list_resources()}
+    assert skill_uris <= resources
+    for uri in sorted(skill_uris):
+        (guide,) = await client.read_resource(uri)
+        assert isinstance(guide, TextResourceContents)
+        assert guide.text
+        if uri.endswith("/mdrefit-jq.md"):
+            assert "traverse" in guide.text
 
     ws = await call_ok(client, "workspace")
     ws_path = ws["workspace"]

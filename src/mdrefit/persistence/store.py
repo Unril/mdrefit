@@ -3,8 +3,10 @@
 import logging
 import secrets
 import sqlite3
+from collections import defaultdict
 from collections.abc import Callable, Generator
 from contextlib import (
+    AbstractContextManager,
     ExitStack,
     closing,
     contextmanager,
@@ -18,7 +20,12 @@ from typing import cast
 
 from .._json import DECODE_ERRORS, dumps, loads
 from ..common import EditId
-from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
+from ..engine import (
+    AppliedEdit,
+    CommittedTransaction,
+    PendingTransaction,
+    TransactionRecord,
+)
 from ..errors import (
     CommitError,
     InputError,
@@ -48,12 +55,13 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION: int = 19
+SCHEMA_VERSION: int = 20
 _HISTORY_TARGET_BYTES = 1 << 30
 _PRUNE_BATCH_SIZE = 128
 _MAX_ID_ATTEMPTS: int = 16
 _BUSY_TIMEOUT_MS: int = 5000
 _OPPORTUNISTIC_TIMEOUT_MS: int = 50
+_MAX_SQLITE_INT64: int = (1 << 63) - 1
 
 _DDL_TRANSACTIONS = """
 CREATE TABLE transactions (
@@ -61,11 +69,15 @@ CREATE TABLE transactions (
     workspace_root TEXT NOT NULL,
     status TEXT NOT NULL,
     busy INTEGER NOT NULL,
+    applied_seq INTEGER,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     uncertain_paths TEXT NOT NULL,
     diff_stats TEXT NOT NULL DEFAULT '',
-    payload BLOB NOT NULL
+    payload BLOB NOT NULL,
+    CHECK ((status = 'committed') = (applied_seq IS NOT NULL)),
+    CHECK (applied_seq IS NULL OR applied_seq > 0),
+    UNIQUE (workspace_root, applied_seq)
 )
 """
 
@@ -98,15 +110,22 @@ ORDER BY transactions.created_at DESC, rowid DESC
 """
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class _HistoryRow:
     """Projection of one transaction row for history-size eviction."""
 
     edit_id: str
     workspace_root: str
+    status: str
     busy: int
+    updated_at: str
+    applied_seq: int | None
+    rowid: int
     is_recent: int
     size: int
+
+
+type _EvictionCandidate = tuple[int, str, int, int, _HistoryRow]
 
 
 def _utc_now() -> datetime:
@@ -168,24 +187,123 @@ def _parse_uncertain(raw: object) -> tuple[str, ...]:
     return tuple(cast(list[str], parsed))
 
 
-def _parse_summary_row(row: tuple[object, ...]) -> TransactionSummary:
-    edit_id, ws, status, busy, diff_stats, created, updated, uncertain = row
+def _parse_edit_id(raw: object) -> EditId:
     try:
-        stored_id = EditId(_require_str(edit_id, "edit ID"))
+        return EditId(_require_str(raw, "edit ID"))
     except InputError as exc:
         raise StorageError(
             StorageErrorCode.STORE_ERROR,
-            f"Corrupt edit ID in state.db: {edit_id!r}",
+            f"Corrupt edit ID in state.db: {raw!r}",
         ) from exc
-    if type(busy) is not int or busy not in (0, 1):
+
+
+def _validate_busy(value: object) -> int:
+    if type(value) is not int or value not in (0, 1):
         raise StorageError(
-            StorageErrorCode.STORE_ERROR, f"Corrupt busy flag in state.db: {busy!r}"
+            StorageErrorCode.STORE_ERROR, f"Corrupt busy flag in state.db: {value!r}"
         )
+    return value
+
+
+def _validate_applied_seq(value: object, edit_id: object) -> int:
+    if type(value) is not int or value <= 0:
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR,
+            f"Corrupt applied_seq for committed edit {edit_id!r}: {value!r}",
+        )
+    return value
+
+
+def _check_committed_sequences(
+    conn: sqlite3.Connection, *, workspace: str | None
+) -> None:
+    invalid = conn.execute(
+        "SELECT edit_id, applied_seq FROM transactions "
+        "WHERE (:workspace IS NULL OR workspace_root = :workspace) "
+        "AND status = 'committed' "
+        "AND (applied_seq IS NULL OR typeof(applied_seq) != 'integer' OR applied_seq <= 0) "
+        "LIMIT 1",
+        {"workspace": workspace},
+    ).fetchone()
+    if invalid is not None:
+        raise StorageError(
+            StorageErrorCode.STORE_ERROR,
+            f"Corrupt applied_seq for committed edit {invalid[0]!r}: {invalid[1]!r}",
+        )
+
+
+def _delete_edit_ids(conn: sqlite3.Connection, victims: list[str]) -> int:
+    deleted = 0
+    for batch in batched(victims, _PRUNE_BATCH_SIZE, strict=False):
+        deleted += conn.execute(
+            "DELETE FROM transactions WHERE edit_id IN (SELECT value FROM json_each(?))",
+            (dumps(batch),),
+        ).rowcount
+    return deleted
+
+
+def _age_committed_victims(
+    rows: list[tuple[str, str, int, str, int]],
+    *,
+    held: set[str],
+    cutoff: str,
+) -> list[str]:
+    """Select the oldest committed prefix per workspace up to the first protected row."""
+    victims: list[str] = []
+    blocked_ws: str | None = None
+    for edit_id, ws, busy, updated_at, _seq in rows:
+        if ws == blocked_ws:
+            continue
+        if updated_at >= cutoff or (busy and ws not in held):
+            blocked_ws = ws
+            continue
+        victims.append(edit_id)
+    return victims
+
+
+def _committed_eviction_candidates(
+    ws_rows: list[_HistoryRow], *, ws_held: bool
+) -> list[_EvictionCandidate]:
+    """Propagate recency and timestamp along one workspace's committed chain."""
+    ws_rows.sort(key=lambda row: row.applied_seq or 0)
+    candidates: list[_EvictionCandidate] = []
+    eff_recent = 0
+    eff_ts = ""
+    for row in ws_rows:
+        if row.busy and not ws_held:
+            break
+        eff_recent = max(eff_recent, row.is_recent)
+        eff_ts = max(eff_ts, row.updated_at)
+        candidates.append((eff_recent, eff_ts, row.applied_seq or 0, row.rowid, row))
+    return candidates
+
+
+def _eviction_candidates(
+    rows: list[_HistoryRow], held: set[str]
+) -> list[_EvictionCandidate]:
+    """Build suffix-closed committed and independent non-committed eviction candidates."""
+    candidates: list[_EvictionCandidate] = []
+    committed_by_ws: defaultdict[str, list[_HistoryRow]] = defaultdict(list)
+    for row in rows:
+        if row.status == TransactionStatus.COMMITTED:
+            committed_by_ws[row.workspace_root].append(row)
+        elif not row.busy or row.workspace_root in held:
+            candidates.append((row.is_recent, row.updated_at, 0, row.rowid, row))
+    for ws, ws_rows in committed_by_ws.items():
+        candidates.extend(_committed_eviction_candidates(ws_rows, ws_held=ws in held))
+    candidates.sort(key=lambda item: item[:4])
+    return candidates
+
+
+def _parse_summary_row(row: tuple[object, ...]) -> TransactionSummary:
+    edit_id, ws, status, busy, diff_stats, created, updated, uncertain = row
+    stored_id = _parse_edit_id(edit_id)
+    busy_flag = _validate_busy(busy)
     return TransactionSummary(
         edit_id=stored_id,
         workspace_root=_require_str(ws, "workspace_root"),
         status=TransactionStatus.parse(_require_str(status, "status")),
-        busy=bool(busy),
+        busy=bool(busy_flag),
         created_at=_parse_ts(created),
         updated_at=_parse_ts(updated),
         uncertain_paths=_parse_uncertain(uncertain),
@@ -230,9 +348,11 @@ class _PublicationGuard:
 
 
 @contextmanager
-def _immediate(conn: sqlite3.Connection) -> Generator[sqlite3.Connection]:
-    """Run a BEGIN IMMEDIATE transaction with COMMIT and safe ROLLBACK on failure."""
-    conn.execute("BEGIN IMMEDIATE")
+def _sqlite_tx(
+    conn: sqlite3.Connection, statement: str
+) -> Generator[sqlite3.Connection]:
+    """Run one SQLite transaction with COMMIT and safe ROLLBACK on failure."""
+    conn.execute(statement)
     try:
         yield conn
         conn.execute("COMMIT")
@@ -240,6 +360,18 @@ def _immediate(conn: sqlite3.Connection) -> Generator[sqlite3.Connection]:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         raise
+
+
+def _read_transaction(
+    conn: sqlite3.Connection,
+) -> AbstractContextManager[sqlite3.Connection]:
+    """Run a single BEGIN read snapshot with COMMIT and safe ROLLBACK on failure."""
+    return _sqlite_tx(conn, "BEGIN")
+
+
+def _immediate(conn: sqlite3.Connection) -> AbstractContextManager[sqlite3.Connection]:
+    """Run a BEGIN IMMEDIATE transaction with COMMIT and safe ROLLBACK on failure."""
+    return _sqlite_tx(conn, "BEGIN IMMEDIATE")
 
 
 def _insert_blobs(
@@ -318,7 +450,7 @@ class SqliteTransactionStore:
             yield conn
 
     def _check_row_access(
-        self, edit_id: EditId, ws: str, busy: int, uncertain_raw: str
+        self, edit_id: EditId, ws: str, busy: int, uncertain_raw: object
     ) -> None:
         if ws != self._workspace_root:
             raise TransactionError(
@@ -427,13 +559,19 @@ class SqliteTransactionStore:
 
     def _fetch_row(
         self, conn: sqlite3.Connection, edit_id: EditId
-    ) -> tuple[str, str, int, str, str, str] | None:
+    ) -> tuple[object, object, object, object, object, object, object] | None:
         row = conn.execute(
-            "SELECT workspace_root, status, busy, updated_at, uncertain_paths, json(payload) "
+            "SELECT workspace_root, status, busy, applied_seq, updated_at, uncertain_paths, json(payload) "
             "FROM transactions WHERE edit_id = ?",
             (edit_id,),
         ).fetchone()
-        return None if row is None else cast(tuple[str, str, int, str, str, str], row)
+        return (
+            None
+            if row is None
+            else cast(
+                tuple[object, object, object, object, object, object, object], row
+            )
+        )
 
     def _fetch_blobs(self, conn: sqlite3.Connection, edit_id: EditId) -> list[bytes]:
         rows = conn.execute(
@@ -450,29 +588,109 @@ class SqliteTransactionStore:
             blobs.append(data)
         return blobs
 
-    def _read_checked(
-        self, edit_id: EditId
-    ) -> tuple[TransactionStatus, TransactionRecord] | None:
-        """Read metadata, payload and blobs in the same snapshot even during GC."""
-        edit_id = EditId(edit_id)
-        with self._connection(f"reading '{edit_id}'") as conn, conn:
-            conn.execute("BEGIN")
+    def _check_later_busy(
+        self, conn: sqlite3.Connection, edit_id: EditId, applied_seq: int
+    ) -> None:
+        busy_rows = conn.execute(
+            "SELECT edit_id, busy, uncertain_paths FROM transactions "
+            "WHERE workspace_root = ? AND busy != 0 AND edit_id != ? "
+            "AND (applied_seq IS NULL OR applied_seq > ?) "
+            "ORDER BY coalesce(applied_seq, ?) DESC, updated_at DESC, rowid DESC",
+            (self._workspace_root, edit_id, applied_seq, _MAX_SQLITE_INT64),
+        ).fetchall()
+        if not busy_rows:
+            return
+        for _, busy, _ in busy_rows:
+            _validate_busy(busy)
+        newest_busy_id = _parse_edit_id(busy_rows[0][0])
+        uncertain = tuple(
+            dict.fromkeys(
+                path
+                for raw_id, _, raw_uncertain in busy_rows
+                for _ in (_parse_edit_id(raw_id),)
+                for path in _parse_uncertain(raw_uncertain)
+            )
+        )
+        raise TransactionError.incomplete(
+            f"Cannot undo '{edit_id}' while later edit '{newest_busy_id}' is incomplete. "
+            f"Recover or clear '{newest_busy_id}' first.",
+            uncertain_paths=uncertain,
+        )
+
+    def _load_later_committed(
+        self, conn: sqlite3.Connection, edit_id: EditId, applied_seq: object
+    ) -> tuple[AppliedEdit, ...]:
+        seq = _validate_applied_seq(applied_seq, edit_id)
+        _check_committed_sequences(conn, workspace=self._workspace_root)
+        self._check_later_busy(conn, edit_id, seq)
+        later_rows = conn.execute(
+            "SELECT edit_id, applied_seq, updated_at, json(payload) FROM transactions "
+            "WHERE workspace_root = ? AND status = 'committed' AND applied_seq > ? "
+            "ORDER BY applied_seq ASC",
+            (self._workspace_root, seq),
+        ).fetchall()
+        later: list[AppliedEdit] = []
+        for raw_id, later_seq, updated_raw, payload_json in later_rows:
+            later_id = _parse_edit_id(raw_id)
+            _validate_applied_seq(later_seq, later_id)
+            _parse_ts(updated_raw)
+            later_blobs = self._fetch_blobs(conn, later_id)
+            later_rec = decode_record(
+                _require_str(payload_json, "payload"), later_blobs
+            )
+            if not isinstance(later_rec, CommittedTransaction):
+                raise StorageError(
+                    StorageErrorCode.STORE_ERROR,
+                    f"Committed edit '{later_id}' has non-committed payload.",
+                )
+            later.append(AppliedEdit(edit_id=later_id, transaction=later_rec))
+        return tuple(later)
+
+    def _read_snapshot(
+        self, conn: sqlite3.Connection, edit_id: EditId, *, load_later: bool
+    ) -> tuple[TransactionStatus, TransactionRecord, tuple[AppliedEdit, ...]] | None:
+        """Read target and any required later committed edits in one BEGIN snapshot."""
+        with _read_transaction(conn):
             row = self._fetch_row(conn, edit_id)
             if row is None:
                 return None
-            ws, status, busy, updated_raw, uncertain_raw, payload_json = row
-            self._check_row_access(edit_id, ws, busy, uncertain_raw)
-            state = TransactionStatus.parse(status)
+            ws, status, busy, applied_seq, updated_raw, uncertain_raw, payload_json = (
+                row
+            )
+            self._check_row_access(
+                edit_id,
+                _require_str(ws, "workspace_root"),
+                _validate_busy(busy),
+                uncertain_raw,
+            )
+            state = TransactionStatus.parse(_require_str(status, "status"))
+            if state is TransactionStatus.COMMITTED:
+                _validate_applied_seq(applied_seq, edit_id)
             _parse_ts(updated_raw)
             blobs = self._fetch_blobs(conn, edit_id)
-        record = decode_record(payload_json, blobs)
-        if (state is TransactionStatus.COMMITTED) != isinstance(
-            record, CommittedTransaction
-        ):
-            raise StorageError(
-                StorageErrorCode.STORE_ERROR, "Transaction status and payload disagree."
-            )
-        return state, record
+            record = decode_record(_require_str(payload_json, "payload"), blobs)
+            if (state is TransactionStatus.COMMITTED) != isinstance(
+                record, CommittedTransaction
+            ):
+                raise StorageError(
+                    StorageErrorCode.STORE_ERROR,
+                    "Transaction status and payload disagree.",
+                )
+            later: tuple[AppliedEdit, ...] = ()
+            if (
+                load_later
+                and isinstance(record, CommittedTransaction)
+                and record.needs_later_history
+            ):
+                later = self._load_later_committed(conn, edit_id, applied_seq)
+            return state, record, later
+
+    def _read_checked(
+        self, edit_id: EditId, *, load_later: bool = False
+    ) -> tuple[TransactionStatus, TransactionRecord, tuple[AppliedEdit, ...]] | None:
+        edit_id = EditId(edit_id)
+        with self._connection(f"reading '{edit_id}'") as conn:
+            return self._read_snapshot(conn, edit_id, load_later=load_later)
 
     def require(self, edit_id: EditId) -> tuple[TransactionStatus, TransactionRecord]:
         """See TransactionStore.require."""
@@ -482,7 +700,34 @@ class SqliteTransactionStore:
                 TransactionCode.EDIT_EXPIRED,
                 f"Edit ID '{edit_id}' not found or expired.",
             )
+        return loaded[0], loaded[1]
+
+    def require_for_query(
+        self, edit_id: EditId, *, need_undo_history: bool
+    ) -> tuple[TransactionStatus, TransactionRecord, tuple[AppliedEdit, ...]]:
+        """See TransactionStore.require_for_query."""
+        loaded = self._read_checked(edit_id, load_later=need_undo_history)
+        if loaded is None:
+            raise TransactionError(
+                TransactionCode.EDIT_EXPIRED,
+                f"Edit ID '{edit_id}' not found or expired.",
+            )
         return loaded
+
+    def load_for_undo(
+        self, edit_id: EditId
+    ) -> tuple[CommittedTransaction, tuple[AppliedEdit, ...]] | None:
+        """See TransactionStore.load_for_undo."""
+        loaded = self._read_checked(edit_id, load_later=True)
+        if loaded is None:
+            return None
+        _, record, later = loaded
+        if not isinstance(record, CommittedTransaction):
+            raise StorageError(
+                StorageErrorCode.STORE_ERROR,
+                f"Expected committed transaction for {edit_id}.",
+            )
+        return record, later
 
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
         """See TransactionStore.get_if_present."""
@@ -529,22 +774,50 @@ class SqliteTransactionStore:
                 TransactionCode.EDIT_EXPIRED, f"Edit ID '{edit_id}' is unavailable."
             )
 
+    def _next_applied_seq(self, conn: sqlite3.Connection, edit_id: EditId) -> int:
+        _check_committed_sequences(conn, workspace=self._workspace_root)
+        raw_max = conn.execute(
+            "SELECT max(applied_seq) FROM transactions WHERE workspace_root = ?",
+            (self._workspace_root,),
+        ).fetchone()[0]
+        if raw_max is None:
+            return 1
+        seq_max = _validate_applied_seq(raw_max, edit_id)
+        if seq_max >= _MAX_SQLITE_INT64:
+            raise StorageError(
+                StorageErrorCode.STORE_ERROR,
+                f"applied_seq overflow for workspace '{self._workspace_root}': {seq_max}",
+            )
+        return seq_max + 1
+
     def _finish_publication(self, edit_id: EditId, record: TransactionRecord) -> None:
         json_text, blobs = encode_record(record)
         now = normalize_utc(self._clock()).isoformat()
-        status = (
-            TransactionStatus.COMMITTED
-            if isinstance(record, CommittedTransaction)
-            else TransactionStatus.UNDONE
-        )
-        totals = record.diff_stats if isinstance(record, CommittedTransaction) else None
         with self._transaction(f"completing '{edit_id}'") as conn:
-            cur = conn.execute(
-                "UPDATE transactions SET status = ?, busy = 0, updated_at = ?, uncertain_paths = '[]', "
-                "diff_stats = coalesce(?, diff_stats), payload = jsonb(?) "
-                "WHERE edit_id = ? AND workspace_root = ? AND busy = 1",
-                (status, now, totals, json_text, edit_id, self._workspace_root),
-            )
+            if isinstance(record, CommittedTransaction):
+                next_seq = self._next_applied_seq(conn, edit_id)
+                cur = conn.execute(
+                    "UPDATE transactions SET status = 'committed', busy = 0, "
+                    "applied_seq = coalesce(applied_seq, ?), updated_at = ?, "
+                    "uncertain_paths = '[]', diff_stats = ?, payload = jsonb(?) "
+                    "WHERE edit_id = ? AND workspace_root = ? AND busy = 1",
+                    (
+                        next_seq,
+                        now,
+                        record.diff_stats,
+                        json_text,
+                        edit_id,
+                        self._workspace_root,
+                    ),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE transactions SET status = 'undone', busy = 0, "
+                    "applied_seq = NULL, updated_at = ?, uncertain_paths = '[]', "
+                    "payload = jsonb(?) "
+                    "WHERE edit_id = ? AND workspace_root = ? AND busy = 1",
+                    (now, json_text, edit_id, self._workspace_root),
+                )
             if cur.rowcount != 1:
                 raise StorageError(
                     StorageErrorCode.STORE_ERROR,
@@ -625,6 +898,15 @@ class SqliteTransactionStore:
             rows = conn.execute(sql, params).fetchall()
         return tuple(_parse_summary_row(row) for row in rows)
 
+    def busy_edit_ids(self, workspace_root: str) -> frozenset[EditId]:
+        """Return edit IDs currently marked busy=1 for one canonical workspace root."""
+        with self._connection("listing busy edits") as conn:
+            rows = conn.execute(
+                "SELECT edit_id FROM transactions WHERE workspace_root = ? AND busy = 1",
+                (workspace_root,),
+            ).fetchall()
+        return frozenset(_parse_edit_id(row[0]) for row in rows)
+
     def _cutoff(self, age: timedelta | None) -> str | None:
         if age is None:
             return None
@@ -638,7 +920,7 @@ class SqliteTransactionStore:
     def _collect_age(
         self, conn: sqlite3.Connection, workspace: str | None, cutoff: str | None
     ) -> int:
-        """Delete aged rows; non-busy (`busy = 0`) rows may be collected without WorkspaceLock."""
+        """Delete aged rows, keeping committed history suffix-closed per workspace."""
         if cutoff is None:
             return 0
         scope = {"workspace": workspace, "cutoff": cutoff}
@@ -651,12 +933,23 @@ class SqliteTransactionStore:
             )
         }
         with self._lock_roots(roots) as held, _immediate(conn):
+            _check_committed_sequences(conn, workspace=workspace)
             deleted = conn.execute(
                 "DELETE FROM transactions WHERE (:workspace IS NULL OR workspace_root = :workspace) "
-                "AND updated_at < :cutoff AND (busy = 0 OR workspace_root IN (SELECT value FROM json_each(:held)))",
+                "AND status != 'committed' AND updated_at < :cutoff "
+                "AND (busy = 0 OR workspace_root IN (SELECT value FROM json_each(:held)))",
                 {**scope, "held": dumps(sorted(held))},
-            )
-            return deleted.rowcount
+            ).rowcount
+            committed_rows = conn.execute(
+                "SELECT edit_id, workspace_root, busy, updated_at, applied_seq "
+                "FROM transactions "
+                "WHERE (:workspace IS NULL OR workspace_root = :workspace) "
+                "AND status = 'committed' "
+                "ORDER BY workspace_root, applied_seq ASC",
+                scope,
+            ).fetchall()
+            victims = _age_committed_victims(committed_rows, held=held, cutoff=cutoff)
+            return deleted + _delete_edit_ids(conn, victims)
 
     @contextmanager
     def _registration(
@@ -678,11 +971,7 @@ class SqliteTransactionStore:
                 yield ()
                 return
             victims, recent = self._evictions(rows, held, excess)
-            for batch in batched(victims, _PRUNE_BATCH_SIZE, strict=False):
-                conn.execute(
-                    "DELETE FROM transactions WHERE edit_id IN (SELECT value FROM json_each(?))",
-                    (dumps(batch),),
-                )
+            _delete_edit_ids(conn, victims)
             yield (
                 (
                     f"History size limit removed {recent} recent edit(s) across workspaces.",
@@ -695,13 +984,11 @@ class SqliteTransactionStore:
     def _evictions(
         rows: list[_HistoryRow], held: set[str], excess: int
     ) -> tuple[list[str], int]:
-        """Collect old records first, then just enough recent records to meet the target."""
+        """Collect old records first, then recent records while keeping committed history suffix-closed."""
         recent = 0
         victims: list[str] = []
-        for row in rows:
-            if row.busy and row.workspace_root not in held:
-                continue
-            if row.is_recent and excess <= 0:
+        for eff_recent, _eff_ts, _seq, _rowid, row in _eviction_candidates(rows, held):
+            if eff_recent and excess <= 0:
                 break
             victims.append(row.edit_id)
             recent += row.is_recent
@@ -717,14 +1004,39 @@ class SqliteTransactionStore:
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         if pages * page_size <= _HISTORY_TARGET_BYTES:
             return []
+        _check_committed_sequences(conn, workspace=None)
         raw_rows = conn.execute(
-            "SELECT edit_id, workspace_root, busy, (:cutoff IS NULL OR updated_at >= :cutoff), "
+            "SELECT edit_id, workspace_root, status, busy, updated_at, applied_seq, rowid, "
+            "(:cutoff IS NULL OR updated_at >= :cutoff), "
             "length(payload) + coalesce("
             "(SELECT sum(length(data)) FROM payload_blobs b WHERE b.edit_id = t.edit_id), 0) "
             "FROM transactions t ORDER BY updated_at, rowid",
             {"cutoff": cutoff},
         ).fetchall()
-        return [_HistoryRow(*row) for row in raw_rows]
+        return [
+            _HistoryRow(
+                edit_id=edit_id,
+                workspace_root=workspace_root,
+                status=status,
+                busy=busy,
+                updated_at=updated_at,
+                applied_seq=applied_seq,
+                rowid=rowid,
+                is_recent=is_recent,
+                size=size,
+            )
+            for (
+                edit_id,
+                workspace_root,
+                status,
+                busy,
+                updated_at,
+                applied_seq,
+                rowid,
+                is_recent,
+                size,
+            ) in raw_rows
+        ]
 
     def _opportunistic_sweep(self, cutoff: str | None) -> None:
         """Defer age-based cleanup on SQLite contention."""

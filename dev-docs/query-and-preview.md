@@ -36,7 +36,7 @@ Live queries are read-only and create no state files or locks. Saved-edit querie
 
 See the [generated query options](../docs/src/content/docs/reference/cli.md#mdrefit-query) for syntax and defaults. Choose at most one of `-e` and `--fail-if-any`. A match with `--fail-if-any` takes precedence over skipped paths, which take precedence over an empty result with `-e`. See [exit codes](../docs/src/content/docs/reference/cli.md#exit-codes).
 
-Patch export requires a bare edit reference without selection, traversal filters, paging or clipping. For a new edit, `prepare --result EXPR` selects from the saved review. Within a step, `-s` generates input.
+Patch export requires a bare edit reference or `mdrefit prepare -F patch`, without selection, traversal filters, paging or clipping. For a new edit, `prepare --result EXPR` selects from the saved review. Within a step, `-s` generates input.
 
 ### MCP query and pagination
 
@@ -104,23 +104,31 @@ Match either endpoint of a move with `.path` and `.old_path`. Keep every matchin
 
 Only stdout determines the default format. Terminals use `text`, pipes and files use `ndjson`. Explicit `-F` overrides both. Color and stdin never select a format.
 
-JSON and unfiltered NDJSON include the review ID and warnings in the result. Selected text and NDJSON send them to stderr. A no-op has no ID. If rendering fails after registration, report the saved ID so the caller can recover.
+JSON and unfiltered NDJSON include the review ID and warnings in the result. Selected text and NDJSON, as well as `raw`, `table`, `patch`, and full saved-review `text`, send the edit ID and warnings to stderr. A no-op has no ID. If rendering fails after registration, report the saved ID so the caller can recover.
 
 See the [output reference](../docs/src/content/docs/reference/output-formats.md) for result shapes and the [CLI export tests](../tests/cli/e2e/test_exports.py) for exact bytes and failure behavior.
 
 ## Using query results as edit input
 
-Evaluate jq against the current draft at each step. Preserve one string verbatim, join several with LF and reject non-strings or incomplete scans. A replacement needs at least one result. An explicit empty string clears the body. A copy without a selector transfers the source node. See the [edit input tests](../tests/cli/e2e/test_generated_content.py).
+Evaluate jq against the current draft at each step. Preserve one string verbatim, join several with LF and reject non-strings or incomplete scans. Generated content needs at least one result across insert, copy and update. An explicit empty string produces empty text. A copy without a selector transfers the source node. See the [edit input tests](../tests/cli/e2e/test_generated_content.py).
 
 ### Generate a contents list
 
-Bind link helpers and `toc` to the receiving document. Exclude the receiver when generating its own index. Updating a section body requires an existing heading. Insertion under a heading requires one complete subtree. See the [contents workflow](../docs/src/content/docs/guides/advanced-workflows.md#create-and-refresh-a-contents-section).
+Bind link helpers and `toc` to the receiving document in generated edits. Exclude the receiver when generating its own index. Updating a section body requires an existing heading. Insertion under a heading requires one complete subtree. See the [contents workflow](../docs/src/content/docs/guides/advanced-workflows.md#create-and-refresh-a-contents-section).
 
-The link helpers and `toc` share one origin. They collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. Empty slugs omit the `#`. The [origin examples](../docs/src/content/docs/guides/querying-with-jq.md#choose-where-a-link-starts) show the same target from several locations. An origin need not exist. For example, `md_link_from("guides/index.md")` on the Install section of `docs/setup.md` gives `[Install](../docs/setup.md#install)`.
+The link helpers and `toc` share one origin rule:
 
-Choose an origin inside the workspace. URLs, drive paths, absolute paths other than `"/"` and `..` components fail with `INVALID_QUERY`. Link checks and repairs leave site-root URLs alone.
+- Document query: local `#slug` fragments for sections and workspace-relative paths for the document itself.
+- Section query: local `#slug` fragments.
+- Directory query: paths relative to the selected directory for files, documents and sections, including external and cross-drive directory queries.
+- Generated edit: paths relative to the receiving document, with local `#slug` fragments for same-document sections.
+- `md_link_from($origin)`: the explicit workspace-relative document, directory ending in `/`, `"."` or `"/"`.
 
-The target may come from an absolute read. A relative link across drives or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
+Both link helpers collapse multiline titles, escape labels, unescape VFS path components and URI-encode them. Empty slugs omit the `#`. The [origin examples](../docs/src/content/docs/guides/querying-with-jq.md#choose-where-a-link-starts) show the same target from several locations. An origin need not exist. For example, `md_link_from("guides/index.md")` on the Install section of `docs/setup.md` gives `[Install](../docs/setup.md#install)`.
+
+Choose an `md_link_from` origin inside the workspace. URLs, drive paths, absolute paths other than `"/"` and `..` components fail with `INVALID_QUERY`. Link checks and repairs leave site-root URLs alone.
+
+The target may come from an absolute read. A relative link across drives to a workspace origin (generated edits or `md_link_from`) or a site URL to a file outside the workspace fails with `INVALID_QUERY`. Ordinary reads remain available.
 
 The jq adapter reserves the variable name `__mdrefit` for link paths. It rejects a conflicting user binding before opening the workspace.
 
@@ -157,7 +165,7 @@ The [edit reference](../docs/src/content/docs/reference/query-fields.md#edit-fie
 Export **before applying** for the forward patch. After apply, the patch describes undo. Use fresh output filenames outside the workspace.
 
 - **Patch.** `-F patch` exports a unified diff. On an identical base the patch reproduces names, BOM, CRLF and missing final newlines. `-F patch` applies Git quoting consistently in file and rename headers when a path contains ASCII control characters, spaces (`[\x00-\x20\x7f]`), `"` or `\`. MCP accepts [V4A hunks](./architecture-scenarios.md#s12-apply-a-two-hunk-v4a-patch) as input.
-- **Raw.** Bare file and section queries preserve original line endings in live and projected reads. Whole-file reads include any BOM. `-F raw` serializes a single selected string from `-s` without decoration or an added newline. Use JSON for multiple results and a byte-preserving transfer for opaque files.
+- **Raw.** Bare file and section queries preserve original line endings in live and projected reads. Whole-file reads include any BOM. `-F raw` supports bare live reads without `-s` and serializes a single complete scalar (`str | bool | int | float | None`, using JSON spelling for booleans and finite numbers and zero bytes for `null`) without decoration or an added newline. Use JSON for multiple results and a byte-preserving transfer for opaque files.
 - **Streams.** Raw and patch output keep warnings and the resolved ID on stderr. Selected `-F text` appends one LF only when the value lacks a final LF. An empty string gets one LF. Preserve existing line endings, extra newlines and trailing spaces in plain output. Terminal highlighting can expand tabs and normalize line endings or control characters. Use `-F raw` for exact exports.
 
 Patch export fails before emitting any bytes for partial selection, paging, clipping, binary content changes (including additions and deletions) or changes to empty leaf directories, even within a larger tree move. Check the directory entries in the preview and use the saved ID to publish the complete edit.

@@ -118,7 +118,7 @@ Removal always checks for dangling links. A V4A patch targets a document after f
 
 For `move`, `copy`, `remove` and `update`, pass paths as CLI arguments or as a JSON `paths` array of strings, even for one path (`["a.md"]`). Both adapters parse the strings into `VfsPath` values. An empty array raises `InputError(INVALID_OPERATION)`. A removal can mix node kinds. See [matching an update](#matching-an-update) for per-path validation. A patch takes one `path` string and keeps all hunks together.
 
-Apply the [CLI separator rules](./query-and-preview.md#views-and-scope) to positional paths, `--from-lines`, `--to`, `--from` and the direct `--old` and `--new` paths for `file_link`. Keep sibling names, jq expressions, text and JSON inputs intact.
+Apply the [CLI separator rules](./query-and-preview.md#views-and-scope) to positional paths, `--from-lines`, `--to`, `--from` and the direct `--old` and `--new` paths for `file_link`. Normalize `--before` backslashes only when the value is not heading-prefixed (such as `## C:\notes.md#tip`) and the normalized result parses as a document fragment anchor; keep sibling names, jq expressions, text and JSON inputs intact.
 
 Each path expands in order to a single-path step with the same options. `mdrefit prepare remove a.md b.md` means `mdrefit prepare remove a.md + remove b.md`. Resolve each path against the draft left by the preceding step, including link repairs. A failed step rejects the entire edit.
 
@@ -160,7 +160,7 @@ Move and copy accept sections, frontmatter, closing reference blocks, documents,
 #### Insertions, generated content, and link repair
 
 - **Insertion.** Supply a section, a complete document at a vacant Markdown path, the raw YAML/TOML frontmatter interior or a closing block of [reference definitions](./query-and-preview.md#reference-definitions). When adding a section and definitions together, insert the section first and the definitions at `@references` in a separate step.
-- **Generated content.** For `insert.content` or `update.new`, pass a string or `{"root":"guide.md","select":"toc(3)"}`. For `copy`, provide `select` to generate Markdown from each source in order. Without `select`, copy transfers the original node. The source supplies the query root. The destination supplies the origin for links in [generated lists](./query-and-preview.md#generate-a-contents-list). An update needs at least one result. Emit `""` to clear text intentionally.
+- **Generated content.** For `insert.content` or `update.new`, pass a string or `{"root":"guide.md","select":"toc(3)"}`. For `copy`, provide `select` to generate Markdown from each source in order. Without `select`, copy transfers the original node. The source supplies the query root. The destination supplies the origin for links in [generated lists](./query-and-preview.md#generate-a-contents-list). Generated content needs at least one result. Emit `""` to produce empty text intentionally.
 - **Link repair.** Transfers, insertion and heading updates repair inbound links and rebase relative links by default. Opt out with `repair_links=False` (`--no-repair-links`). On all its operations, the CLI accepts `--include-ignored GLOB` (`include_ignored_glob`) for discovery and backlink scans. When repairing links for an explicitly ignored operand without this option, preview warns that ignored files were skipped.
 
 #### Matching an update
@@ -346,7 +346,7 @@ The CLI and MCP share operation validation. An invalid combination of options, s
 MCP tool errors and CLI `--error-format json` share the diagnostic fields below. The CLI writes one JSON object to stderr, including when another global option fails to parse. If storage emitted warnings during the failed command, the CLI includes them in an optional `warnings` array of strings. These are separate from a commit error's `cleanup_warnings`. On success, storage warnings remain visible on stderr. Ctrl+C exits with code 130 and prints a text diagnostic even in JSON error mode.
 
 - `error`: `"InputError"`, `"ConflictError"`, `"StorageError"`, `"TransactionError"`, or `"CommitError"`.
-- `code`: `InputErrorCode`, `Reason`, `StorageErrorCode`, or `TransactionCode` (`CommitError` always sets `code` to `TransactionCode.WRITE_FAILED`; `ConflictError` sets both `code` and `reason` to `Reason.value`).
+- `code`: `InputErrorCode`, `Reason` (`"missing"`, `"ambiguous"`, `"occupied"`, `"modified"`, `"constraint"`), `StorageErrorCode`, or `TransactionCode` (`CommitError` always sets `code` to `TransactionCode.WRITE_FAILED`; `ConflictError` sets both `code` and `reason` to `Reason.value`).
 - `message`: human-readable description.
 - Optional fields: `reason` (`Reason`, always present on `ConflictError` and optionally on `TransactionError`), `path` and `cleanup_warnings` (on `CommitError`), and `uncertain_paths` (on `EDIT_INCOMPLETE`).
 
@@ -364,7 +364,7 @@ Both input flags accept a filename or `-` for stdin. Choose the form that matche
 | Targets | `mdrefit prepare <op> --from-json -` | A JSON array of path strings or one JSON string per line (NDJSON). LF and CRLF separate records. Unicode separators inside strings are data. Transfers require `--to`. |
 | Plain paths | `mdrefit prepare <op> --from-lines -` | One virtual address per line. Remove only LF or CRLF and skip empty lines. Spaces in names survive. |
 
-Only `move`, `copy`, `update` and `remove` accept target streams. Choose exactly one source of targets per subcommand (positional, JSON or lines). An empty stream raises `ConflictError(Reason.MISSING)`. A JSON array with no records (`[]`) raises `InputError(INVALID_OPERATION)`.
+Only `move`, `copy`, `update` and `remove` accept target streams. Choose exactly one source of targets per subcommand (positional, JSON or lines). Both an empty stream and a JSON array with no records (`[]`) raise `ConflictError(Reason.MISSING)`.
 
 With `-s 'traverse_fs | files | .path'`, a terminal shows one path per line. A pipe carries JSON strings by default. Use `-F text` with `--from-lines -` for plain paths. For a structured edit page, extract `.items[].path` with jq. See [shell pipelines](../docs/src/content/docs/guides/cli-workflows.md#compose-shell-pipelines) for Windows path separators, escaping and safe handling of producer failures. The following examples assume simple filenames without literal brackets.
 
@@ -434,7 +434,7 @@ Reuse the [architecture diagram](./architecture.md#layered-architecture) and the
 #### Parsing and validation
 
 - Let [Cyclopts](https://cyclopts.readthedocs.io/en/stable/app_calling.html) return command results to the entry point. Handle errors and interrupts once and return the documented exit code.
-- Accept [global options](https://cyclopts.readthedocs.io/en/stable/meta_app.html) such as `-W PATH` after subcommands. Isolate streams, formatting, workspace, stdin ownership and dependencies per invocation.
+- Accept [global options](https://cyclopts.readthedocs.io/en/stable/meta_app.html) such as `-W PATH` either before the command or after a subcommand's positional arguments (not between a subcommand and its positional arguments). Isolate streams, formatting, workspace, stdin ownership and dependencies per invocation.
 - Follow [Cyclopts command chaining](https://cyclopts.readthedocs.io/en/stable/command_chaining.html) for the delimiter. Collect [subcommand](https://cyclopts.readthedocs.io/en/stable/commands.html) results at the meta-command. Resolve shared options once, check stdin ownership across steps and validate each [discriminated operation](https://docs.pydantic.dev/latest/concepts/unions/). Expand path lists into ordered single-path steps in [operations.py](../src/mdrefit/operations.py) before calling the backend once. Because `+` splits steps before option parsing, pass a literal `+` value via `--content=+`, `--new=+`, `--content-file`, `--new-file`, `--from-json` or MCP.
 - Accept positions like `-1` and query roots like `-1/docs` without interpreting them as switches. Unknown options such as `--bogus` still exit with `2`. Group commands under [Inspect, Edit, Transactions and Server](https://cyclopts.readthedocs.io/en/stable/groups.html). Share `MdrefitError.to_json()` and use `ExitCode.from_error` in the CLI.
 

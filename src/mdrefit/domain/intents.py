@@ -228,13 +228,6 @@ class Update:
                 f"A heading update requires a section: {target}",
             )
         if target.is_metadata or target.is_references:
-            if self.scope is UpdateScope.PROSE or (
-                target.is_metadata and self.scope is UpdateScope.FILE_LINK
-            ):
-                raise InputError(
-                    InputErrorCode.INVALID_OPERATION,
-                    f"Scope {self.scope.value!r} cannot target {target.name}. Use body or all.",
-                )
             return
         if (
             self.scope is UpdateScope.ALL
@@ -308,7 +301,7 @@ def _validate_file_link_endpoint(text: str) -> None:
         raise InputError(InputErrorCode.INVALID_PATH, f"Not a physical path: {path}")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class PatchHunk:
     """One line-oriented V4A patch hunk with optional anchors and EOF pin."""
 
@@ -340,11 +333,6 @@ class Patch:
             raise InputError(
                 InputErrorCode.INVALID_OPERATION,
                 "A patch requires a nonempty sequence of hunks",
-            )
-        if self.target.is_metadata:
-            raise InputError(
-                InputErrorCode.INVALID_OPERATION,
-                "Patch the body or @references, not frontmatter",
             )
         if any(hunk.eof for hunk in self.hunks[:-1]):
             raise InputError(InputErrorCode.INVALID_OPERATION, "V4A hunk follows EOF")

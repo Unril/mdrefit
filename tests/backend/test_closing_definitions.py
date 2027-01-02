@@ -10,7 +10,7 @@ from mdrefit.errors import Reason
 from mdrefit.storage.filesystem import Snapshot
 from tests.assertions import raises_conflict
 
-from .support import commit, move_file, plan, publish
+from .support import commit, move_file, plan, prepare_undo, publish
 
 
 def _assert_notes_round_trip(
@@ -21,7 +21,7 @@ def _assert_notes_round_trip(
     tx, _ = plan(base, operations)
     committed, applied = commit(base, tx)
     assert applied.files[path] == expected
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_last_body_and_closing_definitions_have_independent_ownership() -> None:
@@ -96,7 +96,7 @@ def test_transfer_closing_definitions_rebases_links_and_roundtrips(
         == b"# B\n\n[b]: b.png\n[a]: docs/image.png\n[c]: docs/more.md\n"
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -138,7 +138,7 @@ def test_departing_definitions_warn_only_for_resolved_donor_uses(
     )
     committed, applied = commit(base, tx)
     assert applied.files[donor] == use + b"\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -176,7 +176,7 @@ def test_transfer_multiline_definition_preserves_layout_and_rebases_destination(
         b'[c]: ../image.png "my\n  title"\n[d\ne]: ../image.png\n[f\\]g]: ../image.png\n'
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_copy_definitions_preserves_donor_uses_without_a_split_warning() -> None:
@@ -229,7 +229,7 @@ def test_definition_updates_warn_for_lost_normalized_labels(
         is warn
     )
     committed, applied = commit(base, tx)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize("copied", [False, True])
@@ -263,7 +263,7 @@ def test_section_transfer_keeps_its_parsed_definition_without_a_split_warning(
     else:
         assert b"# Guide" not in applied.files[PurePosixPath("a.md")]
         assert b"[one]: one.md" not in applied.files[PurePosixPath("a.md")]
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 @pytest.mark.parametrize(
@@ -317,7 +317,7 @@ def test_duplicate_omission_does_not_transfer_an_orphan_separator_to_the_receive
     assert (
         applied.files[target] == b"[First]: image.png\n\n# Footer\n\n[one]: icon.png\n"
     )
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_literal_insert_rejects_conflicting_normalized_labels() -> None:
@@ -367,7 +367,7 @@ def test_equivalent_label_is_skipped_before_rebasing_a_retained_definition(
         == b'[first]: image.png "Receiver title"\n[keep]: docs/new.png\n'
     )
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_copy_definitions_rejects_normalized_conflicts() -> None:
@@ -395,7 +395,7 @@ def test_merge_keeps_combined_definitions_after_new_sections() -> None:
     tx, _ = plan(base, (move_file(donor, target),))
     committed, applied = commit(base, tx)
     assert applied.files[target] == b"# B\n\n# A\n\n[b]: y\n[a]: x\n"
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_undo_restores_embedded_definitions_as_part_of_a_removed_section() -> None:

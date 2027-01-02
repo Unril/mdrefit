@@ -21,7 +21,6 @@ from mdrefit.domain.paths import (
 from mdrefit.domain.text import (
     FileTextFormat,
     Span,
-    contains_offset,
     line_offsets,
     merge_overlapping_spans,
     missing_blank_separator,
@@ -168,7 +167,7 @@ def test_merge_overlapping_spans_invariants(spans: list[Span], probe: int) -> No
         assert prev[1] <= curr[0]
     assert merge_overlapping_spans(merged) == merged
     expected = any(start <= probe < end for start, end in spans)
-    assert contains_offset(merged, probe) is expected
+    assert any(start <= probe < end for start, end in merged) is expected
     # Adjacent non-straddled boundaries must remain unmerged.
     boundaries = {pos for start, end in spans for pos in (start, end)}
     for boundary in boundaries:

@@ -1,9 +1,11 @@
 """Tests for Heading, Section, and Document invariants, nesting, and fences."""
 
 from pathlib import PurePosixPath
+from unittest.mock import patch
 
 import pytest
 
+from mdrefit.domain import markdown
 from mdrefit.domain.changes import (
     ChangeSet,
     ConsumedDocument,
@@ -278,6 +280,14 @@ def test_model_and_classify_invariants_reject_invalid_states() -> None:
         listed.children[0].set_heading(
             Heading(source="# Outer\n", title="Outer", level=1)
         )
+
+    indented = Document.parse("- Entry\n  ## Task\n\n  body\n")
+    with patch.object(
+        markdown, "parse_blocks", side_effect=AssertionError("unexpected reparse")
+    ):
+        assert indented.children[0].in_list is True
+        assert indented.children[0].heading.has_list_marker is False
+        assert listed.children[0].heading.has_list_marker is True
 
 
 @pytest.mark.parametrize(

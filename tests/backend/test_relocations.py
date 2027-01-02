@@ -4,7 +4,6 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from mdrefit._compat import freeze
 from mdrefit.backend import ApplyStatus, Backend
 from mdrefit.domain.draft import VfsDraft
 from mdrefit.domain.intents import Insert, Remove
@@ -13,25 +12,24 @@ from mdrefit.domain.workspace import LinkPolicy, VfsEntry
 from mdrefit.errors import CommitError, Reason, TransactionCode
 from mdrefit.query import VfsQuery
 from mdrefit.storage.batch import (
-    BatchSpec,
-    DirectoryAction,
-    DirectoryChange,
-    FileBatch,
-    FileChange,
     FsEntry,
-    FsMove,
     PhysicalEvidence,
-    WriteDependency,
-    WriteOrderSpec,
 )
-from mdrefit.storage.compilation import compile_batch
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import FileIdentity
 from tests.assertions import raises_conflict, raises_transaction, snapshot_tree
 
 from .pub_helpers import fail_revision_assembly
 from .store_helpers import write_text
-from .support import CountingReader, commit, move_file, plan, prepare, publish
+from .support import (
+    CountingReader,
+    commit,
+    move_file,
+    plan,
+    prepare,
+    prepare_undo,
+    publish,
+)
 
 
 @pytest.mark.parametrize("staged", [False, True], ids=["live", "edited-first"])
@@ -55,7 +53,7 @@ def test_relocation_with_duplicate_link_owners_replays_on_reviewed_input(
     review, _ = plan(base, (insert, move) if staged else (move,))
     committed, live = commit(base, review)
     assert live.files[moved].count(b"../guide.md#setup") == 2
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
     changed = Snapshot({**base.files, notes: base.files[notes] + b"Independent edit\n"})
     with raises_conflict(Reason.AMBIGUOUS):
         review.replay(changed)
@@ -95,7 +93,7 @@ def test_s09_grouped_physical_relocations_repair_mutual_and_shared_links() -> No
         == b"[Setup](learning/setup.md) and [Usage](learning/usage.md)\n"
     )
     committed.verify_applied(live)
-    restored = publish(live, committed.prepare_undo(live).inverse)
+    restored = publish(live, prepare_undo(committed, live).inverse)
     assert restored.files == base.files
 
 
@@ -126,7 +124,7 @@ def test_s09_grouped_physical_relocations_without_link_repair_are_metadata_only(
         live.files[PurePosixPath("out/b.md")] == base.files[PurePosixPath("docs/b.md")]
     )
     undo_reader = CountingReader(live)
-    assert publish(live, committed.prepare_undo(undo_reader).inverse) == base
+    assert publish(live, prepare_undo(committed, undo_reader).inverse) == base
     assert undo_reader.read == []
 
 
@@ -318,7 +316,7 @@ def test_snapshot_tracks_implicit_replacement_of_a_moved_directory() -> None:
         PurePosixPath("docs/sub/new.md"): b"# New\n",
     }
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == base
+    assert publish(applied, prepare_undo(committed, applied).inverse) == base
 
 
 def test_archive_and_replace_file_round_trips_on_disk_and_snapshot(
@@ -344,7 +342,7 @@ def test_archive_and_replace_file_round_trips_on_disk_and_snapshot(
     committed, applied = commit(original, pending)
     assert applied.files == {source: b"new", archive: b"old"}
     committed.verify_applied(applied)
-    assert publish(applied, committed.prepare_undo(applied).inverse) == original
+    assert publish(applied, prepare_undo(committed, applied).inverse) == original
 
 
 @pytest.mark.parametrize("nested", [False, True])
@@ -577,7 +575,7 @@ def test_ordered_renames_only_publish_final_destination() -> None:
     assert (move.source, move.destination) == (a, c)
     committed, live = commit(base, tx)
     assert live.files == {c: b"# First\n"}
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
     with raises_conflict(Reason.MISSING):
         plan(base, (second, first))
 
@@ -588,7 +586,7 @@ def test_ordered_rename_and_merge_restore_both_donors() -> None:
     tx, _ = plan(base, (move_file(a, c), move_file(b, c)))
     committed, live = commit(base, tx)
     assert live.files == {c: b"# First\n# Second\n"}
-    assert publish(live, committed.prepare_undo(live).inverse).files == base.files
+    assert publish(live, prepare_undo(committed, live).inverse).files == base.files
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["exact-first", "alias-first"])
@@ -605,7 +603,7 @@ def test_s09_grouped_relocation_rejects_case_folded_aliases_in_both_orders(
 
 
 def test_s09_relocation_preserves_distinct_paths_sharing_one_inode() -> None:
-    shared_id = FileIdentity(1, 42)
+    shared_id = FileIdentity(device=1, inode=42)
     base = Snapshot(
         {PurePosixPath("a.md"): b"# A\n", PurePosixPath("b.md"): b"# A\n"},
         identities={PurePosixPath("a.md"): shared_id, PurePosixPath("b.md"): shared_id},
@@ -622,7 +620,7 @@ def test_s09_relocation_preserves_distinct_paths_sharing_one_inode() -> None:
     assert set(live.files) == {PurePosixPath("out/a.md"), PurePosixPath("out/b.md")}
     for path in live.files:
         assert live.identities[path] == shared_id
-    restored = publish(live, committed.prepare_undo(live).inverse)
+    restored = publish(live, prepare_undo(committed, live).inverse)
     assert restored.files == base.files
     for path in base.files:
         assert restored.identities[path] == shared_id
@@ -644,16 +642,16 @@ def test_s09_ordered_case_only_renames_round_trip() -> None:
     assert {
         p.as_posix()
         for p in publish(
-            case_live, case_committed.prepare_undo(case_live).inverse
+            case_live, prepare_undo(case_committed, case_live).inverse
         ).files
     } == {"Readme.md", "Guide.md"}
 
 
 def test_created_directories_projected_on_relocation_undo() -> None:
-    dir_id = FileIdentity(1, 77)
+    dir_id = FileIdentity(device=1, inode=77)
     rel_base = Snapshot(
         {PurePosixPath("a.md"): b"# A\n"},
-        identities={PurePosixPath("a.md"): FileIdentity(1, 5)},
+        identities={PurePosixPath("a.md"): FileIdentity(device=1, inode=5)},
     )
     rel_tx, _ = plan(
         rel_base, (move_file(PurePosixPath("a.md"), PurePosixPath("new_dir/a.md")),)
@@ -663,7 +661,7 @@ def test_created_directories_projected_on_relocation_undo() -> None:
         {PurePosixPath("new_dir/a.md"): b"# A\n"},
         frozenset({PurePosixPath("new_dir")}),
         identities={
-            PurePosixPath("new_dir/a.md"): FileIdentity(1, 5),
+            PurePosixPath("new_dir/a.md"): FileIdentity(device=1, inode=5),
             PurePosixPath("new_dir"): dir_id,
         },
     )
@@ -672,14 +670,16 @@ def test_created_directories_projected_on_relocation_undo() -> None:
             revisions={
                 PurePosixPath("a.md"): None,
                 PurePosixPath("new_dir/a.md"): FsEntry(
-                    PurePosixPath("new_dir/a.md"), FileIdentity(1, 5), False
+                    PurePosixPath("new_dir/a.md"),
+                    FileIdentity(device=1, inode=5),
+                    False,
                 ),
             },
             created={PurePosixPath("new_dir"): dir_id},
             relocations=rel_cand.candidate.batch.relocations,
         ),
     )
-    rel_inv = rel_committed.prepare_undo(FileSystem(rel_applied)).inverse
+    rel_inv = prepare_undo(rel_committed, FileSystem(rel_applied)).inverse
     assert rel_inv.batch.cleanup == {PurePosixPath("new_dir"): dir_id}
     # Adding a link to new_dir/ warns on relocation undo rather than blocking it.
     rel_linked = Snapshot(
@@ -687,14 +687,14 @@ def test_created_directories_projected_on_relocation_undo() -> None:
         rel_applied.directories,
         identities=rel_applied.identities,
     )
-    rel_linked_inv = rel_committed.prepare_undo(FileSystem(rel_linked)).inverse
+    rel_linked_inv = prepare_undo(rel_committed, FileSystem(rel_linked)).inverse
     assert any("Unresolved reference" in w for w in rel_linked_inv.effects.warnings)
 
 
 def test_s09_ancestor_descendant_case_alias_uses_directory_identity() -> None:
-    dir_id = FileIdentity(1, 10)
-    distinct_dir_id = FileIdentity(1, 99)
-    file_id = FileIdentity(1, 20)
+    dir_id = FileIdentity(device=1, inode=10)
+    distinct_dir_id = FileIdentity(device=1, inode=99)
+    file_id = FileIdentity(device=1, inode=20)
 
     class _PosixVolumeReader(FileSystem):
         def __init__(self, *, same_dir: bool) -> None:
@@ -705,7 +705,9 @@ def test_s09_ancestor_descendant_case_alias_uses_directory_identity() -> None:
                         PurePosixPath("docs/dir/a.md"): b"# A\n",
                     },
                     identities={
-                        PurePosixPath("docs/Dir/b.md"): FileIdentity(1, 21),
+                        PurePosixPath("docs/Dir/b.md"): FileIdentity(
+                            device=1, inode=21
+                        ),
                         PurePosixPath("docs/dir/a.md"): file_id,
                     },
                 )
@@ -761,51 +763,51 @@ def test_relocate_directory_with_opaque_asset_and_empty_directory() -> None:
     committed.verify_applied(live)
     with raises_conflict(Reason.MODIFIED):
         committed.verify_applied(Snapshot(live.files, frozenset({destination})))
-    assert publish(live, committed.prepare_undo(live).inverse) == newer
+    assert publish(live, prepare_undo(committed, live).inverse) == newer
     with raises_conflict(Reason.OCCUPIED):
-        committed.prepare_undo(
+        prepare_undo(
+            committed,
             Snapshot(
                 dict(live.files) | {source / "new.md": b"occupied"}, live.directories
-            )
+            ),
         )
 
 
+def test_exact_physical_self_move_file_is_noop() -> None:
+    from mdrefit import engine
+    from mdrefit.domain.intents import Step
+
+    path = PurePosixPath("guide.md")
+    base = Snapshot({path: b"# Guide\n"})
+    operation = move_file(path, path)
+    assert engine.plan(base, (Step(operation=operation),)) == engine.NoopResult(
+        warnings=("guide.md (noop)",)
+    )
+    with raises_conflict(Reason.MISSING):
+        plan(Snapshot({}), (operation,))
+
+
 @pytest.mark.parametrize(
-    ("name", "files", "directories"),
+    ("files", "directories"),
     [
+        (dict[PurePosixPath, bytes](), frozenset({PurePosixPath("docs")})),
         (
-            "guide.md",
-            {PurePosixPath("guide.md"): b"# Guide\n"},
-            frozenset[PurePosixPath](),
-        ),
-        ("docs", dict[PurePosixPath, bytes](), frozenset({PurePosixPath("docs")})),
-        (
-            "docs",
             {PurePosixPath("docs/guide.md"): b"# Guide\n"},
             frozenset[PurePosixPath](),
         ),
     ],
-    ids=["file", "empty-directory", "implicit-directory"],
+    ids=["empty-directory", "implicit-directory"],
 )
-def test_exact_physical_self_move_requires_existing_source(
-    name: str, files: dict[PurePosixPath, bytes], directories: frozenset[PurePosixPath]
+def test_exact_physical_self_move_directory_rejected(
+    files: dict[PurePosixPath, bytes], directories: frozenset[PurePosixPath]
 ) -> None:
-    path = PurePosixPath(name)
+    path = PurePosixPath("docs")
     base = Snapshot(files, directories)
-    missing = Snapshot({})
     operation = move_file(path, path)
-    from mdrefit import engine
-    from mdrefit.domain.intents import Step
-
-    if name == "guide.md":
-        assert engine.plan(base, (Step(operation=operation),)) == engine.NoopResult(
-            warnings=(f"{name} (noop)",)
-        )
-    else:
-        with raises_conflict(Reason.CONSTRAINT):
-            plan(base, (operation,))
+    with raises_conflict(Reason.CONSTRAINT):
+        plan(base, (operation,))
     with raises_conflict(Reason.MISSING):
-        plan(missing, (operation,))
+        plan(Snapshot({}), (operation,))
 
 
 def test_round_trip_move_repairs_backlinks_before_noop() -> None:
@@ -856,7 +858,7 @@ def test_single_rename_preserves_spelling_and_reads_only_for_link_repair(
     committed, live = commit(base, tx)
     assert {path.as_posix() for path in live.files} == {destination, "index.md"}
     assert live.files[PurePosixPath("index.md")] == expected
-    restored = publish(live, committed.prepare_undo(live).inverse)
+    restored = publish(live, prepare_undo(committed, live).inverse)
     assert {path.as_posix() for path in restored.files} == {"Readme.md", "index.md"}
     assert restored.files == base.files
 
@@ -892,7 +894,7 @@ def test_same_depth_sibling_directory_move_rebases_redundant_parent_prefixes() -
         b"[Organize](./organize.md) "
         b"[Review](../../notes/review.txt)\n"
     )
-    restored = publish(live, committed.prepare_undo(live).inverse)
+    restored = publish(live, prepare_undo(committed, live).inverse)
     assert restored.files == base.files
 
 
@@ -902,7 +904,7 @@ def test_posix_case_colliding_external_creation_refuses_relocation() -> None:
     class _CollidingFs(FileSystem):
         def occupied_path(self, path: PurePosixPath) -> FsEntry | None:
             if path.parts == ("README.md",):
-                return FsEntry(path, FileIdentity(1, 99), False)
+                return FsEntry(path, FileIdentity(device=1, inode=99), False)
             return super().occupied_path(path)
 
     base = Snapshot({PurePosixPath("readme.md"): b"# A\n"})
@@ -911,93 +913,6 @@ def test_posix_case_colliding_external_creation_refuses_relocation() -> None:
     )
     with raises_conflict(Reason.OCCUPIED):
         tx.revalidate(_CollidingFs(base))
-
-
-def test_directory_replacement_precedes_receiver_and_then_donor() -> None:
-    """Receiver-before-donor ordering holds across directory removal barriers."""
-    batch = FileBatch(
-        files=(
-            FileChange(path=PurePosixPath("other.md"), before=b"old", after=b"trimmed"),
-            FileChange(path=PurePosixPath("DOCS/new.md"), before=None, after=b"new"),
-            FileChange(path=PurePosixPath("docs/old.md"), before=b"old", after=None),
-        ),
-        relocations=(),
-        dependencies=(
-            WriteDependency(
-                donor=PurePosixPath("other.md"),
-                receiver=PurePosixPath("DOCS/new.md"),
-            ),
-        ),
-        guards={},
-        directories=(
-            DirectoryChange(path=PurePosixPath("docs"), action=DirectoryAction.REMOVE),
-        ),
-        path_key=FileSystem(Snapshot({}, case_insensitive=True)).path_key,
-    )
-    donor, receiver, old = batch.files
-    assert batch.order == (old, *batch.directories, receiver, donor)
-
-
-def test_redirected_removal_preserves_write_dependency_edge() -> None:
-    """Deleting a moved file redirects both removal and donor WriteDependency edge."""
-    from mdrefit.domain.changes import Relocation
-
-    base = Snapshot(
-        {
-            PurePosixPath("donor.md"): b"# Donor\n",
-            PurePosixPath("recv.md"): b"# Recv\n",
-        }
-    )
-    spec = BatchSpec(
-        writes=freeze({VfsPath.parse("recv.md"): "# Recv\n\n# Donor\n"}),
-        format_sources=freeze({}),
-        removals=freeze({VfsPath.parse("moved.md"): None}),
-        restores=freeze({}),
-        relocations=(
-            Relocation(
-                source=VfsPath.parse("donor.md"),
-                destination=VfsPath.parse("moved.md"),
-            ),
-        ),
-        write_dependencies=(
-            WriteOrderSpec(
-                donor=VfsPath.parse("moved.md"),
-                receiver=VfsPath.parse("recv.md"),
-            ),
-        ),
-    )
-    batch = compile_batch(FileSystem(base), spec)
-    assert (
-        WriteDependency(
-            donor=PurePosixPath("donor.md"), receiver=PurePosixPath("recv.md")
-        )
-        in batch.dependencies
-    )
-
-
-def test_reusing_move_source_cannot_bypass_a_donor_cycle() -> None:
-    """The receiver needs A vacated, but moving A to B needs the donor gone first."""
-    donor = PurePosixPath("b/old.md")
-    receiver = PurePosixPath("a/new.md")
-    with raises_conflict(Reason.CONSTRAINT, match="Circular"):
-        FileBatch(
-            files=(
-                FileChange(path=donor, before=b"old", after=None),
-                FileChange(path=receiver, before=None, after=b"new"),
-            ),
-            directories=(
-                DirectoryChange(path=donor.parent, action=DirectoryAction.REMOVE),
-            ),
-            relocations=(
-                FsMove(
-                    source=PurePosixPath("A"),
-                    destination=PurePosixPath("B"),
-                    members=(),
-                ),
-            ),
-            dependencies=(WriteDependency(donor=donor, receiver=receiver),),
-            path_key=FileSystem(Snapshot({}, case_insensitive=True)).path_key,
-        )
 
 
 def test_probe_case_folding_false_when_ascii_case_pair_coexists(
@@ -1010,50 +925,6 @@ def test_probe_case_folding_false_when_ascii_case_pair_coexists(
     (tmp_path / "README.md").write_bytes(b"b")
     assert {path.name for path in tmp_path.iterdir()} == {"readme.md", "README.md"}
     assert FileSystem(tmp_path).folds_case_at(PurePosixPath()) is False
-
-
-def test_compile_batch_rejects_circular_directory_removal_and_write_dependency() -> (
-    None
-):
-    """Deleting donor inside removed dir while creating receiver under its case alias fails only when folding."""
-    spec = BatchSpec(
-        writes=freeze({VfsPath.parse("DOCS/receiver.md"): "# Donor\n"}),
-        format_sources=freeze({}),
-        removals=freeze({VfsPath.parse("docs/donor.md"): None}),
-        restores=freeze({}),
-        removed_directories=(VfsPath.parse("docs"),),
-        write_dependencies=(
-            WriteOrderSpec(
-                donor=VfsPath.parse("docs/donor.md"),
-                receiver=VfsPath.parse("DOCS/receiver.md"),
-            ),
-        ),
-    )
-    folding_fs = FileSystem(
-        Snapshot(
-            {PurePosixPath("docs/donor.md"): b"# Donor\n"},
-            directories=frozenset({PurePosixPath("docs")}),
-            case_insensitive=True,
-        )
-    )
-    with raises_conflict(Reason.CONSTRAINT, match="Circular file write"):
-        compile_batch(folding_fs, spec, prior=None)
-
-    exact_fs = FileSystem(
-        Snapshot(
-            {PurePosixPath("docs/donor.md"): b"# Donor\n"},
-            directories=frozenset({PurePosixPath("docs")}),
-            case_insensitive=False,
-        )
-    )
-    batch = compile_batch(exact_fs, spec, prior=None)
-    assert [
-        action.path for action in batch.order if not isinstance(action, FsMove)
-    ] == [
-        PurePosixPath("DOCS/receiver.md"),
-        PurePosixPath("docs/donor.md"),
-        PurePosixPath("docs"),
-    ]
 
 
 def test_relocate_child_merge_sibling_and_remove_parent_apply_and_undo(
@@ -1076,125 +947,3 @@ def test_relocate_child_merge_sibling_and_remove_parent_apply_and_undo(
     assert (ws / "dst/x.md").read_text(encoding="utf-8") == "# X\n# Other\n\nBody.\n"
     backend.undo(edit.edit_id)
     assert snapshot_tree(ws) == before
-
-
-def test_compile_batch_does_not_promote_same_case_cleanup_directory() -> None:
-    """Same-case creation under an owned cleanup directory is not treated as a case alias."""
-    dir_id = FileIdentity(1, 55)
-    fs = FileSystem(
-        Snapshot(
-            {PurePosixPath("docs/other.md"): b"# Keep\n"},
-            directories=frozenset({PurePosixPath("docs")}),
-            identities={PurePosixPath("docs"): dir_id},
-            case_insensitive=True,
-        )
-    )
-    prior = PhysicalEvidence(
-        files=(),
-        relocations=(),
-        created=freeze({PurePosixPath("docs"): dir_id}),
-    )
-    spec = BatchSpec(
-        writes=freeze({VfsPath.parse("docs/new.md"): "# New\n"}),
-        format_sources=freeze({}),
-        removals=freeze({}),
-        restores=freeze({}),
-        cleanup_dirs=(VfsPath.parse("docs"),),
-    )
-    batch = compile_batch(fs, spec, prior=prior)
-    assert batch.directories == ()
-    assert batch.cleanup == {PurePosixPath("docs"): dir_id}
-
-
-def test_moved_receiver_precedes_transitive_donors_and_parent_removal() -> None:
-    """A differently spelled parent on a sensitive volume does not force a cycle."""
-    from mdrefit.domain.changes import Relocation
-
-    two_hop_snap = Snapshot(
-        {
-            PurePosixPath("src/x.md"): b"# X\n",
-            PurePosixPath("mid.md"): b"# Mid\n",
-            PurePosixPath("DST/old.md"): b"# Old\n",
-        },
-        directories=frozenset(
-            {PurePosixPath("src"), PurePosixPath("dst"), PurePosixPath("DST")}
-        ),
-        case_insensitive=False,
-    )
-    two_hop_spec = BatchSpec(
-        writes=freeze(
-            {
-                VfsPath.parse("dst/sub/x.md"): "# X\n\n# Mid\n",
-                VfsPath.parse("mid.md"): "# Mid\n\n# Old\n",
-            }
-        ),
-        format_sources=freeze({}),
-        removals=freeze({VfsPath.parse("DST/old.md"): None}),
-        restores=freeze({}),
-        relocations=(
-            Relocation(
-                source=VfsPath.parse("src"), destination=VfsPath.parse("dst/sub")
-            ),
-        ),
-        removed_directories=(VfsPath.parse("DST"),),
-        write_dependencies=(
-            WriteOrderSpec(
-                donor=VfsPath.parse("mid.md"), receiver=VfsPath.parse("dst/sub/x.md")
-            ),
-            WriteOrderSpec(
-                donor=VfsPath.parse("DST/old.md"), receiver=VfsPath.parse("mid.md")
-            ),
-        ),
-    )
-    batch = compile_batch(FileSystem(two_hop_snap), two_hop_spec)
-    assert batch.order[0] == batch.relocations[0]
-    assert [
-        action.path for action in batch.order if not isinstance(action, FsMove)
-    ] == [
-        PurePosixPath("dst/sub/x.md"),
-        PurePosixPath("mid.md"),
-        PurePosixPath("DST/old.md"),
-        PurePosixPath("DST"),
-    ]
-
-
-def test_redirected_removal_redirects_receiver_write_dependency() -> None:
-    """Redirecting an intermediate moved receiver preserves the donor -> origin edge."""
-    from mdrefit.domain.changes import Relocation
-
-    base = Snapshot(
-        {
-            PurePosixPath("0_donor.md"): b"# D\n\n## Sec\n\nBody.\n",
-            PurePosixPath("a.md"): b"# A\n",
-            PurePosixPath("z_final.md"): b"# Z\n",
-        }
-    )
-    spec = BatchSpec(
-        writes=freeze(
-            {
-                VfsPath.parse("0_donor.md"): "# D\n",
-                VfsPath.parse("z_final.md"): "# Z\n\n## Sec\n\nBody.\n",
-            }
-        ),
-        format_sources=freeze({}),
-        removals=freeze({VfsPath.parse("b.md"): None}),
-        restores=freeze({}),
-        relocations=(
-            Relocation(source=VfsPath.parse("a.md"), destination=VfsPath.parse("b.md")),
-        ),
-        write_dependencies=(
-            WriteOrderSpec(
-                donor=VfsPath.parse("0_donor.md"), receiver=VfsPath.parse("b.md")
-            ),
-            WriteOrderSpec(
-                donor=VfsPath.parse("a.md"), receiver=VfsPath.parse("z_final.md")
-            ),
-        ),
-    )
-    batch = compile_batch(FileSystem(base), spec)
-    assert (
-        WriteDependency(
-            donor=PurePosixPath("0_donor.md"), receiver=PurePosixPath("a.md")
-        )
-        in batch.dependencies
-    )

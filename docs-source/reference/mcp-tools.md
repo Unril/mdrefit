@@ -5,7 +5,7 @@ description: Inputs, results and errors for mdrefit MCP tools.
 
 Start the stdio server with `mdrefit mcp`. [Connect your client](/mdrefit/guides/mcp-setup/), [walk through an edit](/mdrefit/guides/mcp-setup/#typical-agent-workflow) or look up [results and errors](#results-and-errors).
 
-These four tools are available by default. Each accepts an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) for that call.
+These four tools are available by default. Each accepts an optional [workspace override](/mdrefit/guides/mcp-setup/#workspace-resolution-order) for that call. Starting the server with `mdrefit mcp --workspace-tool` registers an optional fifth `workspace` tool to inspect, override or reset the session root.
 
 ## `query`
 
@@ -111,3 +111,5 @@ Tools return JSON objects. Invalid input, conflicts and storage failures produce
 **Pages.** Read `items` in order. When `truncated` is true, continue with `query` and `skip=next_skip`. Keep the selection and use the full edit ID for a saved edit. On the last page `next_skip` is null.
 
 **Audit coverage.** `meta` is null for preparation and for queries that never read `.audit`. Otherwise it combines the audited scopes into `scanned`, `excluded`, `skipped` and `total`. Lists longer than five examples include a separate `excluded_count` or `skipped_count`. See [query fields](/mdrefit/reference/query-fields/).
+
+**Errors.** Tool failures return a JSON object with `error` (`InputError`, `ConflictError`, `StorageError`, `TransactionError` or `CommitError`), `message` and `code` (`InputErrorCode`, `Reason`, `StorageErrorCode` or `TransactionCode`). Optional fields include `reason` (always present on `ConflictError`, optional on `TransactionError`), `path` and `cleanup_warnings` (on `CommitError`), and `uncertain_paths` (on `EDIT_INCOMPLETE`).

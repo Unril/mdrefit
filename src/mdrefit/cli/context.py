@@ -57,7 +57,6 @@ __all__ = [
     "ExitCode",
     "ValueFormat",
     "active_context",
-    "read_file_text",
     "validate_single_stdin",
 ]
 
@@ -534,7 +533,7 @@ class CliContext:
             self._stdin_consumers.append(label)
             _validate_stdin_consumers(self._stdin_consumers)
             return self.stdin_stream().read()
-        return read_file_text(source, label=label)
+        return _read_file_text(source, label=label)
 
 
 CLI_CONTEXT: ContextVar[CliContext | None] = ContextVar(
@@ -547,7 +546,7 @@ def active_context() -> CliContext:
     return CLI_CONTEXT.get() or CliContext()
 
 
-def read_file_text(path: str, *, label: str) -> str:
+def _read_file_text(path: str, *, label: str) -> str:
     """Read UTF-8 text from a local file path, translating OS/decode errors to InputError."""
     try:
         return Path(path).read_text(encoding="utf-8")

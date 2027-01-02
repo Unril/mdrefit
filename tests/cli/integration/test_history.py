@@ -203,6 +203,17 @@ def test_structured_output_defaults_to_full_history(options: list[str]) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("fmt", "expected"),
+    [("ndjson", ""), ("json", "[]\n")],
+)
+def test_empty_history_structured_output(fmt: str, expected: str) -> None:
+    cli = make_cli(summaries=())
+    assert cli.run(["status", "-F", fmt]) is ExitCode.SUCCESS
+    assert cli.out.getvalue() == expected
+    assert cli.err.getvalue() == ""
+
+
 def test_all_workspaces_json_omits_local_references() -> None:
     summaries = _make_summaries(7, busy_index=7)
     all_json = make_cli(summaries=summaries)

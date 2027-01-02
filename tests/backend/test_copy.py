@@ -15,7 +15,7 @@ from tests.assertions import raises_conflict, raises_storage, raises_transaction
 
 from .pub_helpers import create_symlink_or_skip
 from .store_helpers import build_backend, build_store
-from .support import commit, move_file, plan, prepare, publish
+from .support import commit, move_file, plan, prepare, prepare_undo, publish
 
 
 @pytest.mark.parametrize("absolute", [True, False])
@@ -216,12 +216,12 @@ def test_copy_document_to_vacant_rebases_outbound_preserves_intra_and_undoes() -
     assert "[Guide](docs/guide.md)" in copied
 
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
     # External edit to the copied file rejects undo.
     drifted = Snapshot(dict(live.files) | {dst: live.files[dst] + b"\nExtra.\n"})
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(drifted)
+        prepare_undo(committed, drifted)
 
 
 @pytest.mark.parametrize(
@@ -321,7 +321,7 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
     assert "[B](../notes/b.md)" in live_dir.files[PurePosixPath("archive/a.md")].decode(
         "utf-8"
     )
-    assert publish(live_dir, committed_dir.prepare_undo(live_dir).inverse) == base
+    assert publish(live_dir, prepare_undo(committed_dir, live_dir).inverse) == base
 
     tx_merge, _ = plan(
         base,
@@ -340,7 +340,9 @@ def test_copy_document_into_existing_dir_and_existing_document() -> None:
     assert handbook.startswith("---\ntitle: A\n---\n# Handbook")
     assert "## Alpha" in handbook
     assert "[B](../notes/b.md)" in handbook
-    assert publish(live_merge, committed_merge.prepare_undo(live_merge).inverse) == base
+    assert (
+        publish(live_merge, prepare_undo(committed_merge, live_merge).inverse) == base
+    )
 
 
 @pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
@@ -382,7 +384,7 @@ def test_copy_opaque_file_preserves_bytes_and_undoes() -> None:
     committed, live = commit(base, tx)
     assert live.files[PurePosixPath("out/logo.png")] == raw
     assert live.files[PurePosixPath("img/logo.png")] == raw
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def test_copy_ignored_directory_requires_matching_glob() -> None:
@@ -443,14 +445,14 @@ def test_copy_directory_rebases_external_links_preserves_internal_and_undoes() -
     assert "[Ref](../../docs/ref.md)" in copied_index
 
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
     # Adding an external file inside the copied directory rejects undo.
     drifted = Snapshot(
         dict(live.files) | {PurePosixPath("guides/tutorials/extra.md"): b"# Extra\n"}
     )
     with raises_conflict(Reason.MODIFIED):
-        committed.prepare_undo(drifted)
+        prepare_undo(committed, drifted)
 
 
 def test_directory_copy_retains_evidence_instead_of_charging_output_bytes(
@@ -476,7 +478,7 @@ def test_directory_copy_retains_evidence_instead_of_charging_output_bytes(
     assert live.files[PurePosixPath("nested/target/guide.md")] == (
         b"# Guide\n\n[Ref](../../ref.md)\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse).files == files
+    assert publish(live, prepare_undo(committed, live).inverse).files == files
 
 
 def test_literal_insert_is_charged_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -511,7 +513,7 @@ def test_copy_directory_into_existing_document_merges_without_removing_source() 
     text = live.files[PurePosixPath("handbook.md")].decode("utf-8")
     assert "## A\n\nBody A.\n\nSee [A](notes/a.md#a).\n\n## B" in text
     committed.verify_applied(live)
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 def _frontmatter_transfer(
@@ -551,7 +553,7 @@ def test_frontmatter_transfer_and_undo(
     tx, _ = plan(base, (operation,))
     committed, live = commit(base, tx)
     assert live.files == {donor: expected_source, receiver: after}
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
 
 @pytest.mark.parametrize("move", [False, True], ids=["copy", "move"])
@@ -705,7 +707,7 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
     assert live.files[PurePosixPath("copy2/index.md")] == (
         b"# Index\n\nSee [Other](other.md) and [Ref](../docs/ref.md).\n"
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base
 
     # 2. Mixed physical copy + merge-copy of the same source in one batch.
     tx2, _ = plan(
@@ -730,7 +732,7 @@ def test_grouped_and_mixed_copies_isolate_per_copy_link_mappings() -> None:
     handbook = live2.files[PurePosixPath("docs/handbook.md")].decode("utf-8")
     assert "copy/a.md" not in handbook
     assert "[Self](a.md#a)" in handbook
-    assert publish(live2, committed2.prepare_undo(live2).inverse) == base
+    assert publish(live2, prepare_undo(committed2, live2).inverse) == base
 
 
 def test_copy_opaque_binary_to_markdown_path_rejected() -> None:
@@ -826,4 +828,4 @@ def test_copy_section_into_existing_directory_derives_slug_and_undoes(
         live.files[PurePosixPath("docs/guide.md")]
         == base.files[PurePosixPath("docs/guide.md")]
     )
-    assert publish(live, committed.prepare_undo(live).inverse) == base
+    assert publish(live, prepare_undo(committed, live).inverse) == base

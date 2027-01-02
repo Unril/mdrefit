@@ -10,7 +10,12 @@ from ..common import EditId
 from ..errors import StorageError, StorageErrorCode
 
 if TYPE_CHECKING:
-    from ..engine import CommittedTransaction, PendingTransaction, TransactionRecord
+    from ..engine import (
+        AppliedEdit,
+        CommittedTransaction,
+        PendingTransaction,
+        TransactionRecord,
+    )
 
 __all__ = [
     "DEFAULT_TRANSACTION_TTL",
@@ -117,6 +122,18 @@ class TransactionStore(Protocol):
         """Read status and record from one snapshot without refreshing retention."""
         ...
 
+    def require_for_query(
+        self, edit_id: EditId, *, need_undo_history: bool
+    ) -> tuple[TransactionStatus, TransactionRecord, tuple[AppliedEdit, ...]]:
+        """Read status, record, and any later committed edits from one snapshot."""
+        ...
+
+    def load_for_undo(
+        self, edit_id: EditId
+    ) -> tuple[CommittedTransaction, tuple[AppliedEdit, ...]] | None:
+        """Read a committed edit and its later committed edits from one snapshot, or None if absent."""
+        ...
+
     def get_if_present(self, edit_id: EditId) -> TransactionRecord | None:
         """Pure read: return None if globally absent, raise EDIT_EXPIRED on wrong workspace."""
         ...
@@ -133,6 +150,10 @@ class TransactionStore(Protocol):
         self, *, workspace_root: str | None = None
     ) -> tuple[TransactionSummary, ...]:
         """Return retained transaction summaries ordered by created_at DESC, rowid DESC."""
+        ...
+
+    def busy_edit_ids(self, workspace_root: str) -> frozenset[EditId]:
+        """Return edit IDs currently marked busy=1 for one canonical workspace root."""
         ...
 
     def sweep_expired(

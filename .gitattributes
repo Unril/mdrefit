@@ -1,2 +1,3 @@
 /LICENSE text eol=lf
+/src/mdrefit/skills/**/*.md text eol=lf
 tests/fixtures/workspace/** -text -whitespace

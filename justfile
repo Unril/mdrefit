@@ -32,11 +32,9 @@ actions-update:
     uvx gha-update@0.2.0
     dprint fmt ".github/workflows/*.{yml,yaml}"
 
-# Update GitHub Actions, Python and npm lockfiles, dprint plugins and Astro (interactive).
+# Update GitHub Actions, Python dependencies, docs minor and patch versions, and dprint plugins.
 [group('maintenance')]
-[working-directory('docs')]
 update: actions-update _update-python docs-update _update-dprint
-    npx --yes @astrojs/upgrade
 
 # Remove only the local .venv. Run just setup to rebuild it.
 [group('maintenance')]
@@ -47,11 +45,6 @@ venv-clean:
 [group('development')]
 mdrefit command="--help" *options:
     @uv run --locked mdrefit {{ args }}
-
-# Show heading ranges, e.g. just outline README.md --context 0
-[group('development')]
-outline +options:
-    @uv run --locked mdrefit query -F text {{ args }}
 
 # Local trials of -n, --dist and --maxschedchunk found 6 workers, default load
 # scheduling and chunks of 8 fastest. Retune only if the host or workload changes.
@@ -222,10 +215,30 @@ docs *options:
 update-examples *options:
     @uv run --locked --group test python -m tests.cli.e2e.replay {{ args }}
 
-# Update only the site's npm dependencies within their declared version ranges.
+# Show available docs dependency upgrades, including major versions.
 [group('documentation')]
+[working-directory('docs')]
+docs-outdated:
+    npx --yes npm-check-updates
+
+# Update docs dependencies to minor and patch releases, including 0.x, without prompting.
+[group('documentation')]
+[working-directory('docs')]
 docs-update:
-    npm --prefix docs update
+    npx --yes npm-check-updates --target minor --upgrade --install never
+    npm update
+
+# Upgrade Astro and official integrations interactively, including major releases.
+[group('documentation')]
+[working-directory('docs')]
+docs-astro-upgrade:
+    npx --yes @astrojs/upgrade
+
+# Upgrade Astro first, then select remaining docs upgrades, including major releases.
+[group('documentation')]
+[working-directory('docs')]
+docs-update-major: docs-astro-upgrade
+    npx --yes npm-check-updates --interactive --install always
 
 # Ensure docs/node_modules exists (installs from lockfile when missing).
 [script("uv", "run", "--no-project", "--isolated", "python", "-I")]
