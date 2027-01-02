@@ -39,7 +39,7 @@ Domain modules use virtual addresses and domain objects. Keep physical paths, fi
 | `domain/ledger.py` | `StepChanges` records one operation and completes deferred evidence in order. |
 | `domain/updates.py` | Shared scope and prose exclusions for counting and applying text updates |
 | `domain/matching.py` | Pure scope-aware literal and contextual text-slice matching and postimage checks |
-| `domain/restore.py` | Owned-gap binding and subtree reversal |
+| `domain/restore.py` | Bind restoration gaps, detect later edits that block structural undo and reverse subtrees |
 | `domain/transfer_finalizer.py` | Fit and place incoming sections, trim donor tails and verify separators after link repair |
 | `domain/merges.py` | `DocumentMerger` selects and validates donors for moves and copies, merges content and records consumed documents |
 | `domain/transfers.py` | `Transfer` binds endpoints and direct folder merge donors for the current staging attempt before link indexing. A plain rename goes straight to the draft. `TransferTracker` keeps the work needed after link repair for other transfers. |

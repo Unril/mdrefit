@@ -74,10 +74,10 @@ def test_build_pytest_args_keeps_explicitly_named_doc_test() -> None:
     ]
 
 
-def test_stage_dir_is_deterministic_under_tmp(tmp_path: Path) -> None:
-    prefix = "/tmp/mdrefit-wsl-"  # noqa: S108 - expected WSL tmpfs staging path
-    first = test_wsl.stage_dir(tmp_path)
-    second = test_wsl.stage_dir(tmp_path)
+def test_stage_name_is_deterministic(tmp_path: Path) -> None:
+    prefix = "mdrefit-wsl-"
+    first = test_wsl.stage_name(tmp_path)
+    second = test_wsl.stage_name(tmp_path)
 
     assert first == second
     assert first.startswith(prefix)
@@ -124,12 +124,14 @@ def test_main_invokes_wsl_and_returns_exit_code(
     assert len(captured) == 1
     command = captured[0]
     assert command[:5] == ["C:/Windows/System32/wsl.exe", "--exec", "sh", "-eu", "-c"]
+    assert 'stage="${XDG_CACHE_HOME:-$HOME/.cache}/$2"' in command[5]
+    assert 'export TMPDIR="$stage/tmp"' in command[5]
     assert "rsync -rlt --delete" in command[5]
     assert "exec uv run --locked --group test pytest" in command[5]
     assert command[6:] == [
         "test_wsl",
         str(test_wsl.ROOT),
-        test_wsl.stage_dir(test_wsl.ROOT),
+        test_wsl.stage_name(test_wsl.ROOT),
         "1",
         *test_wsl.DEFAULT_PYTEST_ARGS,
         "-n",

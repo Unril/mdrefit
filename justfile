@@ -59,7 +59,7 @@ test *options:
 test-evals *options:
     @{{ report }} test-evals uv run --locked --group test pytest -q tests/evals/unit -- {{ args }}
 
-# Run src/ tests in WSL Linux inside a staged /tmp directory (pass --clean to reset)
+# Run src/ tests in WSL Linux inside a staged ~/.cache directory (pass --clean to reset)
 [group('testing')]
 test-wsl *options:
     @{{ report }} test-wsl uv run --no-project python -I scripts/test_wsl.py -- {{ args }}

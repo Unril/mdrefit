@@ -37,7 +37,7 @@ The [CodeQL workflow](../.github/workflows/codeql.yml) scans Python and Actions 
 
 The [Scorecard workflow](../.github/workflows/scorecard.yml) runs OpenSSF Scorecard analysis on pushes to `main`, branch protection rule changes, manual `workflow_dispatch` runs, and every Sunday at 06:37 UTC on the public default branch, uploading `results.sarif` to GitHub Code Scanning and publishing results to `api.scorecard.dev` for the README badge.
 
-**TODO (ClusterFuzzLite):** Defer adding a ClusterFuzzLite workflow (`.github/workflows/cifuzz.yml`, OpenSSF Scorecard `Fuzzing` `0 -> 10`) until `atheris` publishes Python 3.15 wheels ([`google/atheris#114`](https://github.com/google/atheris/issues/114)). Once supported, wire existing Hypothesis `@given` targets through `.hypothesis.fuzz_one_input`.
+Reassess ClusterFuzzLite when [Atheris publishes Python 3.15 wheels](https://github.com/google/atheris/issues/114). Compare the additional coverage and maintenance cost with existing fuzzing workflows. A trial can reuse Hypothesis `@given` targets through `.hypothesis.fuzz_one_input`.
 
 ## Release workflow
 

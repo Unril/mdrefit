@@ -14,6 +14,7 @@ from mdrefit.query import VfsQuery
 from mdrefit.storage.batch import (
     FsEntry,
     PhysicalEvidence,
+    RestoredPublicationError,
 )
 from mdrefit.storage.filesystem import FileSystem, Snapshot
 from mdrefit.storage.workspace import FileIdentity
@@ -468,9 +469,13 @@ def test_retry_undo_after_recreating_an_archive_member(
     backend.apply(edit.edit_id)
     applied = snapshot_tree(root)
 
+    # Pin the recreated archive member's inode outside workspace so ext4 cannot recycle it on rollback.
+    (tmp_path / "pin-archive-member").hardlink_to(
+        root / (extra[0] if extra else archive)
+    )
     with monkeypatch.context() as patch:
         fail_revision_assembly(patch)
-        with pytest.raises(CommitError, match="verified rollback"):
+        with pytest.raises(RestoredPublicationError, match="verified rollback"):
             backend.undo(edit.edit_id)
     assert snapshot_tree(root) == applied
     reopened = Backend.for_workspace(root)

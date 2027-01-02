@@ -40,7 +40,7 @@ Authors and AI assistants use mdrefit to reorganize Markdown, keep links working
 - **Review an assistant's work.** I want to inspect the proposed changes and automatic link repairs in my terminal. If a new link needs repair after my review, I want a fresh preview before any files change.
 - **Spot surprises quickly.** Before I apply an edit, highlight unexpected deletions, merges, heading shifts and repairs. After apply or undo, confirm the outcome in one line and report any warnings separately.
 - **Test a proposed move.** I want to read the page at its new location and check links from pages the move leaves untouched, all before I apply it.
-- **Undo one change.** I want to undo a wording change without losing a later correction in the same paragraph.
+- **Undo one change.** I want to undo a wording change while keeping a later correction in the same paragraph. If the two changes can no longer be distinguished, tell me why undo stopped.
 - **Resume after an interruption.** I lost the response to an undo request. I want to check the same edit after restarting, retry safely and reapply it if I undid it by mistake.
 - **Check an incomplete move.** A move stopped halfway through. I want to know which files to inspect so I can check that the section appears exactly once before continuing.
 
@@ -68,12 +68,12 @@ Authors and AI assistants use mdrefit to reorganize Markdown, keep links working
 
 ### Review and reverse edits
 
-- Show whether a review will apply or reverse an edit. Identify renames, merges, removals, heading shifts and automatic repairs. Warn when a focused review hides other changes.
+- Show whether a review will apply or reverse an edit. Identify renames, merges, removals, heading shifts and automatic repairs. Label automatic truncation and keep whole-edit totals available regardless of selection.
 - Let users inspect totals, one file, a short excerpt or the full diff. Show the edges of long changes, clip long lines and label omissions in excerpts and refuse incomplete patch exports.
 - Browse the proposed workspace just like the live project. Include unchanged pages in link audits. After applying an edit, keep the resulting pages visible and label the changes that undo would make.
 - Keep each review independent. Filtering changes only the display. Prepare revisions separately. Apply and undo always cover the whole edit.
 - Share history across CLI and MCP. Select an edit by ID, unique prefix or position. Keep entries in creation order across apply and undo.
-- Undo a pending edit without changing files. Reverse applied edits in any safe order. Preview and reapply a retained edit under its original ID.
+- Undo a pending edit without changing files. Allow independent undo when the affected content, ownership and placement can be verified. Otherwise explain the conflict. Preview and reapply a retained edit under its original ID.
 - Let users retry with the full ID of a retained edit without duplicating changes or undoing another edit. Positions can shift when edits enter or leave history. Require a new review if targets, matches or necessary repairs change.
 
 ## Non-functional requirements

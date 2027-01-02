@@ -16,7 +16,7 @@ Resolve `.` and `./` consistently across operations, including destinations and 
 | Audit links | `query ROOT -s '.audit.broken[]' --fail-if-any` | `query(root=..., select=".audit.broken[]")` |
 | Inspect history, collect edits or start the server | `status`, `gc`, `mcp` | CLI only |
 
-Both adapters support `move`, `copy`, `insert`, `remove` and `update`. The CLI adds [bulk input](#composable-json-pipelines-and-cli-workflows), ignore overrides, contextual matching and patch export. MCP adds `patch` inside `prepare_edit`.
+Both adapters share the semantics of `move`, `copy`, `insert`, `remove` and `update`. Keep MCP schemas and responses compact to conserve model context. The CLI adds [bulk input](#composable-json-pipelines-and-cli-workflows), ignore overrides, contextual matching and patch export. MCP adds `patch` inside `prepare_edit`.
 
 ## Design principles
 

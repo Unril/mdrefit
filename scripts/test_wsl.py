@@ -1,4 +1,4 @@
-"""Run src/ tests inside a reusable WSL2 Linux staging directory under /tmp."""
+"""Run src/ tests inside a reusable WSL2 Linux staging directory under ~/.cache."""
 
 import hashlib
 import os
@@ -73,13 +73,14 @@ for tool in wslpath rsync uv; do
   }
 done
 src=$(wslpath -u "$1")
-stage=$2
+stage="${XDG_CACHE_HOME:-$HOME/.cache}/$2"
 clean=$3
 shift 3
 if [ "$clean" = 1 ]; then
   rm -rf "$stage"
 fi
-mkdir -p "$stage/repo" "$stage/state"
+rm -rf "$stage/tmp"
+mkdir -p "$stage/repo" "$stage/state" "$stage/tmp"
 rsync -rlt --delete \\
   --exclude='__pycache__/' \\
   --exclude='*.py[co]' \\
@@ -98,14 +99,15 @@ rsync -rlt --delete \\
 cd "$stage/repo"
 export UV_PROJECT_ENVIRONMENT="$stage/venv"
 export MDREFIT_STATE_DIR="$stage/state"
+export TMPDIR="$stage/tmp"
 exec uv run --locked --group test pytest "$@"
 """
 
 
-def stage_dir(root: Path = ROOT) -> str:
-    """Return the deterministic WSL /tmp staging root for this checkout."""
+def stage_name(root: Path = ROOT) -> str:
+    """Return the deterministic WSL ~/.cache staging directory name for this checkout."""
     digest = hashlib.sha256(str(root.resolve()).encode("utf-8")).hexdigest()[:8]
-    return f"/tmp/mdrefit-wsl-{digest}"  # noqa: S108 - WSL tmpfs staging path by design
+    return f"mdrefit-wsl-{digest}"
 
 
 def _is_explicit_target(arg: str, root: Path) -> bool:
@@ -161,7 +163,7 @@ def build_pytest_args(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Sync src/ and tests/ into WSL /tmp and execute pytest via uv."""
+    """Sync src/ and tests/ into WSL ~/.cache and execute pytest via uv."""
     if os.name != "nt":
         raise SystemExit(
             "just test-wsl is for Windows hosts; run 'just test' directly."
@@ -181,7 +183,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _WSL_SCRIPT,
         "test_wsl",
         str(ROOT),
-        stage_dir(ROOT),
+        stage_name(ROOT),
         "1" if clean else "0",
         *pytest_args,
     ]

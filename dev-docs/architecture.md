@@ -4,14 +4,15 @@
 
 A person or an AI assistant can reorganize Markdown across files, review the entire change and reverse it later without losing unrelated work. The CLI and MCP share one editing engine and one history. The central constraint is that files can change between preview, apply and undo.
 
-Start with the [user stories](./use-cases.md) for requirements. This page explains the [layers](#layered-architecture), [edit lifecycle](#immutable-transaction-lifecycle-apply-undo-and-rollback) and [design decisions](#design-decisions-and-deliberate-non-goals). See [query, jq and output formats](./query-and-preview.md) for queries, fields and formatting, and [CLI and MCP design](./cli-mcp-design.md) for adapter commands, operations and tool schemas.
+Start with the [user stories and requirements](./use-cases.md). This page explains the [layers](#layered-architecture), [edit lifecycle](#immutable-transaction-lifecycle-apply-undo-and-rollback) and [design trade-offs](#design-decisions-and-deliberate-non-goals). See [queries and previews](./query-and-preview.md) for selection and output, and [CLI and MCP design](./cli-mcp-design.md) for adapter interfaces.
 
 ## Principles and assumptions
 
 - **Review before writing.** Resolve the request to concrete targets and show automatic repairs as well as requested changes. Applying a preview cannot silently expand its scope.
 - **Preserve source.** Keep original text and ordered sections. Change only the ranges needed for the edit. Preserve unrelated formatting, code, hard breaks, encoding markers and line endings.
-- **Use one address model.** Apply the same operations to folders, files, sections and metadata wherever their structure permits. Reject ambiguous targets and invalid results before writing.
+- **Use one virtual filesystem.** Queries, edits and generated content share paths, selection and traversal across directories, files and addressable Markdown content. Apply the same validation, conflict and recovery rules to equivalent effects wherever structure permits. Reject ambiguous targets and invalid results before writing.
 - **Assume a trusted local workspace.** One edit belongs to one workspace. Several CLI and MCP processes may share it. External editors can bypass our locks. Each pass reads files on demand and assumes a stable view during planning. Recheck critical facts before writing.
+- **Bound recovery.** Assume users can recover important documents manually from Git. Protect uncommitted changes even in workspaces without version control. mdrefit neither requires Git nor checks repository or working tree status.
 
 ## Layered architecture
 
@@ -161,6 +162,8 @@ Other readers can observe intermediate files. SQLite protects history, while ord
 
 CLI and MCP share one SQLite database and per-workspace OS locks outside user workspaces, validating saved paths against each canonical workspace before use. See [transaction persistence](./cli-mcp-design.md#transaction-persistence) for state locations and `MDREFIT_STATE_DIR`.
 
+The current store retains the evidence needed to inspect, verify and reverse each edit. Its internal layout can change as long as those checks still hold.
+
 | Stored data | Purpose |
 | - | - |
 | Identity and history | Eight lowercase hex characters identify an edit. Store workspace, creation and update times, state, publication guard, diagnostic paths and summary counts. |
@@ -182,7 +185,7 @@ See the [lifecycle matrix](./architecture-contracts.md#store-lifecycle-edge-case
 
 ### Performance guardrails and hotspot catches
 
-Reuse the draft as a read-only overlay for inspection. Preparation plans once. Later queries reconstruct the result on demand, avoiding a stored workspace copy. Cache parsed text, directory entries, ignore rules and link bindings within each pass. Discard these caches when the pass ends so external edits cannot leave stale evidence in the next pass.
+Avoid repeated work within a pass and stale evidence across passes. The engine plans once, exposes the draft as a read-only overlay and reconstructs later views on demand without storing a workspace copy. It caches parsed text, directory entries, ignore rules and link bindings for the duration of a pass.
 
 Build one change record per file, combining a relocation with its repairs. Load expensive fields on demand and apply selection before pagination and formatting. Ordinary queries fail on required read errors and can stop once a page is complete; audits scan the full scope and report skipped paths. See [running queries](./query-and-preview.md#running-queries) and [preview and diff formats](./query-and-preview.md#preview-and-diff-formats).
 
@@ -198,7 +201,7 @@ Backlink discovery may still read every eligible Markdown file. Skip it when exi
 | AD4 | Use immutable review states and a publication guard | Storage orders the writes and reverses verified changes on failure. The backend keeps the edit busy if restoration is uncertain. |
 | AD5 | Keep discovery separate from mutation | [MCP tools](./cli-mcp-design.md#cli-vs-mcp-surface-overview) cover inspection and editing with compact schemas. Bulk callers assemble explicit selections or use [CLI pipelines](./cli-mcp-design.md#composable-json-pipelines-and-cli-workflows). |
 | AD6 | Keep frontmatter separate and merge by key | Preserve delimiters and untouched comments. Raw metadata may lack a parsed mapping. Incoming values replace entire lists or mappings. |
-| AD7 | Require exact evidence for undo | Protects unrelated work. An ambiguous reversal can require a new edit even if the intended result looks obvious. |
+| AD7 | Support independent undo with simple, reliable ownership checks | Protects unrelated work. When evidence is ambiguous, explain the conflict and let the user prepare a new edit or recover manually. |
 | AD8 | Share one SQLite database in WAL mode | CLI and MCP share history outside projects. `status --all` and `gc --all` can order records across workspaces without finding and merging separate databases. Writes still contend. |
 | AD9 | Store compact text records and separate binary blobs | Avoids duplicating batches or encoding binary data as text. The store must replace both parts together. |
 | AD10 | Use one OS lock per workspace | Process exit releases the lock, avoiding lease expiry and manual unlocks. The stored guard records an uncertain outcome. Edit passes serialize within a workspace while external editors remain independent. |
@@ -207,4 +210,4 @@ Backlink discovery may still read every eligible Markdown file. Skip it when exi
 
 Persistent heading IDs, arbitrary block indexes, automatic link-label restyling, cross-workspace edits and crash recovery for workspace files are outside the design.
 
-For implementation work, use the [module map](./module-layout.md) to locate owners, the [contracts](./architecture-contracts.md) for precise rules and the [scenarios](./architecture-scenarios.md) for observable outcomes.
+Use the [contracts](./architecture-contracts.md) for exact guarantees, the [scenarios](./architecture-scenarios.md) for worked examples and the [module map](./module-layout.md) for current implementation owners. The [task reference](./agent-reference.md) routes development work to the relevant guidance and checks.

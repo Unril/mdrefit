@@ -1765,6 +1765,8 @@ def test_applied_seq_lifecycle_reapply_retry_compensated_refresh_and_display_ord
 
     # Compensated undo refresh advances updated_at while preserving applied_seq.
     now[0] += timedelta(hours=1)
+    # Pin guide.md's inode outside ws so ext4 cannot recycle it during rollback.
+    (tmp_path / "pin-guide.md").hardlink_to(ws / "guide.md")
     with monkeypatch.context() as mp:
         fail_revision_assembly(mp)
         with pytest.raises(RestoredPublicationError):
