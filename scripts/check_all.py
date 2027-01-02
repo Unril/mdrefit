@@ -6,6 +6,7 @@ import subprocess
 import sys
 from time import perf_counter
 
+TEST_COMMANDS = frozenset({"test", "test-evals", "test-wsl"})
 CHECKS = (
     "workflows",
     "lint",
@@ -62,7 +63,7 @@ def run(name: str, command: list[str], *, verbose: bool, grouped: bool = False) 
     if not grouped or verbose or result.returncode or message:
         status = f"FAIL ({result.returncode})" if result.returncode else "OK"
         counts = re.search(r"^([\d,]+ \w+.*) in [\d.]+s", output, re.M)
-        details = f" {counts[1]}" if name in {"test", "test-evals"} and counts else ""
+        details = f" {counts[1]}" if name in TEST_COMMANDS and counts else ""
         print(f"{status} {name} ({perf_counter() - start:.2f}s){details}", flush=True)
     if message:
         print(message.rstrip(), flush=True)
@@ -96,7 +97,7 @@ def standalone(name: str, command: list[str]) -> int:
     split = command.index("--")
     options = command[split + 1 :]
     tool = command[:split]
-    if name not in {"test", "test-evals"} and options in (["-v"], ["--verbose"]):
+    if name not in TEST_COMMANDS and options in (["-v"], ["--verbose"]):
         return run(name, tool, verbose=True)
     if options and name in {"lint", "types", "docs-check", "docs-build", "workflows"}:
         raise SystemExit(f"Usage: just {name} [-v | --verbose]")

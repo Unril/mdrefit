@@ -26,8 +26,9 @@ def test_custom_pytest_flags_stream_and_keep_the_exit_code(
     )
 
 
+@pytest.mark.parametrize("name", ["test", "test-wsl"])
 def test_compact_test_keeps_counts_and_warning_context(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    name: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     output = (
         "..s [100%]\n"
@@ -43,9 +44,10 @@ def test_compact_test_keeps_counts_and_warning_context(
         return subprocess.CompletedProcess(command, 0, stdout=output)
 
     monkeypatch.setattr(subprocess, "run", run)
-    assert main(["test", "pytest", "-q", "--", "tests/my file.py"]) == 0
+    assert main([name, "pytest", "-q", "--", "tests/my file.py"]) == 0
 
     report = capsys.readouterr().out
+    assert f"OK {name} (" in report
     assert "2 passed, 1 skipped, 1 warning" in report
     assert (
         "tests/example.py:23\n  UserWarning: old option\n    use_new_option()" in report
